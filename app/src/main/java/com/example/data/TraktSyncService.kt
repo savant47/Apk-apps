@@ -1003,8 +1003,13 @@ class TraktSyncService {
         .build()
 
       client.newCall(req).execute().use { resp ->
-        AppDiagnosticsLogger.log("TraktAPI", "POST /scrobble/$cleanAction movie='$cleanTitle' (${clampedProgress.toInt()}%) -> HTTP ${resp.code}")
-        resp.isSuccessful || resp.code == 201 || (cleanAction == "stop" && resp.code == 409)
+        val statusNote = when {
+          cleanAction == "stop" && resp.code == 409 -> " (already recorded)"
+          cleanAction == "pause" && resp.code == 422 -> " (ignored during switch)"
+          else -> ""
+        }
+        AppDiagnosticsLogger.log("TraktAPI", "POST /scrobble/$cleanAction movie='$cleanTitle' (${clampedProgress.toInt()}%) -> HTTP ${resp.code}$statusNote")
+        isAcceptableScrobbleResponse(cleanAction, resp.code)
       }
     } catch (e: Exception) {
       AppDiagnosticsLogger.log("TraktAPI", "scrobbleMovie($cleanAction) failed: ${e.message}", isError = false)
@@ -1175,13 +1180,17 @@ class TraktSyncService {
         .build()
 
       val scrobbleOk = client.newCall(req).execute().use { resp ->
-        AppDiagnosticsLogger.log("TraktAPI", "POST /scrobble/$cleanAction (${clampedProgress.toInt()}%) -> HTTP ${resp.code}")
+        val statusNote = when {
+          cleanAction == "stop" && resp.code == 409 -> " (already recorded)"
+          cleanAction == "pause" && resp.code == 422 -> " (ignored during switch)"
+          else -> ""
+        }
+        AppDiagnosticsLogger.log("TraktAPI", "POST /scrobble/$cleanAction (${clampedProgress.toInt()}%) -> HTTP ${resp.code}$statusNote")
         if (cleanAction == "stop") {
           if (item.traktShowId > 0L) verifiedCompletedShowsCache.remove(item.traktShowId) else verifiedCompletedShowsCache.clear()
           invalidateUpNextCache()
         }
-        // 409 Conflict on /scrobble/stop means Trakt already scrobbled this episode recently
-        resp.isSuccessful || resp.code == 201 || (cleanAction == "stop" && resp.code == 409)
+        isAcceptableScrobbleResponse(cleanAction, resp.code)
       }
       if (!scrobbleOk && cleanAction == "stop" && clampedProgress >= 80f) {
         return@withContext markEpisodeWatched(clientId, accessToken, item)
@@ -1275,6 +1284,16 @@ class TraktSyncService {
         } catch (_: Exception) {}
       }
       return 0L
+    }
+
+    internal fun isAcceptableScrobbleResponse(action: String, httpCode: Int): Boolean {
+      val cleanAction = action.lowercase(Locale.US).trim()
+      if (httpCode in 200..299) return true
+      // HTTP 409 Conflict on /scrobble/stop means Trakt already recorded the episode/movie watch
+      if (cleanAction == "stop" && httpCode == 409) return true
+      // HTTP 422 on /scrobble/pause during rapid episode switches is harmless
+      if (cleanAction == "pause" && httpCode == 422) return true
+      return false
     }
 
     /**

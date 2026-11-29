@@ -431,12 +431,50 @@ fun DiagnosticsLogDialog(
               }
             }
           } else if (!uploadQrError.isNullOrBlank()) {
-            Text(
-              text = uploadQrError.orEmpty(),
-              color = AppColors.Danger,
-              fontSize = 13.sp,
-              fontWeight = FontWeight.SemiBold
-            )
+            AppCardContainer(
+              borderColor = AppColors.Danger,
+              backgroundColor = AppColors.Surface,
+              modifier = Modifier.testTag("qr_upload_error_card")
+            ) {
+              Row(
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .padding(10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+              ) {
+                Icon(
+                  imageVector = AppIcons.AlertCircle,
+                  contentDescription = "فشل الرفع",
+                  tint = AppColors.Danger,
+                  modifier = Modifier.size(20.dp)
+                )
+                Column(
+                  modifier = Modifier.weight(1f),
+                  verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                  Text(
+                    text = uploadQrError.orEmpty().toWesternDigits(),
+                    color = AppColors.Danger,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.Bold
+                  )
+                  Text(
+                    text = "السجل الكامل متاح بالأسفل — يمكنك نسخه مباشرة.",
+                    color = AppColors.TextSecondary,
+                    fontSize = 12.sp
+                  )
+                }
+                AppOutlineButton(
+                  text = "نسخ اللوج",
+                  icon = AppIcons.Copy,
+                  borderColor = AppColors.Accent,
+                  contentColor = AppColors.Accent,
+                  onClick = { copyReportToClipboard() },
+                  testTag = "btn_copy_log_after_upload_error"
+                )
+              }
+            }
           }
 
           // 6. Live State Summary

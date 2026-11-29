@@ -19,6 +19,8 @@ import java.io.FileOutputStream
 import java.io.InputStreamReader
 import java.io.PrintWriter
 import java.io.StringWriter
+import java.net.HttpURLConnection
+import java.net.URL
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -327,66 +329,88 @@ object AppDiagnosticsLogger {
     return stripped.ifBlank { rawBody.trim() }.take(140)
   }
 
+  internal fun buildPasteRsRequestHeaders(byteLength: Int): Map<String, String> = linkedMapOf(
+    "Content-Type" to "text/plain; charset=utf-8",
+    "Content-Length" to byteLength.coerceAtLeast(0).toString(),
+    "Accept" to "*/*",
+    "User-Agent" to "curl/8.5.0",
+    "Connection" to "close"
+  )
+
   /**
-   * Performs an HTTP/1.1 POST request exclusively to https://paste.rs/ with UTF-8 byte-bounded
-   * raw log bytes (matching `curl --data-binary`) and returns the short paste.rs URL.
+   * Performs an HTTP/1.1 POST request exclusively to https://paste.rs/ with UTF-8 `text/plain`
+   * body and explicit fixed-length `Content-Length` (no chunked transfer encoding), returning
+   * the short paste.rs URL.
    */
   suspend fun uploadReportToPasteRs(reportText: String): Result<String> = withContext(Dispatchers.IO) {
     try {
-      val client = SearchAndSubtitlesService.buildSslTolerantHttpClient()
-        .newBuilder()
-        .protocols(listOf(Protocol.HTTP_1_1))
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(25, TimeUnit.SECONDS)
-        .writeTimeout(25, TimeUnit.SECONDS)
-        .retryOnConnectionFailure(true)
-        .build()
+      SearchAndSubtitlesService.installPermissiveSslForStreaming()
 
-      val primaryBytes = sanitizeAndTrimForPasteRs(reportText, maxUtf8Bytes = 96 * 1024)
-      val compactBytes = sanitizeAndTrimForPasteRs(reportText, maxUtf8Bytes = 32 * 1024)
-
-      // Exclusively targets https://paste.rs/ with Rocket-compatible raw body variants
-      val attempts = listOf(
-        Triple("raw-no-ct", primaryBytes, null),
-        Triple("text-plain", primaryBytes, "text/plain".toMediaType()),
-        Triple("curl-form-compact", compactBytes, "application/x-www-form-urlencoded".toMediaType())
-      )
+      val primaryBytes = sanitizeAndTrimForPasteRs(reportText, maxUtf8Bytes = 64 * 1024)
+      val compactBytes = sanitizeAndTrimForPasteRs(reportText, maxUtf8Bytes = 24 * 1024)
+      val payloadAttempts = if (compactBytes.size < primaryBytes.size) {
+        listOf("utf8-plain-64k" to primaryBytes, "utf8-plain-24k" to compactBytes)
+      } else {
+        listOf("utf8-plain" to primaryBytes)
+      }
 
       var lastCode = 0
       var lastSummary = ""
 
-      for ((label, bytes, mediaType) in attempts) {
-        val request = Request.Builder()
-          .url("https://paste.rs/")
-          .post(bytes.toRequestBody(mediaType))
-          .header("User-Agent", "curl/8.5.0")
-          .header("Accept", "*/*")
-          .build()
+      for ((label, bytes) in payloadAttempts) {
+        var conn: HttpURLConnection? = null
+        try {
+          conn = (URL("https://paste.rs/").openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            doOutput = true
+            doInput = true
+            useCaches = false
+            connectTimeout = 15_000
+            readTimeout = 25_000
+            instanceFollowRedirects = true
+            // Explicit fixed length guarantees a concrete Content-Length header and disables chunked transfer encoding
+            setFixedLengthStreamingMode(bytes.size)
+            for ((k, v) in buildPasteRsRequestHeaders(bytes.size)) {
+              setRequestProperty(k, v)
+            }
+          }
 
-        client.newCall(request).execute().use { response ->
-          val responseText = response.body?.string()?.trim().orEmpty()
+          conn.outputStream.use { out ->
+            out.write(bytes)
+            out.flush()
+          }
+
+          val statusCode = conn.responseCode
+          val stream = if (statusCode in 200..299) conn.inputStream else conn.errorStream
+          val responseText = stream?.use { input ->
+            BufferedReader(InputStreamReader(input, Charsets.UTF_8)).readText().trim()
+          }.orEmpty()
+
           val pasteUrl = responseText.lineSequence()
             .map { it.trim() }
             .firstOrNull { it.startsWith("https://paste.rs/") || it.startsWith("http://paste.rs/") }
 
-          if ((response.isSuccessful || response.code == 201 || response.code == 206) && !pasteUrl.isNullOrBlank()) {
-            log("LogExport", "Uploaded log to paste.rs ($label, ${bytes.size}B, HTTP ${response.code}): $pasteUrl")
+          if ((statusCode in 200..299) && !pasteUrl.isNullOrBlank()) {
+            log("LogExport", "Uploaded log to paste.rs ($label, ${bytes.size}B, HTTP $statusCode): $pasteUrl")
             return@withContext Result.success(pasteUrl)
           }
 
-          lastCode = response.code
+          lastCode = statusCode
           lastSummary = extractPasteRsErrorSummary(responseText)
           log(
             "LogExport",
-            "paste.rs attempt [$label] (${bytes.size}B) -> HTTP ${response.code}: $lastSummary",
+            "paste.rs attempt [$label] (${bytes.size}B, Content-Length=${bytes.size}) -> HTTP $statusCode: $lastSummary",
             isError = true
           )
 
-          // Retry alternate framing only for HTTP 400 / 413 / 415
-          if (response.code != 400 && response.code != 413 && response.code != 415) {
+          if (statusCode != 400 && statusCode != 413) {
             val msg = "فشل الرفع إلى paste.rs (HTTP $lastCode): $lastSummary"
             return@withContext Result.failure(Exception(msg))
           }
+        } finally {
+          try {
+            conn?.disconnect()
+          } catch (_: Throwable) {}
         }
       }
 

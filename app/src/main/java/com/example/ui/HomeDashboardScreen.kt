@@ -307,7 +307,7 @@ fun HomeDashboardScreen(
               PortalResultsSection(
                 portal = portal,
                 query = searchQuery,
-                results = results.take(6),
+                results = results,
                 posterWidth = posterWidth,
                 onItemClick = { item ->
                   onLaunchResultWithSources(
@@ -354,7 +354,7 @@ fun HomeDashboardScreen(
         if (history.isNotEmpty()) {
           item(key = "home_continue_watching") {
             ContinueWatchingSection(
-              history = history.take(6),
+              history = history.take(15),
               repository = repository,
               onResumeItem = { entry ->
                 if (onResumeHistory != null) {
@@ -407,11 +407,11 @@ fun HomeDashboardScreen(
           }
         }
 
-        // Optional Trakt Up Next compact poster row (if connected & populated, max 6)
+        // Optional Trakt Up Next compact poster row (if connected & populated)
         if (displayedUpNext.isNotEmpty()) {
           item(key = "home_up_next_row") {
             HomeUpNextPosterRow(
-              items = displayedUpNext.take(6),
+              items = displayedUpNext.take(20),
               posterWidth = posterWidth,
               onPlayItem = onPlayUpNext,
               onLongPressItem = { item ->
@@ -444,7 +444,7 @@ fun HomeDashboardScreen(
           }
         }
 
-        // 3. Poster Rows (max 6 cards per row, 2:3 ratio, 20dp gap, #1/#2 chip ONLY on Top 10)
+        // 3. Poster Rows (2:3 ratio, 200x300 bounded posters, #1/#2 chip ONLY on Top 10)
         if (isLoadingCatalog && trendingItems.isEmpty() && top10Movies.isEmpty() && top10TvSeries.isEmpty()) {
           item(key = "home_catalog_loading") {
             AppStatusState(
@@ -457,7 +457,7 @@ fun HomeDashboardScreen(
             item(key = "row_trending") {
               HomePosterRow(
                 title = "الرائج اليوم",
-                items = trendingItems.take(6),
+                items = trendingItems.take(20),
                 showRankChip = false,
                 posterWidth = posterWidth,
                 onItemClick = { media -> executeMultiSourceSearch(media.title) },
@@ -491,7 +491,7 @@ fun HomeDashboardScreen(
             item(key = "row_top10_movies") {
               HomePosterRow(
                 title = "أفضل 10 أفلام",
-                items = top10Movies.take(6),
+                items = top10Movies.take(10),
                 showRankChip = true,
                 posterWidth = posterWidth,
                 onItemClick = { media -> executeMultiSourceSearch(media.title) },
@@ -525,7 +525,7 @@ fun HomeDashboardScreen(
             item(key = "row_top10_tv") {
               HomePosterRow(
                 title = "أفضل 10 مسلسلات",
-                items = top10TvSeries.take(6),
+                items = top10TvSeries.take(10),
                 showRankChip = true,
                 posterWidth = posterWidth,
                 onItemClick = { media -> executeMultiSourceSearch(media.title) },

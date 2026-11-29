@@ -2837,6 +2837,7 @@ fun MainScreen(
             }
           },
           externalPause = showSubtitlesDialog,
+          isExternalOverlayOpen = isWatchSidePanelOpen || showDiagnosticsDialog || showSubtitlesDialog,
           onOpenEpisodesSheet = { isWatchSidePanelOpen = true },
           onQualitiesDetected = { exoQualities ->
             mergeDetectedQualities(exoQualities)

@@ -132,6 +132,10 @@ object PasswordSecurity {
   private const val ITERATIONS = 100_000
   private const val KEY_LENGTH_BITS = 256
   private const val KEY_LENGTH_BYTES = KEY_LENGTH_BITS / 8
+  internal const val JCE_ALG_SHA256 = "PBKDF2WithHmacSHA256"
+  internal const val JCE_ALG_SHA1 = "PBKDF2WithHmacSHA1"
+  internal const val HASH_PREFIX_SHA256 = "pbkdf2_sha256$"
+  internal const val HASH_PREFIX_SHA1 = "pbkdf2_sha1$"
   private val secureRandom = SecureRandom()
 
   fun generateSaltBase64(): String {
@@ -143,7 +147,8 @@ object PasswordSecurity {
   /**
    * RFC 2898 PBKDF2-HMAC-SHA256 pure-Kotlin implementation backed by `Mac("HmacSHA256")`.
    * Available on all Android versions (API 1+) and byte-for-byte identical to
-   * `SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")` (which is API 26+ only).
+   * `SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")` (API 26+ only), ensuring
+   * existing SHA-256 hashes still verify on older devices.
    */
   internal fun pbkdf2HmacSha256Fallback(
     password: CharArray,
@@ -189,37 +194,103 @@ object PasswordSecurity {
     }
   }
 
-  internal fun deriveHashBytes(
+  internal fun deriveHashWithAlgorithm(
     password: String,
     saltBytes: ByteArray,
     iterations: Int = ITERATIONS,
-    keyLengthBits: Int = KEY_LENGTH_BITS
-  ): ByteArray {
+    keyLengthBits: Int = KEY_LENGTH_BITS,
+    forceSha1: Boolean = false
+  ): Pair<String, ByteArray> {
     val chars = password.toCharArray()
     val spec = PBEKeySpec(chars, saltBytes, iterations, keyLengthBits)
     return try {
-      val skf = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
-      skf.generateSecret(spec).encoded
-    } catch (_: NoSuchAlgorithmException) {
-      pbkdf2HmacSha256Fallback(chars, saltBytes, iterations, keyLengthBits / 8)
-    } catch (_: GeneralSecurityException) {
-      pbkdf2HmacSha256Fallback(chars, saltBytes, iterations, keyLengthBits / 8)
+      if (!forceSha1) {
+        try {
+          val skf = SecretKeyFactory.getInstance(JCE_ALG_SHA256)
+          return HASH_PREFIX_SHA256 to skf.generateSecret(spec).encoded
+        } catch (_: NoSuchAlgorithmException) {
+          // API <= 25 (e.g., Android 7.1.2) does not ship PBKDF2WithHmacSHA256 -> fall back to PBKDF2WithHmacSHA1
+        }
+      }
+      try {
+        val skfSha1 = SecretKeyFactory.getInstance(JCE_ALG_SHA1)
+        HASH_PREFIX_SHA1 to skfSha1.generateSecret(spec).encoded
+      } catch (_: GeneralSecurityException) {
+        HASH_PREFIX_SHA256 to pbkdf2HmacSha256Fallback(chars, saltBytes, iterations, keyLengthBits / 8)
+      }
     } finally {
       spec.clearPassword()
       Arrays.fill(chars, '\u0000')
     }
   }
 
-  fun hashPassword(password: String, saltBase64: String): String {
-    val saltBytes = Base64.decode(saltBase64, Base64.NO_WRAP)
-    val hash = deriveHashBytes(password, saltBytes, ITERATIONS, KEY_LENGTH_BITS)
-    return Base64.encodeToString(hash, Base64.NO_WRAP)
+  internal fun deriveHashBytesForPrefix(
+    password: String,
+    saltBytes: ByteArray,
+    algorithmPrefix: String,
+    iterations: Int = ITERATIONS,
+    keyLengthBits: Int = KEY_LENGTH_BITS
+  ): ByteArray {
+    val chars = password.toCharArray()
+    val spec = PBEKeySpec(chars, saltBytes, iterations, keyLengthBits)
+    return try {
+      when (algorithmPrefix) {
+        HASH_PREFIX_SHA1 -> {
+          SecretKeyFactory.getInstance(JCE_ALG_SHA1).generateSecret(spec).encoded
+        }
+        else -> {
+          try {
+            SecretKeyFactory.getInstance(JCE_ALG_SHA256).generateSecret(spec).encoded
+          } catch (_: GeneralSecurityException) {
+            pbkdf2HmacSha256Fallback(chars, saltBytes, iterations, keyLengthBits / 8)
+          }
+        }
+      }
+    } finally {
+      spec.clearPassword()
+      Arrays.fill(chars, '\u0000')
+    }
   }
 
-  fun verifyPassword(password: String, saltBase64: String, expectedHashBase64: String): Boolean {
+  internal fun deriveHashBytes(
+    password: String,
+    saltBytes: ByteArray,
+    iterations: Int = ITERATIONS,
+    keyLengthBits: Int = KEY_LENGTH_BITS
+  ): ByteArray = deriveHashBytesForPrefix(password, saltBytes, HASH_PREFIX_SHA256, iterations, keyLengthBits)
+
+  fun hashPassword(password: String, saltBase64: String): String {
+    val saltBytes = Base64.decode(saltBase64, Base64.NO_WRAP)
+    val (prefix, hash) = deriveHashWithAlgorithm(password, saltBytes, ITERATIONS, KEY_LENGTH_BITS)
+    return prefix + Base64.encodeToString(hash, Base64.NO_WRAP)
+  }
+
+  internal fun hashPasswordSha1(password: String, saltBase64: String): String {
+    val saltBytes = Base64.decode(saltBase64, Base64.NO_WRAP)
+    val (prefix, hash) = deriveHashWithAlgorithm(password, saltBytes, ITERATIONS, KEY_LENGTH_BITS, forceSha1 = true)
+    return prefix + Base64.encodeToString(hash, Base64.NO_WRAP)
+  }
+
+  fun verifyPassword(password: String, saltBase64: String, expectedHashStored: String): Boolean {
     return try {
-      val actualBytes = Base64.decode(hashPassword(password, saltBase64), Base64.NO_WRAP)
-      val expectedBytes = Base64.decode(expectedHashBase64, Base64.NO_WRAP)
+      val saltBytes = Base64.decode(saltBase64, Base64.NO_WRAP)
+      val (algorithmPrefix, rawExpectedBase64) = when {
+        expectedHashStored.startsWith(HASH_PREFIX_SHA1) ->
+          HASH_PREFIX_SHA1 to expectedHashStored.removePrefix(HASH_PREFIX_SHA1)
+        expectedHashStored.startsWith(HASH_PREFIX_SHA256) ->
+          HASH_PREFIX_SHA256 to expectedHashStored.removePrefix(HASH_PREFIX_SHA256)
+        else ->
+          // Backward compatibility: legacy accounts stored raw unprefixed PBKDF2-HMAC-SHA256 Base64 hashes
+          HASH_PREFIX_SHA256 to expectedHashStored
+      }
+      val expectedBytes = Base64.decode(rawExpectedBase64, Base64.NO_WRAP)
+      val actualBytes = deriveHashBytesForPrefix(
+        password = password,
+        saltBytes = saltBytes,
+        algorithmPrefix = algorithmPrefix,
+        iterations = ITERATIONS,
+        keyLengthBits = expectedBytes.size * 8
+      )
       MessageDigest.isEqual(actualBytes, expectedBytes)
     } catch (_: Exception) {
       false
