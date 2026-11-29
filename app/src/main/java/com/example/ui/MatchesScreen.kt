@@ -574,7 +574,7 @@ private fun MatchCardItem(
   val isLive = match.status == MatchStatus.LIVE
   val isFinished = match.status == MatchStatus.FINISHED
   val isPostponed = match.status == MatchStatus.POSTPONED
-  val hasRealScore = (isLive || isFinished) && match.scoreHome.isNotBlank() && match.scoreAway.isNotBlank()
+  val hasRealScore = (isLive || isFinished) && match.homeScore != null && match.awayScore != null
 
   Box(
     modifier = Modifier
@@ -686,13 +686,21 @@ private fun MatchCardItem(
 
           if (hasRealScore) {
             Text(
-              text = "${match.scoreHome} - ${match.scoreAway}".toWesternDigits(),
+              text = "${match.homeScore} - ${match.awayScore}".toWesternDigits(),
               color = if (isLive) AppColors.Accent else AppColors.TextPrimary,
               fontSize = 17.sp,
               fontWeight = FontWeight.Bold,
               maxLines = 1
             )
-          } else if (!isPostponed && !isFinished && match.kickoffTimeCairo24.isNotBlank()) {
+          } else if (isFinished) {
+            Text(
+              text = "- : -",
+              color = AppColors.TextSecondary,
+              fontSize = 17.sp,
+              fontWeight = FontWeight.Bold,
+              maxLines = 1
+            )
+          } else if (!isPostponed && match.kickoffTimeCairo24.isNotBlank()) {
             Text(
               text = match.kickoffTimeCairo24.toWesternDigits(),
               color = AppColors.Accent,
@@ -700,7 +708,7 @@ private fun MatchCardItem(
               fontWeight = FontWeight.Bold,
               maxLines = 1
             )
-          } else if (!isPostponed && !isFinished) {
+          } else if (!isPostponed) {
             Text(
               text = "VS",
               color = AppColors.TextSecondary,

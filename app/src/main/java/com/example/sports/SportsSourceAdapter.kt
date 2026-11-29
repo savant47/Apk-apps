@@ -218,6 +218,17 @@ object SportsHtmlToolkit {
   }
 
   /**
+   * Formats an epoch timestamp into Cairo calendar day `yyyy-MM-dd` with Western digits 0-9.
+   */
+  fun formatCairoDateKey(epochMs: Long): String {
+    if (epochMs <= 0L) return ""
+    val fmt = SimpleDateFormat("yyyy-MM-dd", Locale.US).apply {
+      timeZone = CAIRO_TZ
+    }
+    return toWesternDigits(fmt.format(Date(epochMs)))
+  }
+
+  /**
    * Formats an epoch timestamp into Cairo date + 24-hour time `yyyy-MM-dd • HH:mm` (Western digits).
    */
   fun formatCairoDateTime24(epochMs: Long): String {
@@ -272,7 +283,8 @@ object SportsHtmlToolkit {
   fun parseKickoffToCairo(
     isoOrAttr: String,
     visibleTimeText: String,
-    sourceTimeZone: TimeZone = CAIRO_TZ
+    sourceTimeZone: TimeZone = CAIRO_TZ,
+    referenceDateMs: Long = System.currentTimeMillis()
   ): Pair<Long, String> {
     val cleanAttr = toWesternDigits(isoOrAttr).trim()
     if (cleanAttr.matches(Regex("^\\d{10,13}$"))) {
@@ -290,7 +302,7 @@ object SportsHtmlToolkit {
       }
     }
 
-    return parseClockInTimeZoneToCairo(visibleTimeText, sourceTimeZone)
+    return parseClockInTimeZoneToCairo(visibleTimeText, sourceTimeZone, referenceDateMs)
   }
 
   private fun parseIsoTimestamp(raw: String, fallbackTz: TimeZone): Long {

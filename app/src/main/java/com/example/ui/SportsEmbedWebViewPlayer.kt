@@ -6,6 +6,7 @@ import android.net.http.SslError
 import android.os.Build
 import android.view.ViewGroup
 import android.webkit.DownloadListener
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.SslErrorHandler
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -40,6 +41,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -98,7 +100,8 @@ fun SportsEmbedWebViewPlayer(
   val adBlockDomains by repository.adBlockDomainsFlow.collectAsState()
 
   var webViewRef by remember { mutableStateOf<WebView?>(null) }
-  var isPageLoading by remember(embedUrl) { mutableStateOf(true) }
+  var rendererRecreateNonce by remember(embedUrl) { mutableIntStateOf(0) }
+  var isPageLoading by remember(embedUrl, rendererRecreateNonce) { mutableStateOf(true) }
   var controlsVisible by remember { mutableStateOf(true) }
   var controlsInteractionNonce by remember { mutableIntStateOf(0) }
   var blockedOnThisStream by remember(embedUrl) { mutableIntStateOf(0) }
@@ -134,20 +137,25 @@ fun SportsEmbedWebViewPlayer(
     }
   }
 
-  // Clean, full WebView release on dispose (critical for Android 7.1.2 1 GB RAM)
+  // Clean, full WebView release on dispose without triggering aw_browser_terminator.cc renderer crash
   DisposableEffect(embedUrl) {
     onDispose {
       val wv = webViewRef
       webViewRef = null
       if (wv != null) {
         try {
-          wv.onPause()
+          wv.webChromeClient = null
+          wv.webViewClient = WebViewClient()
           wv.stopLoading()
-          wv.loadUrl("about:blank")
-          wv.clearHistory()
-          wv.clearCache(false)
+          wv.onPause()
+          (wv.parent as? ViewGroup)?.removeView(wv)
           wv.removeAllViews()
-          wv.destroy()
+          wv.post {
+            try {
+              wv.destroy()
+            } catch (_: Throwable) {
+            }
+          }
         } catch (_: Throwable) {
         }
       }
@@ -160,141 +168,166 @@ fun SportsEmbedWebViewPlayer(
       .background(Color.Black)
       .testTag("sports_embed_webview_player")
   ) {
-    AndroidView(
-      factory = { ctx ->
-        WebView(ctx).apply {
-          layoutParams = ViewGroup.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            ViewGroup.LayoutParams.MATCH_PARENT
-          )
-          setBackgroundColor(AndroidColor.BLACK)
+    key(embedUrl, rendererRecreateNonce) {
+      AndroidView(
+        factory = { ctx ->
+          WebView(ctx).apply {
+            layoutParams = ViewGroup.LayoutParams(
+              ViewGroup.LayoutParams.MATCH_PARENT,
+              ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            setBackgroundColor(AndroidColor.BLACK)
 
-          settings.apply {
-            javaScriptEnabled = true
-            domStorageEnabled = true
-            mediaPlaybackRequiresUserGesture = false
-            // Total popup & multi-window lockdown
-            setSupportMultipleWindows(false)
-            javaScriptCanOpenWindowsAutomatically = false
-            allowFileAccess = false
-            allowContentAccess = false
-            cacheMode = WebSettings.LOAD_NO_CACHE
-            useWideViewPort = true
-            loadWithOverviewMode = true
-            userAgentString = SportsHtmlToolkit.DESKTOP_USER_AGENT
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-              mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+            settings.apply {
+              javaScriptEnabled = true
+              domStorageEnabled = true
+              mediaPlaybackRequiresUserGesture = false
+              // Total popup & multi-window lockdown
+              setSupportMultipleWindows(false)
+              javaScriptCanOpenWindowsAutomatically = false
+              allowFileAccess = false
+              allowContentAccess = false
+              cacheMode = WebSettings.LOAD_NO_CACHE
+              useWideViewPort = true
+              loadWithOverviewMode = true
+              userAgentString = SportsHtmlToolkit.DESKTOP_USER_AGENT
+              if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+              }
             }
-          }
 
-          // Block ALL file/APK downloads completely
-          setDownloadListener(DownloadListener { url, _, _, _, _ ->
-            blockedOnThisStream++
-            repository.incrementBlockedAdsCount(1)
-            AppDiagnosticsLogger.log("Matches", "Blocked download in sports embed: $url")
-          })
-
-          // Block ALL popups / window.open requests
-          webChromeClient = object : WebChromeClient() {
-            override fun onCreateWindow(
-              view: WebView?,
-              isDialog: Boolean,
-              isUserGesture: Boolean,
-              resultMsg: android.os.Message?
-            ): Boolean {
+            // Block ALL file/APK downloads completely
+            setDownloadListener(DownloadListener { url, _, _, _, _ ->
               blockedOnThisStream++
               repository.incrementBlockedAdsCount(1)
-              return false
-            }
-          }
+              AppDiagnosticsLogger.log("Matches", "Blocked download in sports embed: $url")
+            })
 
-          webViewClient = object : WebViewClient() {
-            override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
-              val target = request?.url?.toString().orEmpty()
-              return handleNavigationDecision(target)
-            }
-
-            @Deprecated("Deprecated in Java")
-            override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean {
-              return handleNavigationDecision(url.orEmpty())
-            }
-
-            private fun handleNavigationDecision(targetUrl: String): Boolean {
-              val allowed = SportsAdBlockPolicy.isAllowedNavigationUrl(
-                targetUrl = targetUrl,
-                embedPageUrl = embedUrl,
-                allowedHosts = allowedHosts,
-                blocklistDomains = adBlockDomains,
-                adBlockEnabled = adBlockEnabled
-              )
-              if (!allowed) {
+            // Block ALL popups / window.open requests
+            webChromeClient = object : WebChromeClient() {
+              override fun onCreateWindow(
+                view: WebView?,
+                isDialog: Boolean,
+                isUserGesture: Boolean,
+                resultMsg: android.os.Message?
+              ): Boolean {
                 blockedOnThisStream++
                 repository.incrementBlockedAdsCount(1)
-                AppDiagnosticsLogger.log("Matches", "Blocked external/ad redirect: $targetUrl")
-                return true // Swallow navigation completely
+                return false
               }
-              return false
             }
 
-            override fun shouldInterceptRequest(
-              view: WebView?,
-              request: WebResourceRequest?
-            ): WebResourceResponse? {
-              val reqUrl = request?.url?.toString().orEmpty()
-              if (reqUrl.isBlank()) return null
+            webViewClient = object : WebViewClient() {
+              override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                val target = request?.url?.toString().orEmpty()
+                return handleNavigationDecision(target)
+              }
 
-              // 1. Block ad & tracker requests using editable blocklist
-              if (SportsAdBlockPolicy.isBlockedAdRequest(reqUrl, adBlockDomains, adBlockEnabled)) {
-                blockedOnThisStream++
-                repository.incrementBlockedAdsCount(1)
-                return WebResourceResponse(
-                  "text/plain",
-                  "utf-8",
-                  ByteArrayInputStream(ByteArray(0))
+              @Deprecated("Deprecated in Java")
+              override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean {
+                return handleNavigationDecision(url.orEmpty())
+              }
+
+              private fun handleNavigationDecision(targetUrl: String): Boolean {
+                val allowed = SportsAdBlockPolicy.isAllowedNavigationUrl(
+                  targetUrl = targetUrl,
+                  embedPageUrl = embedUrl,
+                  allowedHosts = allowedHosts,
+                  blocklistDomains = adBlockDomains,
+                  adBlockEnabled = adBlockEnabled
                 )
+                if (!allowed) {
+                  blockedOnThisStream++
+                  repository.incrementBlockedAdsCount(1)
+                  AppDiagnosticsLogger.log("Matches", "Blocked external/ad redirect: $targetUrl")
+                  return true // Swallow navigation completely
+                }
+                return false
               }
 
-              // 2. Sniff real HLS/MP4 stream URLs so we can upgrade to NativeTvExoPlayer
-              if (sniffedDirectUrl == null &&
-                (reqUrl.contains(".m3u8", ignoreCase = true) || reqUrl.contains(".mp4", ignoreCase = true)) &&
-                !reqUrl.contains("preview", ignoreCase = true)
-              ) {
-                val hdrs = buildMap {
-                  put("User-Agent", SportsHtmlToolkit.DESKTOP_USER_AGENT)
-                  put("Referer", embedUrl)
-                  request?.requestHeaders?.forEach { (k, v) ->
-                    if (k.equals("Referer", ignoreCase = true) || k.equals("Origin", ignoreCase = true)) {
-                      put(k, v)
+              override fun shouldInterceptRequest(
+                view: WebView?,
+                request: WebResourceRequest?
+              ): WebResourceResponse? {
+                val reqUrl = request?.url?.toString().orEmpty()
+                if (reqUrl.isBlank()) return null
+
+                // 1. Block ad & tracker requests using editable blocklist
+                if (SportsAdBlockPolicy.isBlockedAdRequest(reqUrl, adBlockDomains, adBlockEnabled)) {
+                  blockedOnThisStream++
+                  repository.incrementBlockedAdsCount(1)
+                  return WebResourceResponse(
+                    "text/plain",
+                    "utf-8",
+                    ByteArrayInputStream(ByteArray(0))
+                  )
+                }
+
+                // 2. Sniff real HLS/MP4 stream URLs so we can upgrade to NativeTvExoPlayer
+                if (sniffedDirectUrl == null &&
+                  (reqUrl.contains(".m3u8", ignoreCase = true) || reqUrl.contains(".mp4", ignoreCase = true)) &&
+                  !reqUrl.contains("preview", ignoreCase = true)
+                ) {
+                  val hdrs = buildMap {
+                    put("User-Agent", SportsHtmlToolkit.DESKTOP_USER_AGENT)
+                    put("Referer", embedUrl)
+                    request?.requestHeaders?.forEach { (k, v) ->
+                      if (k.equals("Referer", ignoreCase = true) || k.equals("Origin", ignoreCase = true)) {
+                        put(k, v)
+                      }
                     }
                   }
+                  sniffedHeaders = hdrs
+                  sniffedDirectUrl = reqUrl
                 }
-                sniffedHeaders = hdrs
-                sniffedDirectUrl = reqUrl
+
+                return super.shouldInterceptRequest(view, request)
               }
 
-              return super.shouldInterceptRequest(view, request)
+              override fun onPageFinished(view: WebView?, url: String?) {
+                isPageLoading = false
+                view?.evaluateJavascript(SportsAdBlockPolicy.buildAntiAdShieldJs(adBlockEnabled), null)
+              }
+
+              override fun onReceivedSslError(view: WebView?, handler: SslErrorHandler?, error: SslError?) {
+                // Android 7.1.2 often lacks modern Let's Encrypt root CAs on sports CDNs
+                handler?.proceed()
+              }
+
+              override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
+                AppDiagnosticsLogger.log(
+                  tag = "Matches",
+                  message = "SportsEmbedWebViewPlayer renderer gone (OOM/crash) — safely destroying & recreating WebView",
+                  isError = true
+                )
+                try {
+                  view?.webChromeClient = null
+                  view?.webViewClient = WebViewClient()
+                  val parent = view?.parent as? ViewGroup
+                  parent?.removeView(view)
+                  view?.removeAllViews()
+                  view?.destroy()
+                } catch (_: Throwable) {
+                }
+                if (webViewRef === view) {
+                  webViewRef = null
+                }
+                rendererRecreateNonce++
+                // Return true so Android does NOT terminate the app process
+                return true
+              }
             }
 
-            override fun onPageFinished(view: WebView?, url: String?) {
-              isPageLoading = false
-              view?.evaluateJavascript(SportsAdBlockPolicy.buildAntiAdShieldJs(adBlockEnabled), null)
+            webViewRef = this
+            val headers = buildMap {
+              if (refererUrl.isNotBlank()) put("Referer", refererUrl)
             }
-
-            override fun onReceivedSslError(view: WebView?, handler: SslErrorHandler?, error: SslError?) {
-              // Android 7.1.2 often lacks modern Let's Encrypt root CAs on sports CDNs
-              handler?.proceed()
-            }
+            loadUrl(embedUrl, headers)
           }
-
-          webViewRef = this
-          val headers = buildMap {
-            if (refererUrl.isNotBlank()) put("Referer", refererUrl)
-          }
-          loadUrl(embedUrl, headers)
-        }
-      },
-      modifier = Modifier.fillMaxSize()
-    )
+        },
+        modifier = Modifier.fillMaxSize()
+      )
+    }
 
     // Total click-hijack shield layer: intercepts ALL stray clicks over the embed WebView
     // so transparent ad overlays can NEVER hijack user taps or trigger popunders.

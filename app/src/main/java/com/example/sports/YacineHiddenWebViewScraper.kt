@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.net.http.SslError
 import android.os.Build
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.SslErrorHandler
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -11,6 +12,7 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import com.example.data.AppDiagnosticsLogger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -48,6 +50,7 @@ object YacineHiddenWebViewScraper {
   ): YacineDomScrapeResult = withContext(Dispatchers.Main) {
     val startedAt = System.currentTimeMillis()
     var webView: WebView? = null
+    var rendererGone = false
     try {
       var pageFinished = false
       webView = WebView(context.applicationContext).apply {
@@ -93,6 +96,28 @@ object YacineHiddenWebViewScraper {
           override fun onReceivedSslError(view: WebView?, handler: SslErrorHandler?, error: SslError?) {
             handler?.proceed()
           }
+
+          override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
+            rendererGone = true
+            pageFinished = true
+            AppDiagnosticsLogger.log(
+              tag = "Matches",
+              message = "Yacine hidden WebView renderer process gone (OOM/crash) — handled safely without crashing app",
+              isError = true
+            )
+            try {
+              view?.webChromeClient = null
+              view?.webViewClient = WebViewClient()
+              view?.removeAllViews()
+              view?.destroy()
+            } catch (_: Throwable) {
+            }
+            if (webView === view) {
+              webView = null
+            }
+            // Return true so Chromium/Android does NOT terminate the host app process
+            return true
+          }
         }
         loadUrl(url)
       }
@@ -102,12 +127,14 @@ object YacineHiddenWebViewScraper {
       var cardsJson = "[]"
       val deadline = startedAt + MAX_POLL_DURATION_MS
 
-      while (System.currentTimeMillis() < deadline) {
+      while (System.currentTimeMillis() < deadline && !rendererGone) {
         delay(POLL_INTERVAL_MS)
+        if (rendererGone) break
         if (!pageFinished && System.currentTimeMillis() - startedAt < 2_400L) {
           continue
         }
-        val rawEval = evaluateJsSafe(webView, DOM_EXTRACT_JS)
+        val activeWv = webView ?: break
+        val rawEval = evaluateJsSafe(activeWv, DOM_EXTRACT_JS)
         val parsed = decodeJsJsonObject(rawEval)
         if (parsed != null) {
           lastTitle = parsed.optString("title", "")
@@ -134,13 +161,17 @@ object YacineHiddenWebViewScraper {
       webView = null
       if (wv != null) {
         try {
-          wv.onPause()
+          wv.webChromeClient = null
+          wv.webViewClient = WebViewClient()
           wv.stopLoading()
-          wv.loadUrl("about:blank")
-          wv.clearHistory()
-          wv.clearCache(false)
+          wv.onPause()
           wv.removeAllViews()
-          wv.destroy()
+          wv.post {
+            try {
+              wv.destroy()
+            } catch (_: Throwable) {
+            }
+          }
         } catch (_: Throwable) {
         }
       }

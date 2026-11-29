@@ -1,5 +1,6 @@
 package com.example.sports
 
+import com.example.data.AppDiagnosticsLogger
 import com.example.model.MatchSourceRef
 import com.example.model.MatchStatus
 import com.example.model.MergedSportsMatch
@@ -14,20 +15,24 @@ import kotlin.math.abs
  * Pure, unit-testable engine for:
  * 1. Extracting canonical team logo IDs from logo URLs.
  * 2. Normalizing Arabic & English club/national team names using a bilingual alias dictionary
- *    (stripping FC/CF/SC/AC/نادي/الـ).
+ *    (stripping brackets, diacritics, FC/CF/SC/AC/نادي/فريق/منتخب/الـ).
  * 3. Merging identical matches across STREAMS and SCORES sources:
- *    - First by matching logo URL ID pair
- *    - Otherwise by normalized/aliased team name pair + kickoff within 20 minutes
- *    while preserving all source references & streams underneath.
- * 4. Resolving score & status with strict priority: Goal -> Prof Match -> STREAMS sources,
- *    never inventing fake "0 - 0" scores.
+ *    - Merge key = same calendar day (Cairo) + normalized home/away team pair (order-independent)
+ *      or matching team logo ID pair, regardless of kickoff minute or league name differences.
+ *    - If kickoff times differ by more than 3 hours for the same pair, treat them as different matches.
+ *    - Preserves all source references & streams underneath and runs a second dedupe pass.
+ * 4. Resolving verified scores (BUG 1):
+ *    - Nullable Int? (homeScore, awayScore) + scoreSource — never defaults to 0.
+ *    - For FINISHED matches: rejects 0-0 from STREAMS sources (logs "score rejected: <match> <source> 0-0").
+ *    - When FINISHED or LIVE sources disagree, prefers highest total goals, then Goal -> Prof Match -> STREAMS.
  * 5. Sorting (LIVE -> UPCOMING -> POSTPONED -> FINISHED, then kickoff ascending) and grouping by league.
  * 6. Auto-selecting the optimal stream: Arabic commentary first (or remembered language),
  *    then quality closest to 480p (or remembered quality): exact -> nearest lower -> nearest higher.
  */
 object SportsMatchMergerAndSelector {
 
-  const val MERGE_KICKOFF_WINDOW_MS = 20L * 60L * 1000L // 20-minute window
+  const val MAX_MERGE_KICKOFF_DIFF_MS = 3L * 60L * 60L * 1000L // 3-hour tolerance
+  private const val MAX_MERGE_KICKOFF_DIFF_MINUTES = 180
 
   private val GENERIC_LOGO_FILENAMES = setOf(
     "default", "placeholder", "logo", "team", "blank", "empty", "noimage",
@@ -50,12 +55,55 @@ object SportsMatchMergerAndSelector {
     }
 
     // Egyptian & Arab / African clubs
-    register("al ahly", "الأهلي", "الاهلي", "الاهلى", "النادي الأهلي", "الأهلي المصري", "al ahly", "al ahly cairo", "alahly", "ahly")
-    register("zamalek", "الزمالك", "نادي الزمالك", "zamalek", "zamalek sc")
-    register("pyramids", "بيراميدز", "pyramids", "pyramids fc")
+    register(
+      "al ahly",
+      "الأهلي", "الاهلي", "الاهلى", "النادي الأهلي", "الأهلي المصري", "الاهلي المصري",
+      "اهلي القاهرة", "أهلي القاهرة", "al ahly", "al ahly sc", "al ahly cairo", "alahly", "ahly", "el ahly"
+    )
+    register(
+      "primeiro de agosto",
+      "أول أغسطس", "اول اغسطس", "أول اغسطس", "اول أغسطس",
+      "بريميرو دي أغوستو", "بريميرو دي اغوستو", "بريميرو دي أجوستو", "بريميرو دي اجوستو",
+      "بريميرو دى اغسطس", "بريميرو دي أغسطس", "بريميرو دى اجوستو",
+      "primeiro de agosto", "1 de agosto", "1º de agosto", "1o de agosto",
+      "cd primeiro de agosto", "clube desportivo primeiro de agosto", "primero de agosto"
+    )
+    register("petro atletico", "بترو أتلتيكو", "بترو اتلتيكو", "أتلتيكو بتروليوس", "petro atletico", "petro de luanda", "atletico petroleos")
+    register("tp mazembe", "مازيمبي", "تي بي مازيمبي", "مازيمبى", "tp mazembe", "mazembe")
+    register("simba", "سيمبا", "سيمبا التنزاني", "simba", "simba sc")
+    register("young africans", "يانج أفريكانز", "يانغ أفريكانز", "يانج افريكانز", "young africans", "yanga")
+    register("cr belouizdad", "شباب بلوزداد", "بلوزداد", "cr belouizdad", "belouizdad")
+    register("usm alger", "اتحاد العاصمة", "إتحاد العاصمة", "اتحاد الجزائر", "usm alger", "usma")
+    register("mc alger", "مولودية الجزائر", "المولودية", "mc alger", "mca")
+    register("js kabylie", "شبيبة القبائل", "js kabylie", "jsk")
+    register("as far", "الجيش الملكي", "الجيش الملكي المغربي", "as far", "far rabat")
+    register("rs berkane", "نهضة بركان", "بركان", "rs berkane", "renaissance berkane")
+    register("etoile du sahel", "النجم الساحلي", "النجم الرياضي الساحلي", "etoile du sahel", "ess")
+    register("cs sfaxien", "الصفاقسي", "النادي الصفاقسي", "cs sfaxien", "sfaxien")
+    register("club africain", "الإفريقي", "الافريقي التونسي", "النادي الإفريقي", "club africain")
+    register("al hilal omdurman", "الهلال السوداني", "هلال أم درمان", "al hilal omdurman")
+    register("al merrikh", "المريخ", "المريخ السوداني", "al merrikh", "al merreikh")
+    register("asec mimosas", "أسيك ميموزا", "اسيك ميموزا", "أسيك أبيدجان", "asec mimosas", "asec")
+    register("orlando pirates", "أورلاندو بايرتس", "اورلاندو بايرتس", "orlando pirates")
+    register("kaizer chiefs", "كايزر تشيفز", "kaizer chiefs")
+    register("stade malien", "الملعب المالي", "stade malien")
+    register("sagrada esperanca", "ساجرادا", "ساغرادا إسبيرانسا", "sagrada esperanca")
+    register("zamalek", "الزمالك", "نادي الزمالك", "الزمالك المصري", "zamalek", "zamalek sc")
+    register("pyramids", "بيراميدز", "بيراميدز اف سي", "pyramids", "pyramids fc")
     register("al masry", "المصري", "المصري البورسعيدي", "al masry", "masry")
     register("ismaily", "الإسماعيلي", "الاسماعيلي", "ismaily", "al ismaily")
     register("al ittihad alexandria", "الاتحاد السكندري", "ittihad alexandria", "al ittihad alexandria")
+    register("ceramica cleopatra", "سيراميكا كليوباترا", "سيراميكا", "ceramica cleopatra")
+    register("modern sport", "مودرن سبورت", "فيوتشر", "مودرن فيوتشر", "modern sport", "future fc")
+    register("zed fc", "زد", "نادي زد", "زد اف سي", "zed", "zed fc")
+    register("enppi", "إنبي", "انبي", "enppi")
+    register("smouha", "سموحة", "سموحه", "smouha")
+    register("al mokawloon", "المقاولون العرب", "المقاولون", "al mokawloon", "arab contractors")
+    register("ghazl el mahalla", "غزل المحلة", "المحلة", "ghazl el mahalla")
+    register("talaea el gaish", "طلائع الجيش", "الجيش", "talaea el gaish")
+    register("el gouna", "الجونة", "الجونه", "el gouna")
+    register("pharco", "فاركو", "pharco", "pharco fc")
+    register("national bank", "البنك الأهلي", "البنك الاهلي", "national bank of egypt", "nbe")
     register("al hilal", "الهلال", "الهلال السعودي", "al hilal", "al hilal riyadh", "hilal")
     register("al nassr", "النصر", "النصر السعودي", "al nassr", "al nasr", "nassr")
     register("al ittihad", "الاتحاد", "اتحاد جدة", "الاتحاد السعودي", "al ittihad", "al ittihad jeddah", "ittihad")
@@ -66,7 +114,7 @@ object SportsMatchMergerAndSelector {
     register("al qadsiah", "القادسية", "al qadsiah", "qadsiah")
     register("raja casablanca", "الرجاء", "الرجاء البيضاوي", "الرجاء الرياضي", "raja", "raja casablanca")
     register("wydad casablanca", "الوداد", "الوداد البيضاوي", "الوداد الرياضي", "wydad", "wydad casablanca", "wydad ac")
-    register("esperance", "الترجي", "الترجي التونسي", "esperance", "esperance tunis", "est")
+    register("esperance", "الترجي", "الترجي التونسي", "الترجي الرياضي", "esperance", "esperance tunis", "est")
     register("mamelodi sundowns", "صن داونز", "ماميلودي صن داونز", "sundowns", "mamelodi sundowns")
     register("al sadd", "السد", "السد القطري", "al sadd", "sadd")
     register("al duhail", "الدحيل", "al duhail", "duhail")
@@ -116,6 +164,13 @@ object SportsMatchMergerAndSelector {
     register("eintracht frankfurt", "آينتراخت فرانكفورت", "اينتراخت فرانكفورت", "فرانكفورت", "eintracht frankfurt", "frankfurt")
     register("stuttgart", "شتوتغارت", "شتوتجارت", "stuttgart", "vfb stuttgart")
     register("wolfsburg", "فولفسبورغ", "فولفسبورج", "wolfsburg", "vfl wolfsburg")
+    register("hoffenheim", "هوفنهايم", "hoffenheim", "tsg hoffenheim", "tsg 1899 hoffenheim")
+    register("augsburg", "أوغسبورغ", "اوغسبورغ", "أوجسبورغ", "اوجسبورغ", "augsburg", "fc augsburg")
+    register("werder bremen", "فيردر بريمن", "بريمن", "werder bremen", "bremen")
+    register("freiburg", "فرايبورغ", "فرايبورج", "freiburg", "sc freiburg")
+    register("mainz", "ماينز", "ماينتس", "mainz", "mainz 05", "fsv mainz 05")
+    register("union berlin", "يونيون برلين", "union berlin", "fc union berlin")
+    register("borussia monchengladbach", "بوروسيا مونشنغلادباخ", "مونشنغلادباخ", "monchengladbach", "gladbach", "borussia monchengladbach")
 
     // Italy (Serie A)
     register("inter milan", "إنتر ميلان", "انتر ميلان", "الإنتر", "انتر", "inter", "inter milan", "internazionale")
@@ -128,6 +183,7 @@ object SportsMatchMergerAndSelector {
     register("fiorentina", "فيورنتينا", "fiorentina")
     register("bologna", "بولونيا", "bologna")
     register("torino", "تورينو", "torino")
+    register("monza", "مونزا", "monza", "ac monza")
 
     // France & other European clubs
     register("paris saint germain", "باريس سان جيرمان", "باريس", "psg", "paris saint germain", "paris sg", "paris saint-germain")
@@ -136,6 +192,8 @@ object SportsMatchMergerAndSelector {
     register("monaco", "موناكو", "monaco", "as monaco")
     register("lille", "ليل", "lille", "losc lille")
     register("nice", "نيس", "nice", "ogc nice")
+    register("toulouse", "تولوز", "toulouse", "toulouse fc")
+    register("rennes", "رين", "ستاد رين", "rennes", "stade rennais")
     register("benfica", "بنفيكا", "benfica", "sl benfica")
     register("porto", "بورتو", "porto", "fc porto")
     register("sporting cp", "سبورتنج لشبونة", "سبورتينغ لشبونة", "sporting", "sporting cp", "sporting lisbon")
@@ -190,9 +248,11 @@ object SportsMatchMergerAndSelector {
   private fun baseNormalizeRaw(raw: String): String {
     if (raw.isBlank()) return ""
     var s = SportsHtmlToolkit.toWesternDigits(raw).lowercase()
-      // Strip Arabic diacritics & tatweel
+      // 1. Strip anything inside brackets (...), [...], {...} BEFORE stripping prefixes/suffixes
+      .replace(Regex("\\([^)]*\\)|\\[[^\\]]*\\]|\\{[^}]*\\}"), " ")
+      // 2. Strip Arabic diacritics & tatweel
       .replace(Regex("[\u064B-\u065F\u0670\u0640]"), "")
-      // Normalize Arabic letter forms
+      // 3. Normalize Arabic letter forms
       .replace('أ', 'ا')
       .replace('إ', 'ا')
       .replace('آ', 'ا')
@@ -200,23 +260,24 @@ object SportsMatchMergerAndSelector {
       .replace('ى', 'ي')
       .replace('ؤ', 'و')
       .replace('ئ', 'ي')
-      // Strip common club prefixes/suffixes (FC / CF / SC / AC / نادي / فريق / منتخب)
-      .replace(Regex("(?:^|\\s)(?:نادي|فريق|منتخب|fc|sc|cf|ac|afc|ssc|rcd|vfb|vfl|ogc|sl|ss|as|club)(?=\\s|$)"), " ")
-      // Strip punctuation
+      // 4. Strip punctuation first so word-boundary stripping handles hyphens/dots cleanly
       .replace(Regex("[^a-z0-9\\u0621-\\u064A]+"), " ")
+      // 5. Strip common club prefixes/suffixes (نادي / فريق / منتخب / FC / CF / SC / AC / AFC ...)
+      .replace(Regex("(?:^|\\s)(?:نادي|فريق|منتخب|fc|cf|sc|ac|afc|ssc|rcd|vfb|vfl|ogc|sl|ss|as|tsg|rb|sv|fsv|bsc|club)(?=\\s|$)"), " ")
       .replace(Regex("\\s+"), " ")
       .trim()
 
-    // Remove leading Arabic definite article "ال" on the first word for looser matching
-    if (s.startsWith("ال") && s.length > 4) {
-      s = s.removePrefix("ال")
-    }
-    return s.trim()
+    // 6. Strip Arabic definite article "ال" at the start of Arabic tokens (>= 2 letters remaining)
+    s = s.replace(Regex("(?:^|\\s)ال(?=[\\u0621-\\u064A]{2,})"), " ")
+      .replace(Regex("\\s+"), " ")
+      .trim()
+
+    return s
   }
 
   /**
    * Normalizes Arabic and English team names and resolves them through the bilingual alias dictionary
-   * so "الأهلي" == "الاهلى" == "نادي الأهلي" == "Al Ahly FC" and "ريال مدريد" == "Real Madrid CF".
+   * so "الأهلي" == "الاهلى" == "نادي الأهلي" == "Al Ahly FC" and "هوفنهايم (ألمانيا)" == "TSG Hoffenheim".
    */
   fun normalizeTeamName(raw: String): String {
     val norm = baseNormalizeRaw(raw)
@@ -225,8 +286,8 @@ object SportsMatchMergerAndSelector {
   }
 
   /**
-   * Extracts a canonical team logo identifier from a logo URL (e.g., `.../teams/529.png` -> `529`,
-   * `.../crests/real-madrid-logo.webp` -> `real-madrid`), ignoring generic placeholder filenames.
+   * Extracts a canonical team logo identifier from a logo URL (e.g., `.../teams/529.png` -> `id:529`,
+   * `.../crests/real-madrid-logo.webp` -> `slug:real-madrid`), ignoring generic placeholder filenames.
    */
   fun extractLogoId(logoUrl: String): String {
     val clean = logoUrl.trim()
@@ -243,7 +304,6 @@ object SportsMatchMergerAndSelector {
       .replace(Regex("[-_](?:logo|crest|badge|icon|\\d+x\\d+)$"), "")
       .trim()
     if (stem.isBlank() || stem in GENERIC_LOGO_FILENAMES) return ""
-    // Numeric API-Football / CDN team IDs are the strongest match key
     val digitsOnly = Regex("^(\\d{2,8})$").find(stem)?.groupValues?.getOrNull(1)
     if (!digitsOnly.isNullOrBlank()) return "id:$digitsOnly"
     return if (stem.length >= 3) "slug:$stem" else ""
@@ -276,18 +336,24 @@ object SportsMatchMergerAndSelector {
    * 2 = Any other SCORES source
    * 3 = STREAMS sources (Yalla Shoot, EgyLive, LiveHD, Yacine, Generic)
    */
-  fun scorePriorityRank(match: SportsMatch): Int = when {
-    match.adapterType == SportsAdapterType.GOAL -> 0
-    match.adapterType == SportsAdapterType.PROF_MATCH -> 1
-    match.sourceRole == SportsSourceRole.SCORES -> 2
+  fun scorePriorityRank(match: SportsMatch): Int =
+    priorityRankFor(match.adapterType, match.sourceRole)
+
+  fun priorityRankFor(adapterType: SportsAdapterType, sourceRole: SportsSourceRole): Int = when {
+    adapterType == SportsAdapterType.GOAL -> 0
+    adapterType == SportsAdapterType.PROF_MATCH -> 1
+    sourceRole == SportsSourceRole.SCORES -> 2
     else -> 3
   }
 
   /**
    * Merges raw matches from multiple sports sources into deduplicated [MergedSportsMatch] cards:
-   * 1. First matches by identical logo URL ID pair.
-   * 2. Otherwise matches by normalized/aliased team name pair + kickoff within 20 minutes.
-   * Then sorts LIVE -> UPCOMING -> POSTPONED -> FINISHED, and kickoff time ascending.
+   * - Merge key = same calendar day (Cairo) + normalized home/away team pair (or same logo ID pair).
+   * - Ignores differences in kickoff minute or league name.
+   * - Treats kickoff times differing by > 3 hours for the same pair as different matches.
+   * - Runs a second dedupe pass across merged cards and logs `"merged duplicate: ..."`.
+   * - Applies strict verified score rules (BUG 1) and logs `"score rejected: ... 0-0"`.
+   * - Sorts LIVE -> UPCOMING -> POSTPONED -> FINISHED, and kickoff time ascending.
    */
   fun mergeAndSortMatches(rawMatches: List<SportsMatch>): List<MergedSportsMatch> {
     if (rawMatches.isEmpty()) return emptyList()
@@ -301,16 +367,17 @@ object SportsMatchMergerAndSelector {
 
       val targetBucket = buckets.firstOrNull { existing ->
         existing.any { rep ->
-          // Priority 1: Exact same logo URL ID pair
           val repLogoPair = buildLogoPairKey(rep.homeLogoUrl, rep.awayLogoUrl)
-          if (logoPairKey.isNotBlank() && repLogoPair.isNotBlank() && logoPairKey == repLogoPair) {
-            return@any isKickoffCompatible(rep, match)
-          }
+          val sameTeamsByLogo = logoPairKey.isNotBlank() && repLogoPair.isNotBlank() && logoPairKey == repLogoPair
+          val sameTeamsByName = buildTeamPairKey(rep.homeTeam, rep.awayTeam) == pairKey
+          if (!sameTeamsByLogo && !sameTeamsByName) return@any false
 
-          // Priority 2: Normalized + aliased team names AND kickoff within 20 minutes
-          val repPairKey = buildTeamPairKey(rep.homeTeam, rep.awayTeam)
-          if (repPairKey != pairKey) return@any false
-          isKickoffCompatible(rep, match)
+          isSameDayAndWithinThreeHours(
+            epochA = rep.kickoffEpochMs,
+            hhmmA = rep.kickoffTimeCairo24,
+            epochB = match.kickoffEpochMs,
+            hhmmB = match.kickoffTimeCairo24
+          )
         }
       }
 
@@ -321,29 +388,43 @@ object SportsMatchMergerAndSelector {
       }
     }
 
-    return buckets.map { group -> mergeBucket(group) }
-      .sortedWith(
-        compareBy<MergedSportsMatch>(
-          { statusSortRank(it.status) },
-          { if (it.kickoffEpochMs > 0L) it.kickoffEpochMs else Long.MAX_VALUE },
-          { it.kickoffTimeCairo24.ifBlank { "99:99" } },
-          { it.homeTeam }
-        )
+    val firstPass = buckets.map { group -> mergeBucket(group) }
+    val secondPass = dedupeMergedMatches(firstPass)
+
+    return secondPass.sortedWith(
+      compareBy<MergedSportsMatch>(
+        { statusSortRank(it.status) },
+        { if (it.kickoffEpochMs > 0L) it.kickoffEpochMs else Long.MAX_VALUE },
+        { it.kickoffTimeCairo24.ifBlank { "99:99" } },
+        { it.homeTeam }
       )
+    )
   }
 
-  private fun isKickoffCompatible(a: SportsMatch, b: SportsMatch): Boolean {
-    if (a.kickoffEpochMs > 0L && b.kickoffEpochMs > 0L) {
-      return abs(a.kickoffEpochMs - b.kickoffEpochMs) <= MERGE_KICKOFF_WINDOW_MS
+  private fun isSameDayAndWithinThreeHours(
+    epochA: Long,
+    hhmmA: String,
+    epochB: Long,
+    hhmmB: String
+  ): Boolean {
+    if (epochA > 0L && epochB > 0L) {
+      val diffMs = abs(epochA - epochB)
+      if (diffMs > MAX_MERGE_KICKOFF_DIFF_MS) return false
+      val dayA = SportsHtmlToolkit.formatCairoDateKey(epochA)
+      val dayB = SportsHtmlToolkit.formatCairoDateKey(epochB)
+      // Same Cairo calendar day, or within 3h across midnight
+      return dayA == dayB || diffMs <= MAX_MERGE_KICKOFF_DIFF_MS
     }
-    val minA = parseHhMmMinutes(a.kickoffTimeCairo24)
-    val minB = parseHhMmMinutes(b.kickoffTimeCairo24)
+
+    val minA = parseHhMmMinutes(hhmmA)
+    val minB = parseHhMmMinutes(hhmmB)
     if (minA != null && minB != null) {
-      val diff = abs(minA - minB)
-      val wrapDiff = minOf(diff, 24 * 60 - diff)
-      return wrapDiff <= 20
+      val diffMin = abs(minA - minB)
+      val wrapDiffMin = minOf(diffMin, 24 * 60 - diffMin)
+      return wrapDiffMin <= MAX_MERGE_KICKOFF_DIFF_MINUTES
     }
-    // If one side has no kickoff time (e.g. a live/finished card showing score instead of clock), allow merge
+
+    // If one side has no kickoff clock (e.g., finished/live scoreboard card without clock), allow merge
     return true
   }
 
@@ -362,8 +443,65 @@ object SportsMatchMergerAndSelector {
     MatchStatus.FINISHED -> 3
   }
 
+  private data class VerifiedScoreCandidate(
+    val homeScore: Int,
+    val awayScore: Int,
+    val sourceName: String,
+    val priorityRank: Int
+  )
+
+  /**
+   * Resolves verified scores across candidates for a single match:
+   * - UPCOMING / POSTPONED: always (null, null, "").
+   * - FINISHED: rejects 0-0 from STREAMS sources and logs `"score rejected: <match> <source> 0-0"`.
+   * - FINISHED or LIVE disagreement: prefers highest total goals (`homeScore + awayScore`),
+   *   breaking ties by Goal -> Prof Match -> other SCORES -> STREAMS.
+   */
+  private fun resolveVerifiedScore(
+    matchLabel: String,
+    status: MatchStatus,
+    candidates: List<Triple<Pair<Int?, Int?>, SportsSourceRole, Pair<String, Int>>>
+  ): Triple<Int?, Int?, String> {
+    if (status != MatchStatus.LIVE && status != MatchStatus.FINISHED) {
+      return Triple(null, null, "")
+    }
+
+    val valid = mutableListOf<VerifiedScoreCandidate>()
+    for ((scorePair, role, sourceMeta) in candidates) {
+      val h = scorePair.first
+      val a = scorePair.second
+      if (h == null || a == null) continue
+      val sourceName = sourceMeta.first
+      val rank = sourceMeta.second
+
+      if (status == MatchStatus.FINISHED && role == SportsSourceRole.STREAMS && h == 0 && a == 0) {
+        AppDiagnosticsLogger.log(
+          tag = "Matches",
+          message = "score rejected: $matchLabel $sourceName 0-0",
+          isError = false
+        )
+        continue
+      }
+
+      valid.add(
+        VerifiedScoreCandidate(
+          homeScore = h,
+          awayScore = a,
+          sourceName = sourceName,
+          priorityRank = rank
+        )
+      )
+    }
+
+    val best = valid.sortedWith(
+      compareByDescending<VerifiedScoreCandidate> { it.homeScore + it.awayScore }
+        .thenBy { it.priorityRank }
+    ).firstOrNull() ?: return Triple(null, null, "")
+
+    return Triple(best.homeScore, best.awayScore, best.sourceName)
+  }
+
   private fun mergeBucket(group: List<SportsMatch>): MergedSportsMatch {
-    // Sort candidates by score/status authority: Goal -> Prof Match -> other SCORES -> STREAMS
     val prioritized = group.sortedBy { scorePriorityRank(it) }
     val authority = prioritized.first()
 
@@ -378,13 +516,19 @@ object SportsMatchMergerAndSelector {
     fun isReversedRelativeToDisplay(candidate: SportsMatch): Boolean {
       val cHome = normalizeTeamName(candidate.homeTeam)
       val cAway = normalizeTeamName(candidate.awayTeam)
-      return cHome == displayAwayNorm && cAway == displayHomeNorm && displayHomeNorm != displayAwayNorm
+      if (cHome == displayAwayNorm && cAway == displayHomeNorm && displayHomeNorm != displayAwayNorm) {
+        return true
+      }
+      val dHomeLogo = extractLogoId(displayPick.homeLogoUrl)
+      val dAwayLogo = extractLogoId(displayPick.awayLogoUrl)
+      val cHomeLogo = extractLogoId(candidate.homeLogoUrl)
+      val cAwayLogo = extractLogoId(candidate.awayLogoUrl)
+      return dHomeLogo.isNotBlank() && dAwayLogo.isNotBlank() &&
+        cHomeLogo == dAwayLogo && cAwayLogo == dHomeLogo && dHomeLogo != dAwayLogo
     }
 
-    // Status resolution: follow Goal -> Prof Match -> STREAMS priority
     val resolvedStatus = resolveAuthoritativeStatus(prioritized)
 
-    // Minute resolution: highest-priority source with a live minute
     val bestMinute = if (resolvedStatus == MatchStatus.LIVE) {
       prioritized.firstOrNull { it.liveMinute.isNotBlank() }?.liveMinute.orEmpty()
     } else {
@@ -393,23 +537,23 @@ object SportsMatchMergerAndSelector {
 
     val bestStatusText = prioritized.firstOrNull { it.statusText.isNotBlank() }?.statusText.orEmpty()
 
-    // Score resolution: Goal -> Prof Match -> STREAMS; NEVER invent a fake "0 - 0" for upcoming/postponed matches!
-    val (scoreHome, scoreAway) = if (resolvedStatus == MatchStatus.LIVE || resolvedStatus == MatchStatus.FINISHED) {
-      val scoreSource = prioritized.firstOrNull {
-        it.scoreHome.isNotBlank() && it.scoreAway.isNotBlank()
-      }
-      if (scoreSource != null) {
-        if (isReversedRelativeToDisplay(scoreSource)) {
-          scoreSource.scoreAway to scoreSource.scoreHome
-        } else {
-          scoreSource.scoreHome to scoreSource.scoreAway
-        }
+    val matchLabel = "${displayPick.homeTeam} vs ${displayPick.awayTeam}"
+    val scoreCandidates = prioritized.map { candidate ->
+      val reversed = isReversedRelativeToDisplay(candidate)
+      val orientedPair = if (reversed) {
+        candidate.awayScore to candidate.homeScore
       } else {
-        "" to ""
+        candidate.homeScore to candidate.awayScore
       }
-    } else {
-      "" to ""
+      val effectiveSource = candidate.scoreSource.ifBlank { candidate.sourceName }
+      Triple(orientedPair, candidate.sourceRole, effectiveSource to scorePriorityRank(candidate))
     }
+
+    val (resolvedHomeScore, resolvedAwayScore, resolvedScoreSource) = resolveVerifiedScore(
+      matchLabel = matchLabel,
+      status = resolvedStatus,
+      candidates = scoreCandidates
+    )
 
     val bestEpoch = prioritized.firstOrNull { it.kickoffEpochMs > 0L }?.kickoffEpochMs ?: 0L
     val bestTimeCairo = prioritized.firstOrNull { it.kickoffTimeCairo24.isNotBlank() }?.kickoffTimeCairo24
@@ -425,12 +569,11 @@ object SportsMatchMergerAndSelector {
       url.takeIf { it.isNotBlank() }
     }.firstOrNull().orEmpty()
 
-    val bestLeague = prioritized.firstOrNull {
-      it.leagueName.isNotBlank() && ARABIC_LETTER_REGEX.containsMatchIn(it.leagueName)
-    }?.leagueName ?: prioritized.firstOrNull { it.leagueName.isNotBlank() }?.leagueName.orEmpty()
+    // Strict league name priority: Goal first -> Prof Match second -> others
+    val bestLeague = prioritized.firstOrNull { it.leagueName.isNotBlank() }?.leagueName.orEmpty()
 
     val sourceRefs = group
-      .distinctBy { "${it.sourceId}|${it.matchUrl}" }
+      .distinctBy { "${it.sourceId}|${it.matchUrl}|${it.id}" }
       .sortedWith(
         compareBy<SportsMatch>(
           { if (it.sourceRole == SportsSourceRole.STREAMS) 0 else 1 },
@@ -448,8 +591,18 @@ object SportsMatchMergerAndSelector {
         )
       }
 
+    if (sourceRefs.size > 1) {
+      val sourcesJoined = sourceRefs.joinToString(", ") { it.sourceName }
+      AppDiagnosticsLogger.log(
+        tag = "Matches",
+        message = "merged duplicate: $matchLabel [$sourcesJoined]",
+        isError = false
+      )
+    }
+
     val pairKey = buildTeamPairKey(displayPick.homeTeam, displayPick.awayTeam)
-    val mergedKey = if (bestEpoch > 0L) "${pairKey}_${bestEpoch / (60 * 60 * 1000L)}" else pairKey
+    val dayKey = if (bestEpoch > 0L) SportsHtmlToolkit.formatCairoDateKey(bestEpoch) else ""
+    val mergedKey = if (dayKey.isNotBlank()) "${pairKey}_$dayKey" else pairKey
 
     return MergedSportsMatch(
       mergedKey = mergedKey,
@@ -464,12 +617,150 @@ object SportsMatchMergerAndSelector {
       status = resolvedStatus,
       statusText = bestStatusText,
       liveMinute = bestMinute,
-      scoreHome = scoreHome,
-      scoreAway = scoreAway,
+      homeScore = resolvedHomeScore,
+      awayScore = resolvedAwayScore,
+      scoreSource = resolvedScoreSource,
       channelName = prioritized.firstOrNull { it.channelName.isNotBlank() }?.channelName.orEmpty(),
       commentatorName = prioritized.firstOrNull { it.commentatorName.isNotBlank() }?.commentatorName.orEmpty(),
       stadiumName = prioritized.firstOrNull { it.stadiumName.isNotBlank() }?.stadiumName.orEmpty(),
       sourceRefs = sourceRefs
+    )
+  }
+
+  /**
+   * Second dedupe pass across merged cards to catch any transitive team/logo overlaps
+   * and log `"merged duplicate: <match> <sources>"`.
+   */
+  private fun dedupeMergedMatches(cards: List<MergedSportsMatch>): List<MergedSportsMatch> {
+    if (cards.size <= 1) return cards
+
+    val mergedBuckets = mutableListOf<MutableList<MergedSportsMatch>>()
+    for (card in cards) {
+      val pairKey = buildTeamPairKey(card.homeTeam, card.awayTeam)
+      val logoKey = buildLogoPairKey(card.homeLogoUrl, card.awayLogoUrl)
+
+      val existing = mergedBuckets.firstOrNull { bucket ->
+        bucket.any { rep ->
+          val repPair = buildTeamPairKey(rep.homeTeam, rep.awayTeam)
+          val repLogo = buildLogoPairKey(rep.homeLogoUrl, rep.awayLogoUrl)
+          val sameTeams = (pairKey.isNotBlank() && repPair == pairKey) ||
+            (logoKey.isNotBlank() && repLogo.isNotBlank() && logoKey == repLogo)
+          sameTeams && isSameDayAndWithinThreeHours(
+            epochA = rep.kickoffEpochMs,
+            hhmmA = rep.kickoffTimeCairo24,
+            epochB = card.kickoffEpochMs,
+            hhmmB = card.kickoffTimeCairo24
+          )
+        }
+      }
+
+      if (existing != null) {
+        existing.add(card)
+      } else {
+        mergedBuckets.add(mutableListOf(card))
+      }
+    }
+
+    return mergedBuckets.map { bucket ->
+      if (bucket.size == 1) {
+        bucket.first()
+      } else {
+        combineDuplicateMergedCards(bucket)
+      }
+    }
+  }
+
+  private fun combineDuplicateMergedCards(cards: List<MergedSportsMatch>): MergedSportsMatch {
+    fun cardRank(c: MergedSportsMatch): Int =
+      c.sourceRefs.minOfOrNull { priorityRankFor(it.adapterType, it.sourceRole) } ?: 3
+
+    val prioritized = cards.sortedBy { cardRank(it) }
+    val displayPick = prioritized.firstOrNull {
+      ARABIC_LETTER_REGEX.containsMatchIn(it.homeTeam) && ARABIC_LETTER_REGEX.containsMatchIn(it.awayTeam)
+    } ?: prioritized.first()
+
+    val displayHomeNorm = normalizeTeamName(displayPick.homeTeam)
+    val displayAwayNorm = normalizeTeamName(displayPick.awayTeam)
+
+    fun isReversed(c: MergedSportsMatch): Boolean {
+      val h = normalizeTeamName(c.homeTeam)
+      val a = normalizeTeamName(c.awayTeam)
+      return h == displayAwayNorm && a == displayHomeNorm && displayHomeNorm != displayAwayNorm
+    }
+
+    val status = when {
+      prioritized.any { it.status == MatchStatus.LIVE } -> MatchStatus.LIVE
+      prioritized.any { it.status == MatchStatus.FINISHED } -> MatchStatus.FINISHED
+      prioritized.any { it.status == MatchStatus.POSTPONED } -> MatchStatus.POSTPONED
+      else -> MatchStatus.UPCOMING
+    }
+
+    val scoreCandidates = prioritized.map { c ->
+      val pair = if (isReversed(c)) c.awayScore to c.homeScore else c.homeScore to c.awayScore
+      val sourceRefForScore = c.sourceRefs.firstOrNull {
+        it.sourceName.equals(c.scoreSource, ignoreCase = true)
+      } ?: c.sourceRefs.minByOrNull { priorityRankFor(it.adapterType, it.sourceRole) }
+      val role = sourceRefForScore?.sourceRole ?: SportsSourceRole.STREAMS
+      val rank = sourceRefForScore?.let { priorityRankFor(it.adapterType, it.sourceRole) } ?: cardRank(c)
+      val name = c.scoreSource.ifBlank { sourceRefForScore?.sourceName.orEmpty() }
+      Triple(pair, role, name to rank)
+    }
+
+    val matchLabel = "${displayPick.homeTeam} vs ${displayPick.awayTeam}"
+    val (homeScore, awayScore, scoreSource) = resolveVerifiedScore(matchLabel, status, scoreCandidates)
+
+    val combinedRefs = cards
+      .flatMap { it.sourceRefs }
+      .distinctBy { "${it.sourceId}|${it.matchUrl}|${it.matchId}" }
+      .sortedWith(
+        compareBy<MatchSourceRef>(
+          { if (it.sourceRole == SportsSourceRole.STREAMS) 0 else 1 },
+          { priorityRankFor(it.adapterType, it.sourceRole) }
+        )
+      )
+
+    val sourcesJoined = combinedRefs.joinToString(", ") { it.sourceName }
+    AppDiagnosticsLogger.log(
+      tag = "Matches",
+      message = "merged duplicate: $matchLabel [$sourcesJoined]",
+      isError = false
+    )
+
+    val bestEpoch = prioritized.firstOrNull { it.kickoffEpochMs > 0L }?.kickoffEpochMs ?: 0L
+    val bestTimeCairo = prioritized.firstOrNull { it.kickoffTimeCairo24.isNotBlank() }?.kickoffTimeCairo24
+      ?: if (bestEpoch > 0L) SportsHtmlToolkit.formatCairoTime24(bestEpoch) else ""
+    val pairKey = buildTeamPairKey(displayPick.homeTeam, displayPick.awayTeam)
+    val dayKey = if (bestEpoch > 0L) SportsHtmlToolkit.formatCairoDateKey(bestEpoch) else ""
+    val mergedKey = if (dayKey.isNotBlank()) "${pairKey}_$dayKey" else pairKey
+
+    return MergedSportsMatch(
+      mergedKey = mergedKey,
+      homeTeam = displayPick.homeTeam,
+      awayTeam = displayPick.awayTeam,
+      homeLogoUrl = prioritized.mapNotNull {
+        val u = if (isReversed(it)) it.awayLogoUrl else it.homeLogoUrl
+        u.takeIf { s -> s.isNotBlank() }
+      }.firstOrNull().orEmpty(),
+      awayLogoUrl = prioritized.mapNotNull {
+        val u = if (isReversed(it)) it.homeLogoUrl else it.awayLogoUrl
+        u.takeIf { s -> s.isNotBlank() }
+      }.firstOrNull().orEmpty(),
+      leagueName = prioritized.firstOrNull { it.leagueName.isNotBlank() }?.leagueName.orEmpty(),
+      leagueLogoUrl = prioritized.firstOrNull { it.leagueLogoUrl.isNotBlank() }?.leagueLogoUrl.orEmpty(),
+      kickoffEpochMs = bestEpoch,
+      kickoffTimeCairo24 = bestTimeCairo,
+      status = status,
+      statusText = prioritized.firstOrNull { it.statusText.isNotBlank() }?.statusText.orEmpty(),
+      liveMinute = if (status == MatchStatus.LIVE) {
+        prioritized.firstOrNull { it.liveMinute.isNotBlank() }?.liveMinute.orEmpty()
+      } else "",
+      homeScore = homeScore,
+      awayScore = awayScore,
+      scoreSource = scoreSource,
+      channelName = prioritized.firstOrNull { it.channelName.isNotBlank() }?.channelName.orEmpty(),
+      commentatorName = prioritized.firstOrNull { it.commentatorName.isNotBlank() }?.commentatorName.orEmpty(),
+      stadiumName = prioritized.firstOrNull { it.stadiumName.isNotBlank() }?.stadiumName.orEmpty(),
+      sourceRefs = combinedRefs
     )
   }
 
@@ -486,8 +777,6 @@ object SportsMatchMergerAndSelector {
       topTier.any { it.status == MatchStatus.FINISHED } -> MatchStatus.FINISHED
       topTier.any { it.status == MatchStatus.POSTPONED } -> MatchStatus.POSTPONED
       else -> {
-        // If top-tier SCORES source says UPCOMING, trust it unless it had no explicit status text
-        // and another source explicitly reports LIVE or FINISHED with a real score.
         val topHasExplicitStatus = topTier.any { it.statusText.isNotBlank() || it.kickoffTimeCairo24.isNotBlank() }
         if (topHasExplicitStatus) {
           MatchStatus.UPCOMING

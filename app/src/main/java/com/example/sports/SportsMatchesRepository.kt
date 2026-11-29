@@ -36,6 +36,8 @@ import java.util.concurrent.ConcurrentHashMap
  * - Fresh in-memory feed cache: 60 seconds.
  * - Per-source stale cache up to 10 minutes: if a source times out or fails, its last good matches
  *   stay visible with a compact `"اسم المصدر: بيانات قديمة"` warning instead of dropping matches.
+ * - Backfills missing finished match scores from Goal `/ar/live-scores` and Prof Match `prof_day=-1`
+ *   by normalized team name match when a finished match has no score from a SCORES source.
  * - Always rethrows [CancellationException] so composition/lifecycle cancellation is NEVER logged
  *   or displayed as a source failure.
  * - Strictly enforces that SCORES sources NEVER produce streams or play buttons.
@@ -48,7 +50,8 @@ class SportsMatchesRepository(
   },
   private val clockMs: () -> Long = { System.currentTimeMillis() },
   private val sourcesProvider: () -> List<SportsSourceConfig> = { prefsRepository.getSportsSources() },
-  private val lowRamOverride: Boolean? = null
+  private val lowRamOverride: Boolean? = null,
+  private val finishedScoreBackfillFetcher: (suspend (List<SportsSourceConfig>) -> List<SportsMatch>)? = null
 ) {
 
   companion object {
@@ -161,16 +164,25 @@ class SportsMatchesRepository(
       }
     }
 
-    fun buildCurrentSnapshot(isFinal: Boolean): MatchesFeedSnapshot {
-      val combinedRaw = mutableListOf<SportsMatch>()
+    fun collectRawMatches(): MutableList<SportsMatch> {
+      val list = mutableListOf<SportsMatch>()
+      synchronized(lock) {
+        completedMatchesBySource.values.forEach { list.addAll(it) }
+      }
+      return list
+    }
+
+    fun buildSnapshotFromRaw(
+      rawMatches: List<SportsMatch>,
+      isFinal: Boolean
+    ): MatchesFeedSnapshot {
       val snapshotErrors: List<SourceFetchError>
       val done: Int
       synchronized(lock) {
-        completedMatchesBySource.values.forEach { combinedRaw.addAll(it) }
         snapshotErrors = completedErrors.toList()
         done = completedCount
       }
-      val merged = SportsMatchMergerAndSelector.mergeAndSortMatches(combinedRaw)
+      val merged = SportsMatchMergerAndSelector.mergeAndSortMatches(rawMatches)
       return MatchesFeedSnapshot(
         liveMatches = merged.filter { it.status == MatchStatus.LIVE },
         todayMatches = merged.filter { it.status == MatchStatus.UPCOMING || it.status == MatchStatus.POSTPONED },
@@ -246,7 +258,7 @@ class SportsMatchesRepository(
 
             // Emit progressive update immediately after each source finishes
             if (onPartialUpdate != null) {
-              val partial = buildCurrentSnapshot(isFinal = false)
+              val partial = buildSnapshotFromRaw(collectRawMatches(), isFinal = false)
               onPartialUpdate(partial)
             }
           }
@@ -254,15 +266,126 @@ class SportsMatchesRepository(
       }.awaitAll()
     }
 
-    val snapshot = buildCurrentSnapshot(isFinal = true)
-    cachedSnapshot = snapshot
+    val combinedRaw = collectRawMatches()
+    val preBackfillSnapshot = buildSnapshotFromRaw(combinedRaw, isFinal = true)
+
+    // For finished matches that have no score from a SCORES source, backfill missing results
+    // from Goal's /ar/live-scores page and Prof Match's prof_day=-1 page by team name match.
+    val missingFinished = preBackfillSnapshot.finishedMatches.filter { m ->
+      val hasScoresSourceScore = m.homeScore != null && m.awayScore != null &&
+        m.sourceRefs.any { it.sourceRole == SportsSourceRole.SCORES && it.sourceName.equals(m.scoreSource, ignoreCase = true) }
+      !hasScoresSourceScore
+    }
+
+    val finalSnapshot = if (missingFinished.isNotEmpty()) {
+      val backfillMatches = fetchFinishedScoresBackfill(enabledSources)
+      val matchedAdditions = matchBackfillRecordsToMissingFinished(missingFinished, backfillMatches)
+      if (matchedAdditions.isNotEmpty()) {
+        combinedRaw.addAll(matchedAdditions)
+        buildSnapshotFromRaw(combinedRaw, isFinal = true)
+      } else {
+        preBackfillSnapshot
+      }
+    } else {
+      preBackfillSnapshot
+    }
+
+    cachedSnapshot = finalSnapshot
     cachedSourcesSignature = signature
 
     AppDiagnosticsLogger.log(
       tag = "Matches",
-      message = "Fetched sports feed: sources=${enabledSources.size}, concurrency=${maxParallelSources()}, live=${snapshot.liveMatches.size}, today=${snapshot.todayMatches.size}, finished=${snapshot.finishedMatches.size}, notices=${snapshot.sourceErrors.size}"
+      message = "Fetched sports feed: sources=${enabledSources.size}, concurrency=${maxParallelSources()}, live=${finalSnapshot.liveMatches.size}, today=${finalSnapshot.todayMatches.size}, finished=${finalSnapshot.finishedMatches.size}, notices=${finalSnapshot.sourceErrors.size}"
     )
-    snapshot
+    finalSnapshot
+  }
+
+  private suspend fun fetchFinishedScoresBackfill(
+    enabledSources: List<SportsSourceConfig>
+  ): List<SportsMatch> {
+    if (finishedScoreBackfillFetcher != null) {
+      return try {
+        finishedScoreBackfillFetcher.invoke(enabledSources)
+      } catch (ce: CancellationException) {
+        throw ce
+      } catch (_: Throwable) {
+        emptyList()
+      }
+    }
+
+    val goalCfg = enabledSources.firstOrNull { it.adapterType == SportsAdapterType.GOAL }
+      ?: SportsSourceConfig.DEFAULT_SPORTS_SOURCES.firstOrNull { it.adapterType == SportsAdapterType.GOAL }
+    val profCfg = enabledSources.firstOrNull { it.adapterType == SportsAdapterType.PROF_MATCH }
+      ?: SportsSourceConfig.DEFAULT_SPORTS_SOURCES.firstOrNull { it.adapterType == SportsAdapterType.PROF_MATCH }
+
+    return supervisorScope {
+      val goalDeferred = async {
+        val adapter = goalCfg?.let { adapterFactory(it) } as? GoalAdapter ?: return@async emptyList()
+        try {
+          adapter.getLiveScoresPageMatches()
+        } catch (ce: CancellationException) {
+          throw ce
+        } catch (_: Throwable) {
+          emptyList()
+        }
+      }
+      val profDay0Deferred = async {
+        val adapter = profCfg?.let { adapterFactory(it) } as? ProfMatchAdapter ?: return@async emptyList()
+        try {
+          adapter.getDayMatches(0)
+        } catch (ce: CancellationException) {
+          throw ce
+        } catch (_: Throwable) {
+          emptyList()
+        }
+      }
+      val profDayMinus1Deferred = async {
+        val adapter = profCfg?.let { adapterFactory(it) } as? ProfMatchAdapter ?: return@async emptyList()
+        try {
+          adapter.getDayMatches(-1)
+        } catch (ce: CancellationException) {
+          throw ce
+        } catch (_: Throwable) {
+          emptyList()
+        }
+      }
+      goalDeferred.await() + profDay0Deferred.await() + profDayMinus1Deferred.await()
+    }
+  }
+
+  private fun matchBackfillRecordsToMissingFinished(
+    missingFinished: List<MergedSportsMatch>,
+    backfillRecords: List<SportsMatch>
+  ): List<SportsMatch> {
+    if (missingFinished.isEmpty() || backfillRecords.isEmpty()) return emptyList()
+
+    val missingByTeamPair = missingFinished.associateBy {
+      SportsMatchMergerAndSelector.buildTeamPairKey(it.homeTeam, it.awayTeam)
+    }
+    val missingByLogoPair = missingFinished.mapNotNull { m ->
+      val key = SportsMatchMergerAndSelector.buildLogoPairKey(m.homeLogoUrl, m.awayLogoUrl)
+      if (key.isNotBlank()) key to m else null
+    }.toMap()
+
+    val matched = mutableListOf<SportsMatch>()
+    for (rec in backfillRecords) {
+      if (rec.homeScore == null || rec.awayScore == null) continue
+      val teamPair = SportsMatchMergerAndSelector.buildTeamPairKey(rec.homeTeam, rec.awayTeam)
+      val logoPair = SportsMatchMergerAndSelector.buildLogoPairKey(rec.homeLogoUrl, rec.awayLogoUrl)
+      val target = missingByTeamPair[teamPair] ?: missingByLogoPair[logoPair] ?: continue
+
+      // Align kickoff metadata to the target card so day-based merge attaches this verified SCORES result
+      matched.add(
+        rec.copy(
+          sourceRole = SportsSourceRole.SCORES,
+          status = MatchStatus.FINISHED,
+          kickoffEpochMs = target.kickoffEpochMs,
+          kickoffTimeCairo24 = target.kickoffTimeCairo24,
+          scoreSource = rec.scoreSource.ifBlank { rec.sourceName }
+        )
+      )
+    }
+    return matched
   }
 
   /**
@@ -360,7 +483,8 @@ class SportsMatchesRepository(
     base: MergedSportsMatch,
     detailsWithConfig: List<Pair<SportsSourceConfig, SportsMatchDetails>>
   ): SportsMatchDetails {
-    val ordered = detailsWithConfig.sortedBy { detailsPriorityRank(it.first) }.map { it.second }
+    val orderedPairs = detailsWithConfig.sortedBy { detailsPriorityRank(it.first) }
+    val ordered = orderedPairs.map { it.second }
 
     val allCommentators = buildList {
       if (base.commentatorName.isNotBlank()) add(base.commentatorName)
@@ -380,16 +504,71 @@ class SportsMatchesRepository(
       ?: base.status
 
     val allowScore = resolvedStatus == MatchStatus.LIVE || resolvedStatus == MatchStatus.FINISHED
-    val scoreSource = if (allowScore) {
-      ordered.firstOrNull { it.scoreHome.isNotBlank() && it.scoreAway.isNotBlank() }
-    } else null
+    val baseHomeNorm = SportsMatchMergerAndSelector.normalizeTeamName(base.homeTeam)
+    val baseAwayNorm = SportsMatchMergerAndSelector.normalizeTeamName(base.awayTeam)
 
-    val resolvedScoreHome = if (allowScore) {
-      scoreSource?.scoreHome ?: base.scoreHome
-    } else ""
-    val resolvedScoreAway = if (allowScore) {
-      scoreSource?.scoreAway ?: base.scoreAway
-    } else ""
+    data class DetailScoreCandidate(
+      val home: Int,
+      val away: Int,
+      val source: String,
+      val rank: Int
+    )
+
+    val scoreCandidates = mutableListOf<DetailScoreCandidate>()
+    if (allowScore) {
+      if (base.homeScore != null && base.awayScore != null) {
+        val baseScoreRef = base.sourceRefs.firstOrNull {
+          it.sourceName.equals(base.scoreSource, ignoreCase = true)
+        }
+        val baseRole = baseScoreRef?.sourceRole ?: SportsSourceRole.STREAMS
+        val baseRank = baseScoreRef?.let {
+          SportsMatchMergerAndSelector.priorityRankFor(it.adapterType, it.sourceRole)
+        } ?: 3
+        if (!(resolvedStatus == MatchStatus.FINISHED && baseRole == SportsSourceRole.STREAMS && base.homeScore == 0 && base.awayScore == 0)) {
+          scoreCandidates.add(
+            DetailScoreCandidate(
+              home = base.homeScore,
+              away = base.awayScore,
+              source = base.scoreSource,
+              rank = baseRank
+            )
+          )
+        }
+      }
+
+      for ((cfg, det) in orderedPairs) {
+        val dh = det.homeScore
+        val da = det.awayScore
+        if (dh == null || da == null) continue
+        val dHomeNorm = SportsMatchMergerAndSelector.normalizeTeamName(det.homeTeam)
+        val dAwayNorm = SportsMatchMergerAndSelector.normalizeTeamName(det.awayTeam)
+        val reversed = dHomeNorm == baseAwayNorm && dAwayNorm == baseHomeNorm && baseHomeNorm != baseAwayNorm
+        val orientedH = if (reversed) da else dh
+        val orientedA = if (reversed) dh else da
+
+        if (resolvedStatus == MatchStatus.FINISHED && cfg.sourceRole == SportsSourceRole.STREAMS && orientedH == 0 && orientedA == 0) {
+          AppDiagnosticsLogger.log(
+            tag = "Matches",
+            message = "score rejected: ${base.homeTeam} vs ${base.awayTeam} ${cfg.name} 0-0",
+            isError = false
+          )
+          continue
+        }
+        scoreCandidates.add(
+          DetailScoreCandidate(
+            home = orientedH,
+            away = orientedA,
+            source = det.scoreSource.ifBlank { cfg.name },
+            rank = detailsPriorityRank(cfg)
+          )
+        )
+      }
+    }
+
+    val bestScore = scoreCandidates.sortedWith(
+      compareByDescending<DetailScoreCandidate> { it.home + it.away }
+        .thenBy { it.rank }
+    ).firstOrNull()
 
     return SportsMatchDetails(
       homeTeam = base.homeTeam,
@@ -404,8 +583,9 @@ class SportsMatchesRepository(
       liveMinute = if (resolvedStatus == MatchStatus.LIVE) {
         ordered.firstOrNull { it.liveMinute.isNotBlank() }?.liveMinute ?: base.liveMinute
       } else "",
-      scoreHome = resolvedScoreHome,
-      scoreAway = resolvedScoreAway,
+      homeScore = bestScore?.home,
+      awayScore = bestScore?.away,
+      scoreSource = bestScore?.source.orEmpty(),
       stadiumName = base.stadiumName.ifBlank { ordered.firstOrNull { it.stadiumName.isNotBlank() }?.stadiumName.orEmpty() },
       channelName = base.channelName.ifBlank { ordered.firstOrNull { it.channelName.isNotBlank() }?.channelName.orEmpty() },
       commentators = allCommentators,

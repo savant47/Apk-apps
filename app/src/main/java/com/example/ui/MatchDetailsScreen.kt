@@ -152,14 +152,14 @@ fun MatchDetailsScreen(
       item(key = "match_scoreboard") {
         val showStatus = details?.status ?: match.status
         val showMinute = details?.liveMinute?.ifBlank { match.liveMinute } ?: match.liveMinute
-        val showScoreH = details?.scoreHome?.ifBlank { match.scoreHome } ?: match.scoreHome
-        val showScoreA = details?.scoreAway?.ifBlank { match.scoreAway } ?: match.scoreAway
+        val showScoreH = details?.homeScore ?: match.homeScore
+        val showScoreA = details?.awayScore ?: match.awayScore
         val showLeague = details?.leagueName?.ifBlank { match.leagueName } ?: match.leagueName
         val showDateTime = details?.matchDateTimeCairo?.ifBlank { match.kickoffTimeCairo24 } ?: match.kickoffTimeCairo24
         val showStadium = details?.stadiumName?.ifBlank { match.stadiumName } ?: match.stadiumName
         val showChannel = details?.channelName?.ifBlank { match.channelName } ?: match.channelName
         val hasRealScore = (showStatus == MatchStatus.LIVE || showStatus == MatchStatus.FINISHED) &&
-          showScoreH.isNotBlank() && showScoreA.isNotBlank()
+          showScoreH != null && showScoreA != null
 
         AppCardContainer {
           Column(
@@ -262,6 +262,13 @@ fun MatchDetailsScreen(
                     fontSize = 24.sp,
                     fontWeight = FontWeight.Bold
                   )
+                } else if (showStatus == MatchStatus.FINISHED) {
+                  Text(
+                    text = "- : -",
+                    color = AppColors.TextSecondary,
+                    fontSize = 24.sp,
+                    fontWeight = FontWeight.Bold
+                  )
                 } else if (showStatus == MatchStatus.UPCOMING && match.kickoffTimeCairo24.isNotBlank()) {
                   Text(
                     text = match.kickoffTimeCairo24.toWesternDigits(),
@@ -269,7 +276,7 @@ fun MatchDetailsScreen(
                     fontSize = 20.sp,
                     fontWeight = FontWeight.Bold
                   )
-                } else if (showStatus != MatchStatus.POSTPONED && showStatus != MatchStatus.FINISHED) {
+                } else if (showStatus != MatchStatus.POSTPONED) {
                   Text(
                     text = "VS",
                     color = AppColors.TextSecondary,
@@ -368,15 +375,15 @@ fun MatchDetailsScreen(
       item(key = "match_summary_card") {
         val sumStatus = details?.status ?: match.status
         val sumMinute = details?.liveMinute?.ifBlank { match.liveMinute } ?: match.liveMinute
-        val sumScoreH = details?.scoreHome?.ifBlank { match.scoreHome } ?: match.scoreHome
-        val sumScoreA = details?.scoreAway?.ifBlank { match.scoreAway } ?: match.scoreAway
+        val sumScoreH = details?.homeScore ?: match.homeScore
+        val sumScoreA = details?.awayScore ?: match.awayScore
         val sumLeague = details?.leagueName?.ifBlank { match.leagueName } ?: match.leagueName
         val sumStadium = details?.stadiumName?.ifBlank { match.stadiumName } ?: match.stadiumName
         val sumChannel = details?.channelName?.ifBlank { match.channelName } ?: match.channelName
         val sumTime = details?.matchDateTimeCairo?.ifBlank { match.kickoffTimeCairo24 } ?: match.kickoffTimeCairo24
         val sumCommentator = details?.commentators?.firstOrNull().orEmpty().ifBlank { match.commentatorName }
         val sumRealScore = (sumStatus == MatchStatus.LIVE || sumStatus == MatchStatus.FINISHED) &&
-          sumScoreH.isNotBlank() && sumScoreA.isNotBlank()
+          sumScoreH != null && sumScoreA != null
 
         val factualSummary = buildString {
           append("مواجهة تجمع بين ")
@@ -456,9 +463,9 @@ fun MatchDetailsScreen(
       // Goals & Scorers Section (الأهداف ومسجلوها)
       val goals = details?.goals.orEmpty()
       val effStatusForGoals = details?.status ?: match.status
-      val effScoreH = details?.scoreHome?.ifBlank { match.scoreHome } ?: match.scoreHome
-      val effScoreA = details?.scoreAway?.ifBlank { match.scoreAway } ?: match.scoreAway
-      val totalGoalsScored = (effScoreH.toIntOrNull() ?: 0) + (effScoreA.toIntOrNull() ?: 0)
+      val effScoreH = details?.homeScore ?: match.homeScore
+      val effScoreA = details?.awayScore ?: match.awayScore
+      val totalGoalsScored = (effScoreH ?: 0) + (effScoreA ?: 0)
       if (goals.isNotEmpty() || ((effStatusForGoals == MatchStatus.LIVE || effStatusForGoals == MatchStatus.FINISHED) && totalGoalsScored > 0)) {
         item(key = "match_goals_section") {
           AppCardContainer {

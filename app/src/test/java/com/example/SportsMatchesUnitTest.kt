@@ -19,12 +19,15 @@ import com.example.sports.SportsMatchMergerAndSelector
 import com.example.sports.SportsMatchesRepository
 import com.example.sports.SportsSourceAdapter
 import com.example.sports.YacineAdapter
+import com.example.sports.YallaShootAdapter
+import com.example.data.AppDiagnosticsLogger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import org.jsoup.Jsoup
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.IOException
@@ -103,14 +106,15 @@ class SportsMatchesUnitTest {
 
     val ft = matches[0]
     assertEquals(MatchStatus.FINISHED, ft.status)
-    assertEquals("3", ft.scoreHome)
-    assertEquals("1", ft.scoreAway)
+    assertEquals(3, ft.homeScore)
+    assertEquals(1, ft.awayScore)
+    assertEquals("Prof Match", ft.scoreSource)
     assertEquals(SportsSourceRole.SCORES, ft.sourceRole)
 
     val ns = matches[1]
     assertEquals(MatchStatus.UPCOMING, ns.status)
-    assertEquals("", ns.scoreHome)
-    assertEquals("", ns.scoreAway)
+    assertNull(ns.homeScore)
+    assertNull(ns.awayScore)
     // Verify real TimeZone conversion (Africa/Casablanca -> Africa/Cairo) matches Calendar computation
     val expectedCal = Calendar.getInstance(SportsHtmlToolkit.CASABLANCA_TZ).apply {
       set(Calendar.HOUR_OF_DAY, 18)
@@ -122,7 +126,7 @@ class SportsMatchesUnitTest {
 
     val pst = matches[2]
     assertEquals(MatchStatus.POSTPONED, pst.status)
-    assertEquals("", pst.scoreHome)
+    assertNull(pst.homeScore)
   }
 
   @Test
@@ -175,8 +179,9 @@ class SportsMatchesUnitTest {
     val live = parsed[0]
     assertEquals(MatchStatus.LIVE, live.status)
     assertEquals("64'", live.liveMinute)
-    assertEquals("2", live.scoreHome)
-    assertEquals("1", live.scoreAway)
+    assertEquals(2, live.homeScore)
+    assertEquals(1, live.awayScore)
+    assertEquals("LiveHD", live.scoreSource)
     assertEquals("https://cdn.livehd.test/teams/40.png", live.homeLogoUrl)
     assertEquals("https://cdn.livehd.test/teams/42.png", live.awayLogoUrl)
     assertEquals("18:00", live.kickoffTimeCairo24)
@@ -185,8 +190,8 @@ class SportsMatchesUnitTest {
     // Not-started card must NEVER emit fake "0 - 0"
     val upcoming = parsed[1]
     assertEquals(MatchStatus.UPCOMING, upcoming.status)
-    assertEquals("", upcoming.scoreHome)
-    assertEquals("", upcoming.scoreAway)
+    assertNull(upcoming.homeScore)
+    assertNull(upcoming.awayScore)
     assertEquals("21:45", upcoming.kickoffTimeCairo24)
 
     // Server buttons + embed iframe fallback
@@ -250,8 +255,9 @@ class SportsMatchesUnitTest {
     val parsed = adapter.parseMatchesDocument(Jsoup.parse(listHtml, cfg.baseUrl))
     assertEquals(1, parsed.size)
     assertEquals(MatchStatus.FINISHED, parsed[0].status)
-    assertEquals("2", parsed[0].scoreHome)
-    assertEquals("0", parsed[0].scoreAway)
+    assertEquals(2, parsed[0].homeScore)
+    assertEquals(0, parsed[0].awayScore)
+    assertEquals("Goal", parsed[0].scoreSource)
     assertEquals("الدوري المصري", parsed[0].leagueName)
 
     // Detail page with __NEXT_DATA__ containing goals + lineups
@@ -316,8 +322,8 @@ class SportsMatchesUnitTest {
     assertEquals(1, parsed.size)
     assertEquals(MatchStatus.LIVE, parsed[0].status)
     assertEquals("55'", parsed[0].liveMinute)
-    assertEquals("1", parsed[0].scoreHome)
-    assertEquals("1", parsed[0].scoreAway)
+    assertEquals(1, parsed[0].homeScore)
+    assertEquals(1, parsed[0].awayScore)
     assertEquals("https://yacinews.com/live/clasico", parsed[0].matchUrl)
   }
 
@@ -352,8 +358,9 @@ class SportsMatchesUnitTest {
         kickoffTimeCairo24 = "20:00",
         status = MatchStatus.LIVE,
         liveMinute = "70'",
-        scoreHome = "1",
-        scoreAway = "0"
+        homeScore = 1,
+        awayScore = 0,
+        scoreSource = "Yalla Shoot"
       ),
       // Prof Match (English names) has 2-0
       SportsMatch(
@@ -367,14 +374,15 @@ class SportsMatchesUnitTest {
         awayTeam = "Zamalek",
         homeLogoUrl = "https://cdn.b/teams/1577.png",
         awayLogoUrl = "https://cdn.b/teams/1040.png",
-        kickoffEpochMs = kickoff + 5 * 60_000L, // within 20 min window
+        kickoffEpochMs = kickoff + 5 * 60_000L, // within 3-hour window
         kickoffTimeCairo24 = "20:05",
         status = MatchStatus.LIVE,
         liveMinute = "74'",
-        scoreHome = "2",
-        scoreAway = "0"
+        homeScore = 2,
+        awayScore = 0,
+        scoreSource = "Prof Match"
       ),
-      // Goal (highest priority!) has latest 2-1
+      // Goal (highest priority & highest goals!) has latest 2-1
       SportsMatch(
         id = "goal_1",
         sourceId = "sports_goal",
@@ -389,8 +397,9 @@ class SportsMatchesUnitTest {
         kickoffTimeCairo24 = "20:00",
         status = MatchStatus.LIVE,
         liveMinute = "78'",
-        scoreHome = "2",
-        scoreAway = "1"
+        homeScore = 2,
+        awayScore = 1,
+        scoreSource = "Goal"
       ),
       // Scores-only finished match (must appear with hasStreams = false!)
       SportsMatch(
@@ -404,8 +413,9 @@ class SportsMatchesUnitTest {
         awayTeam = "إشبيلية",
         leagueName = "الدوري الإسباني",
         status = MatchStatus.FINISHED,
-        scoreHome = "3",
-        scoreAway = "0"
+        homeScore = 3,
+        awayScore = 0,
+        scoreSource = "Goal"
       )
     )
 
@@ -417,8 +427,9 @@ class SportsMatchesUnitTest {
     assertEquals(3, liveCard.sourceRefs.size)
     assertTrue(liveCard.hasStreams)
     // Goal score & minute win over Prof Match and Yalla Shoot
-    assertEquals("2", liveCard.scoreHome)
-    assertEquals("1", liveCard.scoreAway)
+    assertEquals(2, liveCard.homeScore)
+    assertEquals(1, liveCard.awayScore)
+    assertEquals("Goal", liveCard.scoreSource)
     assertEquals("78'", liveCard.liveMinute)
     // Arabic display name kept
     assertEquals("الأهلي", liveCard.homeTeam)
@@ -426,8 +437,9 @@ class SportsMatchesUnitTest {
     val scoresOnlyCard = merged[1]
     assertEquals(MatchStatus.FINISHED, scoresOnlyCard.status)
     assertFalse(scoresOnlyCard.hasStreams)
-    assertEquals("3", scoresOnlyCard.scoreHome)
-    assertEquals("0", scoresOnlyCard.scoreAway)
+    assertEquals(3, scoresOnlyCard.homeScore)
+    assertEquals(0, scoresOnlyCard.awayScore)
+    assertEquals("Goal", scoresOnlyCard.scoreSource)
   }
 
   @Test
@@ -473,8 +485,9 @@ class SportsMatchesUnitTest {
               homeTeam = "الأهلي",
               awayTeam = "المصري",
               status = MatchStatus.FINISHED,
-              scoreHome = "2",
-              scoreAway = "0"
+              homeScore = 2,
+              awayScore = 0,
+              scoreSource = cfg.name
             )
           )
         }
@@ -583,6 +596,311 @@ class SportsMatchesUnitTest {
     assertFalse(SportsAdBlockPolicy.isAllowedNavigationUrl("intent://open#Intent;end", embedPage))
     assertFalse(SportsAdBlockPolicy.isAllowedNavigationUrl("market://details?id=com.spam", embedPage))
     assertFalse(SportsAdBlockPolicy.isAllowedNavigationUrl("https://player.yalla-shoot.direct/app.apk", embedPage))
+  }
+
+  @Test
+  fun finishedMatch_liveHd00AndGoal04_showsGoal04AndLogsRejectedStreamingZeroZero() {
+    AppDiagnosticsLogger.clear()
+    val kickoff = 1_764_438_000_000L
+    val raw = listOf(
+      SportsMatch(
+        id = "livehd_1",
+        sourceId = "sports_livehd",
+        sourceName = "LiveHD",
+        sourceRole = SportsSourceRole.STREAMS,
+        adapterType = SportsAdapterType.LIVE_HD,
+        matchUrl = "https://livehdfutball.live/matches/hoffenheim-vs-augsburg",
+        homeTeam = "هوفنهايم",
+        awayTeam = "أوغسبورغ",
+        leagueName = "ألمانيا، الدوري الألماني",
+        kickoffEpochMs = kickoff,
+        kickoffTimeCairo24 = "18:30",
+        status = MatchStatus.FINISHED,
+        homeScore = 0,
+        awayScore = 0,
+        scoreSource = "LiveHD"
+      ),
+      SportsMatch(
+        id = "goal_1",
+        sourceId = "sports_goal",
+        sourceName = "Goal",
+        sourceRole = SportsSourceRole.SCORES,
+        adapterType = SportsAdapterType.GOAL,
+        matchUrl = "https://www.goal.com/ar/match/hoffenheim-augsburg",
+        homeTeam = "هوفنهايم",
+        awayTeam = "أوغسبورغ",
+        leagueName = "الدوري الألماني",
+        kickoffEpochMs = kickoff,
+        kickoffTimeCairo24 = "18:30",
+        status = MatchStatus.FINISHED,
+        homeScore = 0,
+        awayScore = 4,
+        scoreSource = "Goal"
+      )
+    )
+
+    val merged = SportsMatchMergerAndSelector.mergeAndSortMatches(raw)
+    assertEquals(1, merged.size)
+    val card = merged[0]
+    assertEquals(MatchStatus.FINISHED, card.status)
+    assertEquals(0, card.homeScore)
+    assertEquals(4, card.awayScore)
+    assertEquals("Goal", card.scoreSource)
+    assertTrue(
+      AppDiagnosticsLogger.logsFlow.value.any {
+        it.message.contains("score rejected:") && it.message.contains("LiveHD 0-0")
+      }
+    )
+  }
+
+  @Test
+  fun finishedMatch_onlyLiveHd00_hasNullScoreSoUiShowsDashColonDash() {
+    AppDiagnosticsLogger.clear()
+    val raw = listOf(
+      SportsMatch(
+        id = "livehd_only",
+        sourceId = "sports_livehd",
+        sourceName = "LiveHD",
+        sourceRole = SportsSourceRole.STREAMS,
+        adapterType = SportsAdapterType.LIVE_HD,
+        matchUrl = "https://livehdfutball.live/matches/roma-vs-monza",
+        homeTeam = "روما",
+        awayTeam = "مونزا",
+        leagueName = "الدوري الإيطالي",
+        status = MatchStatus.FINISHED,
+        homeScore = 0,
+        awayScore = 0,
+        scoreSource = "LiveHD"
+      )
+    )
+
+    val merged = SportsMatchMergerAndSelector.mergeAndSortMatches(raw)
+    assertEquals(1, merged.size)
+    val card = merged[0]
+    assertEquals(MatchStatus.FINISHED, card.status)
+    assertNull(card.homeScore)
+    assertNull(card.awayScore)
+    assertEquals("", card.scoreSource)
+    assertTrue(
+      AppDiagnosticsLogger.logsFlow.value.any {
+        it.message.contains("score rejected:") && it.message.contains("LiveHD 0-0")
+      }
+    )
+  }
+
+  @Test
+  fun merger_hoffenheimVsAugsburg_differentKickoffTextAndLeagueMergesIntoSingleCard() {
+    AppDiagnosticsLogger.clear()
+    val cairo1830 = 1_764_433_800_000L // same Cairo calendar day, 18:30
+    val cairo1730 = cairo1830 - 60 * 60_000L // 1 hour diff (<= 3h, e.g. Morocco vs Cairo or 12h/24h mismatch)
+
+    val raw = listOf(
+      SportsMatch(
+        id = "ys_bundesliga",
+        sourceId = "sports_yalla_shoot",
+        sourceName = "Yalla Shoot",
+        sourceRole = SportsSourceRole.STREAMS,
+        adapterType = SportsAdapterType.YALLA_SHOOT,
+        matchUrl = "https://yalla-shoot.direct/hoffenheim-augsburg",
+        homeTeam = "هوفنهايم (ألمانيا)",
+        awayTeam = "اوغسبورغ",
+        leagueName = "ألمانيا، الدوري الألماني الدرجة الأولى",
+        kickoffEpochMs = cairo1830,
+        kickoffTimeCairo24 = "18:30",
+        status = MatchStatus.LIVE,
+        homeScore = 0,
+        awayScore = 4,
+        scoreSource = "Yalla Shoot"
+      ),
+      SportsMatch(
+        id = "pm_bundesliga",
+        sourceId = "sports_prof_match",
+        sourceName = "Prof Match",
+        sourceRole = SportsSourceRole.SCORES,
+        adapterType = SportsAdapterType.PROF_MATCH,
+        matchUrl = "",
+        homeTeam = "TSG Hoffenheim",
+        awayTeam = "FC Augsburg",
+        leagueName = "الدوري الألماني",
+        kickoffEpochMs = cairo1730,
+        kickoffTimeCairo24 = "17:30",
+        status = MatchStatus.LIVE,
+        homeScore = 0,
+        awayScore = 4,
+        scoreSource = "Prof Match"
+      )
+    )
+
+    val merged = SportsMatchMergerAndSelector.mergeAndSortMatches(raw)
+    assertEquals(1, merged.size)
+    val card = merged[0]
+    assertEquals(2, card.sourceRefs.size)
+    assertTrue(card.hasStreams)
+    // Prof Match / Goal league priority over STREAMS league
+    assertEquals("الدوري الألماني", card.leagueName)
+    assertTrue(
+      AppDiagnosticsLogger.logsFlow.value.any {
+        it.message.contains("merged duplicate:")
+      }
+    )
+
+    // Verify > 3 hours difference for the same pair is treated as different matches
+    val over3Hours = raw + SportsMatch(
+      id = "ys_other_time",
+      sourceId = "sports_livehd",
+      sourceName = "LiveHD",
+      sourceRole = SportsSourceRole.STREAMS,
+      adapterType = SportsAdapterType.LIVE_HD,
+      matchUrl = "https://livehdfutball.live/hoffenheim-later",
+      homeTeam = "هوفنهايم",
+      awayTeam = "أوغسبورغ",
+      kickoffEpochMs = cairo1830 + 4 * 60 * 60_000L, // +4h > 3h
+      kickoffTimeCairo24 = "22:30",
+      status = MatchStatus.UPCOMING
+    )
+    assertEquals(2, SportsMatchMergerAndSelector.mergeAndSortMatches(over3Hours).size)
+  }
+
+  @Test
+  fun repository_backfillsMissingFinishedScoreFromScoresSourcesByTeamName() = runBlocking {
+    val liveHdCfg = SportsSourceConfig.DEFAULT_SPORTS_SOURCES.first { it.adapterType == SportsAdapterType.LIVE_HD }
+    val fakeFactory: (SportsSourceConfig) -> SportsSourceAdapter = { cfg ->
+      object : SportsSourceAdapter {
+        override val sourceConfig: SportsSourceConfig = cfg
+        override suspend fun getLiveMatches(): List<SportsMatch> = emptyList()
+        override suspend fun getTodayMatches(): List<SportsMatch> = listOf(
+          SportsMatch(
+            id = "livehd_fin",
+            sourceId = cfg.id,
+            sourceName = cfg.name,
+            sourceRole = SportsSourceRole.STREAMS,
+            adapterType = SportsAdapterType.LIVE_HD,
+            matchUrl = "https://livehdfutball.live/ahly-masry",
+            homeTeam = "الأهلي",
+            awayTeam = "المصري",
+            status = MatchStatus.FINISHED,
+            homeScore = 0,
+            awayScore = 0,
+            scoreSource = cfg.name
+          )
+        )
+        override suspend fun getMatchDetails(matchId: String): SportsMatchDetails? = null
+        override suspend fun getStreams(matchId: String): List<SportsStreamOption> = emptyList()
+      }
+    }
+
+    val repo = SportsMatchesRepository(
+      prefsRepository = UnsafePrefsHolder.unusedPrefs(),
+      appContext = null,
+      adapterFactory = fakeFactory,
+      sourcesProvider = { listOf(liveHdCfg) },
+      lowRamOverride = true,
+      finishedScoreBackfillFetcher = {
+        listOf(
+          SportsMatch(
+            id = "goal_backfill_1",
+            sourceId = "sports_goal",
+            sourceName = "Goal",
+            sourceRole = SportsSourceRole.SCORES,
+            adapterType = SportsAdapterType.GOAL,
+            matchUrl = "https://www.goal.com/ar/match/ahly-masry",
+            homeTeam = "Al Ahly",
+            awayTeam = "Al Masry",
+            leagueName = "الدوري المصري",
+            status = MatchStatus.FINISHED,
+            homeScore = 2,
+            awayScore = 1,
+            scoreSource = "Goal"
+          )
+        )
+      }
+    )
+
+    val snapshot = repo.getMatchesFeed(forceRefresh = true)
+    assertEquals(1, snapshot.finishedMatches.size)
+    val finished = snapshot.finishedMatches[0]
+    assertEquals(2, finished.homeScore)
+    assertEquals(1, finished.awayScore)
+    assertEquals("Goal", finished.scoreSource)
+  }
+
+  @Test
+  fun ahlyVsPrimeiroDeAgosto_4_0_normalizesAndMergesAcrossArabicAndEnglishSources() {
+    // 1. All variants of Primeiro de Agosto (أول أغسطس / بريميرو دي أغوستو / 1º de Agosto) normalize identically
+    val normArabic1 = SportsMatchMergerAndSelector.normalizeTeamName("أول أغسطس")
+    val normArabic2 = SportsMatchMergerAndSelector.normalizeTeamName("بريميرو دي أغوستو (أنجولا)")
+    val normEnglish1 = SportsMatchMergerAndSelector.normalizeTeamName("Primeiro de Agosto")
+    val normEnglish2 = SportsMatchMergerAndSelector.normalizeTeamName("1º de Agosto")
+    assertEquals("primeiro de agosto", normArabic1)
+    assertEquals(normArabic1, normArabic2)
+    assertEquals(normArabic1, normEnglish1)
+    assertEquals(normArabic1, normEnglish2)
+
+    // 2. Yalla Shoot card with separate span.RS-goals elements ("4" and "0") parses 4-0 FINISHED properly
+    val yallaCfg = SportsSourceConfig.DEFAULT_SPORTS_SOURCES.first { it.adapterType == SportsAdapterType.YALLA_SHOOT }
+    val yallaHtml = """
+      <html><body>
+        <div class="AY_Match finished">
+          <a href="https://yalla-shoot.direct/matches/ahly-vs-agosto/"></a>
+          <div class="MT_Team TM1"><div class="TM_Name">الأهلي</div></div>
+          <div class="MT_Data">
+            <span class="MT_Time">06:00 PM</span>
+            <div class="MT_Result"><span class="RS-goals">4</span><span class="RS-goals">0</span></div>
+            <div class="MT_Stat">انتهت</div>
+          </div>
+          <div class="MT_Team TM2"><div class="TM_Name">أول أغسطس</div></div>
+          <div class="MT_Info"><ul><li>دوري أبطال أفريقيا</li></ul></div>
+        </div>
+      </body></html>
+    """.trimIndent()
+    val yallaMatches = YallaShootAdapter(yallaCfg).parseMatchesDocument(Jsoup.parse(yallaHtml, yallaCfg.baseUrl))
+    assertEquals(1, yallaMatches.size)
+    assertEquals(MatchStatus.FINISHED, yallaMatches[0].status)
+    assertEquals(4, yallaMatches[0].homeScore)
+    assertEquals(0, yallaMatches[0].awayScore)
+
+    // 3. Goal __NEXT_DATA__ fixture with Al Ahly 4 - 0 بريميرو دي أغوستو is extracted and merges with Yalla Shoot
+    val goalCfg = SportsSourceConfig.DEFAULT_SPORTS_SOURCES.first { it.adapterType == SportsAdapterType.GOAL }
+    val goalNextDataHtml = """
+      <html><body>
+        <script id="__NEXT_DATA__" type="application/json">
+        {
+          "props": {
+            "pageProps": {
+              "liveScores": [
+                {
+                  "competition": { "name": "دوري أبطال أفريقيا" },
+                  "matches": [
+                    {
+                      "id": "caf_ahly_agosto_2026",
+                      "status": "RESULT",
+                      "stateText": "انتهت",
+                      "startDate": "2026-11-29T18:00:00+02:00",
+                      "home": { "name": "الأهلي", "score": 4 },
+                      "away": { "name": "بريميرو دي أغوستو", "score": 0 },
+                      "url": "/ar/match/al-ahly-vs-primeiro-de-agosto/caf_ahly_agosto_2026"
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        }
+        </script>
+      </body></html>
+    """.trimIndent()
+    val goalMatches = GoalAdapter(goalCfg).parseMatchesDocument(Jsoup.parse(goalNextDataHtml, goalCfg.baseUrl))
+    assertEquals(1, goalMatches.size)
+    assertEquals(MatchStatus.FINISHED, goalMatches[0].status)
+    assertEquals(4, goalMatches[0].homeScore)
+    assertEquals(0, goalMatches[0].awayScore)
+
+    val merged = SportsMatchMergerAndSelector.mergeAndSortMatches(yallaMatches + goalMatches)
+    assertEquals(1, merged.size)
+    assertEquals(MatchStatus.FINISHED, merged[0].status)
+    assertEquals(4, merged[0].homeScore)
+    assertEquals(0, merged[0].awayScore)
+    assertEquals("Goal", merged[0].scoreSource)
   }
 
   private object UnsafePrefsHolder {
