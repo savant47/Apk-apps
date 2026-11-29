@@ -1,10 +1,7 @@
 package com.example.ui
 
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
@@ -14,36 +11,21 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.AccountCircle
-import androidx.compose.material.icons.filled.Bookmark
-import androidx.compose.material.icons.filled.History
-import androidx.compose.material.icons.filled.LiveTv
-import androidx.compose.material.icons.filled.Mouse
-import androidx.compose.material.icons.filled.Movie
-import androidx.compose.material.icons.filled.Public
-import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.filled.Smartphone
-import androidx.compose.material.icons.filled.TrackChanges
-import androidx.compose.material.icons.filled.Tv
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -53,12 +35,8 @@ import com.example.data.AppDisplayMode
 import com.example.model.AppMainTab
 import com.example.model.ControlMode
 import com.example.model.StreamingPortal
-import com.example.ui.theme.CinemaAccent
-import com.example.ui.theme.CinemaDarkBackground
-import com.example.ui.theme.CinemaFocusGlow
-import com.example.ui.theme.CinemaPrimary
-import com.example.ui.theme.CinemaSecondary
-import com.example.ui.theme.CinemaSurfaceVariant
+import com.example.ui.theme.AppColors
+import com.example.ui.theme.AppRadius
 
 @Composable
 fun TvNavBar(
@@ -83,133 +61,73 @@ fun TvNavBar(
   Box(
     modifier = modifier
       .fillMaxWidth()
-      .heightIn(min = 58.dp)
-      .background(CinemaDarkBackground)
-      .border(width = 1.dp, color = CinemaSurfaceVariant)
-      .padding(vertical = 6.dp),
-    contentAlignment = Alignment.CenterStart
+      .background(AppColors.Background)
   ) {
-    // Scrollable single-line LazyRow with dedicated focusGroup for crisp TV D-Pad navigation
+    HorizontalDivider(color = AppColors.Border, thickness = 1.dp)
     LazyRow(
       modifier = Modifier
         .fillMaxWidth()
+        .padding(vertical = 8.dp)
         .focusGroup(),
-      contentPadding = PaddingValues(horizontal = 8.dp),
-      horizontalArrangement = Arrangement.spacedBy(7.dp),
+      contentPadding = PaddingValues(horizontal = 10.dp),
+      horizontalArrangement = Arrangement.spacedBy(8.dp),
       verticalAlignment = Alignment.CenterVertically
     ) {
-      // 1. Asser Browser (Google Search) Button
       item {
-        TvNavUtilityButton(
-          label = "جوجل",
-          icon = Icons.Default.Public,
+        TvNavFlatButton(
+          label = "المتصفح",
+          icon = AppIcons.Globe,
           isActive = isHomeActive && selectedMainTab == AppMainTab.BROWSER,
-          activeColor = Color(0xFF38BDF8),
           onClick = onGoToBrowserHome,
           testTag = "btn_nav_home"
         )
       }
 
-      // 2. Asser TV Main Tab Button
       item {
-        TvNavUtilityButton(
+        TvNavFlatButton(
           label = "Asser TV",
-          icon = Icons.Default.LiveTv,
+          icon = AppIcons.Tv,
           isActive = isHomeActive && selectedMainTab == AppMainTab.ASSER_TV,
-          activeColor = CinemaPrimary,
           onClick = onGoToAsserTvHome,
           testTag = "btn_nav_asser_tv"
         )
       }
 
-      // 2b. Trakt Tab Button
       item {
-        TvNavUtilityButton(
+        TvNavFlatButton(
           label = "Trakt",
-          icon = Icons.Default.TrackChanges,
+          icon = AppIcons.Trakt,
           isActive = isHomeActive && selectedMainTab == AppMainTab.TRAKT,
-          activeColor = Color(0xFFED1C24),
           onClick = onGoToTrakt,
           testTag = "btn_nav_trakt"
         )
       }
 
-      // 2c. Local Email/Password Account Button
-      item {
-        val isSignedIn = accountDisplayName.isNotBlank()
-        TvNavUtilityButton(
-          label = if (isSignedIn) accountDisplayName.take(12) else "حسابي",
-          icon = Icons.Default.AccountCircle,
-          isActive = isSignedIn,
-          activeColor = Color(0xFF10B981),
-          onClick = onOpenAccountDialog,
-          testTag = "btn_nav_account"
-        )
-      }
-
-      // 3. Direct Portal Switch Buttons
-      items(StreamingPortal.values().filter { it.isEnabled }) { portal ->
-        val btnColor = when (portal) {
-          StreamingPortal.TOP_CINEMA -> CinemaPrimary
-          StreamingPortal.WATCH_SERIES -> CinemaSecondary
-          StreamingPortal.LAROZA -> CinemaAccent
-          StreamingPortal.EGY_DEAD -> Color(0xFF4CAF50)
-          StreamingPortal.FLIXER -> Color(0xFF9C27B0)
-          else -> CinemaSurfaceVariant
-        }
-        val icon = when (portal) {
-          StreamingPortal.TOP_CINEMA -> Icons.Default.Movie
-          StreamingPortal.WATCH_SERIES -> Icons.Default.LiveTv
-          StreamingPortal.EGY_DEAD -> Icons.Default.Tv
-          else -> Icons.Default.Tv
-        }
-
-        TvNavActionButton(
+      items(StreamingPortal.values().filter { it.isEnabled }, key = { it.id }) { portal ->
+        TvNavFlatButton(
           label = portal.displayNameArabic,
-          icon = icon,
-          isSelected = !isHomeActive && activePortal == portal,
-          activeColor = btnColor,
+          icon = AppIcons.Film,
+          isActive = !isHomeActive && activePortal == portal,
           onClick = { onSelectPortal(portal) },
           testTag = "btn_nav_${portal.id}"
         )
       }
 
-      // 4. Secondary Utilities: Bookmarks, History, Virtual Mouse, Perspective Switcher
       item {
-        TvNavUtilityButton(
-          label = "المفضلة",
-          icon = Icons.Default.Bookmark,
-          onClick = onOpenBookmarks,
-          testTag = "btn_nav_bookmarks"
-        )
-      }
-
-      item {
-        TvNavUtilityButton(
-          label = "السجل",
-          icon = Icons.Default.History,
-          onClick = onOpenHistory,
-          testTag = "btn_nav_history"
-        )
-      }
-
-      item {
-        TvNavUtilityButton(
-          label = if (controlMode == ControlMode.VIRTUAL_MOUSE) "ماوس ✓" else "الماوس",
-          icon = Icons.Default.Mouse,
+        TvNavFlatButton(
+          label = if (controlMode == ControlMode.VIRTUAL_MOUSE) "الماوس" else "الريموت",
+          icon = AppIcons.Mouse,
           isActive = controlMode == ControlMode.VIRTUAL_MOUSE,
-          activeColor = CinemaAccent,
           onClick = onToggleControlMode,
           testTag = "btn_nav_mouse"
         )
       }
 
       item {
-        TvNavUtilityButton(
+        TvNavFlatButton(
           label = "الإعدادات",
-          icon = Icons.Default.Settings,
+          icon = AppIcons.Settings,
           isActive = false,
-          activeColor = CinemaAccent,
           onClick = onOpenSettings,
           testTag = "btn_nav_settings"
         )
@@ -219,140 +137,45 @@ fun TvNavBar(
 }
 
 @Composable
-private fun TvNavActionButton(
+private fun TvNavFlatButton(
   label: String,
   icon: ImageVector,
-  isSelected: Boolean,
-  activeColor: Color,
+  isActive: Boolean = false,
   onClick: () -> Unit,
   testTag: String
 ) {
   val interactionSource = remember { MutableInteractionSource() }
   val isFocused by interactionSource.collectIsFocusedAsState()
-  val scale by animateFloatAsState(
-    targetValue = if (isFocused) 1.07f else 1f,
-    animationSpec = tween(durationMillis = 100),
-    label = "nav_action_scale"
-  )
 
-  Box(
+  Surface(
+    onClick = onClick,
+    interactionSource = interactionSource,
+    color = if (isFocused) AppColors.SurfaceAlt else AppColors.Surface,
+    shape = AppRadius.ButtonShape,
+    border = BorderStroke(
+      width = if (isFocused) 2.dp else 1.dp,
+      color = if (isFocused || isActive) AppColors.Accent else AppColors.Border
+    ),
     modifier = Modifier
-      .heightIn(min = 44.dp)
-      .graphicsLayer {
-        scaleX = scale
-        scaleY = scale
-      }
-      .clip(RoundedCornerShape(8.dp))
-      .background(
-        when {
-          isFocused -> CinemaFocusGlow
-          isSelected -> activeColor.copy(alpha = 0.25f)
-          else -> Color.Transparent
-        }
-      )
-      .border(
-        width = if (isFocused) 2.5.dp else if (isSelected) 1.5.dp else 1.dp,
-        color = if (isFocused) Color.White else if (isSelected) activeColor else CinemaSurfaceVariant,
-        shape = RoundedCornerShape(8.dp)
-      )
-      // Single focus target via clickable(interactionSource) — no duplicate .focusable() stop!
-      .clickable(interactionSource = interactionSource, indication = null) { onClick() }
-      .padding(horizontal = 12.dp, vertical = 7.dp)
-      .testTag(testTag),
-    contentAlignment = Alignment.Center
+      .heightIn(min = 48.dp)
+      .testTag(testTag)
   ) {
-    Row(verticalAlignment = Alignment.CenterVertically) {
+    Row(
+      verticalAlignment = Alignment.CenterVertically,
+      modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+    ) {
       Icon(
         imageVector = icon,
         contentDescription = label,
-        tint = when {
-          isFocused -> Color.Black
-          isSelected -> activeColor
-          else -> Color.LightGray
-        },
-        modifier = Modifier.size(18.dp)
+        tint = if (isFocused || isActive) AppColors.Accent else AppColors.TextSecondary,
+        modifier = Modifier.size(20.dp)
       )
       Spacer(modifier = Modifier.width(6.dp))
       Text(
         text = label,
-        color = when {
-          isFocused -> Color.Black
-          isSelected -> Color.White
-          else -> Color.LightGray
-        },
-        fontSize = 14.sp,
-        fontWeight = if (isFocused || isSelected) FontWeight.ExtraBold else FontWeight.Bold,
-        maxLines = 1,
-        softWrap = false
-      )
-    }
-  }
-}
-
-@Composable
-private fun TvNavUtilityButton(
-  label: String,
-  icon: ImageVector,
-  isActive: Boolean = false,
-  activeColor: Color = CinemaAccent,
-  onClick: () -> Unit,
-  testTag: String
-) {
-  val interactionSource = remember { MutableInteractionSource() }
-  val isFocused by interactionSource.collectIsFocusedAsState()
-  val scale by animateFloatAsState(
-    targetValue = if (isFocused) 1.07f else 1f,
-    animationSpec = tween(durationMillis = 100),
-    label = "nav_utility_scale"
-  )
-
-  Box(
-    modifier = Modifier
-      .heightIn(min = 44.dp)
-      .graphicsLayer {
-        scaleX = scale
-        scaleY = scale
-      }
-      .clip(RoundedCornerShape(8.dp))
-      .background(
-        when {
-          isFocused -> CinemaFocusGlow
-          isActive -> activeColor.copy(alpha = 0.25f)
-          else -> Color.Transparent
-        }
-      )
-      .border(
-        width = if (isFocused) 2.5.dp else 1.dp,
-        color = if (isFocused) Color.White else if (isActive) activeColor else CinemaSurfaceVariant,
-        shape = RoundedCornerShape(8.dp)
-      )
-      // Single focus target via clickable(interactionSource) — no duplicate .focusable() stop!
-      .clickable(interactionSource = interactionSource, indication = null) { onClick() }
-      .padding(horizontal = 12.dp, vertical = 7.dp)
-      .testTag(testTag),
-    contentAlignment = Alignment.Center
-  ) {
-    Row(verticalAlignment = Alignment.CenterVertically) {
-      Icon(
-        imageVector = icon,
-        contentDescription = label,
-        tint = when {
-          isFocused -> Color.Black
-          isActive -> activeColor
-          else -> Color.LightGray
-        },
-        modifier = Modifier.size(18.dp)
-      )
-      Spacer(modifier = Modifier.width(5.dp))
-      Text(
-        text = label,
-        color = when {
-          isFocused -> Color.Black
-          isActive -> Color.White
-          else -> Color.LightGray
-        },
-        fontSize = 14.sp,
-        fontWeight = if (isFocused || isActive) FontWeight.ExtraBold else FontWeight.Bold,
+        color = if (isFocused || isActive) AppColors.Accent else AppColors.TextPrimary,
+        fontSize = 13.5.sp,
+        fontWeight = if (isFocused || isActive) FontWeight.Bold else FontWeight.Medium,
         maxLines = 1,
         softWrap = false
       )

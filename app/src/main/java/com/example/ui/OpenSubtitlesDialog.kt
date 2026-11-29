@@ -1,6 +1,7 @@
 package com.example.ui
 
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -14,13 +15,14 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
@@ -29,23 +31,9 @@ import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.ClosedCaption
-import androidx.compose.material.icons.filled.ClosedCaptionDisabled
-import androidx.compose.material.icons.filled.Download
-import androidx.compose.material.icons.filled.FormatSize
-import androidx.compose.material.icons.filled.Palette
-import androidx.compose.material.icons.filled.Remove
-import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.filled.Star
-import androidx.compose.material.icons.filled.Subtitles
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedTextField
@@ -67,7 +55,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.scale
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
@@ -93,23 +80,14 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import com.example.data.SearchAndSubtitlesService
 import com.example.model.SubtitleEdgeStyle
 import com.example.model.SubtitleItem
 import com.example.model.SubtitleSourceFilter
 import com.example.model.SubtitleStyleConfig
-import com.example.ui.theme.CinemaAccent
-import com.example.ui.theme.CinemaBorder
-import com.example.ui.theme.CinemaDarkBackground
-import com.example.ui.theme.CinemaFocusGlow
-import com.example.ui.theme.CinemaPrimary
-import com.example.ui.theme.CinemaSecondary
-import com.example.ui.theme.CinemaSuccess
-import com.example.ui.theme.CinemaSurface
-import com.example.ui.theme.CinemaSurfaceVariant
-import com.example.ui.theme.ClipboxWhite
+import com.example.ui.theme.AppColors
+import com.example.ui.theme.AppRadius
+import com.example.ui.theme.toWesternDigits
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -142,7 +120,6 @@ fun OpenSubtitlesDialog(
   var isLoading by remember { mutableStateOf(false) }
   var hasSearchedOnce by remember { mutableStateOf(false) }
   var downloadingSubId by remember { mutableStateOf<String?>(null) }
-  // 0 = Search & Select Subtitles, 1 = Subtitle Appearance Settings (Color / Background / Size / Sync)
   var selectedDialogTab by remember { mutableIntStateOf(0) }
 
   var activeSearchJob by remember { mutableStateOf<Job?>(null) }
@@ -177,8 +154,6 @@ fun OpenSubtitlesDialog(
       isLoading = true
       hasSearchedOnce = true
       try {
-        // Only apply explicit season/episode fallback when searching the active episode's query
-        // (if user manually types another show or SxxExx tag, searchAllSubtitles parses it from q)
         val useExplicitEpisode = q.equals(initialQuery.trim(), ignoreCase = true)
         subtitles = service.searchAllSubtitles(
           query = q,
@@ -220,290 +195,93 @@ fun OpenSubtitlesDialog(
     }
   }
 
-  // Cancel any in-flight subtitle network jobs immediately if dialog closes
   DisposableEffect(Unit) {
-    onDispose {
-      cancelPendingJobs()
-    }
+    onDispose { cancelPendingJobs() }
   }
 
-  // Auto-focus Search button on open so TV D-Pad users have immediate visual focus without popping keyboard
+  BackHandler {
+    cancelPendingJobs()
+    onDismiss()
+  }
+
   LaunchedEffect(Unit) {
     delay(80L)
     try {
       searchBtnFocusRequester.requestFocus()
-    } catch (_: Exception) {
-    }
+    } catch (_: Exception) {}
   }
 
-  // Non-blocking search on open and when language/source filter changes (cancels stale requests cleanly)
   LaunchedEffect(selectedLang, selectedSource) {
     if (searchQuery.isNotBlank()) {
       triggerSearch()
     }
   }
 
-  Dialog(
-    onDismissRequest = {
-      cancelPendingJobs()
-      onDismiss()
-    },
-    properties = DialogProperties(usePlatformDefaultWidth = false)
-  ) {
-    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
-      Surface(
+  CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+    Box(
+      modifier = Modifier
+        .fillMaxSize()
+        .background(AppColors.Background)
+        .statusBarsPadding()
+        .navigationBarsPadding()
+        .testTag("subtitles_screen")
+    ) {
+      Column(
         modifier = Modifier
-          .fillMaxWidth(0.95f)
-          .fillMaxHeight(0.92f),
-        shape = RoundedCornerShape(18.dp),
-        color = CinemaSurface,
-        border = BorderStroke(1.5.dp, CinemaBorder)
+          .fillMaxSize()
+          .widthIn(max = 720.dp)
+          .align(Alignment.TopCenter)
       ) {
+        AppFullScreenHeader(
+          title = "الترجمة (CC)",
+          subtitle = if (activeSubtitle != null) {
+            "المفعلة: ${activeSubtitle.releaseName}"
+          } else {
+            "ابحث عن الترجمة أو خصّص المظهر"
+          },
+          onBack = {
+            cancelPendingJobs()
+            onDismiss()
+          },
+          trailingAction = if (activeSubtitle != null) {
+            {
+              AppOutlineButton(
+                text = "إيقاف",
+                borderColor = AppColors.Danger,
+                contentColor = AppColors.Danger,
+                onClick = {
+                  cancelPendingJobs()
+                  onClearSubtitle()
+                  Toast.makeText(context, "تم إيقاف الترجمة", Toast.LENGTH_SHORT).show()
+                },
+                testTag = "btn_clear_active_subtitle"
+              )
+            }
+          } else null,
+          testTag = "subtitles_header"
+        )
+
         Column(
           modifier = Modifier
             .fillMaxSize()
-            .padding(14.dp)
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+          verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-          // Header
-          Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-          ) {
-            Row(
-              verticalAlignment = Alignment.CenterVertically,
-              modifier = Modifier.weight(1f)
-            ) {
-              Box(
-                modifier = Modifier
-                  .size(38.dp)
-                  .clip(CircleShape)
-                  .background(CinemaSecondary.copy(alpha = 0.2f)),
-                contentAlignment = Alignment.Center
-              ) {
-                Icon(
-                  imageVector = Icons.Default.Subtitles,
-                  contentDescription = null,
-                  tint = CinemaAccent,
-                  modifier = Modifier.size(22.dp)
-                )
-              }
-              Spacer(modifier = Modifier.width(10.dp))
-              Column {
-                Text(
-                  text = "الترجمة (CC)",
-                  color = Color.White,
-                  fontSize = 18.sp,
-                  fontWeight = FontWeight.ExtraBold,
-                  maxLines = 1,
-                  overflow = TextOverflow.Ellipsis
-                )
-                Text(
-                  text = if (activeSubtitle != null) {
-                    "المفعلة: ${activeSubtitle.releaseName}"
-                  } else {
-                    "اختر الترجمة واضغط OK"
-                  },
-                  color = if (activeSubtitle != null) CinemaSuccess else CinemaAccent,
-                  fontSize = 13.sp,
-                  fontWeight = FontWeight.SemiBold,
-                  maxLines = 1,
-                  overflow = TextOverflow.Ellipsis
-                )
-              }
-            }
-
-            Row(
-              horizontalArrangement = Arrangement.spacedBy(8.dp),
-              verticalAlignment = Alignment.CenterVertically
-            ) {
-              if (activeSubtitle != null) {
-                val clearInteraction = remember { MutableInteractionSource() }
-                val isClearFocused by clearInteraction.collectIsFocusedAsState()
-                Surface(
-                  onClick = {
-                    cancelPendingJobs()
-                    onClearSubtitle()
-                    Toast.makeText(context, "تم إيقاف الترجمة", Toast.LENGTH_SHORT).show()
-                  },
-                  interactionSource = clearInteraction,
-                  color = if (isClearFocused) CinemaPrimary else CinemaPrimary.copy(alpha = 0.2f),
-                  shape = RoundedCornerShape(10.dp),
-                  border = BorderStroke(
-                    width = if (isClearFocused) 2.5.dp else 1.dp,
-                    color = if (isClearFocused) CinemaFocusGlow else CinemaPrimary
-                  ),
-                  modifier = Modifier
-                    .heightIn(min = 48.dp)
-                    .scale(if (isClearFocused) 1.05f else 1f)
-                    .testTag("btn_clear_active_subtitle")
-                ) {
-                  Row(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                  ) {
-                    Icon(
-                      imageVector = Icons.Default.ClosedCaptionDisabled,
-                      contentDescription = "إيقاف الترجمة",
-                      tint = if (isClearFocused) Color.White else CinemaPrimary,
-                      modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(
-                      text = "إيقاف",
-                      color = Color.White,
-                      fontSize = 14.sp,
-                      fontWeight = FontWeight.ExtraBold
-                    )
-                  }
-                }
-              }
-
-              val closeInteraction = remember { MutableInteractionSource() }
-              val isCloseFocused by closeInteraction.collectIsFocusedAsState()
-              Surface(
-                onClick = {
-                  cancelPendingJobs()
-                  onDismiss()
-                },
-                interactionSource = closeInteraction,
-                shape = CircleShape,
-                color = if (isCloseFocused) CinemaPrimary else CinemaSurfaceVariant,
-                border = BorderStroke(
-                  width = if (isCloseFocused) 2.5.dp else 1.dp,
-                  color = if (isCloseFocused) CinemaFocusGlow else CinemaBorder
-                ),
-                modifier = Modifier
-                  .size(48.dp)
-                  .scale(if (isCloseFocused) 1.08f else 1f)
-                  .testTag("close_subtitles_dialog")
-              ) {
-                Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
-                  Icon(
-                    imageVector = Icons.Default.Close,
-                    contentDescription = "إغلاق",
-                    tint = Color.White,
-                    modifier = Modifier.size(20.dp)
-                  )
-                }
-              }
-            }
-          }
-
-          Spacer(modifier = Modifier.height(10.dp))
-
-          // Top Mode Switcher: [1. البحث وتحميل الترجمة] | [2. إعدادات مظهر الترجمة]
-          Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-          ) {
-            val tab0Interaction = remember { MutableInteractionSource() }
-            val isTab0Focused by tab0Interaction.collectIsFocusedAsState()
-            Surface(
-              onClick = { selectedDialogTab = 0 },
-              interactionSource = tab0Interaction,
-              color = if (selectedDialogTab == 0) ClipboxWhite else CinemaDarkBackground,
-              shape = RoundedCornerShape(10.dp),
-              border = BorderStroke(
-                width = if (isTab0Focused) 2.5.dp else 1.dp,
-                color = when {
-                  isTab0Focused -> CinemaFocusGlow
-                  selectedDialogTab == 0 -> ClipboxWhite
-                  else -> CinemaBorder
-                }
-              ),
-              modifier = Modifier
-                .weight(1f)
-                .heightIn(min = 48.dp)
-                .scale(if (isTab0Focused) 1.02f else 1f)
-                .testTag("tab_subtitle_search")
-            ) {
-              Row(
-                modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
-                horizontalArrangement = Arrangement.Center,
-                verticalAlignment = Alignment.CenterVertically
-              ) {
-                Icon(
-                  imageVector = Icons.Default.ClosedCaption,
-                  contentDescription = null,
-                  tint = if (selectedDialogTab == 0) Color.Black else CinemaAccent,
-                  modifier = Modifier.size(18.dp)
-                )
-                Spacer(modifier = Modifier.width(6.dp))
-                Text(
-                  text = "البحث",
-                  color = if (selectedDialogTab == 0) Color.Black else Color.White,
-                  fontSize = 15.sp,
-                  fontWeight = FontWeight.ExtraBold,
-                  maxLines = 1,
-                  softWrap = false,
-                  overflow = TextOverflow.Ellipsis
-                )
-              }
-            }
-
-            val tab1Interaction = remember { MutableInteractionSource() }
-            val isTab1Focused by tab1Interaction.collectIsFocusedAsState()
-            Surface(
-              onClick = { selectedDialogTab = 1 },
-              interactionSource = tab1Interaction,
-              color = if (selectedDialogTab == 1) ClipboxWhite else CinemaDarkBackground,
-              shape = RoundedCornerShape(10.dp),
-              border = BorderStroke(
-                width = if (isTab1Focused) 2.5.dp else 1.dp,
-                color = when {
-                  isTab1Focused -> CinemaFocusGlow
-                  selectedDialogTab == 1 -> ClipboxWhite
-                  else -> CinemaAccent.copy(alpha = 0.7f)
-                }
-              ),
-              modifier = Modifier
-                .weight(1f)
-                .heightIn(min = 48.dp)
-                .scale(if (isTab1Focused) 1.02f else 1f)
-                .testTag("tab_subtitle_style_settings")
-            ) {
-              Row(
-                modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
-                horizontalArrangement = Arrangement.Center,
-                verticalAlignment = Alignment.CenterVertically
-              ) {
-                Icon(
-                  imageVector = Icons.Default.Palette,
-                  contentDescription = null,
-                  tint = if (selectedDialogTab == 1) Color.Black else CinemaAccent,
-                  modifier = Modifier.size(20.dp)
-                )
-                Spacer(modifier = Modifier.width(6.dp))
-                Text(
-                  text = "المظهر",
-                  color = if (selectedDialogTab == 1) Color.Black else Color.White,
-                  fontSize = 15.sp,
-                  fontWeight = FontWeight.ExtraBold,
-                  maxLines = 1,
-                  softWrap = false,
-                  overflow = TextOverflow.Ellipsis
-                )
-              }
-            }
-          }
-
-          Spacer(modifier = Modifier.height(10.dp))
+          AppSegmentedSwitch(
+            options = listOf("البحث", "المظهر"),
+            selectedIndex = selectedDialogTab,
+            onSelect = { selectedDialogTab = it },
+            testTagPrefix = "tab_subtitle"
+          )
 
           if (selectedDialogTab == 1) {
-            // =========================================================================
-            // TAB 2: SUBTITLE APPEARANCE SETTINGS (COLOR, BACKGROUND, FONT SIZE, SYNC)
-            // =========================================================================
             SubtitleAppearanceSettingsContent(
               style = subtitleStyle,
               onStyleChange = onUpdateSubtitleStyle,
               modifier = Modifier.weight(1f)
             )
           } else {
-            // =========================================================================
-            // TAB 1: SEARCH & DOWNLOAD REAL SUBTITLES (FULL TV D-PAD SUPPORT)
-            // =========================================================================
-            // Source Filter Tabs (Custom TV-focusable pills with BringIntoViewRequester)
+            // Source Filter Pills
             Row(
               modifier = Modifier
                 .fillMaxWidth()
@@ -512,26 +290,17 @@ fun OpenSubtitlesDialog(
               verticalAlignment = Alignment.CenterVertically
             ) {
               SubtitleSourceFilter.values().forEach { filter ->
-                val isSelected = selectedSource == filter
                 TvSubtitleSelectablePill(
                   label = filter.labelAr,
-                  isSelected = isSelected,
-                  selectedContainerColor = CinemaPrimary.copy(alpha = 0.28f),
-                  selectedContentColor = CinemaAccent,
-                  selectedBorderColor = CinemaPrimary,
+                  isSelected = selectedSource == filter,
                   onClick = { selectedSource = filter },
                   modifier = Modifier.testTag("sub_source_${filter.name}")
                 )
               }
             }
 
-            Spacer(modifier = Modifier.height(8.dp))
-
-            // Search Input & Search Button (D-Pad Center/Enter on field opens IME cleanly)
+            // Search Input & Button
             var isInputFocused by remember { mutableStateOf(false) }
-            val searchBtnInteraction = remember { MutableInteractionSource() }
-            val isSearchBtnFocused by searchBtnInteraction.collectIsFocusedAsState()
-
             Row(
               modifier = Modifier.fillMaxWidth(),
               verticalAlignment = Alignment.CenterVertically,
@@ -543,30 +312,32 @@ fun OpenSubtitlesDialog(
                 placeholder = {
                   Text(
                     "اسم الفيلم أو المسلسل...",
-                    color = Color.Gray,
-                    fontSize = 14.5.sp,
+                    color = AppColors.TextSecondary,
+                    fontSize = 14.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                   )
                 },
-                textStyle = TextStyle(fontSize = 15.5.sp, color = Color.White, fontWeight = FontWeight.SemiBold),
+                textStyle = TextStyle(fontSize = 15.sp, color = AppColors.TextPrimary, fontWeight = FontWeight.SemiBold),
                 singleLine = true,
                 leadingIcon = {
                   Icon(
-                    Icons.Default.Search,
+                    AppIcons.Search,
                     contentDescription = null,
-                    tint = if (isInputFocused) CinemaFocusGlow else CinemaAccent
+                    tint = if (isInputFocused) AppColors.Accent else AppColors.TextSecondary,
+                    modifier = Modifier.size(18.dp)
                   )
                 },
                 colors = OutlinedTextFieldDefaults.colors(
-                  focusedTextColor = Color.White,
-                  unfocusedTextColor = Color.White,
-                  focusedContainerColor = CinemaDarkBackground,
-                  unfocusedContainerColor = CinemaDarkBackground,
-                  focusedBorderColor = CinemaFocusGlow,
-                  unfocusedBorderColor = CinemaBorder
+                  focusedTextColor = AppColors.TextPrimary,
+                  unfocusedTextColor = AppColors.TextPrimary,
+                  focusedContainerColor = AppColors.Surface,
+                  unfocusedContainerColor = AppColors.Surface,
+                  focusedBorderColor = AppColors.Accent,
+                  unfocusedBorderColor = AppColors.Border,
+                  cursorColor = AppColors.Accent
                 ),
-                shape = RoundedCornerShape(10.dp),
+                shape = AppRadius.ButtonShape,
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                 keyboardActions = KeyboardActions(
                   onSearch = {
@@ -583,56 +354,24 @@ fun OpenSubtitlesDialog(
                       (keyEvent.key == Key.DirectionCenter || keyEvent.key == Key.Enter || keyEvent.key == Key.NumPadEnter)
                     ) {
                       keyboardController?.show()
-                      false
-                    } else {
-                      false
                     }
+                    false
                   }
                   .testTag("subtitles_search_input")
               )
 
-              Surface(
+              AppPrimaryButton(
+                text = "بحث",
+                icon = AppIcons.Search,
                 onClick = { triggerSearch() },
-                interactionSource = searchBtnInteraction,
-                color = if (isSearchBtnFocused) CinemaAccent else CinemaPrimary,
-                shape = RoundedCornerShape(10.dp),
-                border = BorderStroke(
-                  width = if (isSearchBtnFocused) 2.5.dp else 1.dp,
-                  color = if (isSearchBtnFocused) Color.White else CinemaPrimary
-                ),
                 modifier = Modifier
-                  .height(54.dp)
-                  .widthIn(min = 92.dp)
-                  .focusRequester(searchBtnFocusRequester)
-                  .scale(if (isSearchBtnFocused) 1.05f else 1f)
-                  .testTag("subtitles_search_btn")
-              ) {
-                Row(
-                  modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
-                  horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally),
-                  verticalAlignment = Alignment.CenterVertically
-                ) {
-                  Icon(
-                    imageVector = Icons.Default.Search,
-                    contentDescription = "بحث",
-                    tint = if (isSearchBtnFocused) Color.Black else Color.White,
-                    modifier = Modifier.size(18.dp)
-                  )
-                  Text(
-                    text = "بحث",
-                    color = if (isSearchBtnFocused) Color.Black else Color.White,
-                    fontWeight = FontWeight.ExtraBold,
-                    fontSize = 15.sp,
-                    maxLines = 1,
-                    softWrap = false
-                  )
-                }
-              }
+                  .height(52.dp)
+                  .focusRequester(searchBtnFocusRequester),
+                testTag = "subtitles_search_btn"
+              )
             }
 
-            Spacer(modifier = Modifier.height(8.dp))
-
-            // Language Chips (TV-focusable pills with visible D-Pad ring)
+            // Language Chips
             Row(
               modifier = Modifier
                 .fillMaxWidth()
@@ -642,25 +381,19 @@ fun OpenSubtitlesDialog(
             ) {
               Text(
                 text = "اللغة:",
-                color = Color.LightGray,
-                fontSize = 14.sp,
-                fontWeight = FontWeight.Bold
+                color = AppColors.TextSecondary,
+                fontSize = 13.5.sp,
+                fontWeight = FontWeight.SemiBold
               )
               languages.forEach { (code, label) ->
-                val isSelected = selectedLang == code
                 TvSubtitleSelectablePill(
                   label = label,
-                  isSelected = isSelected,
-                  selectedContainerColor = CinemaSecondary,
-                  selectedContentColor = Color.White,
-                  selectedBorderColor = CinemaAccent,
+                  isSelected = selectedLang == code,
                   onClick = { selectedLang = code },
                   modifier = Modifier.testTag("sub_lang_$code")
                 )
               }
             }
-
-            Spacer(modifier = Modifier.height(8.dp))
 
             // Results List
             if (isLoading) {
@@ -670,16 +403,10 @@ fun OpenSubtitlesDialog(
                   .fillMaxWidth(),
                 contentAlignment = Alignment.Center
               ) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                  CircularProgressIndicator(color = CinemaAccent)
-                  Spacer(modifier = Modifier.height(10.dp))
-                  Text(
-                    text = "جاري البحث عن الترجمة...",
-                    color = Color.LightGray,
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.SemiBold
-                  )
-                }
+                AppStatusState(
+                  message = "جاري البحث عن الترجمة...",
+                  isLoading = true
+                )
               }
             } else if (subtitles.isEmpty()) {
               Box(
@@ -688,15 +415,13 @@ fun OpenSubtitlesDialog(
                   .fillMaxWidth(),
                 contentAlignment = Alignment.Center
               ) {
-                Text(
-                  text = if (hasSearchedOnce) {
+                AppStatusState(
+                  message = if (hasSearchedOnce) {
                     "لا توجد نتائج — جرّب اسماً آخر"
                   } else {
                     "اكتب الاسم بالإنجليزية واضغط بحث"
                   },
-                  color = Color.LightGray,
-                  fontSize = 15.sp,
-                  textAlign = TextAlign.Center
+                  icon = AppIcons.Subtitles
                 )
               }
             } else {
@@ -708,8 +433,6 @@ fun OpenSubtitlesDialog(
                 verticalArrangement = Arrangement.spacedBy(8.dp)
               ) {
                 itemsIndexed(subtitles, key = { _, item -> item.id }) { index, sub ->
-                  val isAddic7ed = sub.sourceSite.contains("Addic7ed", ignoreCase = true)
-                  val isEmbedded = sub.sourceSite.contains("مدمج", ignoreCase = true)
                   val isDownloadingThis = downloadingSubId == sub.id
                   val isCurrentlyActive = activeSubtitle?.id == sub.id
                   val itemInteraction = remember { MutableInteractionSource() }
@@ -717,12 +440,9 @@ fun OpenSubtitlesDialog(
                   val itemBringIntoView = remember { BringIntoViewRequester() }
 
                   LaunchedEffect(isItemFocused) {
-                    if (isItemFocused) {
-                      itemBringIntoView.bringIntoView()
-                    }
+                    if (isItemFocused) itemBringIntoView.bringIntoView()
                   }
 
-                  // Single focusable Surface per row (eliminates nested Button focus traps for TV D-Pad)
                   Surface(
                     onClick = { downloadAndApplySubtitle(sub) },
                     enabled = downloadingSubId == null,
@@ -735,130 +455,110 @@ fun OpenSubtitlesDialog(
                         else Modifier
                       )
                       .testTag("subtitle_item_${sub.id}"),
-                    shape = RoundedCornerShape(12.dp),
+                    shape = AppRadius.CardShape,
                     color = when {
-                      isItemFocused -> CinemaPrimary.copy(alpha = 0.34f)
-                      isCurrentlyActive -> CinemaPrimary.copy(alpha = 0.22f)
-                      else -> CinemaSurfaceVariant
+                      isItemFocused -> AppColors.SurfaceAlt
+                      isCurrentlyActive -> AppColors.AccentSubtle
+                      else -> AppColors.Surface
                     },
                     border = BorderStroke(
-                      width = if (isItemFocused) 2.5.dp else 1.dp,
+                      width = if (isItemFocused) 2.dp else 1.dp,
                       color = when {
-                        isItemFocused -> CinemaFocusGlow
-                        isCurrentlyActive -> CinemaSuccess
-                        isEmbedded -> CinemaSuccess.copy(alpha = 0.6f)
-                        isAddic7ed -> CinemaAccent.copy(alpha = 0.5f)
-                        else -> CinemaBorder
+                        isItemFocused -> AppColors.Accent
+                        isCurrentlyActive -> AppColors.Success
+                        else -> AppColors.Border
                       }
                     )
                   ) {
                     Row(
                       modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(min = 56.dp)
+                        .heightIn(min = 58.dp)
                         .padding(horizontal = 12.dp, vertical = 10.dp),
                       horizontalArrangement = Arrangement.SpaceBetween,
                       verticalAlignment = Alignment.CenterVertically
                     ) {
-                      Column(modifier = Modifier.weight(1f)) {
+                      Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Text(
-                          text = sub.releaseName,
-                          color = Color.White,
-                          fontSize = 15.5.sp,
+                          text = sub.releaseName.toWesternDigits(),
+                          color = AppColors.TextPrimary,
+                          fontSize = 14.5.sp,
                           fontWeight = FontWeight.Bold,
                           maxLines = 2,
                           overflow = TextOverflow.Ellipsis
                         )
-                        Spacer(modifier = Modifier.height(4.dp))
                         Row(
                           verticalAlignment = Alignment.CenterVertically,
                           horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                           Surface(
-                            color = when {
-                              isEmbedded -> CinemaSuccess.copy(alpha = 0.2f)
-                              isAddic7ed -> CinemaAccent.copy(alpha = 0.18f)
-                              else -> CinemaSecondary.copy(alpha = 0.2f)
-                            },
-                            shape = RoundedCornerShape(6.dp)
+                            color = AppColors.SurfaceAlt,
+                            shape = AppRadius.ChipShape,
+                            border = BorderStroke(1.dp, AppColors.Border)
                           ) {
                             Text(
                               text = sub.sourceSite,
-                              color = when {
-                                isEmbedded -> CinemaSuccess
-                                isAddic7ed -> CinemaAccent
-                                else -> Color(0xFF90CAF9)
-                              },
-                              fontSize = 12.5.sp,
-                              fontWeight = FontWeight.Bold,
-                              modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                              color = AppColors.Accent,
+                              fontSize = 12.sp,
+                              fontWeight = FontWeight.SemiBold,
+                              modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                             )
                           }
                           Text(
-                            text = "${sub.languageName} • ${sub.format.uppercase()}",
-                            color = CinemaSuccess,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold
+                            text = "${sub.languageName} · ${sub.format.uppercase()} · ${sub.rating}".toWesternDigits(),
+                            color = AppColors.TextSecondary,
+                            fontSize = 12.sp
                           )
-                          Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(
-                              imageVector = Icons.Default.Star,
-                              contentDescription = null,
-                              tint = CinemaAccent,
-                              modifier = Modifier.size(14.dp)
-                            )
-                            Spacer(modifier = Modifier.width(2.dp))
-                            Text(
-                              text = "${sub.rating}",
-                              color = Color.LightGray,
-                              fontSize = 13.sp
-                            )
-                          }
                         }
                       }
 
                       Spacer(modifier = Modifier.width(10.dp))
 
-                      // Visual status badge (row itself handles click/OK cleanly)
                       Surface(
                         color = when {
-                          isDownloadingThis -> CinemaAccent
-                          isCurrentlyActive -> CinemaSuccess
-                          isItemFocused -> ClipboxWhite
-                          else -> CinemaSecondary
+                          isDownloadingThis -> AppColors.Accent
+                          isCurrentlyActive -> AppColors.Success
+                          else -> AppColors.SurfaceAlt
                         },
-                        shape = RoundedCornerShape(8.dp)
+                        shape = AppRadius.ButtonShape,
+                        border = BorderStroke(
+                          1.dp,
+                          when {
+                            isDownloadingThis -> AppColors.Accent
+                            isCurrentlyActive -> AppColors.Success
+                            else -> AppColors.Accent
+                          }
+                        )
                       ) {
                         Row(
-                          modifier = Modifier.padding(horizontal = 13.dp, vertical = 9.dp),
-                          verticalAlignment = Alignment.CenterVertically
+                          modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                          verticalAlignment = Alignment.CenterVertically,
+                          horizontalArrangement = Arrangement.spacedBy(5.dp)
                         ) {
                           if (isDownloadingThis) {
                             CircularProgressIndicator(
-                              color = Color.Black,
+                              color = AppColors.OnAccent,
                               strokeWidth = 2.dp,
-                              modifier = Modifier.size(16.dp)
+                              modifier = Modifier.size(15.dp)
                             )
-                            Spacer(modifier = Modifier.width(6.dp))
                             Text(
                               text = "تحميل...",
-                              color = Color.Black,
-                              fontSize = 13.5.sp,
-                              fontWeight = FontWeight.ExtraBold
+                              color = AppColors.OnAccent,
+                              fontSize = 13.sp,
+                              fontWeight = FontWeight.Bold
                             )
                           } else {
                             Icon(
-                              imageVector = if (isCurrentlyActive) Icons.Default.Check else Icons.Default.Download,
+                              imageVector = if (isCurrentlyActive) AppIcons.Check else AppIcons.Download,
                               contentDescription = null,
-                              tint = if (isItemFocused && !isCurrentlyActive) Color.Black else Color.White,
-                              modifier = Modifier.size(17.dp)
+                              tint = if (isCurrentlyActive) AppColors.OnAccent else AppColors.Accent,
+                              modifier = Modifier.size(16.dp)
                             )
-                            Spacer(modifier = Modifier.width(5.dp))
                             Text(
                               text = if (isCurrentlyActive) "مفعلة" else "تفعيل",
-                              color = if (isItemFocused && !isCurrentlyActive) Color.Black else Color.White,
-                              fontSize = 13.5.sp,
-                              fontWeight = FontWeight.ExtraBold
+                              color = if (isCurrentlyActive) AppColors.OnAccent else AppColors.Accent,
+                              fontSize = 13.sp,
+                              fontWeight = FontWeight.Bold
                             )
                           }
                         }
@@ -880,9 +580,6 @@ fun OpenSubtitlesDialog(
 private fun TvSubtitleSelectablePill(
   label: String,
   isSelected: Boolean,
-  selectedContainerColor: Color,
-  selectedContentColor: Color,
-  selectedBorderColor: Color,
   onClick: () -> Unit,
   modifier: Modifier = Modifier
 ) {
@@ -891,47 +588,35 @@ private fun TvSubtitleSelectablePill(
   val bringIntoViewRequester = remember { BringIntoViewRequester() }
 
   LaunchedEffect(isFocused) {
-    if (isFocused) {
-      bringIntoViewRequester.bringIntoView()
-    }
+    if (isFocused) bringIntoViewRequester.bringIntoView()
   }
 
   Surface(
     onClick = onClick,
     interactionSource = interaction,
-    color = when {
-      isFocused && isSelected -> selectedContainerColor
-      isFocused -> CinemaSurfaceVariant
-      isSelected -> selectedContainerColor
-      else -> CinemaDarkBackground
-    },
-    shape = RoundedCornerShape(10.dp),
+    color = if (isSelected) AppColors.Accent else AppColors.Surface,
+    shape = AppRadius.ButtonShape,
     border = BorderStroke(
-      width = if (isFocused) 2.5.dp else 1.dp,
+      width = if (isFocused) 2.dp else 1.dp,
       color = when {
-        isFocused -> CinemaFocusGlow
-        isSelected -> selectedBorderColor
-        else -> CinemaBorder
+        isFocused -> AppColors.Accent
+        isSelected -> AppColors.Accent
+        else -> AppColors.Border
       }
     ),
     modifier = modifier
-      .heightIn(min = 46.dp)
+      .heightIn(min = 44.dp)
       .bringIntoViewRequester(bringIntoViewRequester)
-      .scale(if (isFocused) 1.04f else 1f)
   ) {
     Box(
       modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
       contentAlignment = Alignment.Center
     ) {
       Text(
-        text = label,
-        color = when {
-          isFocused -> Color.White
-          isSelected -> selectedContentColor
-          else -> Color.LightGray
-        },
-        fontSize = 14.sp,
-        fontWeight = if (isSelected || isFocused) FontWeight.ExtraBold else FontWeight.SemiBold,
+        text = label.toWesternDigits(),
+        color = if (isSelected) AppColors.OnAccent else AppColors.TextPrimary,
+        fontSize = 13.5.sp,
+        fontWeight = if (isSelected || isFocused) FontWeight.Bold else FontWeight.Medium,
         maxLines = 1,
         softWrap = false
       )
@@ -946,12 +631,13 @@ fun SubtitleAppearanceSettingsContent(
   onStyleChange: (SubtitleStyleConfig) -> Unit,
   modifier: Modifier = Modifier
 ) {
+  // Intentional user-selectable subtitle text color swatches
   val textColors = remember {
     listOf(
       0xFFFFD700L to "أصفر",
       0xFFFFFFFFL to "أبيض",
-      0xFF00E5FFL to "سماوي",
-      0xFF4ADE80L to "أخضر",
+      0xFF22D3EEL to "سماوي",
+      0xFF3DD68CL to "أخضر",
       0xFFFB923CL to "برتقالي"
     )
   }
@@ -961,7 +647,7 @@ fun SubtitleAppearanceSettingsContent(
       0xBF000000L to "أسود 75%",
       0xF2000000L to "أسود 95%",
       0x73000000L to "أسود 45%",
-      0xCC0B1528L to "كحلي",
+      0xCC0A0F14L to "داكن",
       0x00000000L to "شفاف"
     )
   }
@@ -986,17 +672,12 @@ fun SubtitleAppearanceSettingsContent(
       .verticalScroll(rememberScrollState()),
     verticalArrangement = Arrangement.spacedBy(12.dp)
   ) {
-    // 1. Live Subtitle Preview Card (unboosted fontScale=1f so preview matches real in-player cue size)
+    // 1. Live Subtitle Preview Card
     val baseDensity = LocalDensity.current
     val unboostedPreviewDensity = remember(baseDensity.density) {
       Density(density = baseDensity.density, fontScale = 1f)
     }
-    Surface(
-      color = Color(0xFF101722),
-      shape = RoundedCornerShape(12.dp),
-      border = BorderStroke(1.dp, CinemaAccent.copy(alpha = 0.6f)),
-      modifier = Modifier.fillMaxWidth()
-    ) {
+    AppCardContainer(borderColor = AppColors.Accent) {
       Box(
         modifier = Modifier
           .fillMaxWidth()
@@ -1006,10 +687,10 @@ fun SubtitleAppearanceSettingsContent(
       ) {
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
           Text(
-            text = "معاينة (${style.fontSizeSp.toInt()}sp)",
-            color = Color.LightGray,
-            fontSize = 13.sp,
-            fontWeight = FontWeight.SemiBold
+            text = "معاينة (${style.fontSizeSp.toInt()}sp)".toWesternDigits(),
+            color = AppColors.TextSecondary,
+            fontSize = 12.5.sp,
+            fontWeight = FontWeight.Medium
           )
           Spacer(modifier = Modifier.height(8.dp))
           CompositionLocalProvider(LocalDensity provides unboostedPreviewDensity) {
@@ -1017,7 +698,7 @@ fun SubtitleAppearanceSettingsContent(
               modifier = Modifier
                 .background(
                   color = Color(style.backgroundColorArgb),
-                  shape = RoundedCornerShape(8.dp)
+                  shape = AppRadius.ButtonShape
                 )
                 .padding(horizontal = 16.dp, vertical = 8.dp)
             ) {
@@ -1049,13 +730,8 @@ fun SubtitleAppearanceSettingsContent(
       }
     }
 
-    // 2. Font Color Selection (لون الخط)
-    Text(
-      text = "لون الخط:",
-      color = CinemaAccent,
-      fontSize = 15.sp,
-      fontWeight = FontWeight.ExtraBold
-    )
+    // 2. Font Color Selection
+    Text("لون الخط", color = AppColors.TextSecondary, fontSize = 13.5.sp, fontWeight = FontWeight.Bold)
     Row(
       modifier = Modifier
         .fillMaxWidth()
@@ -1074,20 +750,19 @@ fun SubtitleAppearanceSettingsContent(
         Surface(
           onClick = { onStyleChange(style.copy(textColorArgb = argb)) },
           interactionSource = interaction,
-          color = if (isSelected) CinemaPrimary.copy(alpha = 0.25f) else CinemaDarkBackground,
-          shape = RoundedCornerShape(10.dp),
+          color = if (isSelected) AppColors.SurfaceAlt else AppColors.Surface,
+          shape = AppRadius.ButtonShape,
           border = BorderStroke(
-            width = if (isFocused) 2.5.dp else if (isSelected) 1.5.dp else 1.dp,
+            width = if (isFocused) 2.dp else 1.dp,
             color = when {
-              isFocused -> CinemaFocusGlow
-              isSelected -> Color(argb)
-              else -> CinemaBorder
+              isFocused -> AppColors.Accent
+              isSelected -> AppColors.Accent
+              else -> AppColors.Border
             }
           ),
           modifier = Modifier
             .heightIn(min = 44.dp)
             .bringIntoViewRequester(bringIntoView)
-            .scale(if (isFocused) 1.04f else 1f)
             .testTag("sub_text_color_$argb")
         ) {
           Row(
@@ -1100,13 +775,13 @@ fun SubtitleAppearanceSettingsContent(
                 .size(16.dp)
                 .clip(CircleShape)
                 .background(Color(argb))
-                .border(1.dp, Color.White.copy(alpha = 0.6f), CircleShape)
+                .border(1.dp, AppColors.Border, CircleShape)
             )
             Text(
               text = label,
-              color = if (isSelected) Color(argb) else Color.White,
-              fontSize = 14.sp,
-              fontWeight = if (isSelected || isFocused) FontWeight.ExtraBold else FontWeight.SemiBold,
+              color = if (isSelected) AppColors.Accent else AppColors.TextPrimary,
+              fontSize = 13.5.sp,
+              fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
               maxLines = 1,
               softWrap = false
             )
@@ -1115,13 +790,8 @@ fun SubtitleAppearanceSettingsContent(
       }
     }
 
-    // 3. Background Color & Opacity Selection (الخلفية)
-    Text(
-      text = "الخلفية:",
-      color = CinemaAccent,
-      fontSize = 15.sp,
-      fontWeight = FontWeight.ExtraBold
-    )
+    // 3. Background Color
+    Text("الخلفية", color = AppColors.TextSecondary, fontSize = 13.5.sp, fontWeight = FontWeight.Bold)
     Row(
       modifier = Modifier
         .fillMaxWidth()
@@ -1130,127 +800,38 @@ fun SubtitleAppearanceSettingsContent(
       verticalAlignment = Alignment.CenterVertically
     ) {
       backgroundColors.forEach { (argb, label) ->
-        val isSelected = style.backgroundColorArgb == argb
-        val interaction = remember { MutableInteractionSource() }
-        val isFocused by interaction.collectIsFocusedAsState()
-        val bringIntoView = remember { BringIntoViewRequester() }
-        LaunchedEffect(isFocused) {
-          if (isFocused) bringIntoView.bringIntoView()
-        }
-        Surface(
+        TvSubtitleSelectablePill(
+          label = label,
+          isSelected = style.backgroundColorArgb == argb,
           onClick = { onStyleChange(style.copy(backgroundColorArgb = argb)) },
-          interactionSource = interaction,
-          color = if (isSelected) ClipboxWhite else CinemaDarkBackground,
-          shape = RoundedCornerShape(10.dp),
-          border = BorderStroke(
-            width = if (isFocused) 2.5.dp else 1.dp,
-            color = when {
-              isFocused -> CinemaFocusGlow
-              isSelected -> ClipboxWhite
-              else -> CinemaBorder
-            }
-          ),
-          modifier = Modifier
-            .heightIn(min = 46.dp)
-            .bringIntoViewRequester(bringIntoView)
-            .scale(if (isFocused) 1.04f else 1f)
-            .testTag("sub_bg_color_$argb")
-        ) {
-          Row(
-            modifier = Modifier.padding(horizontal = 13.dp, vertical = 9.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(5.dp)
-          ) {
-            if (isSelected) {
-              Icon(
-                imageVector = Icons.Default.Check,
-                contentDescription = null,
-                tint = Color.Black,
-                modifier = Modifier.size(16.dp)
-              )
-            }
-            Text(
-              text = label,
-              color = if (isSelected) Color.Black else Color.White,
-              fontSize = 14.sp,
-              fontWeight = if (isSelected || isFocused) FontWeight.ExtraBold else FontWeight.SemiBold,
-              maxLines = 1,
-              softWrap = false
-            )
-          }
-        }
+          modifier = Modifier.testTag("sub_bg_color_$argb")
+        )
       }
     }
 
-    // 4. Font Size Selection (حجم الخط)
+    // 4. Font Size
     Row(
       modifier = Modifier.fillMaxWidth(),
       verticalAlignment = Alignment.CenterVertically,
       horizontalArrangement = Arrangement.SpaceBetween
     ) {
-      Row(
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp)
-      ) {
-        Icon(
-          imageVector = Icons.Default.FormatSize,
-          contentDescription = null,
-          tint = CinemaAccent,
-          modifier = Modifier.size(18.dp)
-        )
-        Text(
-          text = "حجم الخط:",
-          color = CinemaAccent,
-          fontSize = 15.sp,
-          fontWeight = FontWeight.ExtraBold
-        )
-      }
-      Surface(
-        color = CinemaPrimary,
-        shape = RoundedCornerShape(8.dp)
-      ) {
-        Text(
-          text = "${style.fontSizeSp.toInt()}sp",
-          color = Color.White,
-          fontSize = 14.sp,
-          fontWeight = FontWeight.ExtraBold,
-          modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-        )
-      }
+      Text("حجم الخط", color = AppColors.TextSecondary, fontSize = 13.5.sp, fontWeight = FontWeight.Bold)
+      TvBadge(text = "${style.fontSizeSp.toInt()}sp", color = AppColors.Accent)
     }
 
-    // TV-friendly -2sp / Slider / +2sp row so D-Pad users can adjust smoothly without dragging
     Row(
       modifier = Modifier.fillMaxWidth(),
       verticalAlignment = Alignment.CenterVertically,
       horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-      val decInteraction = remember { MutableInteractionSource() }
-      val isDecFocused by decInteraction.collectIsFocusedAsState()
-      Surface(
+      AppIconButton(
+        icon = AppIcons.Minus,
+        contentDescription = "تصغير حجم الخط",
         onClick = {
           onStyleChange(style.copy(fontSizeSp = (style.fontSizeSp - 2f).coerceIn(16f, 60f)))
         },
-        interactionSource = decInteraction,
-        color = if (isDecFocused) CinemaPrimary else CinemaDarkBackground,
-        shape = RoundedCornerShape(10.dp),
-        border = BorderStroke(
-          width = if (isDecFocused) 2.5.dp else 1.dp,
-          color = if (isDecFocused) CinemaFocusGlow else CinemaBorder
-        ),
-        modifier = Modifier
-          .size(48.dp)
-          .testTag("sub_font_size_dec")
-      ) {
-        Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
-          Icon(
-            imageVector = Icons.Default.Remove,
-            contentDescription = "تصغير حجم الخط",
-            tint = Color.White,
-            modifier = Modifier.size(20.dp)
-          )
-        }
-      }
+        testTag = "sub_font_size_dec"
+      )
 
       Slider(
         value = style.fontSizeSp.coerceIn(16f, 60f),
@@ -1261,41 +842,23 @@ fun SubtitleAppearanceSettingsContent(
         valueRange = 16f..60f,
         steps = 21,
         colors = SliderDefaults.colors(
-          thumbColor = CinemaAccent,
-          activeTrackColor = CinemaPrimary,
-          inactiveTrackColor = CinemaBorder
+          thumbColor = AppColors.Accent,
+          activeTrackColor = AppColors.Accent,
+          inactiveTrackColor = AppColors.Border
         ),
         modifier = Modifier
           .weight(1f)
           .testTag("sub_font_size_slider")
       )
 
-      val incInteraction = remember { MutableInteractionSource() }
-      val isIncFocused by incInteraction.collectIsFocusedAsState()
-      Surface(
+      AppIconButton(
+        icon = AppIcons.Plus,
+        contentDescription = "تكبير حجم الخط",
         onClick = {
           onStyleChange(style.copy(fontSizeSp = (style.fontSizeSp + 2f).coerceIn(16f, 60f)))
         },
-        interactionSource = incInteraction,
-        color = if (isIncFocused) CinemaPrimary else CinemaDarkBackground,
-        shape = RoundedCornerShape(10.dp),
-        border = BorderStroke(
-          width = if (isIncFocused) 2.5.dp else 1.dp,
-          color = if (isIncFocused) CinemaFocusGlow else CinemaBorder
-        ),
-        modifier = Modifier
-          .size(48.dp)
-          .testTag("sub_font_size_inc")
-      ) {
-        Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
-          Icon(
-            imageVector = Icons.Default.Add,
-            contentDescription = "تكبير حجم الخط",
-            tint = Color.White,
-            modifier = Modifier.size(20.dp)
-          )
-        }
-      }
+        testTag = "sub_font_size_inc"
+      )
     }
 
     Row(
@@ -1306,26 +869,17 @@ fun SubtitleAppearanceSettingsContent(
       verticalAlignment = Alignment.CenterVertically
     ) {
       fontSizes.forEach { (sizeSp, label) ->
-        val isSelected = style.fontSizeSp.toInt() == sizeSp.toInt()
         TvSubtitleSelectablePill(
           label = label,
-          isSelected = isSelected,
-          selectedContainerColor = CinemaPrimary,
-          selectedContentColor = Color.White,
-          selectedBorderColor = ClipboxWhite,
+          isSelected = style.fontSizeSp.toInt() == sizeSp.toInt(),
           onClick = { onStyleChange(style.copy(fontSizeSp = sizeSp)) },
           modifier = Modifier.testTag("sub_font_size_${sizeSp.toInt()}")
         )
       }
     }
 
-    // 5. Edge / Shadow Style Selection (الحواف)
-    Text(
-      text = "الحواف والظل:",
-      color = CinemaAccent,
-      fontSize = 15.sp,
-      fontWeight = FontWeight.ExtraBold
-    )
+    // 5. Edge Style
+    Text("الحواف والظل", color = AppColors.TextSecondary, fontSize = 13.5.sp, fontWeight = FontWeight.Bold)
     Row(
       modifier = Modifier
         .fillMaxWidth()
@@ -1334,35 +888,20 @@ fun SubtitleAppearanceSettingsContent(
       verticalAlignment = Alignment.CenterVertically
     ) {
       SubtitleEdgeStyle.values().forEach { edge ->
-        val isSelected = style.edgeStyle == edge
         TvSubtitleSelectablePill(
           label = edge.labelAr,
-          isSelected = isSelected,
-          selectedContainerColor = CinemaPrimary,
-          selectedContentColor = Color.White,
-          selectedBorderColor = ClipboxWhite,
+          isSelected = style.edgeStyle == edge,
           onClick = { onStyleChange(style.copy(edgeStyle = edge)) },
           modifier = Modifier.testTag("sub_edge_style_${edge.id}")
         )
       }
     }
 
-    // 6. Vertical Position Selection (الموضع)
+    // 6. Vertical Position
     val verticalPositions = remember {
-      listOf(
-        16 to "أسفل",
-        28 to "افتراضي",
-        52 to "متوسط",
-        80 to "مرتفع",
-        110 to "أعلى"
-      )
+      listOf(16 to "أسفل", 28 to "افتراضي", 52 to "متوسط", 80 to "مرتفع", 110 to "أعلى")
     }
-    Text(
-      text = "الموضع:",
-      color = CinemaAccent,
-      fontSize = 15.sp,
-      fontWeight = FontWeight.ExtraBold
-    )
+    Text("الموضع", color = AppColors.TextSecondary, fontSize = 13.5.sp, fontWeight = FontWeight.Bold)
     Row(
       modifier = Modifier
         .fillMaxWidth()
@@ -1371,26 +910,22 @@ fun SubtitleAppearanceSettingsContent(
       verticalAlignment = Alignment.CenterVertically
     ) {
       verticalPositions.forEach { (offsetDp, label) ->
-        val isSelected = style.bottomOffsetDp == offsetDp
         TvSubtitleSelectablePill(
           label = label,
-          isSelected = isSelected,
-          selectedContainerColor = CinemaSecondary,
-          selectedContentColor = Color.White,
-          selectedBorderColor = CinemaAccent,
+          isSelected = style.bottomOffsetDp == offsetDp,
           onClick = { onStyleChange(style.copy(bottomOffsetDp = offsetDp)) },
           modifier = Modifier.testTag("sub_pos_$offsetDp")
         )
       }
     }
 
-    // 7. Subtitle Sync Timing Offset (التزامن)
+    // 7. Sync Offset
     val syncSec = style.syncOffsetMs / 1000.0
     Text(
-      text = "التزامن (${if (syncSec >= 0) "+$syncSec" else "$syncSec"}ث):",
-      color = CinemaAccent,
-      fontSize = 15.sp,
-      fontWeight = FontWeight.ExtraBold
+      text = "التزامن (${if (syncSec >= 0) "+$syncSec" else "$syncSec"}ث)".toWesternDigits(),
+      color = AppColors.TextSecondary,
+      fontSize = 13.5.sp,
+      fontWeight = FontWeight.Bold
     )
     Row(
       modifier = Modifier
@@ -1400,23 +935,13 @@ fun SubtitleAppearanceSettingsContent(
       verticalAlignment = Alignment.CenterVertically
     ) {
       val syncButtons = remember {
-        listOf(
-          -2000L to "-2ث",
-          -500L to "-0.5ث",
-          0L to "0ث",
-          500L to "+0.5ث",
-          2000L to "+2ث"
-        )
+        listOf(-2000L to "-2ث", -500L to "-0.5ث", 0L to "0ث", 500L to "+0.5ث", 2000L to "+2ث")
       }
       syncButtons.forEach { (deltaMs, label) ->
         val isReset = deltaMs == 0L
-        val isSelected = isReset && style.syncOffsetMs == 0L
         TvSubtitleSelectablePill(
           label = label,
-          isSelected = isSelected,
-          selectedContainerColor = CinemaSuccess.copy(alpha = 0.25f),
-          selectedContentColor = Color.White,
-          selectedBorderColor = CinemaSuccess,
+          isSelected = isReset && style.syncOffsetMs == 0L,
           onClick = {
             val nextOffset = if (isReset) 0L else (style.syncOffsetMs + deltaMs)
             onStyleChange(style.copy(syncOffsetMs = nextOffset))
@@ -1425,5 +950,7 @@ fun SubtitleAppearanceSettingsContent(
         )
       }
     }
+
+    Spacer(modifier = Modifier.height(12.dp))
   }
 }

@@ -2,6 +2,9 @@ package com.example.data
 
 import com.example.model.StreamingPortal
 import com.example.model.TraktCalendarItem
+import com.example.model.TraktExcludedReason
+import com.example.model.TraktExcludedShow
+import com.example.model.TraktPlaybackProgressItem
 import com.example.model.TraktWatchlistItem
 import com.example.model.UpNextItem
 import kotlinx.coroutines.Dispatchers
@@ -66,7 +69,9 @@ sealed class TraktFullSyncResult {
     val calendarItems: List<TraktCalendarItem>,
     val watchlistItems: List<TraktWatchlistItem>,
     val stats: TraktSyncStats = TraktSyncStats(),
-    val watchedEpisodeKeys: Set<String> = emptySet()
+    val watchedEpisodeKeys: Set<String> = emptySet(),
+    val playbackProgressItems: List<TraktPlaybackProgressItem> = emptyList(),
+    val excludedShows: List<TraktExcludedShow> = emptyList()
   ) : TraktFullSyncResult()
 
   data object Unauthorized : TraktFullSyncResult()
@@ -351,8 +356,8 @@ class TraktSyncService {
 
   private sealed class ProgressCheckOutcome {
     data class Active(val progress: RawUpNextProgress) : ProgressCheckOutcome()
-    data object FilteredCompleted : ProgressCheckOutcome()
-    data object FilteredNoNextEpisode : ProgressCheckOutcome()
+    data class FilteredCompleted(val excluded: TraktExcludedShow) : ProgressCheckOutcome()
+    data class FilteredNoNextEpisode(val excluded: TraktExcludedShow?) : ProgressCheckOutcome()
     data class Failed(val reason: String) : ProgressCheckOutcome()
   }
 
@@ -428,11 +433,11 @@ class TraktSyncService {
     nowMs: Long,
     watchedEpisodeKeys: MutableSet<String>?
   ): ProgressCheckOutcome {
-    val ids = showObj.optJSONObject("ids") ?: return ProgressCheckOutcome.FilteredNoNextEpisode
+    val ids = showObj.optJSONObject("ids") ?: return ProgressCheckOutcome.FilteredNoNextEpisode(null)
     val traktShowId = ids.optLong("trakt", 0L)
     val showTitle = showObj.optString("title", "").trim()
     if (traktShowId <= 0L || showTitle.isBlank()) {
-      return ProgressCheckOutcome.FilteredNoNextEpisode
+      return ProgressCheckOutcome.FilteredNoNextEpisode(null)
     }
     val slug = ids.optString("slug", "").trim()
     val imdbId = ids.optString("imdb", "").trim()
@@ -463,17 +468,41 @@ class TraktSyncService {
 
     // Rule 5: A show the user has not watched a single episode of must not appear; completed shows must not appear
     if (completed <= 0 || aired <= 0 || completed >= aired) {
-      return ProgressCheckOutcome.FilteredCompleted
+      return ProgressCheckOutcome.FilteredCompleted(
+        TraktExcludedShow(
+          traktShowId = traktShowId,
+          showTitle = showTitle,
+          reason = TraktExcludedReason.COMPLETED,
+          watchedCount = completed,
+          airedCount = aired
+        )
+      )
     }
 
     // Rule 3 & Rule 4: Use ONLY progress.next_episode; drop if null or if first_aired is null or in the future
     val nextEp = progressObj.optJSONObject("next_episode")
-      ?: return ProgressCheckOutcome.FilteredNoNextEpisode
+      ?: return ProgressCheckOutcome.FilteredNoNextEpisode(
+        TraktExcludedShow(
+          traktShowId = traktShowId,
+          showTitle = showTitle,
+          reason = TraktExcludedReason.NO_AIRED_NEXT_EPISODE,
+          watchedCount = completed,
+          airedCount = aired
+        )
+      )
 
     val season = nextEp.optInt("season", 0)
     val number = nextEp.optInt("number", 0)
     if (season <= 0 || number <= 0) {
-      return ProgressCheckOutcome.FilteredNoNextEpisode
+      return ProgressCheckOutcome.FilteredNoNextEpisode(
+        TraktExcludedShow(
+          traktShowId = traktShowId,
+          showTitle = showTitle,
+          reason = TraktExcludedReason.NO_AIRED_NEXT_EPISODE,
+          watchedCount = completed,
+          airedCount = aired
+        )
+      )
     }
 
     val rawFirstAired = nextEp.optString("first_aired", "").trim()
@@ -481,7 +510,18 @@ class TraktSyncService {
     val firstAiredMs = parseIsoUtcMs(firstAiredIso)
     if (firstAiredIso.isBlank() || firstAiredMs <= 0L || firstAiredMs > nowMs) {
       // Unaired or unknown-air-date episode — must NEVER appear
-      return ProgressCheckOutcome.FilteredNoNextEpisode
+      val nextLabel = "S%02dE%02d".format(Locale.US, season, number)
+      return ProgressCheckOutcome.FilteredNoNextEpisode(
+        TraktExcludedShow(
+          traktShowId = traktShowId,
+          showTitle = showTitle,
+          reason = TraktExcludedReason.NO_AIRED_NEXT_EPISODE,
+          watchedCount = completed,
+          airedCount = aired,
+          nextEpisodeLabel = nextLabel,
+          nextFirstAiredIso = firstAiredIso
+        )
+      )
     }
 
     val rawTitle = nextEp.optString("title", "").trim()
@@ -527,10 +567,12 @@ class TraktSyncService {
     watchedEpisodeKeys: MutableSet<String>?
   ): ProgressCheckOutcome {
     val traktId = showObj.optJSONObject("ids")?.optLong("trakt", 0L) ?: 0L
-    if (traktId <= 0L) return ProgressCheckOutcome.FilteredNoNextEpisode
+    val cachedTitle = showObj.optString("title", "").trim()
+    if (traktId <= 0L) return ProgressCheckOutcome.FilteredNoNextEpisode(null)
     val sortTimestampMs = parseIsoUtcMs(fallbackLastWatchedIso)
-    if (sortTimestampMs > 0L && verifiedCompletedShowsCache[traktId] == sortTimestampMs) {
-      return ProgressCheckOutcome.FilteredCompleted
+    val cachedCompleted = verifiedCompletedShowsCache[traktId]
+    if (sortTimestampMs > 0L && cachedCompleted != null && cachedCompleted.first == sortTimestampMs) {
+      return ProgressCheckOutcome.FilteredCompleted(cachedCompleted.second)
     }
 
     val url = "$API_BASE/shows/$traktId/progress/watched?hidden=false&specials=false&count_specials=false&extended=full"
@@ -563,11 +605,13 @@ class TraktSyncService {
         )
         when (outcome) {
           is ProgressCheckOutcome.Active -> verifiedCompletedShowsCache.remove(traktId)
-          ProgressCheckOutcome.FilteredCompleted -> {
+          is ProgressCheckOutcome.FilteredCompleted -> {
             val aired = progressObj.optInt("aired", 0)
             val completed = progressObj.optInt("completed", 0)
             if (sortTimestampMs > 0L && aired > 0 && completed >= aired) {
-              verifiedCompletedShowsCache[traktId] = sortTimestampMs
+              verifiedCompletedShowsCache[traktId] = sortTimestampMs to outcome.excluded.copy(
+                showTitle = outcome.excluded.showTitle.ifBlank { cachedTitle }
+              )
             }
           }
           else -> {}
@@ -629,6 +673,7 @@ class TraktSyncService {
       coroutineScope {
         val usernameDeferred = async { fetchUserProfile(clientId, accessToken) }
         val hiddenIdsDeferred = async { fetchHiddenShowIds(clientId, accessToken) }
+        val playbackProgressDeferred = async { fetchPlaybackProgress(clientId, accessToken) }
 
         // Step 1: Call GET /sync/progress/up_next?extended=full&page=1&limit=100 (looping pages until empty array)
         var sourceEndpoint = "/sync/progress/up_next"
@@ -663,6 +708,7 @@ class TraktSyncService {
         val watchedEpisodeKeys = ConcurrentHashMap.newKeySet<String>()
         val directOutcomes = mutableListOf<ProgressCheckOutcome>()
         val needsShowProgressFetch = mutableListOf<Pair<JSONObject, String>>()
+        val excludedShowsList = mutableListOf<TraktExcludedShow>()
 
         for (entry in entryObjects) {
           val showObj = entry.optJSONObject("show") ?: continue
@@ -673,6 +719,13 @@ class TraktSyncService {
 
           if (hiddenShowIds.contains(traktId)) {
             hiddenFilteredCount++
+            excludedShowsList.add(
+              TraktExcludedShow(
+                traktShowId = traktId,
+                showTitle = title,
+                reason = TraktExcludedReason.HIDDEN_ON_TRAKT
+              )
+            )
             continue
           }
 
@@ -742,8 +795,14 @@ class TraktSyncService {
         for (outcome in allOutcomes) {
           when (outcome) {
             is ProgressCheckOutcome.Active -> rawResults.add(outcome.progress)
-            ProgressCheckOutcome.FilteredCompleted -> completedFilteredCount++
-            ProgressCheckOutcome.FilteredNoNextEpisode -> noNextEpisodeFilteredCount++
+            is ProgressCheckOutcome.FilteredCompleted -> {
+              completedFilteredCount++
+              excludedShowsList.add(outcome.excluded)
+            }
+            is ProgressCheckOutcome.FilteredNoNextEpisode -> {
+              noNextEpisodeFilteredCount++
+              outcome.excluded?.let { excludedShowsList.add(it) }
+            }
             is ProgressCheckOutcome.Failed -> networkFailures++
           }
         }
@@ -788,6 +847,7 @@ class TraktSyncService {
         }.awaitAll()
 
         val username = usernameDeferred.await()
+        val playbackProgressItems = playbackProgressDeferred.await()
         val stats = TraktSyncStats(
           totalWatchedFetched = totalWatchedFetched,
           hiddenFilteredCount = hiddenFilteredCount,
@@ -798,7 +858,7 @@ class TraktSyncService {
 
         AppDiagnosticsLogger.log(
           "TraktAPI",
-          "Synced Trakt @$username via $sourceEndpoint: fetched=$totalWatchedFetched, filteredCompleted=$completedFilteredCount, filteredHidden=$hiddenFilteredCount, filteredNoNextEp=$noNextEpisodeFilteredCount -> activeUpNext=${upNextItems.size}"
+          "Synced Trakt @$username via $sourceEndpoint: fetched=$totalWatchedFetched, filteredCompleted=$completedFilteredCount, filteredHidden=$hiddenFilteredCount, filteredNoNextEp=$noNextEpisodeFilteredCount -> activeUpNext=${upNextItems.size}, playbackPaused=${playbackProgressItems.size}"
         )
 
         val successResult = TraktFullSyncResult.Success(
@@ -807,7 +867,9 @@ class TraktSyncService {
           calendarItems = emptyList(),
           watchlistItems = emptyList(),
           stats = stats,
-          watchedEpisodeKeys = watchedEpisodeKeys
+          watchedEpisodeKeys = watchedEpisodeKeys,
+          playbackProgressItems = playbackProgressItems,
+          excludedShows = excludedShowsList.distinctBy { "${it.traktShowId}|${it.showTitle.lowercase(Locale.US)}" }
         )
         cachedUpNextResult = successResult
         cachedUpNextToken = accessToken
@@ -817,6 +879,136 @@ class TraktSyncService {
     } catch (e: Exception) {
       AppDiagnosticsLogger.log("TraktAPI", "Full sync error: ${e.message}", isError = true)
       TraktFullSyncResult.Error("خطأ في المزامنة مع Trakt: ${e.message ?: "تحقق من الاتصال"}")
+    }
+  }
+
+  /**
+   * Fetches all paused cross-device Continue Watching items (movies & TV episodes) via GET /sync/playback.
+   * Lightweight single JSON request — works smoothly on 1GB RAM Android 7.1.2 TV boxes.
+   */
+  suspend fun fetchPlaybackProgress(
+    clientId: String,
+    accessToken: String
+  ): List<TraktPlaybackProgressItem> = withContext(Dispatchers.IO) {
+    if (clientId.isBlank() || accessToken.isBlank()) return@withContext emptyList()
+    try {
+      val req = buildTraktRequest("$API_BASE/sync/playback?extended=full&limit=40", clientId, accessToken)
+        .get()
+        .build()
+      client.newCall(req).execute().use { resp ->
+        if (!resp.isSuccessful) {
+          AppDiagnosticsLogger.log("TraktPlayback", "GET /sync/playback -> HTTP ${resp.code}", isError = resp.code >= 500)
+          return@withContext emptyList()
+        }
+        val raw = resp.body?.string().orEmpty().trim()
+        parsePlaybackProgressArray(raw)
+      }
+    } catch (e: Exception) {
+      AppDiagnosticsLogger.log("TraktPlayback", "fetchPlaybackProgress failed: ${e.message}", isError = false)
+      emptyList()
+    }
+  }
+
+  /**
+   * Removes a paused playback entry from Trakt (`DELETE /sync/playback/{id}`) so deleted Continue Watching
+   * items stay removed across TV & mobile devices.
+   */
+  suspend fun removePlaybackProgress(
+    clientId: String,
+    accessToken: String,
+    playbackId: Long
+  ): Boolean = withContext(Dispatchers.IO) {
+    if (clientId.isBlank() || accessToken.isBlank() || playbackId <= 0L) return@withContext false
+    try {
+      val req = buildTraktRequest("$API_BASE/sync/playback/$playbackId", clientId, accessToken)
+        .delete()
+        .build()
+      client.newCall(req).execute().use { resp ->
+        AppDiagnosticsLogger.log("TraktPlayback", "DELETE /sync/playback/$playbackId -> HTTP ${resp.code}")
+        resp.isSuccessful || resp.code == 204 || resp.code == 404
+      }
+    } catch (e: Exception) {
+      AppDiagnosticsLogger.log("TraktPlayback", "removePlaybackProgress failed: ${e.message}", isError = false)
+      false
+    }
+  }
+
+  /**
+   * Looks up a movie or show's official Trakt ID via lightweight `/search/{type}?query=...` with in-memory cache
+   * so scrobbling works reliably even for titles not already in Up Next.
+   */
+  private fun resolveTraktMediaIdCached(
+    clientId: String,
+    accessToken: String,
+    type: String, // "movie" or "show"
+    rawTitle: String
+  ): Long {
+    val cleanTitle = SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix(rawTitle).ifBlank { rawTitle }.trim()
+    if (cleanTitle.isBlank()) return 0L
+    val cacheKey = "$type:${cleanTitle.lowercase(Locale.US)}"
+    mediaIdSearchCache[cacheKey]?.let { return it }
+    return try {
+      val encoded = URLEncoder.encode(cleanTitle, "UTF-8")
+      val req = buildTraktRequest("$API_BASE/search/$type?query=$encoded&limit=3", clientId, accessToken)
+        .get()
+        .build()
+      client.newCall(req).execute().use { resp ->
+        if (!resp.isSuccessful) return 0L
+        val arr = JSONArray(resp.body?.string().orEmpty().ifBlank { "[]" })
+        if (arr.length() == 0) return 0L
+        val firstObj = arr.optJSONObject(0)?.optJSONObject(type)
+        val id = firstObj?.optJSONObject("ids")?.optLong("trakt", 0L) ?: 0L
+        if (id > 0L) {
+          mediaIdSearchCache[cacheKey] = id
+        }
+        id
+      }
+    } catch (_: Exception) {
+      0L
+    }
+  }
+
+  /**
+   * Official Trakt Movie Scrobble API v2 (`POST /scrobble/start`, `POST /scrobble/pause`, `POST /scrobble/stop`).
+   * Enables cross-device Continue Watching sync for Movies in addition to TV Episodes.
+   */
+  suspend fun scrobbleMovie(
+    clientId: String,
+    accessToken: String,
+    action: String, // "start", "pause", or "stop"
+    movieTitle: String,
+    progressPercent: Float,
+    traktMovieId: Long = 0L,
+    imdbId: String = ""
+  ): Boolean = withContext(Dispatchers.IO) {
+    if (clientId.isBlank() || accessToken.isBlank() || movieTitle.isBlank()) return@withContext false
+    val cleanAction = action.lowercase(Locale.US).trim()
+    if (cleanAction !in listOf("start", "pause", "stop")) return@withContext false
+    try {
+      val cleanTitle = SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix(movieTitle).ifBlank { movieTitle }.trim()
+      val resolvedTraktId = if (traktMovieId > 0L) traktMovieId else resolveTraktMediaIdCached(clientId, accessToken, "movie", cleanTitle)
+      val clampedProgress = progressPercent.coerceIn(1f, 100f)
+      val movieObj = JSONObject().put("title", cleanTitle)
+      val idsObj = JSONObject()
+      if (resolvedTraktId > 0L) idsObj.put("trakt", resolvedTraktId)
+      if (imdbId.isNotBlank()) idsObj.put("imdb", imdbId)
+      if (idsObj.length() > 0) movieObj.put("ids", idsObj)
+
+      val bodyJson = JSONObject()
+        .put("movie", movieObj)
+        .put("progress", clampedProgress.toDouble())
+
+      val req = buildTraktRequest("$API_BASE/scrobble/$cleanAction", clientId, accessToken)
+        .post(bodyJson.toString().toRequestBody(jsonMediaType))
+        .build()
+
+      client.newCall(req).execute().use { resp ->
+        AppDiagnosticsLogger.log("TraktAPI", "POST /scrobble/$cleanAction movie='$cleanTitle' (${clampedProgress.toInt()}%) -> HTTP ${resp.code}")
+        resp.isSuccessful || resp.code == 201 || (cleanAction == "stop" && resp.code == 409)
+      }
+    } catch (e: Exception) {
+      AppDiagnosticsLogger.log("TraktAPI", "scrobbleMovie($cleanAction) failed: ${e.message}", isError = false)
+      false
     }
   }
 
@@ -958,9 +1150,14 @@ class TraktSyncService {
           JSONObject().put("ids", JSONObject().put("trakt", epTraktIdLong))
         )
       } else {
+        val resolvedShowId = if (item.traktShowId > 0L) {
+          item.traktShowId
+        } else {
+          resolveTraktMediaIdCached(clientId, accessToken, "show", item.showTitle)
+        }
         val showObj = JSONObject().put("title", item.showTitle)
         val idsObj = JSONObject()
-        if (item.traktShowId > 0L) idsObj.put("trakt", item.traktShowId)
+        if (resolvedShowId > 0L) idsObj.put("trakt", resolvedShowId)
         if (item.traktSlug.isNotBlank()) idsObj.put("slug", item.traktSlug)
         if (item.imdbId.isNotBlank()) idsObj.put("imdb", item.imdbId)
         if (idsObj.length() > 0) showObj.put("ids", idsObj)
@@ -1049,7 +1246,8 @@ class TraktSyncService {
     const val UP_NEXT_CACHE_TTL_MS = 10 * 60 * 1000L // 10 minutes cache TTL
 
     private val posterCache = ConcurrentHashMap<String, String>()
-    private val verifiedCompletedShowsCache = ConcurrentHashMap<Long, Long>()
+    private val verifiedCompletedShowsCache = ConcurrentHashMap<Long, Pair<Long, TraktExcludedShow>>()
+    private val mediaIdSearchCache = ConcurrentHashMap<String, Long>()
 
     @Volatile
     private var cachedUpNextResult: TraktFullSyncResult.Success? = null
@@ -1059,5 +1257,110 @@ class TraktSyncService {
 
     @Volatile
     private var cachedUpNextTimestampMs: Long = 0L
+
+    private fun parseIsoUtcMsStatic(iso: String): Long {
+      val clean = iso.trim()
+      if (clean.isBlank()) return 0L
+      val patterns = listOf(
+        "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'",
+        "yyyy-MM-dd'T'HH:mm:ss'Z'"
+      )
+      for (p in patterns) {
+        try {
+          val sdf = SimpleDateFormat(p, Locale.US).apply {
+            timeZone = java.util.TimeZone.getTimeZone("UTC")
+          }
+          val parsed = sdf.parse(clean)
+          if (parsed != null) return parsed.time
+        } catch (_: Exception) {}
+      }
+      return 0L
+    }
+
+    /**
+     * Pure JSON parser for Trakt's `GET /sync/playback?extended=full` array.
+     * Filters to meaningful in-progress items (`1% <= progress < 95%`) and deduplicates per show/movie.
+     */
+    fun parsePlaybackProgressArray(rawJson: String): List<TraktPlaybackProgressItem> {
+      if (rawJson.isBlank()) return emptyList()
+      val items = mutableListOf<TraktPlaybackProgressItem>()
+      try {
+        val arr = JSONArray(rawJson)
+        for (i in 0 until arr.length()) {
+          val obj = arr.optJSONObject(i) ?: continue
+          val playbackId = obj.optLong("id", 0L)
+          val progress = obj.optDouble("progress", 0.0).toFloat()
+          if (progress < 1.0f || progress >= 95.0f) continue
+          val pausedAtMs = parseIsoUtcMsStatic(obj.optString("paused_at", ""))
+          val type = obj.optString("type", "").lowercase(Locale.US)
+
+          if (type == "episode") {
+            val showObj = obj.optJSONObject("show") ?: continue
+            val epObj = obj.optJSONObject("episode") ?: continue
+            val showTitle = showObj.optString("title", "").trim()
+            val seasonNum = epObj.optInt("season", 0)
+            val epNum = epObj.optInt("number", 0)
+            if (showTitle.isBlank() || seasonNum <= 0 || epNum <= 0) continue
+            val showIds = showObj.optJSONObject("ids")
+            val contentKey = TvPreferencesRepository.buildNormalizedContentKey(
+              rawTitle = showTitle,
+              seasonNumber = seasonNum,
+              episodeNumber = epNum,
+              isSeries = true
+            )
+            if (contentKey.isBlank()) continue
+            items.add(
+              TraktPlaybackProgressItem(
+                playbackId = playbackId,
+                contentKey = contentKey,
+                title = showTitle,
+                isMovie = false,
+                seasonNumber = seasonNum,
+                episodeNumber = epNum,
+                episodeTitle = epObj.optString("title", "").trim().takeUnless { it.equals("null", ignoreCase = true) }.orEmpty(),
+                progressPercent = progress.coerceIn(1f, 94.9f),
+                runtimeMinutes = epObj.optInt("runtime", 0).coerceAtLeast(0),
+                pausedAtMs = if (pausedAtMs > 0L) pausedAtMs else System.currentTimeMillis(),
+                traktId = showIds?.optLong("trakt", 0L) ?: 0L,
+                imdbId = showIds?.optString("imdb", "").orEmpty().trim(),
+                traktSlug = showIds?.optString("slug", "").orEmpty().trim()
+              )
+            )
+          } else if (type == "movie") {
+            val movieObj = obj.optJSONObject("movie") ?: continue
+            val movieTitle = movieObj.optString("title", "").trim()
+            if (movieTitle.isBlank()) continue
+            val movieIds = movieObj.optJSONObject("ids")
+            val contentKey = TvPreferencesRepository.buildNormalizedContentKey(
+              rawTitle = movieTitle,
+              seasonNumber = null,
+              episodeNumber = null,
+              isSeries = false
+            )
+            if (contentKey.isBlank()) continue
+            items.add(
+              TraktPlaybackProgressItem(
+                playbackId = playbackId,
+                contentKey = contentKey,
+                title = movieTitle,
+                isMovie = true,
+                seasonNumber = 0,
+                episodeNumber = 0,
+                progressPercent = progress.coerceIn(1f, 94.9f),
+                runtimeMinutes = movieObj.optInt("runtime", 0).coerceAtLeast(0),
+                pausedAtMs = if (pausedAtMs > 0L) pausedAtMs else System.currentTimeMillis(),
+                traktId = movieIds?.optLong("trakt", 0L) ?: 0L,
+                imdbId = movieIds?.optString("imdb", "").orEmpty().trim(),
+                traktSlug = movieIds?.optString("slug", "").orEmpty().trim()
+              )
+            )
+          }
+        }
+      } catch (_: Exception) {}
+      // Keep the most recent paused entry per contentKey
+      return items
+        .sortedByDescending { it.pausedAtMs }
+        .distinctBy { it.contentKey }
+    }
   }
 }

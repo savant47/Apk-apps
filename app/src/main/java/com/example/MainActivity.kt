@@ -21,6 +21,7 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.lifecycleScope
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -72,7 +73,8 @@ class MainActivity : ComponentActivity(), KeyEventProvider {
     }
 
     setContent {
-      MyApplicationTheme {
+      val lightweightMode by repository.lightweightModeFlow.collectAsState()
+      MyApplicationTheme(lightweightMode = lightweightMode) {
         var showSplash by remember { mutableStateOf(true) }
 
         if (showSplash) {

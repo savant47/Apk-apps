@@ -188,5 +188,54 @@ data class TraktParsedLink(
   val originalUrl: String
 )
 
+enum class TraktExcludedReason(val id: String, val labelAr: String, val detailAr: String) {
+  COMPLETED(
+    id = "completed",
+    labelAr = "مكتمل المشاهدة",
+    detailAr = "شاهدت بالفعل جميع الحلقات التي عُرضت من هذا المسلسل حتى الآن."
+  ),
+  HIDDEN_ON_TRAKT(
+    id = "hidden",
+    labelAr = "مخفي أو متوقف على Trakt",
+    detailAr = "هذا المسلسل مخفي من متابعة التقدم أو مُضاف لقائمة المتوقف في حسابك على Trakt."
+  ),
+  NO_AIRED_NEXT_EPISODE(
+    id = "no_aired_next",
+    labelAr = "الحلقة القادمة لم تُعرض بعد",
+    detailAr = "لا توجد حلقة تالية معروضة حالياً أو موعد بثها القادم ما زال في المستقبل."
+  );
+
+  companion object {
+    fun fromId(raw: String?): TraktExcludedReason =
+      values().firstOrNull { it.id.equals(raw, ignoreCase = true) } ?: COMPLETED
+  }
+}
+
+data class TraktExcludedShow(
+  val traktShowId: Long = 0L,
+  val showTitle: String,
+  val reason: TraktExcludedReason,
+  val watchedCount: Int = 0,
+  val airedCount: Int = 0,
+  val nextEpisodeLabel: String = "",
+  val nextFirstAiredIso: String = ""
+)
+
+data class TraktPlaybackProgressItem(
+  val playbackId: Long,
+  val contentKey: String,
+  val title: String,
+  val isMovie: Boolean,
+  val seasonNumber: Int = 0,
+  val episodeNumber: Int = 0,
+  val episodeTitle: String = "",
+  val progressPercent: Float = 0f,
+  val runtimeMinutes: Int = 0,
+  val pausedAtMs: Long = 0L,
+  val traktId: Long = 0L,
+  val imdbId: String = "",
+  val traktSlug: String = ""
+)
+
 
 

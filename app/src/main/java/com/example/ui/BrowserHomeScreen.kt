@@ -1,11 +1,11 @@
 package com.example.ui
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -21,40 +21,15 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.AccountCircle
-import androidx.compose.material.icons.filled.Bookmark
-import androidx.compose.material.icons.filled.BugReport
-import androidx.compose.material.icons.filled.Clear
-import androidx.compose.material.icons.filled.DeleteSweep
-import androidx.compose.material.icons.filled.History
-import androidx.compose.material.icons.filled.Language
-import androidx.compose.material.icons.filled.LiveTv
-import androidx.compose.material.icons.filled.Mouse
-import androidx.compose.material.icons.filled.OpenInBrowser
-import androidx.compose.material.icons.filled.PlayCircleFilled
-import androidx.compose.material.icons.filled.Public
-import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.filled.Shield
-import androidx.compose.material.icons.filled.Smartphone
-import androidx.compose.material.icons.filled.SportsSoccer
-import androidx.compose.material.icons.filled.SystemUpdate
-import androidx.compose.material.icons.filled.TrackChanges
-import androidx.compose.material.icons.filled.Translate
-import androidx.compose.material.icons.filled.Tv
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
@@ -68,7 +43,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalFocusManager
@@ -89,14 +63,9 @@ import com.example.model.ControlMode
 import com.example.model.QuickWebSite
 import com.example.model.SmartOmniboxResolver
 import com.example.model.StreamingPortal
-import com.example.ui.theme.CinemaAccent
-import com.example.ui.theme.CinemaBorder
-import com.example.ui.theme.CinemaDarkBackground
-import com.example.ui.theme.CinemaFocusGlow
-import com.example.ui.theme.CinemaPrimary
-import com.example.ui.theme.CinemaSuccess
-import com.example.ui.theme.CinemaSurface
-import com.example.ui.theme.CinemaSurfaceVariant
+import com.example.ui.theme.AppColors
+import com.example.ui.theme.AppRadius
+import com.example.ui.theme.toWesternDigits
 
 @Composable
 fun AppMainTabSwitcherBar(
@@ -114,155 +83,20 @@ fun AppMainTabSwitcherBar(
   accountDisplayName: String = "",
   onOpenAccount: () -> Unit = {},
   onOpenSettings: () -> Unit = {},
+  onTraktSyncNow: () -> Unit = {},
+  isSyncingTrakt: Boolean = false,
   modifier: Modifier = Modifier
 ) {
-  val configuration = LocalConfiguration.current
-  val isMobileLayout = displayMode == AppDisplayMode.MOBILE || configuration.screenWidthDp < 600
-
-  if (isMobileLayout) {
-    Column(
-      modifier = modifier
-        .fillMaxWidth()
-        .background(Color(0xFF070A0F))
-        .border(width = 1.dp, color = CinemaSurfaceVariant)
-        .padding(horizontal = 10.dp, vertical = 7.dp),
-      verticalArrangement = Arrangement.spacedBy(7.dp)
-    ) {
-      Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically
-      ) {
-        // Brand Logo + Full Unclipped Title
-        Row(
-          verticalAlignment = Alignment.CenterVertically
-        ) {
-          Image(
-            painter = painterResource(id = R.drawable.ic_assertv_logo),
-            contentDescription = "Asser TV Logo",
-            modifier = Modifier
-              .size(28.dp)
-              .clip(RoundedCornerShape(7.dp))
-          )
-          Spacer(modifier = Modifier.width(6.dp))
-          Text(
-            text = "Asser TV",
-            color = Color.White,
-            fontSize = 17.sp,
-            fontWeight = FontWeight.ExtraBold,
-            maxLines = 1,
-            softWrap = false
-          )
-        }
-
-        Spacer(modifier = Modifier.width(6.dp))
-
-        // Clean Mobile Action Bar: Account + Bookmarks + History + Unified Settings Gear
-        Row(
-          verticalAlignment = Alignment.CenterVertically,
-          horizontalArrangement = Arrangement.spacedBy(5.dp)
-        ) {
-          CompactTopIconBtn(
-            icon = Icons.Default.AccountCircle,
-            tint = if (accountDisplayName.isNotBlank()) CinemaSuccess else Color(0xFF38BDF8),
-            contentDescription = if (accountDisplayName.isNotBlank()) "حسابي: $accountDisplayName" else "تسجيل الدخول",
-            onClick = onOpenAccount,
-            testTag = "top_chip_account"
-          )
-          CompactTopIconBtn(
-            icon = Icons.Default.Bookmark,
-            tint = CinemaAccent,
-            contentDescription = "المفضلة",
-            onClick = onOpenBookmarks,
-            testTag = "top_chip_bookmarks"
-          )
-          CompactTopIconBtn(
-            icon = Icons.Default.History,
-            tint = Color.LightGray,
-            contentDescription = "السجل",
-            onClick = onOpenHistory,
-            testTag = "top_chip_history"
-          )
-          Surface(
-            onClick = onOpenSettings,
-            color = CinemaSurfaceVariant,
-            shape = RoundedCornerShape(9.dp),
-            border = androidx.compose.foundation.BorderStroke(1.dp, CinemaAccent.copy(alpha = 0.7f)),
-            modifier = Modifier
-              .heightIn(min = 36.dp)
-              .testTag("top_chip_settings_gear")
-          ) {
-            Row(
-              modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
-              verticalAlignment = Alignment.CenterVertically,
-              horizontalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-              Icon(
-                imageVector = Icons.Default.Settings,
-                contentDescription = "الإعدادات",
-                tint = CinemaAccent,
-                modifier = Modifier.size(16.dp)
-              )
-              Text(
-                text = "الإعدادات",
-                color = Color.White,
-                fontSize = 12.5.sp,
-                fontWeight = FontWeight.ExtraBold,
-                maxLines = 1,
-                softWrap = false
-              )
-            }
-          }
-        }
-      }
-
-      Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
-        verticalAlignment = Alignment.CenterVertically
-      ) {
-        MainModeTabItem(
-          title = "المتصفح",
-          subtitle = "بحث جوجل",
-          icon = Icons.Default.Public,
-          isSelected = selectedTab == AppMainTab.BROWSER,
-          activeColor = Color(0xFF38BDF8),
-          onClick = { onSelectTab(AppMainTab.BROWSER) },
-          testTag = "tab_asser_browser",
-          modifier = Modifier.weight(1f)
-        )
-
-        MainModeTabItem(
-          title = "Asser TV",
-          subtitle = "أفلام ومسلسلات",
-          icon = Icons.Default.LiveTv,
-          isSelected = selectedTab == AppMainTab.ASSER_TV,
-          activeColor = CinemaPrimary,
-          onClick = { onSelectTab(AppMainTab.ASSER_TV) },
-          testTag = "tab_asser_tv",
-          modifier = Modifier.weight(1f)
-        )
-
-        MainModeTabItem(
-          title = "Trakt",
-          subtitle = "متابعة الحلقات",
-          icon = Icons.Default.TrackChanges,
-          isSelected = selectedTab == AppMainTab.TRAKT,
-          activeColor = Color(0xFFED1C24),
-          onClick = { onSelectTab(AppMainTab.TRAKT) },
-          testTag = "tab_trakt",
-          modifier = Modifier.weight(1f)
-        )
-      }
-    }
-  } else {
-    // TV / TABLET WIDESCREEN HEADER
+  Column(
+    modifier = modifier
+      .fillMaxWidth()
+      .background(AppColors.Background)
+  ) {
+    // 1. Top Bar: Logo on one side; Account, Favourites, Settings (+ Sync on Trakt) on the other
     Row(
-      modifier = modifier
+      modifier = Modifier
         .fillMaxWidth()
-        .background(Color(0xFF070A0F))
-        .border(width = 1.dp, color = CinemaSurfaceVariant)
-        .padding(horizontal = 12.dp, vertical = 7.dp),
+        .padding(horizontal = 12.dp, vertical = 6.dp),
       horizontalArrangement = Arrangement.SpaceBetween,
       verticalAlignment = Alignment.CenterVertically
     ) {
@@ -274,116 +108,117 @@ fun AppMainTabSwitcherBar(
           painter = painterResource(id = R.drawable.ic_assertv_logo),
           contentDescription = "Asser TV Logo",
           modifier = Modifier
-            .size(32.dp)
-            .clip(RoundedCornerShape(8.dp))
+            .size(28.dp)
+            .clip(AppRadius.ButtonShape)
         )
         Text(
           text = "Asser TV",
-          color = Color.White,
+          color = AppColors.TextPrimary,
           fontSize = 17.sp,
-          fontWeight = FontWeight.ExtraBold,
+          fontWeight = FontWeight.Bold,
           maxLines = 1,
           softWrap = false
         )
-
-        MainModeTabItem(
-          title = "المتصفح",
-          subtitle = "تصفح وجوجل",
-          icon = Icons.Default.Public,
-          isSelected = selectedTab == AppMainTab.BROWSER,
-          activeColor = Color(0xFF38BDF8),
-          onClick = { onSelectTab(AppMainTab.BROWSER) },
-          testTag = "tab_asser_browser"
-        )
-
-        MainModeTabItem(
-          title = "Asser TV",
-          subtitle = "أفلام ومسلسلات",
-          icon = Icons.Default.LiveTv,
-          isSelected = selectedTab == AppMainTab.ASSER_TV,
-          activeColor = CinemaPrimary,
-          onClick = { onSelectTab(AppMainTab.ASSER_TV) },
-          testTag = "tab_asser_tv"
-        )
-
-        MainModeTabItem(
-          title = "Trakt",
-          subtitle = "متابعة الحلقات",
-          icon = Icons.Default.TrackChanges,
-          isSelected = selectedTab == AppMainTab.TRAKT,
-          activeColor = Color(0xFFED1C24),
-          onClick = { onSelectTab(AppMainTab.TRAKT) },
-          testTag = "tab_trakt"
-        )
       }
-
-      Spacer(modifier = Modifier.width(8.dp))
 
       Row(
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
-        modifier = Modifier
-          .weight(1f, fill = false)
-          .horizontalScroll(rememberScrollState())
+        horizontalArrangement = Arrangement.spacedBy(2.dp)
       ) {
-        QuickTopUtilityChip(
-          label = if (accountDisplayName.isNotBlank()) accountDisplayName.take(10) else "حسابي",
-          icon = Icons.Default.AccountCircle,
-          tint = if (accountDisplayName.isNotBlank()) CinemaSuccess else Color(0xFF38BDF8),
+        if (selectedTab == AppMainTab.TRAKT) {
+          if (isSyncingTrakt) {
+            Box(
+              modifier = Modifier
+                .size(48.dp)
+                .testTag("top_chip_trakt_sync"),
+              contentAlignment = Alignment.Center
+            ) {
+              CircularProgressIndicator(
+                color = AppColors.Accent,
+                strokeWidth = 2.dp,
+                modifier = Modifier.size(18.dp)
+              )
+            }
+          } else {
+            AppIconButton(
+              icon = AppIcons.Refresh,
+              contentDescription = "مزامنة Trakt الآن",
+              onClick = onTraktSyncNow,
+              isActive = false,
+              iconSize = 20.dp,
+              testTag = "top_chip_trakt_sync"
+            )
+          }
+        }
+
+        AppIconButton(
+          icon = AppIcons.User,
+          contentDescription = if (accountDisplayName.isNotBlank()) "حسابي: $accountDisplayName" else "الحساب",
           onClick = onOpenAccount,
+          isActive = accountDisplayName.isNotBlank(),
+          iconSize = 20.dp,
           testTag = "top_chip_account"
         )
-        QuickTopUtilityChip(
-          label = "المفضلة",
-          icon = Icons.Default.Bookmark,
-          tint = CinemaAccent,
+
+        AppIconButton(
+          icon = AppIcons.Bookmark,
+          contentDescription = "المفضلة",
           onClick = onOpenBookmarks,
+          iconSize = 20.dp,
           testTag = "top_chip_bookmarks"
         )
-        QuickTopUtilityChip(
-          label = "السجل",
-          icon = Icons.Default.History,
-          tint = Color.LightGray,
-          onClick = onOpenHistory,
-          testTag = "top_chip_history"
-        )
-        QuickTopUtilityChip(
-          label = "الإعدادات",
-          icon = Icons.Default.Settings,
-          tint = CinemaAccent,
+
+        AppIconButton(
+          icon = AppIcons.Settings,
+          contentDescription = "الإعدادات",
           onClick = onOpenSettings,
+          iconSize = 20.dp,
           testTag = "top_chip_settings_gear"
         )
       }
     }
-  }
-}
 
-@Composable
-private fun CompactTopIconBtn(
-  icon: ImageVector,
-  tint: Color,
-  contentDescription: String,
-  onClick: () -> Unit,
-  testTag: String
-) {
-  Surface(
-    onClick = onClick,
-    color = CinemaSurface,
-    shape = RoundedCornerShape(8.dp),
-    border = androidx.compose.foundation.BorderStroke(1.dp, CinemaBorder),
-    modifier = Modifier
-      .size(30.dp)
-      .testTag(testTag)
-  ) {
-    Box(contentAlignment = Alignment.Center) {
-      Icon(
-        imageVector = icon,
-        contentDescription = contentDescription,
-        tint = tint,
-        modifier = Modifier.size(15.dp)
+    // 2. Three Navigation Cards directly under Top Bar on every page (compact single row)
+    Row(
+      modifier = Modifier
+        .fillMaxWidth()
+        .padding(horizontal = 12.dp)
+        .padding(bottom = 10.dp),
+      horizontalArrangement = Arrangement.spacedBy(8.dp),
+      verticalAlignment = Alignment.CenterVertically
+    ) {
+      MainModeTabItem(
+        title = "المتصفح",
+        subtitle = "بحث جوجل",
+        icon = AppIcons.Globe,
+        isSelected = selectedTab == AppMainTab.BROWSER,
+        onClick = { onSelectTab(AppMainTab.BROWSER) },
+        testTag = "tab_asser_browser",
+        modifier = Modifier.weight(1f)
+      )
+
+      MainModeTabItem(
+        title = "Asser TV",
+        subtitle = "أفلام ومسلسلات",
+        icon = AppIcons.Tv,
+        isSelected = selectedTab == AppMainTab.ASSER_TV,
+        onClick = { onSelectTab(AppMainTab.ASSER_TV) },
+        testTag = "tab_asser_tv",
+        modifier = Modifier.weight(1f)
+      )
+
+      MainModeTabItem(
+        title = "Trakt",
+        subtitle = "متابعة الحلقات",
+        icon = AppIcons.Trakt,
+        isSelected = selectedTab == AppMainTab.TRAKT,
+        onClick = { onSelectTab(AppMainTab.TRAKT) },
+        testTag = "tab_trakt",
+        modifier = Modifier.weight(1f)
       )
     }
+
+    HorizontalDivider(color = AppColors.Border, thickness = 1.dp)
   }
 }
 
@@ -393,7 +228,6 @@ private fun MainModeTabItem(
   subtitle: String,
   icon: ImageVector,
   isSelected: Boolean,
-  activeColor: Color,
   onClick: () -> Unit,
   testTag: String,
   modifier: Modifier = Modifier
@@ -402,29 +236,32 @@ private fun MainModeTabItem(
   val isFocused by interactionSource.collectIsFocusedAsState()
 
   val bgColor = when {
-    isSelected -> activeColor.copy(alpha = 0.22f)
-    isFocused -> CinemaSurfaceVariant
-    else -> CinemaSurface
+    isFocused -> AppColors.SurfaceAlt
+    isSelected -> AppColors.Surface
+    else -> AppColors.Surface
   }
   val borderColor = when {
-    isFocused -> CinemaFocusGlow
-    isSelected -> activeColor
-    else -> CinemaBorder
+    isFocused -> AppColors.Accent
+    isSelected -> AppColors.Accent
+    else -> AppColors.Border
   }
+  val borderWidth = if (isFocused) 2.dp else 1.dp
+  val contentColor = if (isSelected || isFocused) AppColors.Accent else AppColors.TextPrimary
+  val iconTint = if (isSelected || isFocused) AppColors.Accent else AppColors.TextSecondary
 
   Box(
     modifier = modifier
       .heightIn(min = 52.dp)
-      .clip(RoundedCornerShape(10.dp))
+      .clip(AppRadius.CardShape)
       .background(bgColor)
       .border(
-        width = if (isFocused || isSelected) 2.dp else 1.dp,
+        width = borderWidth,
         color = borderColor,
-        shape = RoundedCornerShape(10.dp)
+        shape = AppRadius.CardShape
       )
       .clickable(interactionSource = interactionSource, indication = null) { onClick() }
       .focusable(interactionSource = interactionSource)
-      .padding(horizontal = 6.dp, vertical = 6.dp)
+      .padding(horizontal = 8.dp, vertical = 7.dp)
       .testTag(testTag),
     contentAlignment = Alignment.Center
   ) {
@@ -434,81 +271,34 @@ private fun MainModeTabItem(
     ) {
       Row(
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(4.dp)
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
       ) {
         Icon(
           imageVector = icon,
           contentDescription = title,
-          tint = if (isSelected) activeColor else if (isFocused) CinemaFocusGlow else Color.LightGray,
-          modifier = Modifier.size(16.dp)
+          tint = iconTint,
+          modifier = Modifier.size(20.dp)
         )
         Text(
           text = title,
-          color = Color.White,
+          color = contentColor,
           fontSize = 13.5.sp,
           lineHeight = 17.sp,
-          fontWeight = FontWeight.ExtraBold,
+          fontWeight = FontWeight.Bold,
           maxLines = 1,
-          softWrap = false
+          softWrap = false,
+          overflow = TextOverflow.Ellipsis
         )
       }
       Text(
         text = subtitle,
-        color = if (isSelected) activeColor else Color.LightGray,
+        color = if (isSelected) AppColors.Accent else AppColors.TextSecondary,
         fontSize = 11.sp,
         lineHeight = 14.sp,
-        fontWeight = FontWeight.SemiBold,
+        fontWeight = FontWeight.Medium,
         maxLines = 1,
-        softWrap = false
-      )
-    }
-  }
-}
-
-@Composable
-private fun QuickTopUtilityChip(
-  label: String,
-  icon: ImageVector,
-  tint: Color,
-  onClick: () -> Unit,
-  testTag: String
-) {
-  val interactionSource = remember { MutableInteractionSource() }
-  val isFocused by interactionSource.collectIsFocusedAsState()
-
-  Box(
-    modifier = Modifier
-      .heightIn(min = 44.dp)
-      .clip(RoundedCornerShape(8.dp))
-      .background(if (isFocused) CinemaFocusGlow.copy(alpha = 0.25f) else CinemaSurface)
-      .border(
-        width = if (isFocused) 2.dp else 1.dp,
-        color = if (isFocused) CinemaFocusGlow else CinemaBorder,
-        shape = RoundedCornerShape(8.dp)
-      )
-      .clickable(interactionSource = interactionSource, indication = null) { onClick() }
-      .focusable(interactionSource = interactionSource)
-      .padding(horizontal = 12.dp, vertical = 7.dp)
-      .testTag(testTag),
-    contentAlignment = Alignment.Center
-  ) {
-    Row(
-      verticalAlignment = Alignment.CenterVertically,
-      horizontalArrangement = Arrangement.spacedBy(5.dp)
-    ) {
-      Icon(
-        imageVector = icon,
-        contentDescription = label,
-        tint = if (isFocused) CinemaFocusGlow else tint,
-        modifier = Modifier.size(17.dp)
-      )
-      Text(
-        text = label,
-        color = if (isFocused) CinemaFocusGlow else Color.White,
-        fontSize = 13.5.sp,
-        fontWeight = FontWeight.Bold,
-        maxLines = 1,
-        softWrap = false
+        softWrap = false,
+        overflow = TextOverflow.Ellipsis
       )
     }
   }
@@ -536,14 +326,14 @@ fun BrowserHomeScreen(
 
   val quickWebSites = remember {
     listOf(
-      QuickWebSite("google", "بحث جوجل", "Google Search", "https://www.google.com", 0xFF4285F4),
-      QuickWebSite("youtube", "يوتيوب", "YouTube", "https://www.youtube.com", 0xFFFF0000),
-      QuickWebSite("kooora", "كووورة", "Kooora Sports", "https://www.kooora.com", 0xFF10B981),
-      QuickWebSite("yallakora", "يلا كورة", "YallaKora", "https://www.yallakora.com", 0xFFF59E0B),
-      QuickWebSite("wikipedia", "ويكيبيديا", "Wikipedia", "https://ar.wikipedia.org", 0xFF64748B),
-      QuickWebSite("translate", "ترجمة جوجل", "Google Translate", "https://translate.google.com", 0xFF38BDF8),
-      QuickWebSite("youm7", "أخبار اليوم", "News Portal", "https://www.youm7.com", 0xFFEC4899),
-      QuickWebSite("facebook", "فيسبوك", "Facebook", "https://www.facebook.com", 0xFF1877F2)
+      QuickWebSite("google", "بحث جوجل", "Google Search", "https://www.google.com", 0L),
+      QuickWebSite("youtube", "يوتيوب", "YouTube", "https://www.youtube.com", 0L),
+      QuickWebSite("kooora", "كووورة", "Kooora Sports", "https://www.kooora.com", 0L),
+      QuickWebSite("yallakora", "يلا كورة", "YallaKora", "https://www.yallakora.com", 0L),
+      QuickWebSite("wikipedia", "ويكيبيديا", "Wikipedia", "https://ar.wikipedia.org", 0L),
+      QuickWebSite("translate", "ترجمة جوجل", "Google Translate", "https://translate.google.com", 0L),
+      QuickWebSite("youm7", "أخبار اليوم", "News Portal", "https://www.youm7.com", 0L),
+      QuickWebSite("facebook", "فيسبوك", "Facebook", "https://www.facebook.com", 0L)
     )
   }
 
@@ -579,269 +369,149 @@ fun BrowserHomeScreen(
   LazyColumn(
     modifier = modifier
       .fillMaxSize()
-      .background(CinemaDarkBackground)
-      .padding(horizontal = if (isMobileLayout) 12.dp else 16.dp, vertical = 10.dp)
+      .background(AppColors.Background)
       .testTag("asser_browser_home_screen"),
-    verticalArrangement = Arrangement.spacedBy(14.dp)
+    contentPadding = PaddingValues(horizontal = if (isMobileLayout) 12.dp else 20.dp, vertical = 14.dp),
+    verticalArrangement = Arrangement.spacedBy(20.dp)
   ) {
-    // 1. Hero Google Search & Omnibox Card
+    // 1. Search & Omnibox Card
     item {
       Column(
         modifier = Modifier
           .fillMaxWidth()
-          .clip(RoundedCornerShape(14.dp))
-          .background(CinemaSurface)
-          .border(1.dp, CinemaBorder, RoundedCornerShape(14.dp))
-          .padding(14.dp),
-        horizontalAlignment = Alignment.CenterHorizontally
+          .widthIn(max = 720.dp)
+          .clip(AppRadius.CardShape)
+          .background(AppColors.Surface)
+          .border(1.dp, AppColors.Border, AppRadius.CardShape)
+          .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
       ) {
         Row(
-          modifier = Modifier.fillMaxWidth(),
-          horizontalArrangement = Arrangement.SpaceBetween,
-          verticalAlignment = Alignment.CenterVertically
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-          Row(
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.weight(1f)
-          ) {
-            Icon(
-              imageVector = Icons.Default.Public,
-              contentDescription = null,
-              tint = Color(0xFF38BDF8),
-              modifier = Modifier.size(24.dp)
-            )
-            Spacer(modifier = Modifier.width(8.dp))
-            Text(
-              text = "متصفح Google",
-              color = Color.White,
-              fontSize = if (isMobileLayout) 18.sp else 20.sp,
-              fontWeight = FontWeight.ExtraBold,
-              maxLines = 1,
-              overflow = TextOverflow.Ellipsis
-            )
-          }
+          Icon(
+            imageVector = AppIcons.Globe,
+            contentDescription = null,
+            tint = AppColors.Accent,
+            modifier = Modifier.size(20.dp)
+          )
+          Text(
+            text = "متصفح Google",
+            color = AppColors.TextPrimary,
+            fontSize = 17.sp,
+            fontWeight = FontWeight.Bold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+          )
         }
-
-        Spacer(modifier = Modifier.height(10.dp))
 
         OutlinedTextField(
           value = omniboxInput,
           onValueChange = { omniboxInput = it },
-          textStyle = TextStyle(color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.Medium),
+          textStyle = TextStyle(color = AppColors.TextPrimary, fontSize = 15.sp, fontWeight = FontWeight.Medium),
           placeholder = {
             Text(
               text = "ابحث أو اكتب رابطاً...",
-              color = Color.Gray,
-              fontSize = 15.sp,
+              color = AppColors.TextSecondary,
+              fontSize = 14.5.sp,
               maxLines = 1,
               overflow = TextOverflow.Ellipsis
             )
           },
           leadingIcon = {
             Icon(
-              imageVector = Icons.Default.Search,
+              imageVector = AppIcons.Search,
               contentDescription = "بحث",
-              tint = Color(0xFF38BDF8),
-              modifier = Modifier.size(22.dp)
+              tint = AppColors.Accent,
+              modifier = Modifier.size(20.dp)
             )
           },
           trailingIcon = {
             if (omniboxInput.isNotEmpty()) {
-              IconButton(onClick = { omniboxInput = "" }) {
-                Icon(
-                  imageVector = Icons.Default.Clear,
-                  contentDescription = "مسح",
-                  tint = Color.LightGray
-                )
-              }
+              AppIconButton(
+                icon = AppIcons.Close,
+                contentDescription = "مسح",
+                onClick = { omniboxInput = "" }
+              )
             }
           },
           singleLine = true,
           keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
           keyboardActions = KeyboardActions(onSearch = { submitOmnibox(false) }),
           colors = OutlinedTextFieldDefaults.colors(
-            focusedContainerColor = Color(0xFF0B0F17),
-            unfocusedContainerColor = Color(0xFF0B0F17),
-            focusedBorderColor = Color(0xFF38BDF8),
-            unfocusedBorderColor = CinemaBorder,
-            focusedTextColor = Color.White,
-            unfocusedTextColor = Color.White
+            focusedContainerColor = AppColors.Background,
+            unfocusedContainerColor = AppColors.Background,
+            focusedBorderColor = AppColors.Accent,
+            unfocusedBorderColor = AppColors.Accent,
+            focusedTextColor = AppColors.TextPrimary,
+            unfocusedTextColor = AppColors.TextPrimary,
+            cursorColor = AppColors.Accent
           ),
-          shape = RoundedCornerShape(10.dp),
+          shape = AppRadius.ButtonShape,
           modifier = Modifier
             .fillMaxWidth()
+            .heightIn(min = 52.dp)
             .testTag("browser_omnibox_input")
         )
 
-        Spacer(modifier = Modifier.height(10.dp))
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+          AppPrimaryButton(
+            text = "بحث جوجل",
+            icon = AppIcons.Search,
+            onClick = { submitOmnibox(forceGoogleSearch = true) },
+            modifier = Modifier.weight(1f),
+            testTag = "btn_google_search_submit"
+          )
 
-        if (isMobileLayout) {
-          Column(
-            modifier = Modifier.fillMaxWidth(),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-          ) {
-            Row(
-              modifier = Modifier.fillMaxWidth(),
-              horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-              Button(
-                onClick = { submitOmnibox(forceGoogleSearch = true) },
-                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF4285F4)),
-                shape = RoundedCornerShape(8.dp),
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
-                modifier = Modifier
-                  .weight(1f)
-                  .heightIn(min = 48.dp)
-                  .testTag("btn_google_search_submit")
-              ) {
-                Icon(Icons.Default.Search, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
-                Spacer(modifier = Modifier.width(6.dp))
-                Text(
-                  text = "جوجل",
-                  color = Color.White,
-                  fontWeight = FontWeight.ExtraBold,
-                  fontSize = 15.sp,
-                  maxLines = 1,
-                  softWrap = false,
-                  overflow = TextOverflow.Ellipsis
-                )
-              }
-
-              Button(
-                onClick = { submitOmnibox(forceGoogleSearch = false) },
-                colors = ButtonDefaults.buttonColors(containerColor = CinemaAccent),
-                shape = RoundedCornerShape(8.dp),
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
-                modifier = Modifier
-                  .weight(1f)
-                  .heightIn(min = 48.dp)
-                  .testTag("btn_omnibox_go")
-              ) {
-                Icon(Icons.Default.OpenInBrowser, contentDescription = null, tint = Color.Black, modifier = Modifier.size(18.dp))
-                Spacer(modifier = Modifier.width(6.dp))
-                Text(
-                  text = "فتح الرابط",
-                  color = Color.Black,
-                  fontWeight = FontWeight.ExtraBold,
-                  fontSize = 15.sp,
-                  maxLines = 1,
-                  softWrap = false,
-                  overflow = TextOverflow.Ellipsis
-                )
-              }
-            }
-
-            Button(
-              onClick = onSwitchToAsserTv,
-              colors = ButtonDefaults.buttonColors(containerColor = CinemaPrimary),
-              shape = RoundedCornerShape(8.dp),
-              contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
-              modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(min = 48.dp)
-                .testTag("btn_hero_switch_assertv")
-            ) {
-              Icon(Icons.Default.LiveTv, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
-              Spacer(modifier = Modifier.width(6.dp))
-              Text(
-                text = "Asser TV • أفلام ومسلسلات",
-                color = Color.White,
-                fontWeight = FontWeight.ExtraBold,
-                fontSize = 15.sp,
-                maxLines = 1,
-                softWrap = false,
-                overflow = TextOverflow.Ellipsis
-              )
-            }
-          }
-        } else {
-          Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-            verticalAlignment = Alignment.CenterVertically
-          ) {
-            Button(
-              onClick = { submitOmnibox(forceGoogleSearch = true) },
-              colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF4285F4)),
-              shape = RoundedCornerShape(8.dp),
-              contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
-              modifier = Modifier
-                .weight(1f)
-                .heightIn(min = 48.dp)
-                .testTag("btn_google_search_submit")
-            ) {
-              Icon(Icons.Default.Search, contentDescription = null, tint = Color.White, modifier = Modifier.size(20.dp))
-              Spacer(modifier = Modifier.width(6.dp))
-              Text("جوجل", color = Color.White, fontWeight = FontWeight.ExtraBold, fontSize = 15.sp, maxLines = 1, softWrap = false)
-            }
-
-            Button(
-              onClick = { submitOmnibox(forceGoogleSearch = false) },
-              colors = ButtonDefaults.buttonColors(containerColor = CinemaAccent),
-              shape = RoundedCornerShape(8.dp),
-              contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
-              modifier = Modifier
-                .weight(1f)
-                .heightIn(min = 48.dp)
-                .testTag("btn_omnibox_go")
-            ) {
-              Icon(Icons.Default.OpenInBrowser, contentDescription = null, tint = Color.Black, modifier = Modifier.size(20.dp))
-              Spacer(modifier = Modifier.width(6.dp))
-              Text("فتح الرابط", color = Color.Black, fontWeight = FontWeight.ExtraBold, fontSize = 15.sp, maxLines = 1, softWrap = false)
-            }
-
-            Button(
-              onClick = onSwitchToAsserTv,
-              colors = ButtonDefaults.buttonColors(containerColor = CinemaPrimary),
-              shape = RoundedCornerShape(8.dp),
-              contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
-              modifier = Modifier
-                .weight(1f)
-                .heightIn(min = 48.dp)
-                .testTag("btn_hero_switch_assertv")
-            ) {
-              Icon(Icons.Default.LiveTv, contentDescription = null, tint = Color.White, modifier = Modifier.size(20.dp))
-              Spacer(modifier = Modifier.width(6.dp))
-              Text("Asser TV 🎬", color = Color.White, fontWeight = FontWeight.ExtraBold, fontSize = 15.sp, maxLines = 1, softWrap = false)
-            }
-          }
+          AppOutlineButton(
+            text = "فتح الرابط",
+            icon = AppIcons.Globe,
+            onClick = { submitOmnibox(forceGoogleSearch = false) },
+            modifier = Modifier.weight(1f),
+            testTag = "btn_omnibox_go"
+          )
         }
-
-        Spacer(modifier = Modifier.height(10.dp))
 
         LazyRow(
           modifier = Modifier.fillMaxWidth(),
           horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-          items(googleQuickChips) { chip ->
+          items(googleQuickChips, key = { it }) { chip ->
             val interactionSource = remember { MutableInteractionSource() }
             val isFocused by interactionSource.collectIsFocusedAsState()
-            Box(
+            Surface(
+              onClick = {
+                omniboxInput = chip
+                submitOmnibox(forceGoogleSearch = true)
+              },
+              interactionSource = interactionSource,
+              color = if (isFocused) AppColors.SurfaceAlt else AppColors.Background,
+              shape = AppRadius.PillShape,
+              border = BorderStroke(
+                width = if (isFocused) 2.dp else 1.dp,
+                color = if (isFocused) AppColors.Accent else AppColors.Border
+              ),
               modifier = Modifier
-                .heightIn(min = 40.dp)
-                .clip(RoundedCornerShape(8.dp))
-                .background(if (isFocused) CinemaFocusGlow.copy(alpha = 0.25f) else CinemaSurfaceVariant)
-                .border(
-                  width = if (isFocused) 2.dp else 1.dp,
-                  color = if (isFocused) CinemaFocusGlow else CinemaBorder,
-                  shape = RoundedCornerShape(8.dp)
-                )
-                .clickable(interactionSource = interactionSource, indication = null) {
-                  omniboxInput = chip
-                  submitOmnibox(forceGoogleSearch = true)
-                }
+                .heightIn(min = 38.dp)
                 .focusable(interactionSource = interactionSource)
-                .padding(horizontal = 12.dp, vertical = 7.dp),
-              contentAlignment = Alignment.Center
             ) {
-              Text(
-                text = chip,
-                color = if (isFocused) CinemaFocusGlow else Color.White,
-                fontSize = 13.5.sp,
-                fontWeight = FontWeight.Bold,
-                maxLines = 1,
-                softWrap = false
-              )
+              Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+              ) {
+                Text(
+                  text = chip,
+                  color = if (isFocused) AppColors.Accent else AppColors.TextSecondary,
+                  fontSize = 13.sp,
+                  fontWeight = FontWeight.Medium,
+                  maxLines = 1,
+                  softWrap = false
+                )
+              }
             }
           }
         }
@@ -852,13 +522,13 @@ fun BrowserHomeScreen(
     item {
       Column(
         modifier = Modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(8.dp)
+        verticalArrangement = Arrangement.spacedBy(10.dp)
       ) {
         Text(
           text = "مواقع سريعة",
-          color = Color.White,
-          fontSize = 17.sp,
-          fontWeight = FontWeight.ExtraBold,
+          color = AppColors.TextPrimary,
+          fontSize = 16.sp,
+          fontWeight = FontWeight.Bold,
           maxLines = 1
         )
 
@@ -886,10 +556,10 @@ fun BrowserHomeScreen(
       Column(
         modifier = Modifier
           .fillMaxWidth()
-          .clip(RoundedCornerShape(12.dp))
-          .background(CinemaSurface)
-          .border(1.dp, CinemaBorder, RoundedCornerShape(12.dp))
-          .padding(12.dp),
+          .clip(AppRadius.CardShape)
+          .background(AppColors.Surface)
+          .border(1.dp, AppColors.Border, AppRadius.CardShape)
+          .padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
       ) {
         Row(
@@ -899,81 +569,71 @@ fun BrowserHomeScreen(
         ) {
           Row(
             verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
             modifier = Modifier.weight(1f)
           ) {
             Icon(
-              Icons.Default.PlayCircleFilled,
+              imageVector = AppIcons.Tv,
               contentDescription = null,
-              tint = CinemaPrimary,
+              tint = AppColors.Accent,
               modifier = Modifier.size(20.dp)
             )
-            Spacer(modifier = Modifier.width(6.dp))
             Text(
               text = "بوابات Asser TV",
-              color = Color.White,
-              fontSize = 16.sp,
-              fontWeight = FontWeight.ExtraBold,
+              color = AppColors.TextPrimary,
+              fontSize = 15.5.sp,
+              fontWeight = FontWeight.Bold,
               maxLines = 1,
               overflow = TextOverflow.Ellipsis
             )
           }
 
-          Spacer(modifier = Modifier.width(8.dp))
-
-          Surface(
+          AppOutlineButton(
+            text = "بحث موحد",
             onClick = onSwitchToAsserTv,
-            color = CinemaPrimary.copy(alpha = 0.22f),
-            shape = RoundedCornerShape(8.dp),
-            border = androidx.compose.foundation.BorderStroke(1.dp, CinemaPrimary),
-            modifier = Modifier.heightIn(min = 38.dp)
-          ) {
-            Box(contentAlignment = Alignment.Center) {
-              Text(
-                text = "بحث موحد ⬅",
-                color = Color.White,
-                fontSize = 13.5.sp,
-                fontWeight = FontWeight.ExtraBold,
-                maxLines = 1,
-                softWrap = false,
-                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
-              )
-            }
-          }
+            borderColor = AppColors.Accent,
+            contentColor = AppColors.Accent,
+            testTag = "btn_hero_switch_assertv"
+          )
         }
 
         LazyRow(
           horizontalArrangement = Arrangement.spacedBy(8.dp),
           modifier = Modifier.fillMaxWidth()
         ) {
-          items(StreamingPortal.values().filter { it.isEnabled }) { portal ->
+          items(StreamingPortal.values().filter { it.isEnabled }, key = { it.id }) { portal ->
             val interactionSource = remember { MutableInteractionSource() }
             val isFocused by interactionSource.collectIsFocusedAsState()
-            Box(
+            Surface(
+              onClick = { onOpenWebUrl(portal.homeUrl, portal.displayNameArabic) },
+              interactionSource = interactionSource,
+              color = if (isFocused) AppColors.SurfaceAlt else AppColors.Background,
+              shape = AppRadius.ButtonShape,
+              border = BorderStroke(
+                width = if (isFocused) 2.dp else 1.dp,
+                color = if (isFocused) AppColors.Accent else AppColors.Border
+              ),
               modifier = Modifier
-                .heightIn(min = 44.dp)
-                .clip(RoundedCornerShape(10.dp))
-                .background(if (isFocused) CinemaPrimary.copy(alpha = 0.3f) else CinemaSurfaceVariant)
-                .border(
-                  width = if (isFocused) 2.dp else 1.dp,
-                  color = if (isFocused) CinemaFocusGlow else CinemaPrimary.copy(alpha = 0.6f),
-                  shape = RoundedCornerShape(10.dp)
-                )
-                .clickable(interactionSource = interactionSource, indication = null) {
-                  onOpenWebUrl(portal.homeUrl, portal.displayNameArabic)
-                }
+                .heightIn(min = 48.dp)
                 .focusable(interactionSource = interactionSource)
-                .padding(horizontal = 14.dp, vertical = 8.dp)
-                .testTag("browser_quick_portal_${portal.id}"),
-              contentAlignment = Alignment.Center
+                .testTag("browser_quick_portal_${portal.id}")
             ) {
-              Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Default.LiveTv, contentDescription = null, tint = CinemaAccent, modifier = Modifier.size(17.dp))
-                Spacer(modifier = Modifier.width(6.dp))
+              Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
+              ) {
+                Icon(
+                  imageVector = AppIcons.Tv,
+                  contentDescription = null,
+                  tint = if (isFocused) AppColors.Accent else AppColors.TextSecondary,
+                  modifier = Modifier.size(18.dp)
+                )
                 Text(
                   text = portal.displayNameArabic,
-                  color = Color.White,
-                  fontSize = 14.5.sp,
-                  fontWeight = FontWeight.ExtraBold,
+                  color = if (isFocused) AppColors.Accent else AppColors.TextPrimary,
+                  fontSize = 14.sp,
+                  fontWeight = FontWeight.SemiBold,
                   maxLines = 1,
                   softWrap = false
                 )
@@ -987,113 +647,49 @@ fun BrowserHomeScreen(
     // 4. Recent Browsing History & Bookmarks
     if (history.isNotEmpty() || bookmarks.isNotEmpty()) {
       item {
-        Column(
-          modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
-            .background(CinemaSurface)
-            .border(1.dp, CinemaBorder, RoundedCornerShape(12.dp))
-            .padding(12.dp),
-          verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
+        AppCardContainer {
           Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+              .fillMaxWidth()
+              .padding(horizontal = 14.dp, vertical = 12.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
           ) {
             Text(
               text = "آخر الزيارات",
-              color = Color.White,
-              fontSize = 16.sp,
-              fontWeight = FontWeight.ExtraBold,
+              color = AppColors.TextPrimary,
+              fontSize = 15.5.sp,
+              fontWeight = FontWeight.Bold,
               maxLines = 1,
               overflow = TextOverflow.Ellipsis,
               modifier = Modifier.weight(1f)
             )
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-              Surface(
-                onClick = onOpenBookmarks,
-                color = CinemaSurfaceVariant,
-                shape = RoundedCornerShape(6.dp),
-                modifier = Modifier.heightIn(min = 36.dp)
-              ) {
-                Box(contentAlignment = Alignment.Center) {
-                  Text(
-                    text = "المفضلة (${bookmarks.size})",
-                    color = CinemaAccent,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 1,
-                    softWrap = false,
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
-                  )
-                }
-              }
-              Surface(
-                onClick = { repository.clearHistory() },
-                color = CinemaSurfaceVariant,
-                shape = RoundedCornerShape(6.dp),
-                modifier = Modifier.heightIn(min = 36.dp)
-              ) {
-                Row(
-                  verticalAlignment = Alignment.CenterVertically,
-                  modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
-                ) {
-                  Icon(Icons.Default.DeleteSweep, contentDescription = null, tint = Color.LightGray, modifier = Modifier.size(15.dp))
-                  Spacer(modifier = Modifier.width(4.dp))
-                  Text("مسح", color = Color.LightGray, fontSize = 13.sp, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
-                }
-              }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+              AppOutlineButton(
+                text = "المفضلة (${bookmarks.size})".toWesternDigits(),
+                onClick = onOpenBookmarks
+              )
+              AppOutlineButton(
+                text = "مسح",
+                icon = AppIcons.Trash,
+                borderColor = AppColors.Border,
+                contentColor = AppColors.Danger,
+                onClick = { repository.clearHistory() }
+              )
             }
           }
 
-          history.take(5).forEach { item ->
-            val interactionSource = remember { MutableInteractionSource() }
-            val isFocused by interactionSource.collectIsFocusedAsState()
-            Row(
-              modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(min = 50.dp)
-                .clip(RoundedCornerShape(8.dp))
-                .background(if (isFocused) CinemaSurfaceVariant else Color(0xFF0B0F17))
-                .border(
-                  width = if (isFocused) 2.dp else 1.dp,
-                  color = if (isFocused) CinemaFocusGlow else CinemaBorder,
-                  shape = RoundedCornerShape(8.dp)
-                )
-                .clickable(interactionSource = interactionSource, indication = null) {
-                  onOpenWebUrl(item.url, item.title)
-                }
-                .focusable(interactionSource = interactionSource)
-                .padding(horizontal = 12.dp, vertical = 8.dp),
-              horizontalArrangement = Arrangement.SpaceBetween,
-              verticalAlignment = Alignment.CenterVertically
-            ) {
-              Column(modifier = Modifier.weight(1f)) {
-                Text(
-                  text = item.title.ifBlank { item.url },
-                  color = Color.White,
-                  fontSize = 14.5.sp,
-                  fontWeight = FontWeight.Bold,
-                  maxLines = 1,
-                  overflow = TextOverflow.Ellipsis
-                )
-                Text(
-                  text = item.url,
-                  color = Color.Gray,
-                  fontSize = 12.sp,
-                  maxLines = 1,
-                  overflow = TextOverflow.Ellipsis
-                )
-              }
-              Spacer(modifier = Modifier.width(8.dp))
-              Icon(
-                imageVector = Icons.Default.OpenInBrowser,
-                contentDescription = "فتح",
-                tint = Color(0xFF38BDF8),
-                modifier = Modifier.size(18.dp)
-              )
-            }
+          HorizontalDivider(color = AppColors.Border, thickness = 1.dp)
+
+          val recent = history.take(5)
+          recent.forEachIndexed { idx, entry ->
+            AppListRow(
+              icon = AppIcons.Clock,
+              title = entry.title.ifBlank { entry.url },
+              subtitle = entry.url,
+              showDivider = idx < recent.lastIndex,
+              onClick = { onOpenWebUrl(entry.url, entry.title) }
+            )
           }
         }
       }
@@ -1109,69 +705,56 @@ private fun QuickWebTileCard(
 ) {
   val interactionSource = remember { MutableInteractionSource() }
   val isFocused by interactionSource.collectIsFocusedAsState()
-  val accentColor = Color(site.accentColorHex)
 
   val icon = when (site.id) {
-    "google" -> Icons.Default.Search
-    "youtube" -> Icons.Default.PlayCircleFilled
-    "kooora", "yallakora" -> Icons.Default.SportsSoccer
-    "translate" -> Icons.Default.Translate
-    else -> Icons.Default.Language
+    "google" -> AppIcons.Search
+    "youtube" -> AppIcons.Play
+    else -> AppIcons.Globe
   }
 
-  Box(
+  Surface(
+    onClick = onClick,
+    interactionSource = interactionSource,
+    color = if (isFocused) AppColors.SurfaceAlt else AppColors.Surface,
+    shape = AppRadius.CardShape,
+    border = BorderStroke(
+      width = if (isFocused) 2.dp else 1.dp,
+      color = if (isFocused) AppColors.Accent else AppColors.Border
+    ),
     modifier = modifier
-      .heightIn(min = 68.dp)
-      .clip(RoundedCornerShape(10.dp))
-      .background(if (isFocused) accentColor.copy(alpha = 0.22f) else CinemaSurface)
-      .border(
-        width = if (isFocused) 2.dp else 1.dp,
-        color = if (isFocused) CinemaFocusGlow else accentColor.copy(alpha = 0.5f),
-        shape = RoundedCornerShape(10.dp)
-      )
-      .clickable(interactionSource = interactionSource, indication = null) { onClick() }
+      .heightIn(min = 56.dp)
       .focusable(interactionSource = interactionSource)
-      .padding(horizontal = 12.dp, vertical = 10.dp)
-      .testTag("quick_tile_${site.id}"),
-    contentAlignment = Alignment.CenterStart
+      .testTag("quick_tile_${site.id}")
   ) {
     Row(
       verticalAlignment = Alignment.CenterVertically,
       horizontalArrangement = Arrangement.spacedBy(10.dp),
-      modifier = Modifier.fillMaxWidth()
+      modifier = Modifier
+        .fillMaxWidth()
+        .padding(horizontal = 12.dp, vertical = 10.dp)
     ) {
-      Box(
-        modifier = Modifier
-          .size(38.dp)
-          .clip(CircleShape)
-          .background(accentColor.copy(alpha = 0.2f)),
-        contentAlignment = Alignment.Center
-      ) {
-        Icon(
-          imageVector = icon,
-          contentDescription = site.titleArabic,
-          tint = accentColor,
-          modifier = Modifier.size(20.dp)
-        )
-      }
+      Icon(
+        imageVector = icon,
+        contentDescription = site.titleArabic,
+        tint = if (isFocused) AppColors.Accent else AppColors.TextSecondary,
+        modifier = Modifier.size(20.dp)
+      )
       Column(
         modifier = Modifier.weight(1f),
         verticalArrangement = Arrangement.spacedBy(2.dp)
       ) {
         Text(
           text = site.titleArabic,
-          color = Color.White,
-          fontSize = 15.sp,
-          lineHeight = 19.sp,
-          fontWeight = FontWeight.ExtraBold,
+          color = if (isFocused) AppColors.Accent else AppColors.TextPrimary,
+          fontSize = 14.sp,
+          fontWeight = FontWeight.SemiBold,
           maxLines = 1,
           overflow = TextOverflow.Ellipsis
         )
         Text(
           text = site.titleEnglish,
-          color = Color.Gray,
-          fontSize = 12.sp,
-          lineHeight = 15.sp,
+          color = AppColors.TextSecondary,
+          fontSize = 11.5.sp,
           maxLines = 1,
           overflow = TextOverflow.Ellipsis
         )

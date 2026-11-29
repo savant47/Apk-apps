@@ -1,0 +1,264 @@
+package com.example
+
+import com.example.audio.CleanAudioBoostMath
+import com.example.data.PlaybackProgressRecord
+import com.example.data.TraktSyncService
+import com.example.data.TvPreferencesRepository
+import com.example.model.HistoryEntry
+import com.example.model.ScrapedSeriesStructure
+import com.example.model.ScrapedWatchServer
+import com.example.model.StreamingPortal
+import com.example.model.TraktPlaybackProgressItem
+import com.example.ui.ContinueWatchingHelper
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+
+class AsserTvEnhancementsUnitTest {
+
+  @Test
+  fun cleanAudioBoostMath_clampsAndComputesMonotonicCleanGainUpTo400Percent() {
+    assertEquals(0, CleanAudioBoostMath.clampBoostPercent(-50))
+    assertEquals(0, CleanAudioBoostMath.clampBoostPercent(0))
+    assertEquals(250, CleanAudioBoostMath.clampBoostPercent(250))
+    assertEquals(400, CleanAudioBoostMath.clampBoostPercent(400))
+    assertEquals(400, CleanAudioBoostMath.clampBoostPercent(650))
+
+    assertEquals(0.0f, CleanAudioBoostMath.computePlayerLinearVolume(0), 0.001f)
+    assertEquals(0.5f, CleanAudioBoostMath.computePlayerLinearVolume(50), 0.001f)
+    assertEquals(1.0f, CleanAudioBoostMath.computePlayerLinearVolume(100), 0.001f)
+    assertEquals(1.0f, CleanAudioBoostMath.computePlayerLinearVolume(400), 0.001f)
+
+    val g100 = CleanAudioBoostMath.computeTargetGainMb(100)
+    val g150 = CleanAudioBoostMath.computeTargetGainMb(150)
+    val g200 = CleanAudioBoostMath.computeTargetGainMb(200)
+    val g300 = CleanAudioBoostMath.computeTargetGainMb(300)
+    val g400 = CleanAudioBoostMath.computeTargetGainMb(400)
+
+    assertEquals(0, g100)
+    assertTrue("Gain must strictly increase with boost", g100 < g150 && g150 < g200 && g200 < g300 && g300 < g400)
+    assertEquals(CleanAudioBoostMath.MAX_LOUDNESS_GAIN_MB, g400)
+    assertEquals(18.0f, CleanAudioBoostMath.computeDynamicsPreGainDb(400), 0.01f)
+
+    // Voice clarity EQ stays flat <= 180%, trims sub-bass and lifts dialogue above 180%
+    assertEquals(0, CleanAudioBoostMath.computeVoiceClarityEqMillibels(180, 60))
+    assertEquals(0, CleanAudioBoostMath.computeVoiceClarityEqMillibels(180, 2000))
+    assertTrue("Sub-bass must be trimmed at 400% to prevent clipping", CleanAudioBoostMath.computeVoiceClarityEqMillibels(400, 80) < 0)
+    assertTrue("Dialogue band must be lifted at 400% for vocal clarity", CleanAudioBoostMath.computeVoiceClarityEqMillibels(400, 2000) > 0)
+  }
+
+  @Test
+  fun selectBestResumeHint_prefersFresherCrossDeviceTraktProgressOverOlderLocal() {
+    val local = PlaybackProgressRecord(
+      contentKey = "series:blade runner|s1e8",
+      displayTitle = "Blade Runner S01E08",
+      positionMs = 600_000L, // 10 min of 60 min (16.6%)
+      durationMs = 3_600_000L,
+      updatedAtMs = 1_000_000L
+    )
+    val newerTrakt = TraktPlaybackProgressItem(
+      playbackId = 999L,
+      contentKey = "series:blade runner|s1e8",
+      title = "Blade Runner",
+      isMovie = false,
+      seasonNumber = 1,
+      episodeNumber = 8,
+      progressPercent = 50.0f,
+      runtimeMinutes = 60,
+      pausedAtMs = 2_000_000L
+    )
+
+    val resolved = TvPreferencesRepository.selectBestResumeHint(local, newerTrakt)
+    assertTrue("Newer Trakt timestamp should win", resolved.fromTraktSync)
+    assertEquals(50.0f, resolved.progressPercent, 0.01f)
+    assertEquals(1_800_000L, resolved.positionMs)
+
+    // Conversely, if local is newer than Trakt, keep exact local milliseconds
+    val olderTrakt = newerTrakt.copy(pausedAtMs = 500_000L)
+    val localWins = TvPreferencesRepository.selectBestResumeHint(local, olderTrakt)
+    assertFalse("Newer local progress should win", localWins.fromTraktSync)
+    assertEquals(600_000L, localWins.positionMs)
+  }
+
+  @Test
+  fun mergeTraktPlaybackIntoHistory_addsNewCrossDeviceItemsAndClearsStaleEpisodeUrl() {
+    val existing = listOf(
+      HistoryEntry(
+        id = "local_1",
+        title = "The Good Place S03E08",
+        url = "https://topcinema.io/series/the-good-place-s3e8/",
+        portal = StreamingPortal.TOP_CINEMA,
+        timestamp = 1_000_000L,
+        seasonNumber = 3,
+        episodeNumber = 8,
+        isSeries = true
+      )
+    )
+    val traktItems = listOf(
+      // Other device moved forward to S03E09 -> stale local S03E08 URL must be cleared!
+      TraktPlaybackProgressItem(
+        playbackId = 101L,
+        contentKey = "series:the good place|s3e9",
+        title = "The Good Place",
+        isMovie = false,
+        seasonNumber = 3,
+        episodeNumber = 9,
+        progressPercent = 42.5f,
+        runtimeMinutes = 22,
+        pausedAtMs = 2_000_000L
+      ),
+      // Brand new movie paused on TV -> added with blank URL for live portal resolution on mobile
+      TraktPlaybackProgressItem(
+        playbackId = 202L,
+        contentKey = "movie:interstellar",
+        title = "Interstellar",
+        isMovie = true,
+        progressPercent = 35.0f,
+        runtimeMinutes = 169,
+        pausedAtMs = 2_500_000L
+      )
+    )
+
+    val merged = TvPreferencesRepository.mergeTraktPlaybackIntoHistory(
+      existingHistory = existing,
+      traktItems = traktItems,
+      defaultPortal = StreamingPortal.TOP_CINEMA
+    )
+
+    assertEquals(2, merged.size)
+    // Sorted newest first -> Interstellar then The Good Place
+    val movieEntry = merged[0]
+    assertEquals("Interstellar", movieEntry.title)
+    assertFalse(movieEntry.isSeries)
+    assertEquals("", movieEntry.url)
+    assertTrue(movieEntry.fromTraktSync)
+    assertEquals(202L, movieEntry.traktPlaybackId)
+
+    val seriesEntry = merged[1]
+    assertEquals(3, seriesEntry.seasonNumber)
+    assertEquals(9, seriesEntry.episodeNumber)
+    assertEquals("Stale episode URL must be cleared when another device moved episodes", "", seriesEntry.url)
+    assertEquals(42.5f, seriesEntry.traktProgressPercent, 0.01f)
+  }
+
+  @Test
+  fun continueWatchingHelper_detectsUnusableUrlsAndTriggersAutoRecoverySafely() {
+    // Blank URL (e.g., synced from Trakt) -> not directly usable, must live-resolve
+    assertFalse(
+      ContinueWatchingHelper.isDirectlyUsableWatchUrl("", StreamingPortal.TOP_CINEMA, isSeries = true, androidSdkInt = 34)
+    )
+    // Search page URL -> not directly usable
+    assertFalse(
+      ContinueWatchingHelper.isDirectlyUsableWatchUrl(
+        "https://topcinema.io/search/?query=Silo",
+        StreamingPortal.TOP_CINEMA,
+        isSeries = true,
+        androidSdkInt = 34
+      )
+    )
+    // Android 7.1.2 (SDK 25) + WatchSeries series URL -> reject so live resolver picks direct-stream portal
+    assertFalse(
+      ContinueWatchingHelper.isDirectlyUsableWatchUrl(
+        "https://watchseries.bar/tv/silo/12345/1/2",
+        StreamingPortal.WATCH_SERIES,
+        isSeries = true,
+        androidSdkInt = 25
+      )
+    )
+    // Valid TopCinema watch URL on Android 7.1.2 -> usable (with auto-recovery safety net)
+    assertTrue(
+      ContinueWatchingHelper.isDirectlyUsableWatchUrl(
+        "https://topcinema.io/episode/silo-s01e02/",
+        StreamingPortal.TOP_CINEMA,
+        isSeries = true,
+        androidSdkInt = 25
+      )
+    )
+
+    // Auto-recovery triggers on timeout (null) or empty scrape result
+    assertTrue(ContinueWatchingHelper.needsAutoPortalRecovery(null, allowAutoPortalRecovery = true, titleHint = "Silo"))
+    assertTrue(
+      ContinueWatchingHelper.needsAutoPortalRecovery(
+        ScrapedSeriesStructure(seriesTitle = "Silo"),
+        allowAutoPortalRecovery = true,
+        titleHint = "Silo"
+      )
+    )
+    // Does NOT trigger when disabled (prevents infinite recovery loop)
+    assertFalse(ContinueWatchingHelper.needsAutoPortalRecovery(null, allowAutoPortalRecovery = false, titleHint = "Silo"))
+    // Does NOT trigger when a playable direct server exists
+    val playableStructure = ScrapedSeriesStructure(
+      seriesTitle = "Silo",
+      watchServers = listOf(ScrapedWatchServer(id = "srv_1", name = "VidTube", embedUrl = "https://vidtube.example/embed/1", isDirectEmbed = true))
+    )
+    assertFalse(
+      ContinueWatchingHelper.needsAutoPortalRecovery(
+        playableStructure,
+        allowAutoPortalRecovery = true,
+        titleHint = "Silo"
+      )
+    )
+  }
+}
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [25])
+class TraktPlaybackParsingAndroid7Test {
+
+  @Test
+  fun parsePlaybackProgressArray_parsesMoviesAndEpisodesAndFiltersInvalidBounds() {
+    val sampleJson = """
+      [
+        {
+          "progress": 45.2,
+          "paused_at": "2026-11-28T22:15:00.000Z",
+          "id": 1111,
+          "type": "episode",
+          "episode": { "season": 1, "number": 8, "title": "Finale", "runtime": 61 },
+          "show": { "title": "Blade Runner", "ids": { "trakt": 55, "slug": "blade-runner", "imdb": "tt1234567" } }
+        },
+        {
+          "progress": 0.4,
+          "paused_at": "2026-11-28T20:00:00.000Z",
+          "id": 2222,
+          "type": "episode",
+          "episode": { "season": 1, "number": 1, "title": "Pilot", "runtime": 45 },
+          "show": { "title": "Too Early Show", "ids": { "trakt": 56 } }
+        },
+        {
+          "progress": 97.5,
+          "paused_at": "2026-11-28T21:00:00.000Z",
+          "id": 3333,
+          "type": "movie",
+          "movie": { "title": "Almost Finished Movie", "runtime": 120, "ids": { "trakt": 77 } }
+        },
+        {
+          "progress": 33.8,
+          "paused_at": "2026-11-28T23:00:00.000Z",
+          "id": 4444,
+          "type": "movie",
+          "movie": { "title": "Dune", "runtime": 155, "ids": { "trakt": 88, "slug": "dune", "imdb": "tt1160419" } }
+        }
+      ]
+    """.trimIndent()
+
+    val parsed = TraktSyncService.parsePlaybackProgressArray(sampleJson)
+    assertEquals("Only items in [1%, 95%) should be kept", 2, parsed.size)
+    // Sorted newest paused_at first -> Dune (23:00) then Blade Runner (22:15)
+    assertEquals("Dune", parsed[0].title)
+    assertTrue(parsed[0].isMovie)
+    assertEquals(33.8f, parsed[0].progressPercent, 0.01f)
+    assertEquals(155, parsed[0].runtimeMinutes)
+
+    assertEquals("Blade Runner", parsed[1].title)
+    assertFalse(parsed[1].isMovie)
+    assertEquals(1, parsed[1].seasonNumber)
+    assertEquals(8, parsed[1].episodeNumber)
+    assertEquals(45.2f, parsed[1].progressPercent, 0.01f)
+    assertEquals(61, parsed[1].runtimeMinutes)
+  }
+}

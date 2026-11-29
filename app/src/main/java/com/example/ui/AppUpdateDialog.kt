@@ -1,52 +1,26 @@
 package com.example.ui
 
 import android.widget.Toast
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.focusable
-import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.CloudDownload
-import androidx.compose.material.icons.filled.Download
-import androidx.compose.material.icons.filled.FolderZip
-import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Save
-import androidx.compose.material.icons.filled.Security
-import androidx.compose.material.icons.filled.SystemUpdate
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -57,33 +31,23 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.scale
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import com.example.BuildConfig
 import com.example.data.ApkInstallCheckStatus
 import com.example.data.AppUpdateManager
 import com.example.data.TvPreferencesRepository
 import com.example.data.UpdateDownloadState
 import com.example.data.UpdateReleaseInfo
-import com.example.ui.theme.CinemaAccent
-import com.example.ui.theme.CinemaBorder
-import com.example.ui.theme.CinemaDarkBackground
-import com.example.ui.theme.CinemaFocusGlow
-import com.example.ui.theme.CinemaPrimary
-import com.example.ui.theme.CinemaSuccess
-import com.example.ui.theme.CinemaSurface
-import com.example.ui.theme.CinemaSurfaceVariant
+import com.example.ui.theme.AppColors
+import com.example.ui.theme.AppRadius
+import com.example.ui.theme.formatWestern
+import com.example.ui.theme.toWesternDigits
 import kotlinx.coroutines.launch
 import java.io.File
 
@@ -118,10 +82,10 @@ fun AppUpdateDialog(
       val res = updateManager.checkForUpdates(repoInput, currentVersion, tokenInput)
       res.onSuccess { info ->
         releaseInfo = info
-        if (info.isNewer) {
-          updateState = UpdateDownloadState.UpdateAvailable(info)
+        updateState = if (info.isNewer) {
+          UpdateDownloadState.UpdateAvailable(info)
         } else {
-          updateState = UpdateDownloadState.UpToDate(currentVersion, info)
+          UpdateDownloadState.UpToDate(currentVersion, info)
         }
       }.onFailure { err ->
         updateState = UpdateDownloadState.Error(err.localizedMessage ?: "فشل فحص التحديثات")
@@ -157,139 +121,221 @@ fun AppUpdateDialog(
     }
   }
 
-  // Automatically check GitHub Releases when dialog opens
   LaunchedEffect(Unit) {
     startCheck()
   }
 
-  Dialog(
-    onDismissRequest = onDismiss,
-    properties = DialogProperties(usePlatformDefaultWidth = false)
+  val fieldColors = OutlinedTextFieldDefaults.colors(
+    focusedTextColor = AppColors.TextPrimary,
+    unfocusedTextColor = AppColors.TextPrimary,
+    focusedContainerColor = AppColors.Background,
+    unfocusedContainerColor = AppColors.Background,
+    focusedBorderColor = AppColors.Accent,
+    unfocusedBorderColor = AppColors.Border,
+    focusedLabelColor = AppColors.Accent,
+    unfocusedLabelColor = AppColors.TextSecondary,
+    cursorColor = AppColors.Accent
+  )
+
+  AppBottomSheetContainer(
+    title = "التحديثات",
+    subtitle = "GitHub Releases · v$currentVersion ($currentVersionCode)".toWesternDigits(),
+    onDismiss = onDismiss,
+    modifier = modifier,
+    testTag = "app_update_sheet"
   ) {
-    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
-      Surface(
-        shape = RoundedCornerShape(20.dp),
-        color = CinemaDarkBackground,
-        border = androidx.compose.foundation.BorderStroke(1.5.dp, CinemaBorder),
-        shadowElevation = 24.dp,
-        modifier = modifier
-          .fillMaxWidth(0.92f)
-          .widthIn(max = 520.dp)
-          .padding(vertical = 16.dp)
-      ) {
+    Column(
+      modifier = Modifier
+        .fillMaxWidth()
+        .heightIn(max = 540.dp)
+        .verticalScroll(rememberScrollState()),
+      verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+      // 1. Version & Safety Info
+      AppCardContainer(backgroundColor = AppColors.SurfaceAlt) {
+        Row(
+          modifier = Modifier
+            .fillMaxWidth()
+            .padding(12.dp),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+          Icon(
+            imageVector = AppIcons.Shield,
+            contentDescription = null,
+            tint = AppColors.Success,
+            modifier = Modifier.size(22.dp)
+          )
+          Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(
+              text = "الإصدار الحالي: v$currentVersion ($currentVersionCode)".toWesternDigits(),
+              color = AppColors.TextPrimary,
+              fontSize = 14.5.sp,
+              fontWeight = FontWeight.Bold
+            )
+            Text(
+              text = "SHA: $installedShaShort",
+              color = AppColors.TextSecondary,
+              fontSize = 12.sp,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis
+            )
+            Text(
+              text = "بياناتك محفوظة عند التحديث",
+              color = AppColors.Success,
+              fontSize = 12.5.sp,
+              fontWeight = FontWeight.SemiBold
+            )
+          }
+        }
+      }
+
+      // 2. Repository Configuration
+      AppCardContainer(backgroundColor = AppColors.SurfaceAlt) {
         Column(
           modifier = Modifier
             .fillMaxWidth()
-            .padding(18.dp)
-            .verticalScroll(rememberScrollState()),
-          verticalArrangement = Arrangement.spacedBy(14.dp)
+            .padding(12.dp),
+          verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-          // 1. Header: Icon, Title, and Close Button
           Row(
             modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
           ) {
-            Box(
+            Text(
+              text = "المستودع",
+              color = AppColors.TextSecondary,
+              fontSize = 13.sp,
+              fontWeight = FontWeight.Bold
+            )
+            Text(
+              text = if (isEditingRepo) "إلغاء" else "تعديل",
+              color = AppColors.Accent,
+              fontSize = 13.sp,
+              fontWeight = FontWeight.Bold,
               modifier = Modifier
-                .size(42.dp)
-                .clip(CircleShape)
-                .background(CinemaSuccess.copy(alpha = 0.15f))
-                .border(1.dp, CinemaSuccess, CircleShape),
-              contentAlignment = Alignment.Center
-            ) {
-              Icon(
-                imageVector = Icons.Default.SystemUpdate,
-                contentDescription = null,
-                tint = CinemaSuccess,
-                modifier = Modifier.size(22.dp)
-              )
-            }
-
-            Column(modifier = Modifier.weight(1f)) {
-              Text(
-                text = "التحديثات",
-                color = Color.White,
-                fontSize = 19.sp,
-                fontWeight = FontWeight.ExtraBold
-              )
-              Text(
-                text = "GitHub Releases",
-                color = Color.LightGray,
-                fontSize = 13.sp
-              )
-            }
-
-            IconButton(
-              onClick = onDismiss,
-              modifier = Modifier
-                .size(42.dp)
-                .clip(CircleShape)
-                .background(CinemaSurface)
-                .testTag("btn_close_update_dialog")
-            ) {
-              Icon(
-                imageVector = Icons.Default.Close,
-                contentDescription = "إغلاق",
-                tint = Color.LightGray,
-                modifier = Modifier.size(20.dp)
-              )
-            }
+                .clickable { isEditingRepo = !isEditingRepo }
+                .padding(horizontal = 6.dp, vertical = 2.dp)
+            )
           }
 
-          // 2. Version & Safety Info Box
-          Surface(
-            shape = RoundedCornerShape(12.dp),
-            color = CinemaSurface,
-            border = androidx.compose.foundation.BorderStroke(1.dp, CinemaBorder)
-          ) {
-            Row(
-              modifier = Modifier
-                .fillMaxWidth()
-                .padding(12.dp),
-              verticalAlignment = Alignment.CenterVertically,
-              horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-              Icon(
-                imageVector = Icons.Default.Security,
-                contentDescription = null,
-                tint = CinemaSuccess,
-                modifier = Modifier.size(26.dp)
-              )
-              Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                Text(
-                  text = "الإصدار: v$currentVersion ($currentVersionCode)",
-                  color = Color.White,
-                  fontSize = 15.5.sp,
-                  fontWeight = FontWeight.Bold
-                )
-                Text(
-                  text = "SHA: $installedShaShort",
-                  color = Color.LightGray,
-                  fontSize = 12.5.sp,
-                  maxLines = 1,
-                  overflow = TextOverflow.Ellipsis
-                )
-                Text(
-                  text = "بياناتك محفوظة 🛡️",
-                  color = CinemaSuccess,
-                  fontSize = 13.5.sp,
-                  fontWeight = FontWeight.SemiBold
-                )
-              }
-            }
+          if (isEditingRepo) {
+            OutlinedTextField(
+              value = repoInput,
+              onValueChange = { repoInput = it },
+              label = { Text("المستودع (user/repo)", fontSize = 13.sp) },
+              colors = fieldColors,
+              shape = AppRadius.ButtonShape,
+              modifier = Modifier.fillMaxWidth(),
+              singleLine = true
+            )
+            OutlinedTextField(
+              value = tokenInput,
+              onValueChange = { tokenInput = it },
+              label = { Text("Token (اختياري)", fontSize = 13.sp) },
+              colors = fieldColors,
+              shape = AppRadius.ButtonShape,
+              modifier = Modifier.fillMaxWidth(),
+              singleLine = true
+            )
+            AppPrimaryButton(
+              text = "حفظ وفحص",
+              onClick = {
+                repository.setGitHubRepo(repoInput)
+                repository.setGitHubToken(tokenInput)
+                isEditingRepo = false
+                Toast.makeText(context, "تم الحفظ", Toast.LENGTH_SHORT).show()
+                startCheck()
+              },
+              modifier = Modifier.fillMaxWidth()
+            )
+          } else {
+            Text(
+              text = repoInput,
+              color = AppColors.Accent,
+              fontSize = 13.5.sp,
+              fontWeight = FontWeight.SemiBold,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis
+            )
           }
+        }
+      }
 
-          // 3. GitHub Repository Configuration Box
-          Surface(
-            shape = RoundedCornerShape(12.dp),
-            color = CinemaSurfaceVariant.copy(alpha = 0.45f),
-            border = androidx.compose.foundation.BorderStroke(1.dp, CinemaBorder)
-          ) {
+      // 3. Update Status
+      when (val state = updateState) {
+        is UpdateDownloadState.Idle -> {
+          AppPrimaryButton(
+            text = "فحص التحديثات",
+            icon = AppIcons.Refresh,
+            onClick = { startCheck() },
+            modifier = Modifier.fillMaxWidth(),
+            testTag = "btn_start_check_update"
+          )
+        }
+
+        is UpdateDownloadState.Checking -> {
+          AppCardContainer(backgroundColor = AppColors.SurfaceAlt) {
+            AppStatusState(
+              message = "جاري الفحص عن تحديثات...",
+              isLoading = true
+            )
+          }
+        }
+
+        is UpdateDownloadState.UpToDate -> {
+          AppCardContainer(borderColor = AppColors.Success, backgroundColor = AppColors.SurfaceAlt) {
             Column(
               modifier = Modifier
                 .fillMaxWidth()
-                .padding(12.dp),
+                .padding(14.dp),
+              horizontalAlignment = Alignment.CenterHorizontally,
+              verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+              Icon(
+                imageVector = AppIcons.Check,
+                contentDescription = null,
+                tint = AppColors.Success,
+                modifier = Modifier.size(28.dp)
+              )
+              Text(
+                text = "التطبيق محدّث (v${state.currentVersion})".toWesternDigits(),
+                color = AppColors.TextPrimary,
+                fontSize = 15.5.sp,
+                fontWeight = FontWeight.Bold
+              )
+              Text(
+                text = "الأحدث: ${state.latestInfo?.tagName ?: state.currentVersion}".toWesternDigits(),
+                color = AppColors.TextSecondary,
+                fontSize = 13.sp
+              )
+              if (state.latestInfo != null) {
+                AppPrimaryButton(
+                  text = "إعادة التثبيت (${state.latestInfo.tagName})",
+                  icon = AppIcons.Download,
+                  onClick = { startDownload(state.latestInfo) },
+                  modifier = Modifier.fillMaxWidth(),
+                  testTag = "btn_force_download_update"
+                )
+              }
+              AppOutlineButton(
+                text = "فحص مجدداً",
+                icon = AppIcons.Refresh,
+                onClick = { startCheck() },
+                modifier = Modifier.fillMaxWidth()
+              )
+            }
+          }
+        }
+
+        is UpdateDownloadState.UpdateAvailable -> {
+          val info = state.info
+          AppCardContainer(borderColor = AppColors.Accent, backgroundColor = AppColors.SurfaceAlt) {
+            Column(
+              modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
               verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
               Row(
@@ -298,547 +344,233 @@ fun AppUpdateDialog(
                 verticalAlignment = Alignment.CenterVertically
               ) {
                 Text(
-                  text = "المصدر:",
-                  color = Color.LightGray,
-                  fontSize = 14.sp,
+                  text = "تحديث جديد: ${info.tagName}".toWesternDigits(),
+                  color = AppColors.TextPrimary,
+                  fontSize = 16.sp,
                   fontWeight = FontWeight.Bold
                 )
-                Text(
-                  text = if (isEditingRepo) "إلغاء" else "تعديل ⚙️",
-                  color = CinemaAccent,
-                  fontSize = 13.5.sp,
-                  fontWeight = FontWeight.Bold,
-                  modifier = Modifier
-                    .clickable { isEditingRepo = !isEditingRepo }
-                    .padding(horizontal = 6.dp, vertical = 3.dp)
-                )
+                if (info.fileSizeBytes > 0) {
+                  Text(
+                    text = formatWestern("%.1f MB", info.fileSizeBytes / (1024f * 1024f)),
+                    color = AppColors.Accent,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold
+                  )
+                }
               }
 
-              if (isEditingRepo) {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                  OutlinedTextField(
-                    value = repoInput,
-                    onValueChange = { repoInput = it },
-                    label = { Text("المستودع (user/repo)", fontSize = 13.sp) },
-                    colors = OutlinedTextFieldDefaults.colors(
-                      focusedTextColor = Color.White,
-                      unfocusedTextColor = Color.White,
-                      focusedBorderColor = CinemaAccent,
-                      unfocusedBorderColor = CinemaBorder
-                    ),
-                    modifier = Modifier.fillMaxWidth(),
-                    singleLine = true
-                  )
-                  OutlinedTextField(
-                    value = tokenInput,
-                    onValueChange = { tokenInput = it },
-                    label = { Text("Token (اختياري)", fontSize = 13.sp) },
-                    placeholder = { Text("ghp_xxxxxxxxxxxx", fontSize = 13.sp) },
-                    colors = OutlinedTextFieldDefaults.colors(
-                      focusedTextColor = Color.White,
-                      unfocusedTextColor = Color.White,
-                      focusedBorderColor = CinemaAccent,
-                      unfocusedBorderColor = CinemaBorder
-                    ),
-                    modifier = Modifier.fillMaxWidth(),
-                    singleLine = true
-                  )
-                  Button(
-                    onClick = {
-                      repository.setGitHubRepo(repoInput)
-                      repository.setGitHubToken(tokenInput)
-                      isEditingRepo = false
-                      Toast.makeText(context, "تم الحفظ", Toast.LENGTH_SHORT).show()
-                      startCheck()
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = CinemaAccent),
-                    modifier = Modifier.fillMaxWidth().heightIn(min = 46.dp)
-                  ) {
-                    Text("حفظ وفحص", color = Color.Black, fontWeight = FontWeight.Bold, fontSize = 14.5.sp)
-                  }
-                }
-              } else {
+              if (info.releaseNotes.isNotBlank()) {
                 Surface(
-                  shape = RoundedCornerShape(6.dp),
-                  color = CinemaDarkBackground,
+                  shape = AppRadius.ButtonShape,
+                  color = AppColors.Background,
+                  border = BorderStroke(1.dp, AppColors.Border),
                   modifier = Modifier.fillMaxWidth()
                 ) {
                   Text(
-                    text = repoInput,
-                    color = CinemaAccent,
-                    fontSize = 14.5.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                    text = info.releaseNotes,
+                    color = AppColors.TextSecondary,
+                    fontSize = 13.sp,
+                    modifier = Modifier.padding(10.dp)
                   )
                 }
               }
-            }
-          }
 
-          // 4. Update Status and Action Button
-          when (val state = updateState) {
-            is UpdateDownloadState.Idle -> {
-              TvDialogButton(
-                text = "فحص التحديثات",
-                icon = Icons.Default.Refresh,
-                containerColor = CinemaPrimary,
-                contentColor = Color.White,
-                onClick = { startCheck() },
-                testTag = "btn_start_check_update"
+              AppPrimaryButton(
+                text = "تنزيل وتثبيت",
+                icon = AppIcons.Download,
+                onClick = { startDownload(info) },
+                modifier = Modifier.fillMaxWidth(),
+                testTag = "btn_download_update"
               )
             }
+          }
+        }
 
-            is UpdateDownloadState.Checking -> {
-              Surface(
-                shape = RoundedCornerShape(12.dp),
-                color = CinemaSurface,
-                modifier = Modifier.fillMaxWidth()
+        is UpdateDownloadState.Downloading -> {
+          AppCardContainer(backgroundColor = AppColors.SurfaceAlt) {
+            Column(
+              modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+              verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
               ) {
-                Row(
-                  modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(14.dp),
-                  verticalAlignment = Alignment.CenterVertically,
-                  horizontalArrangement = Arrangement.Center
-                ) {
-                  CircularProgressIndicator(
-                    modifier = Modifier.size(24.dp),
-                    color = CinemaAccent,
-                    strokeWidth = 2.5.dp
-                  )
-                  Spacer(modifier = Modifier.width(10.dp))
-                  Text(
-                    text = "جاري الفحص...",
-                    color = Color.White,
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.Bold
-                  )
-                }
+                Text(
+                  text = "جاري التنزيل...",
+                  color = AppColors.TextPrimary,
+                  fontSize = 14.5.sp,
+                  fontWeight = FontWeight.Bold
+                )
+                TvBadge(text = "${(downloadProgress * 100).toInt()}%", color = AppColors.Accent)
               }
-            }
 
-            is UpdateDownloadState.UpToDate -> {
-              Surface(
-                shape = RoundedCornerShape(12.dp),
-                color = CinemaSuccess.copy(alpha = 0.12f),
-                border = androidx.compose.foundation.BorderStroke(1.dp, CinemaSuccess.copy(alpha = 0.4f)),
-                modifier = Modifier.fillMaxWidth()
-              ) {
-                Column(
-                  modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(14.dp),
-                  horizontalAlignment = Alignment.CenterHorizontally,
-                  verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                  Icon(
-                    imageVector = Icons.Default.CheckCircle,
-                    contentDescription = null,
-                    tint = CinemaSuccess,
-                    modifier = Modifier.size(34.dp)
-                  )
-                  Text(
-                    text = "التطبيق محدّث (v${state.currentVersion})",
-                    color = Color.White,
-                    fontSize = 16.5.sp,
-                    fontWeight = FontWeight.ExtraBold
-                  )
-                  Text(
-                    text = "الأحدث: ${state.latestInfo?.tagName ?: state.currentVersion}",
-                    color = Color.LightGray,
-                    fontSize = 14.sp
-                  )
-                  if (state.latestInfo != null) {
-                    TvDialogButton(
-                      text = "إعادة التثبيت (${state.latestInfo.tagName})",
-                      icon = Icons.Default.Download,
-                      containerColor = CinemaSuccess,
-                      contentColor = Color.Black,
-                      onClick = { startDownload(state.latestInfo) },
-                      testTag = "btn_force_download_update"
-                    )
-                  }
-                  OutlinedButton(
-                    onClick = { startCheck() },
-                    colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White),
-                    modifier = Modifier.heightIn(min = 44.dp)
-                  ) {
-                    Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(17.dp))
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("فحص مجدداً", fontSize = 14.sp, fontWeight = FontWeight.Bold)
-                  }
-                }
-              }
-            }
+              LinearProgressIndicator(
+                progress = { downloadProgress.coerceIn(0f, 1f) },
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .height(6.dp)
+                  .clip(AppRadius.PillShape),
+                color = AppColors.Accent,
+                trackColor = AppColors.Border
+              )
 
-            is UpdateDownloadState.UpdateAvailable -> {
-              val info = state.info
-              Surface(
-                shape = RoundedCornerShape(12.dp),
-                color = CinemaSurface,
-                border = androidx.compose.foundation.BorderStroke(1.dp, CinemaAccent),
-                modifier = Modifier.fillMaxWidth()
-              ) {
-                Column(
-                  modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(14.dp),
-                  verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                  Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                  ) {
-                    Row(
-                      verticalAlignment = Alignment.CenterVertically,
-                      horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                      Icon(
-                        imageVector = Icons.Default.CloudDownload,
-                        contentDescription = null,
-                        tint = CinemaAccent,
-                        modifier = Modifier.size(20.dp)
-                      )
-                      Text(
-                        text = "تحديث جديد: ${info.tagName}",
-                        color = Color.White,
-                        fontSize = 17.sp,
-                        fontWeight = FontWeight.ExtraBold
-                      )
-                    }
-                    if (info.fileSizeBytes > 0) {
-                      val sizeMB = String.format("%.1f MB", info.fileSizeBytes / (1024f * 1024f))
-                      Text(
-                        text = sizeMB,
-                        color = CinemaAccent,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Bold
-                      )
-                    }
-                  }
-
-                  if (info.releaseNotes.isNotBlank()) {
-                    Surface(
-                      shape = RoundedCornerShape(8.dp),
-                      color = CinemaDarkBackground,
-                      modifier = Modifier.fillMaxWidth()
-                    ) {
-                      Text(
-                        text = info.releaseNotes,
-                        color = Color.White,
-                        fontSize = 13.5.sp,
-                        modifier = Modifier.padding(10.dp)
-                      )
-                    }
-                  }
-
-                  TvDialogButton(
-                    text = "تنزيل وتثبيت",
-                    icon = Icons.Default.Download,
-                    containerColor = CinemaSuccess,
-                    contentColor = Color.Black,
-                    onClick = { startDownload(info) },
-                    testTag = "btn_download_update"
-                  )
-                }
-              }
-            }
-
-            is UpdateDownloadState.Downloading -> {
-              Surface(
-                shape = RoundedCornerShape(12.dp),
-                color = CinemaSurface,
-                border = androidx.compose.foundation.BorderStroke(1.dp, CinemaBorder),
-                modifier = Modifier.fillMaxWidth()
-              ) {
-                Column(
-                  modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(14.dp),
-                  verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                  Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                  ) {
-                    Text(
-                      text = "جاري التنزيل...",
-                      color = Color.White,
-                      fontSize = 15.sp,
-                      fontWeight = FontWeight.Bold,
-                      maxLines = 1,
-                      overflow = TextOverflow.Ellipsis,
-                      modifier = Modifier.weight(1f)
-                    )
-                    Surface(
-                      color = CinemaAccent.copy(alpha = 0.16f),
-                      shape = RoundedCornerShape(8.dp),
-                      border = androidx.compose.foundation.BorderStroke(1.dp, CinemaAccent.copy(alpha = 0.5f))
-                    ) {
-                      Text(
-                        text = "${(downloadProgress * 100).toInt()}%",
-                        color = CinemaAccent,
-                        fontSize = 15.5.sp,
-                        fontWeight = FontWeight.ExtraBold,
-                        maxLines = 1,
-                        softWrap = false,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-                      )
-                    }
-                  }
-
-                  LinearProgressIndicator(
-                    progress = { downloadProgress },
-                    modifier = Modifier
-                      .fillMaxWidth()
-                      .height(7.dp)
-                      .clip(RoundedCornerShape(4.dp)),
-                    color = CinemaAccent,
-                    trackColor = CinemaSurfaceVariant
-                  )
-
-                  val cleanDownloaded = downloadedSizeText.replace("MB", "", ignoreCase = true).trim()
-                  val cleanTotal = totalSizeText.replace("MB", "", ignoreCase = true).trim()
-                  Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                  ) {
-                    Text(
-                      text = "$cleanDownloaded / $cleanTotal MB",
-                      color = Color.LightGray,
-                      fontSize = 13.5.sp,
-                      maxLines = 1,
-                      overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                      text = "APK",
-                      color = CinemaSuccess,
-                      fontSize = 12.5.sp,
-                      fontWeight = FontWeight.Bold,
-                      maxLines = 1,
-                      softWrap = false
-                    )
-                  }
-                }
-              }
-            }
-
-            is UpdateDownloadState.ReadyToInstall -> {
-              val apkCheck = remember(state.apkFile.absolutePath, state.apkFile.length()) {
-                updateManager.inspectDownloadedApk(state.apkFile)
-              }
-              val hasConflict = apkCheck.status != ApkInstallCheckStatus.OK
-
-              Surface(
-                shape = RoundedCornerShape(12.dp),
-                color = if (hasConflict) Color(0xFF332211) else CinemaSuccess.copy(alpha = 0.15f),
-                border = androidx.compose.foundation.BorderStroke(
-                  1.5.dp,
-                  if (hasConflict) Color(0xFFFFB74D) else CinemaSuccess
-                ),
-                modifier = Modifier.fillMaxWidth()
-              ) {
-                Column(
-                  modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(14.dp),
-                  verticalArrangement = Arrangement.spacedBy(8.dp),
-                  horizontalAlignment = Alignment.CenterHorizontally
-                ) {
-                  Icon(
-                    imageVector = Icons.Default.CheckCircle,
-                    contentDescription = null,
-                    tint = if (hasConflict) Color(0xFFFFB74D) else CinemaSuccess,
-                    modifier = Modifier.size(36.dp)
-                  )
-                  Text(
-                    text = if (hasConflict) {
-                      "⚠️ تعارض في الحزمة"
-                    } else {
-                      "جاهز للتثبيت ✓"
-                    },
-                    color = Color.White,
-                    fontSize = 16.5.sp,
-                    fontWeight = FontWeight.ExtraBold,
-                    textAlign = TextAlign.Center
-                  )
-
-                  if (hasConflict) {
-                    Surface(
-                      shape = RoundedCornerShape(8.dp),
-                      color = Color(0xFF24140A),
-                      border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFFFFB74D).copy(alpha = 0.6f)),
-                      modifier = Modifier.fillMaxWidth()
-                    ) {
-                      Column(
-                        modifier = Modifier.padding(10.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
-                      ) {
-                        Text(
-                          text = apkCheck.warningMessageArabic,
-                          color = Color(0xFFFFE0B2),
-                          fontSize = 13.5.sp
-                        )
-                        Text(
-                          text = "المثبت: ${apkCheck.installedVersionCode} | ${updateManager.getShortFingerprint(apkCheck.installedSha256)}",
-                          color = Color.LightGray,
-                          fontSize = 12.5.sp
-                        )
-                        Text(
-                          text = "الجديد: ${apkCheck.apkVersionCode} | ${updateManager.getShortFingerprint(apkCheck.apkSha256)}",
-                          color = Color(0xFFFFCC80),
-                          fontSize = 12.5.sp
-                        )
-                      }
-                    }
-                  } else {
-                    Text(
-                      text = "الإصدار ${apkCheck.installedVersionCode} ➔ ${apkCheck.apkVersionCode}",
-                      color = Color.LightGray,
-                      fontSize = 14.sp,
-                      textAlign = TextAlign.Center
-                    )
-                  }
-
-                  TvDialogButton(
-                    text = if (hasConflict) "تثبيت على أي حال" else "تثبيت الآن",
-                    icon = Icons.Default.SystemUpdate,
-                    containerColor = if (hasConflict) Color(0xFFFFB74D) else CinemaSuccess,
-                    contentColor = Color.Black,
-                    onClick = { installApk(state.apkFile) },
-                    testTag = "btn_install_apk"
-                  )
-                }
-              }
-            }
-
-            is UpdateDownloadState.Error -> {
-              Surface(
-                shape = RoundedCornerShape(12.dp),
-                color = Color(0xFF331414),
-                border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFFFF5252)),
-                modifier = Modifier.fillMaxWidth()
-              ) {
-                Column(
-                  modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(12.dp),
-                  verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                  Text(
-                    text = "⚠️ تعذر التحديث",
-                    color = Color(0xFFFF5252),
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.Bold
-                  )
-                  Text(
-                    text = state.message,
-                    color = Color.White,
-                    fontSize = 13.5.sp
-                  )
-                  TvDialogButton(
-                    text = "إعادة المحاولة",
-                    icon = Icons.Default.Refresh,
-                    containerColor = CinemaSurface,
-                    contentColor = Color.White,
-                    onClick = { startCheck() },
-                    testTag = "btn_retry_check"
-                  )
-                }
-              }
+              val cleanDownloaded = downloadedSizeText.replace("MB", "", ignoreCase = true).trim()
+              val cleanTotal = totalSizeText.replace("MB", "", ignoreCase = true).trim()
+              Text(
+                text = "$cleanDownloaded / $cleanTotal MB".toWesternDigits(),
+                color = AppColors.TextSecondary,
+                fontSize = 12.5.sp
+              )
             }
           }
+        }
 
-          // 5. Local Backup & Restore Box
-          Surface(
-            shape = RoundedCornerShape(12.dp),
-            color = CinemaSurfaceVariant.copy(alpha = 0.3f),
-            border = androidx.compose.foundation.BorderStroke(1.dp, CinemaBorder)
+        is UpdateDownloadState.ReadyToInstall -> {
+          val apkCheck = remember(state.apkFile.absolutePath, state.apkFile.length()) {
+            updateManager.inspectDownloadedApk(state.apkFile)
+          }
+          val hasConflict = apkCheck.status != ApkInstallCheckStatus.OK
+
+          AppCardContainer(
+            borderColor = if (hasConflict) AppColors.Danger else AppColors.Success,
+            backgroundColor = AppColors.SurfaceAlt
           ) {
             Column(
               modifier = Modifier
                 .fillMaxWidth()
-                .padding(12.dp),
-              verticalArrangement = Arrangement.spacedBy(8.dp)
+                .padding(14.dp),
+              verticalArrangement = Arrangement.spacedBy(8.dp),
+              horizontalAlignment = Alignment.CenterHorizontally
             ) {
-              Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+              Icon(
+                imageVector = if (hasConflict) AppIcons.AlertCircle else AppIcons.Check,
+                contentDescription = null,
+                tint = if (hasConflict) AppColors.Danger else AppColors.Success,
+                modifier = Modifier.size(28.dp)
+              )
+              Text(
+                text = if (hasConflict) "تعارض في الحزمة" else "جاهز للتثبيت",
+                color = AppColors.TextPrimary,
+                fontSize = 15.5.sp,
+                fontWeight = FontWeight.Bold,
+                textAlign = TextAlign.Center
+              )
+              if (hasConflict) {
                 Text(
-                  text = "💾 نسخة احتياطية",
-                  color = Color.White,
-                  fontSize = 15.sp,
-                  fontWeight = FontWeight.Bold
+                  text = apkCheck.warningMessageArabic,
+                  color = AppColors.Danger,
+                  fontSize = 13.sp,
+                  textAlign = TextAlign.Center
                 )
+              } else {
                 Text(
-                  text = "السجل والمفضلة والحلقات المشاهدة وقائمة التالي",
-                  color = Color.LightGray,
-                  fontSize = 12.5.sp
+                  text = "الإصدار ${apkCheck.installedVersionCode} -> ${apkCheck.apkVersionCode}".toWesternDigits(),
+                  color = AppColors.TextSecondary,
+                  fontSize = 13.sp
                 )
               }
-
-              Row(
+              AppPrimaryButton(
+                text = if (hasConflict) "تثبيت على أي حال" else "تثبيت الآن",
+                icon = AppIcons.Download,
+                containerColor = if (hasConflict) AppColors.Danger else AppColors.Accent,
+                contentColor = if (hasConflict) AppColors.TextPrimary else AppColors.OnAccent,
+                onClick = { installApk(state.apkFile) },
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-              ) {
-                OutlinedButton(
-                  onClick = {
-                    val json = repository.exportUserDataJson()
-                    try {
-                      val backupFile = File(context.filesDir, "savant_tv_backup.json")
-                      backupFile.writeText(json)
-                      Toast.makeText(context, "✅ تم حفظ النسخة الاحتياطية بنجاح", Toast.LENGTH_SHORT).show()
-                    } catch (e: Exception) {
-                      Toast.makeText(context, "فشل الحفظ: ${e.message}", Toast.LENGTH_SHORT).show()
-                    }
-                  },
-                  colors = ButtonDefaults.outlinedButtonColors(contentColor = CinemaAccent),
-                  modifier = Modifier
-                    .weight(1f)
-                    .heightIn(min = 44.dp)
-                    .testTag("btn_backup_export_open")
-                ) {
-                  Icon(Icons.Default.Save, contentDescription = null, modifier = Modifier.size(17.dp))
-                  Spacer(modifier = Modifier.width(5.dp))
-                  Text("حفظ", fontSize = 14.sp, fontWeight = FontWeight.Bold)
-                }
-
-                OutlinedButton(
-                  onClick = { showAdminRestorePrompt = true },
-                  colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White),
-                  modifier = Modifier
-                    .weight(1f)
-                    .heightIn(min = 44.dp)
-                    .testTag("btn_backup_restore_locked")
-                ) {
-                  Icon(Icons.Default.FolderZip, contentDescription = null, modifier = Modifier.size(17.dp))
-                  Spacer(modifier = Modifier.width(5.dp))
-                  Text("استرجاع 🔒", fontSize = 14.sp, fontWeight = FontWeight.Bold)
-                }
-              }
+                testTag = "btn_install_apk"
+              )
             }
           }
         }
+
+        is UpdateDownloadState.Error -> {
+          AppCardContainer(borderColor = AppColors.Danger, backgroundColor = AppColors.SurfaceAlt) {
+            AppStatusState(
+              message = state.message,
+              icon = AppIcons.AlertCircle,
+              isError = true,
+              actionLabel = "إعادة المحاولة",
+              onAction = { startCheck() },
+              testTag = "btn_retry_check"
+            )
+          }
+        }
       }
+
+      // 4. Local Backup & Restore
+      AppCardContainer(backgroundColor = AppColors.SurfaceAlt) {
+        Column(
+          modifier = Modifier
+            .fillMaxWidth()
+            .padding(12.dp),
+          verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+          Text(
+            text = "النسخة الاحتياطية",
+            color = AppColors.TextPrimary,
+            fontSize = 14.5.sp,
+            fontWeight = FontWeight.Bold
+          )
+          Text(
+            text = "السجل والمفضلة والحلقات المشاهدة وقائمة التالي",
+            color = AppColors.TextSecondary,
+            fontSize = 12.5.sp
+          )
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+          ) {
+            AppOutlineButton(
+              text = "حفظ",
+              icon = AppIcons.Download,
+              borderColor = AppColors.Accent,
+              contentColor = AppColors.Accent,
+              onClick = {
+                val json = repository.exportUserDataJson()
+                try {
+                  val backupFile = File(context.filesDir, "savant_tv_backup.json")
+                  backupFile.writeText(json)
+                  Toast.makeText(context, "تم حفظ النسخة الاحتياطية بنجاح", Toast.LENGTH_SHORT).show()
+                } catch (e: Exception) {
+                  Toast.makeText(context, "فشل الحفظ: ${e.message}", Toast.LENGTH_SHORT).show()
+                }
+              },
+              modifier = Modifier.weight(1f),
+              testTag = "btn_backup_export_open"
+            )
+            AppOutlineButton(
+              text = "استرجاع",
+              icon = AppIcons.Lock,
+              onClick = { showAdminRestorePrompt = true },
+              modifier = Modifier.weight(1f),
+              testTag = "btn_backup_restore_locked"
+            )
+          }
+        }
+      }
+
+      Spacer(modifier = Modifier.height(4.dp))
     }
   }
 
   if (showAdminRestorePrompt) {
     AdminPasswordDialog(
       title = "استرجاع النسخة الاحتياطية",
-      subtitle = "أدخل كلمة مرور المسؤول لاستعادة الإعدادات والنسخة الاحتياطية",
+      subtitle = "أدخل كلمة مرور المسؤول لاستعادة النسخة الاحتياطية",
       onVerified = {
         showAdminRestorePrompt = false
         try {
           val backupFile = File(context.filesDir, "savant_tv_backup.json")
           if (backupFile.exists()) {
             val success = repository.restoreUserDataJson(backupFile.readText())
-            if (success) {
-              Toast.makeText(context, "✅ تم الاسترجاع بنجاح", Toast.LENGTH_SHORT).show()
-            } else {
-              Toast.makeText(context, "ملف غير صالح", Toast.LENGTH_SHORT).show()
-            }
+            Toast.makeText(
+              context,
+              if (success) "تم الاسترجاع بنجاح" else "ملف غير صالح",
+              Toast.LENGTH_SHORT
+            ).show()
           } else {
             Toast.makeText(context, "لا توجد نسخة سابقة", Toast.LENGTH_SHORT).show()
           }
@@ -847,50 +579,6 @@ fun AppUpdateDialog(
         }
       },
       onDismiss = { showAdminRestorePrompt = false }
-    )
-  }
-}
-
-@Composable
-private fun TvDialogButton(
-  text: String,
-  icon: androidx.compose.ui.graphics.vector.ImageVector,
-  containerColor: Color,
-  contentColor: Color,
-  onClick: () -> Unit,
-  testTag: String,
-  modifier: Modifier = Modifier
-) {
-  val interactionSource = remember { MutableInteractionSource() }
-  val isFocused by interactionSource.collectIsFocusedAsState()
-
-  Button(
-    onClick = onClick,
-    interactionSource = interactionSource,
-    colors = ButtonDefaults.buttonColors(
-      containerColor = if (isFocused) CinemaFocusGlow else containerColor,
-      contentColor = if (isFocused) Color.Black else contentColor
-    ),
-    shape = RoundedCornerShape(10.dp),
-    modifier = modifier
-      .fillMaxWidth()
-      .defaultMinSize(minHeight = 50.dp)
-      .scale(if (isFocused) 1.02f else 1.0f)
-      .border(
-        width = if (isFocused) 2.dp else 0.dp,
-        color = if (isFocused) Color.White else Color.Transparent,
-        shape = RoundedCornerShape(10.dp)
-      )
-      .focusable(interactionSource = interactionSource)
-      .testTag(testTag)
-  ) {
-    Icon(imageVector = icon, contentDescription = null, modifier = Modifier.size(20.dp))
-    Spacer(modifier = Modifier.width(8.dp))
-    Text(
-      text = text,
-      fontSize = 15.5.sp,
-      fontWeight = FontWeight.ExtraBold,
-      textAlign = TextAlign.Center
     )
   }
 }

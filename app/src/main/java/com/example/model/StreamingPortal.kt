@@ -242,7 +242,11 @@ data class HistoryEntry(
   val timestamp: Long = System.currentTimeMillis(),
   val seasonNumber: Int = 0,
   val episodeNumber: Int = 0,
-  val isSeries: Boolean = false
+  val isSeries: Boolean = false,
+  val fromTraktSync: Boolean = false,
+  val traktPlaybackId: Long = 0L,
+  val traktProgressPercent: Float = 0f,
+  val traktRuntimeMinutes: Int = 0
 )
 
 enum class ControlMode {

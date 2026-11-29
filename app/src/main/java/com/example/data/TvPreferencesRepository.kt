@@ -10,6 +10,9 @@ import com.example.model.StreamingPortal
 import com.example.model.SubtitleEdgeStyle
 import com.example.model.SubtitleStyleConfig
 import com.example.model.TraktCalendarItem
+import com.example.model.TraktExcludedReason
+import com.example.model.TraktExcludedShow
+import com.example.model.TraktPlaybackProgressItem
 import com.example.model.TraktWatchlistItem
 import com.example.model.UpNextItem
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -30,6 +33,13 @@ data class PlaybackProgressRecord(
   val positionMs: Long,
   val durationMs: Long,
   val updatedAtMs: Long = System.currentTimeMillis()
+)
+
+data class ResolvedResumeHint(
+  val positionMs: Long = 0L,
+  val progressPercent: Float = 0f,
+  val fromTraktSync: Boolean = false,
+  val updatedAtMs: Long = 0L
 )
 
 class TvPreferencesRepository(context: Context) {
@@ -67,6 +77,11 @@ class TvPreferencesRepository(context: Context) {
   private val _audioBoostPercentFlow = MutableStateFlow(100)
   val audioBoostPercentFlow: StateFlow<Int> = _audioBoostPercentFlow.asStateFlow()
 
+  private val _lightweightModeFlow = MutableStateFlow(
+    android.os.Build.VERSION.SDK_INT <= android.os.Build.VERSION_CODES.N_MR1
+  )
+  val lightweightModeFlow: StateFlow<Boolean> = _lightweightModeFlow.asStateFlow()
+
   private val _watchedEpisodesFlow = MutableStateFlow<Set<String>>(emptySet())
   val watchedEpisodesFlow: StateFlow<Set<String>> = _watchedEpisodesFlow.asStateFlow()
 
@@ -94,6 +109,12 @@ class TvPreferencesRepository(context: Context) {
   private val _traktSyncStatsFlow = MutableStateFlow(TraktSyncStats())
   val traktSyncStatsFlow: StateFlow<TraktSyncStats> = _traktSyncStatsFlow.asStateFlow()
 
+  private val _traktExcludedShowsFlow = MutableStateFlow<List<TraktExcludedShow>>(emptyList())
+  val traktExcludedShowsFlow: StateFlow<List<TraktExcludedShow>> = _traktExcludedShowsFlow.asStateFlow()
+
+  private val _traktPlaybackProgressFlow = MutableStateFlow<List<TraktPlaybackProgressItem>>(emptyList())
+  val traktPlaybackProgressFlow: StateFlow<List<TraktPlaybackProgressItem>> = _traktPlaybackProgressFlow.asStateFlow()
+
   private val _traktLastSyncErrorFlow = MutableStateFlow<String?>(null)
   val traktLastSyncErrorFlow: StateFlow<String?> = _traktLastSyncErrorFlow.asStateFlow()
 
@@ -107,11 +128,15 @@ class TvPreferencesRepository(context: Context) {
     _autoPlayNextEpisodeFlow.value = prefs.getBoolean(KEY_AUTO_PLAY_NEXT_EPISODE, true)
     _strictIframeSandboxFlow.value = prefs.getBoolean(KEY_STRICT_IFRAME_SANDBOX, true)
     _blockedAdsCountFlow.value = prefs.getInt(KEY_BLOCKED_ADS_COUNT, 0).coerceAtLeast(0)
-    _audioBoostPercentFlow.value = prefs.getInt(KEY_AUDIO_BOOST_PERCENT, 100).coerceIn(0, 300)
+    _audioBoostPercentFlow.value = prefs.getInt(KEY_AUDIO_BOOST_PERCENT, 100).coerceIn(0, 400)
+    val defaultLightweight = android.os.Build.VERSION.SDK_INT <= android.os.Build.VERSION_CODES.N_MR1
+    _lightweightModeFlow.value = prefs.getBoolean(KEY_LIGHTWEIGHT_MODE, defaultLightweight)
     _traktUsernameFlow.value = prefs.getString(KEY_TRAKT_USERNAME, "") ?: ""
     _traktConnectedFlow.value = !(prefs.getString(KEY_TRAKT_ACCESS_TOKEN, "") ?: "").isBlank()
     _traktLastSyncMsFlow.value = prefs.getLong(KEY_TRAKT_LAST_SYNC_MS, 0L)
     loadTraktSyncStats()
+    loadTraktExcludedShows()
+    loadTraktPlaybackProgress()
     loadWatchedEpisodes()
     // Throw away any legacy locally stored Next to Watch data on deploy
     if (prefs.contains(LEGACY_KEY_UP_NEXT_JSON)) {
@@ -348,12 +373,28 @@ class TvPreferencesRepository(context: Context) {
     return record
   }
 
+  /**
+   * Resolves the freshest cross-device resume position by comparing local saved position against
+   * Trakt's synced `/sync/playback` progress for the same normalized content key.
+   */
+  @Synchronized
+  fun getBestResumeHint(contentKey: String): ResolvedResumeHint {
+    if (contentKey.isBlank()) return ResolvedResumeHint()
+    val local = getPlaybackProgress(contentKey)
+    val trakt = _traktPlaybackProgressFlow.value.firstOrNull { it.contentKey == contentKey }
+    return selectBestResumeHint(local, trakt)
+  }
+
   @Synchronized
   fun clearPlaybackProgress(contentKey: String) {
     if (contentKey.isBlank()) return
     val map = loadAllPlaybackProgressLocked()
     if (map.remove(contentKey) != null) {
       persistPlaybackProgressLocked(map)
+    }
+    val remainingTrakt = _traktPlaybackProgressFlow.value.filterNot { it.contentKey == contentKey }
+    if (remainingTrakt.size != _traktPlaybackProgressFlow.value.size) {
+      persistTraktPlaybackProgressLocked(remainingTrakt)
     }
   }
 
@@ -426,9 +467,66 @@ class TvPreferencesRepository(context: Context) {
   fun getAudioBoostPercent(): Int = _audioBoostPercentFlow.value
 
   fun setAudioBoostPercent(percent: Int) {
-    val clamped = percent.coerceIn(0, 300)
+    val clamped = percent.coerceIn(0, 400)
     _audioBoostPercentFlow.value = clamped
     prefs.edit().putInt(KEY_AUDIO_BOOST_PERCENT, clamped).apply()
+  }
+
+  fun isLightweightModeEnabled(): Boolean = _lightweightModeFlow.value
+
+  fun setLightweightModeEnabled(enabled: Boolean) {
+    _lightweightModeFlow.value = enabled
+    prefs.edit().putBoolean(KEY_LIGHTWEIGHT_MODE, enabled).apply()
+  }
+
+  // Per-show remembered server & quality override (from Player "متقدم" section)
+  private fun loadShowOverridesMap(): MutableMap<String, Pair<String, String>> {
+    val map = LinkedHashMap<String, Pair<String, String>>()
+    val raw = prefs.getString(KEY_SHOW_OVERRIDES_JSON, null) ?: return map
+    try {
+      val obj = JSONObject(raw)
+      val keys = obj.keys()
+      while (keys.hasNext()) {
+        val k = keys.next()
+        val entry = obj.optJSONObject(k) ?: continue
+        map[k] = Pair(entry.optString("server", ""), entry.optString("quality", ""))
+      }
+    } catch (_: Exception) {}
+    return map
+  }
+
+  @Synchronized
+  fun saveShowPlaybackOverride(showTitle: String, serverName: String? = null, qualityId: String? = null) {
+    val key = buildNormalizedContentKey(showTitle, null, null, isSeries = false)
+    if (key.isBlank()) return
+    val map = loadShowOverridesMap()
+    val prev = map[key] ?: ("" to "")
+    val nextServer = serverName?.trim() ?: prev.first
+    val nextQuality = qualityId?.let { normalizeQualityId(it) } ?: prev.second
+    map.remove(key)
+    map[key] = nextServer to nextQuality
+    // Cap stored entries to 60 shows to keep SharedPreferences tiny
+    val trimmed = map.entries.toList().takeLast(60)
+    val root = JSONObject()
+    for ((k, pair) in trimmed) {
+      root.put(k, JSONObject().apply {
+        put("server", pair.first)
+        put("quality", pair.second)
+      })
+    }
+    prefs.edit().putString(KEY_SHOW_OVERRIDES_JSON, root.toString()).apply()
+  }
+
+  fun getShowPreferredServer(showTitle: String): String {
+    val key = buildNormalizedContentKey(showTitle, null, null, isSeries = false)
+    if (key.isBlank()) return ""
+    return loadShowOverridesMap()[key]?.first.orEmpty()
+  }
+
+  fun getShowPreferredQuality(showTitle: String): String {
+    val key = buildNormalizedContentKey(showTitle, null, null, isSeries = false)
+    if (key.isBlank()) return ""
+    return loadShowOverridesMap()[key]?.second.orEmpty()
   }
 
   // =========================================================================
@@ -610,6 +708,8 @@ class TvPreferencesRepository(context: Context) {
     _traktLastSyncMsFlow.value = 0L
     _traktCalendarFlow.value = emptyList()
     _traktWatchlistFlow.value = emptyList()
+    _traktExcludedShowsFlow.value = emptyList()
+    _traktPlaybackProgressFlow.value = emptyList()
     val editor = prefs.edit()
       .remove(KEY_TRAKT_ACCESS_TOKEN)
       .remove(KEY_TRAKT_REFRESH_TOKEN)
@@ -618,6 +718,8 @@ class TvPreferencesRepository(context: Context) {
       .remove(KEY_TRAKT_LAST_SYNC_MS)
       .remove(KEY_TRAKT_CALENDAR_JSON)
       .remove(KEY_TRAKT_WATCHLIST_JSON)
+      .remove(KEY_TRAKT_EXCLUDED_SHOWS_JSON)
+      .remove(KEY_TRAKT_PLAYBACK_PROGRESS_JSON)
     if (clearAppKeys) {
       editor.remove(KEY_TRAKT_CLIENT_ID).remove(KEY_TRAKT_CLIENT_SECRET)
       _traktKeysVersionFlow.value = System.currentTimeMillis()
@@ -761,6 +863,131 @@ class TvPreferencesRepository(context: Context) {
   @Synchronized
   fun setTraktLastSyncError(errorMsg: String?) {
     _traktLastSyncErrorFlow.value = errorMsg
+  }
+
+  private fun loadTraktExcludedShows() {
+    val raw = prefs.getString(KEY_TRAKT_EXCLUDED_SHOWS_JSON, null) ?: return
+    val list = mutableListOf<TraktExcludedShow>()
+    try {
+      val arr = JSONArray(raw)
+      for (i in 0 until arr.length()) {
+        val obj = arr.optJSONObject(i) ?: continue
+        val title = obj.optString("showTitle", "").trim()
+        if (title.isBlank()) continue
+        list.add(
+          TraktExcludedShow(
+            traktShowId = obj.optLong("traktShowId", 0L),
+            showTitle = title,
+            reason = TraktExcludedReason.fromId(obj.optString("reason", "completed")),
+            watchedCount = obj.optInt("watchedCount", 0),
+            airedCount = obj.optInt("airedCount", 0),
+            nextEpisodeLabel = obj.optString("nextEpisodeLabel", ""),
+            nextFirstAiredIso = obj.optString("nextFirstAiredIso", "")
+          )
+        )
+      }
+    } catch (_: Exception) {}
+    _traktExcludedShowsFlow.value = list
+  }
+
+  @Synchronized
+  fun saveTraktExcludedShows(items: List<TraktExcludedShow>) {
+    _traktExcludedShowsFlow.value = items
+    val arr = JSONArray()
+    for (item in items.take(80)) {
+      arr.put(
+        JSONObject().apply {
+          put("traktShowId", item.traktShowId)
+          put("showTitle", item.showTitle)
+          put("reason", item.reason.id)
+          put("watchedCount", item.watchedCount)
+          put("airedCount", item.airedCount)
+          put("nextEpisodeLabel", item.nextEpisodeLabel)
+          put("nextFirstAiredIso", item.nextFirstAiredIso)
+        }
+      )
+    }
+    prefs.edit().putString(KEY_TRAKT_EXCLUDED_SHOWS_JSON, arr.toString()).apply()
+  }
+
+  private fun loadTraktPlaybackProgress() {
+    val raw = prefs.getString(KEY_TRAKT_PLAYBACK_PROGRESS_JSON, null) ?: return
+    val list = mutableListOf<TraktPlaybackProgressItem>()
+    try {
+      val arr = JSONArray(raw)
+      for (i in 0 until arr.length()) {
+        val obj = arr.optJSONObject(i) ?: continue
+        val key = obj.optString("contentKey", "").trim()
+        val title = obj.optString("title", "").trim()
+        if (key.isBlank() || title.isBlank()) continue
+        list.add(
+          TraktPlaybackProgressItem(
+            playbackId = obj.optLong("playbackId", 0L),
+            contentKey = key,
+            title = title,
+            isMovie = obj.optBoolean("isMovie", false),
+            seasonNumber = obj.optInt("seasonNumber", 0),
+            episodeNumber = obj.optInt("episodeNumber", 0),
+            episodeTitle = obj.optString("episodeTitle", ""),
+            progressPercent = obj.optDouble("progressPercent", 0.0).toFloat(),
+            runtimeMinutes = obj.optInt("runtimeMinutes", 0),
+            pausedAtMs = obj.optLong("pausedAtMs", 0L),
+            traktId = obj.optLong("traktId", 0L),
+            imdbId = obj.optString("imdbId", ""),
+            traktSlug = obj.optString("traktSlug", "")
+          )
+        )
+      }
+    } catch (_: Exception) {}
+    _traktPlaybackProgressFlow.value = list.sortedByDescending { it.pausedAtMs }
+  }
+
+  private fun persistTraktPlaybackProgressLocked(items: List<TraktPlaybackProgressItem>) {
+    val ordered = items.sortedByDescending { it.pausedAtMs }.take(40)
+    _traktPlaybackProgressFlow.value = ordered
+    val arr = JSONArray()
+    for (item in ordered) {
+      arr.put(
+        JSONObject().apply {
+          put("playbackId", item.playbackId)
+          put("contentKey", item.contentKey)
+          put("title", item.title)
+          put("isMovie", item.isMovie)
+          put("seasonNumber", item.seasonNumber)
+          put("episodeNumber", item.episodeNumber)
+          put("episodeTitle", item.episodeTitle)
+          put("progressPercent", item.progressPercent.toDouble())
+          put("runtimeMinutes", item.runtimeMinutes)
+          put("pausedAtMs", item.pausedAtMs)
+          put("traktId", item.traktId)
+          put("imdbId", item.imdbId)
+          put("traktSlug", item.traktSlug)
+        }
+      )
+    }
+    prefs.edit().putString(KEY_TRAKT_PLAYBACK_PROGRESS_JSON, arr.toString()).apply()
+  }
+
+  /**
+   * Merges Trakt `/sync/playback` paused items from all user devices directly into Continue Watching
+   * (`_historyFlow`), deduplicating by normalized show/movie key so watching on TV appears on mobile and vice versa.
+   */
+  @Synchronized
+  fun mergeTraktPlaybackProgress(items: List<TraktPlaybackProgressItem>) {
+    persistTraktPlaybackProgressLocked(items)
+    if (items.isEmpty()) return
+
+    val defaultPortal = if (android.os.Build.VERSION.SDK_INT <= android.os.Build.VERSION_CODES.N_MR1) {
+      StreamingPortal.TOP_CINEMA
+    } else {
+      getActivePortal()
+    }
+    val mergedHistory = mergeTraktPlaybackIntoHistory(
+      existingHistory = _historyFlow.value,
+      traktItems = items,
+      defaultPortal = defaultPortal
+    )
+    saveHistory(mergedHistory.take(40))
   }
 
   private fun loadUpNextQueue() {
@@ -1039,13 +1266,24 @@ class TvPreferencesRepository(context: Context) {
     saveHistory(trimmed)
   }
 
-  fun removeHistoryEntry(id: String) {
+  fun removeHistoryEntry(id: String): HistoryEntry? {
+    val removed = _historyFlow.value.firstOrNull { it.id == id }
     val current = _historyFlow.value.filterNot { it.id == id }
     saveHistory(current)
+    if (removed != null && removed.traktPlaybackId > 0L) {
+      val updatedTrakt = _traktPlaybackProgressFlow.value.filterNot { it.playbackId == removed.traktPlaybackId }
+      if (updatedTrakt.size != _traktPlaybackProgressFlow.value.size) {
+        persistTraktPlaybackProgressLocked(updatedTrakt)
+      }
+    }
+    return removed
   }
 
-  fun clearHistory() {
+  fun clearHistory(): List<Long> {
+    val playbackIds = _historyFlow.value.mapNotNull { it.traktPlaybackId.takeIf { id -> id > 0L } }.distinct()
     saveHistory(emptyList())
+    persistTraktPlaybackProgressLocked(emptyList())
+    return playbackIds
   }
 
   private fun loadBookmarks() {
@@ -1149,7 +1387,11 @@ class TvPreferencesRepository(context: Context) {
             timestamp = obj.optLong("timestamp", System.currentTimeMillis()),
             seasonNumber = resolvedSeason,
             episodeNumber = resolvedEpisode,
-            isSeries = resolvedIsSeries
+            isSeries = resolvedIsSeries,
+            fromTraktSync = obj.optBoolean("fromTraktSync", false),
+            traktPlaybackId = obj.optLong("traktPlaybackId", 0L),
+            traktProgressPercent = obj.optDouble("traktProgressPercent", 0.0).toFloat(),
+            traktRuntimeMinutes = obj.optInt("traktRuntimeMinutes", 0)
           )
         )
       }
@@ -1170,6 +1412,10 @@ class TvPreferencesRepository(context: Context) {
         put("seasonNumber", item.seasonNumber)
         put("episodeNumber", item.episodeNumber)
         put("isSeries", item.isSeries)
+        put("fromTraktSync", item.fromTraktSync)
+        put("traktPlaybackId", item.traktPlaybackId)
+        put("traktProgressPercent", item.traktProgressPercent.toDouble())
+        put("traktRuntimeMinutes", item.traktRuntimeMinutes)
       }
       jsonArray.put(obj)
     }
@@ -1250,7 +1496,7 @@ class TvPreferencesRepository(context: Context) {
       if (root.has("sub_sync_offset")) editor.putLong(KEY_SUB_SYNC_OFFSET, root.getLong("sub_sync_offset"))
       if (root.has("watched_episodes")) editor.putString(KEY_WATCHED_EPISODES_JSON, root.getString("watched_episodes"))
       if (root.has("up_next_queue")) editor.putString(KEY_UP_NEXT_JSON, root.getString("up_next_queue"))
-      if (root.has("audio_boost_percent")) editor.putInt(KEY_AUDIO_BOOST_PERCENT, root.getInt("audio_boost_percent").coerceIn(0, 300))
+      if (root.has("audio_boost_percent")) editor.putInt(KEY_AUDIO_BOOST_PERCENT, root.getInt("audio_boost_percent").coerceIn(0, 400))
       if (root.has("strict_iframe_sandbox")) editor.putBoolean(KEY_STRICT_IFRAME_SANDBOX, root.getBoolean("strict_iframe_sandbox"))
       if (root.has("blocked_ads_count")) editor.putInt(KEY_BLOCKED_ADS_COUNT, root.getInt("blocked_ads_count").coerceAtLeast(0))
       editor.commit()
@@ -1262,7 +1508,7 @@ class TvPreferencesRepository(context: Context) {
       loadVideoResizeMode()
       loadWatchedEpisodes()
       loadUpNextQueue()
-      _audioBoostPercentFlow.value = prefs.getInt(KEY_AUDIO_BOOST_PERCENT, 100).coerceIn(0, 300)
+      _audioBoostPercentFlow.value = prefs.getInt(KEY_AUDIO_BOOST_PERCENT, 100).coerceIn(0, 400)
       _strictIframeSandboxFlow.value = prefs.getBoolean(KEY_STRICT_IFRAME_SANDBOX, true)
       _blockedAdsCountFlow.value = prefs.getInt(KEY_BLOCKED_ADS_COUNT, 0).coerceAtLeast(0)
       true
@@ -1313,6 +1559,8 @@ class TvPreferencesRepository(context: Context) {
     private const val KEY_TRAKT_LAST_SYNC_MS = "trakt_last_sync_ms_v1"
     private const val KEY_TRAKT_CALENDAR_JSON = "trakt_calendar_json_v2"
     private const val KEY_TRAKT_WATCHLIST_JSON = "trakt_watchlist_json_v2"
+    private const val KEY_TRAKT_EXCLUDED_SHOWS_JSON = "trakt_excluded_shows_json_v1"
+    private const val KEY_TRAKT_PLAYBACK_PROGRESS_JSON = "trakt_playback_progress_json_v1"
     private const val KEY_GITHUB_REPO = "github_repo_slug"
     private const val KEY_GITHUB_TOKEN = "github_pat_token"
     private const val KEY_SUB_TEXT_COLOR = "subtitle_text_color_argb"
@@ -1324,6 +1572,8 @@ class TvPreferencesRepository(context: Context) {
     private const val KEY_PREFERRED_VIDEO_QUALITY = "preferred_video_quality_v1"
     private const val KEY_AUTO_PLAY_NEXT_EPISODE = "auto_play_next_episode_enabled"
     private const val KEY_VIDEO_RESIZE_MODE = "video_resize_mode_v1"
+    private const val KEY_LIGHTWEIGHT_MODE = "lightweight_mode_v1"
+    private const val KEY_SHOW_OVERRIDES_JSON = "show_server_quality_overrides_v1"
     const val QUALITY_LOWEST = "lowest"
     const val QUALITY_AUTO = "auto"
     const val RESIZE_MODE_FILL = "fill"
@@ -1411,6 +1661,132 @@ class TvPreferencesRepository(context: Context) {
       } else {
         "movie:$cleaned"
       }
+    }
+
+    /**
+     * Pure conflict-resolution helper comparing local exact millisecond progress vs. Trakt synced
+     * `/sync/playback` percentage by freshest timestamp (`pausedAtMs` vs `updatedAtMs`).
+     */
+    fun selectBestResumeHint(
+      local: PlaybackProgressRecord?,
+      trakt: TraktPlaybackProgressItem?
+    ): ResolvedResumeHint {
+      val validLocal = local?.takeIf {
+        it.positionMs > 15_000L && (it.durationMs <= 0L || it.positionMs < (it.durationMs * 0.95).toLong())
+      }
+      val validTrakt = trakt?.takeIf { it.progressPercent in 1.0f..94.9f }
+
+      if (validLocal == null && validTrakt == null) return ResolvedResumeHint()
+      if (validLocal != null && validTrakt == null) {
+        val pct = if (validLocal.durationMs > 0L) {
+          ((validLocal.positionMs.toDouble() / validLocal.durationMs.toDouble()) * 100.0).toFloat()
+        } else 0f
+        return ResolvedResumeHint(
+          positionMs = validLocal.positionMs,
+          progressPercent = pct,
+          fromTraktSync = false,
+          updatedAtMs = validLocal.updatedAtMs
+        )
+      }
+      if (validLocal == null && validTrakt != null) {
+        val estimatedPosMs = if (validTrakt.runtimeMinutes > 0) {
+          (validTrakt.runtimeMinutes.toLong() * 60_000L * (validTrakt.progressPercent / 100.0)).toLong()
+        } else 0L
+        return ResolvedResumeHint(
+          positionMs = estimatedPosMs,
+          progressPercent = validTrakt.progressPercent,
+          fromTraktSync = true,
+          updatedAtMs = validTrakt.pausedAtMs
+        )
+      }
+      // Both exist: pick whichever device watched more recently (with 20s tolerance favoring local exact ms)
+      val loc = validLocal!!
+      val trk = validTrakt!!
+      return if (trk.pausedAtMs > loc.updatedAtMs + 20_000L) {
+        val estimatedPosMs = when {
+          loc.durationMs > 0L -> (loc.durationMs * (trk.progressPercent / 100.0)).toLong()
+          trk.runtimeMinutes > 0 -> (trk.runtimeMinutes.toLong() * 60_000L * (trk.progressPercent / 100.0)).toLong()
+          else -> 0L
+        }
+        ResolvedResumeHint(
+          positionMs = estimatedPosMs,
+          progressPercent = trk.progressPercent,
+          fromTraktSync = true,
+          updatedAtMs = trk.pausedAtMs
+        )
+      } else {
+        val pct = if (loc.durationMs > 0L) {
+          ((loc.positionMs.toDouble() / loc.durationMs.toDouble()) * 100.0).toFloat()
+        } else trk.progressPercent
+        ResolvedResumeHint(
+          positionMs = loc.positionMs,
+          progressPercent = pct,
+          fromTraktSync = false,
+          updatedAtMs = loc.updatedAtMs
+        )
+      }
+    }
+
+    /**
+     * Pure helper that merges Trakt paused playback items into local Continue Watching history
+     * without duplicating series or movies, preserving local watch URLs only when the episode still matches.
+     */
+    fun mergeTraktPlaybackIntoHistory(
+      existingHistory: List<HistoryEntry>,
+      traktItems: List<TraktPlaybackProgressItem>,
+      defaultPortal: StreamingPortal = StreamingPortal.TOP_CINEMA
+    ): List<HistoryEntry> {
+      val result = existingHistory.toMutableList()
+      for (tItem in traktItems) {
+        val traktBaseKey = buildNormalizedContentKey(tItem.title, null, null, isSeries = false)
+        if (traktBaseKey.isBlank()) continue
+
+        val matchIndex = result.indexOfFirst { entry ->
+          val entryIsSeries = entry.isSeries || entry.seasonNumber > 0 || entry.episodeNumber > 0
+          if (entryIsSeries == tItem.isMovie) return@indexOfFirst false
+          val entryBase = SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix(entry.title).ifBlank { entry.title }
+          val entryKey = buildNormalizedContentKey(entryBase, null, null, isSeries = false)
+          entryKey.isNotBlank() && entryKey == traktBaseKey
+        }
+
+        if (matchIndex >= 0) {
+          val existing = result[matchIndex]
+          val episodeChangedOnOtherDevice = !tItem.isMovie &&
+            (existing.seasonNumber != tItem.seasonNumber || existing.episodeNumber != tItem.episodeNumber) &&
+            tItem.pausedAtMs > existing.timestamp
+          val traktIsNewer = tItem.pausedAtMs > existing.timestamp
+
+          result[matchIndex] = existing.copy(
+            // Clear stale local URL if another device moved to a different episode so auto-resolve opens the right one!
+            url = if (episodeChangedOnOtherDevice) "" else existing.url,
+            seasonNumber = if (episodeChangedOnOtherDevice) tItem.seasonNumber else existing.seasonNumber,
+            episodeNumber = if (episodeChangedOnOtherDevice) tItem.episodeNumber else existing.episodeNumber,
+            timestamp = maxOf(existing.timestamp, tItem.pausedAtMs),
+            fromTraktSync = true,
+            traktPlaybackId = tItem.playbackId,
+            traktProgressPercent = if (traktIsNewer || existing.traktProgressPercent <= 0f) tItem.progressPercent else existing.traktProgressPercent,
+            traktRuntimeMinutes = if (tItem.runtimeMinutes > 0) tItem.runtimeMinutes else existing.traktRuntimeMinutes
+          )
+        } else {
+          result.add(
+            HistoryEntry(
+              id = "trakt_pb_${tItem.playbackId}_${tItem.contentKey.hashCode()}",
+              title = tItem.title,
+              url = "", // Empty URL triggers live cross-portal resolution on tap!
+              portal = defaultPortal,
+              timestamp = tItem.pausedAtMs,
+              seasonNumber = if (tItem.isMovie) 0 else tItem.seasonNumber,
+              episodeNumber = if (tItem.isMovie) 0 else tItem.episodeNumber,
+              isSeries = !tItem.isMovie,
+              fromTraktSync = true,
+              traktPlaybackId = tItem.playbackId,
+              traktProgressPercent = tItem.progressPercent,
+              traktRuntimeMinutes = tItem.runtimeMinutes
+            )
+          )
+        }
+      }
+      return result.sortedByDescending { it.timestamp }
     }
   }
 }

@@ -1,9 +1,10 @@
 package com.example.ui
 
 import android.graphics.Typeface
-import android.media.audiofx.LoudnessEnhancer
 import android.net.Uri
 import android.os.Build
+import com.example.audio.CleanAudioBoostController
+import com.example.audio.CleanAudioBoostMath
 import android.util.TypedValue
 import android.view.LayoutInflater
 import android.view.SurfaceView
@@ -63,6 +64,7 @@ import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.Subtitles
+import androidx.compose.material.icons.filled.VolumeOff
 import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material.icons.filled.Web
 import androidx.compose.material3.Button
@@ -141,6 +143,10 @@ import com.example.model.SubtitleEdgeStyle
 import com.example.model.SubtitleItem
 import com.example.model.SubtitleStyleConfig
 import com.example.model.VideoQualityOption
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import com.example.ui.theme.AppColors
+import com.example.ui.theme.AppRadius
 import com.example.ui.theme.CinemaAccent
 import com.example.ui.theme.CinemaBorder
 import com.example.ui.theme.CinemaDarkBackground
@@ -151,12 +157,14 @@ import com.example.ui.theme.CinemaSuccess
 import com.example.ui.theme.CinemaSurface
 import com.example.ui.theme.CinemaSurfaceVariant
 import com.example.ui.theme.ClipboxWhite
+import com.example.ui.theme.LocalLightweightMode
+import com.example.ui.theme.toWesternDigits
 import kotlinx.coroutines.delay
 import okhttp3.ConnectionPool
 import okhttp3.Protocol
 import java.io.IOException
 import java.util.concurrent.TimeUnit
-import kotlin.math.ln
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 @OptIn(UnstableApi::class)
@@ -183,6 +191,8 @@ fun NativeTvExoPlayer(
   onPlayNextEpisode: () -> Unit = {},
   contentKey: String = "",
   savedResumePositionMs: Long = 0L,
+  savedResumePercent: Float = 0f,
+  resumeFromTraktSync: Boolean = false,
   onSavePlaybackProgress: (positionMs: Long, durationMs: Long) -> Unit = { _, _ -> },
   onClearPlaybackProgress: () -> Unit = {},
   isFullscreen: Boolean = false,
@@ -197,9 +207,11 @@ fun NativeTvExoPlayer(
   onToggleWatchedManual: () -> Unit = {},
   onScrobbleEvent: (action: String, progressPercent: Float) -> Unit = { _, _ -> },
   externalPause: Boolean = false,
+  onOpenEpisodesSheet: (() -> Unit)? = null,
   onFallbackToWebPlayer: () -> Unit = onDismiss
 ) {
   val context = LocalContext.current
+  val isLightweightMode = LocalLightweightMode.current
   // Ensure permissive SSL socket factory is installed before ExoPlayer opens any HTTPS connection
   remember {
     SearchAndSubtitlesService.installPermissiveSslForStreaming()
@@ -215,12 +227,14 @@ fun NativeTvExoPlayer(
   val latestOnAutoMarkWatched by rememberUpdatedState(onAutoMarkWatched)
   val latestOnScrobbleEvent by rememberUpdatedState(onScrobbleEvent)
 
-  var currentAudioBoostPercent by remember { mutableIntStateOf(audioBoostPercent.coerceIn(0, 300)) }
-  var loudnessEnhancerRef by remember { mutableStateOf<LoudnessEnhancer?>(null) }
+  var currentAudioBoostPercent by remember { mutableIntStateOf(CleanAudioBoostMath.clampBoostPercent(audioBoostPercent)) }
+  val audioBoostController = remember { CleanAudioBoostController() }
+  var activeAudioDspLabel by remember { mutableStateOf("صوت أصلي نقي") }
+  var showQuickAudioPanel by remember { mutableStateOf(false) }
   var hasAutoMarkedWatched by remember(videoUrl, contentKey) { mutableStateOf(false) }
 
   LaunchedEffect(audioBoostPercent) {
-    currentAudioBoostPercent = audioBoostPercent.coerceIn(0, 300)
+    currentAudioBoostPercent = CleanAudioBoostMath.clampBoostPercent(audioBoostPercent)
   }
 
   var retryAttempt by remember(videoUrl) { mutableIntStateOf(0) }
@@ -254,12 +268,18 @@ fun NativeTvExoPlayer(
     }
   }
 
-  // Cross-Source Resume Playback State
-  var showResumePrompt by remember(contentKey, savedResumePositionMs) {
+  // Cross-Source & Cross-Device (Trakt) Resume Playback State
+  var effectiveResumePositionMs by remember(contentKey, savedResumePositionMs, savedResumePercent) {
+    mutableLongStateOf(savedResumePositionMs.coerceAtLeast(0L))
+  }
+  var hasHandledPercentResume by remember(contentKey, savedResumePercent) { mutableStateOf(false) }
+  var showResumePrompt by remember(contentKey, savedResumePositionMs, savedResumePercent) {
     mutableStateOf(contentKey.isNotBlank() && savedResumePositionMs > 15_000L)
   }
   var pendingResumeSeekMs by remember(contentKey) { mutableLongStateOf(0L) }
   var lastProgressSaveWallMs by remember(contentKey) { mutableLongStateOf(0L) }
+  var lastScrobbleCheckpointWallMs by remember(contentKey) { mutableLongStateOf(0L) }
+  var lastScrobbleCheckpointPct by remember(contentKey) { mutableFloatStateOf(-1f) }
   val resumeButtonFocusRequester = remember { FocusRequester() }
 
   // Auto-Play Next Episode Countdown State (reset cleanly on every new episode/stream)
@@ -545,13 +565,17 @@ fun NativeTvExoPlayer(
     )
   }
 
-  fun persistPlaybackProgressNow() {
+  fun persistPlaybackProgressNow(sendTraktPauseScrobble: Boolean = false) {
     if (isPlayerReleased || showResumePrompt) return
     try {
       val pos = maxOf(lastKnownGoodPositionMs, player.currentPosition.coerceAtLeast(0L))
       val dur = player.duration.coerceAtLeast(0L)
       if (pos > 15_000L || (dur > 0L && pos >= (dur * 0.95).toLong())) {
         latestOnSavePlaybackProgress(pos, dur)
+        if (sendTraktPauseScrobble && dur > 30_000L && pos > 15_000L && pos < (dur * 0.92).toLong()) {
+          val pct = ((pos.toDouble() / dur.toDouble()) * 100.0).toFloat().coerceIn(1f, 92f)
+          latestOnScrobbleEvent("pause", pct)
+        }
       }
     } catch (_: Throwable) {}
   }
@@ -572,7 +596,7 @@ fun NativeTvExoPlayer(
     } catch (_: Throwable) {}
   }
 
-  // Poll playback position every 200ms for subtitle sync, 10s progress persistence, and near-end Auto-Next check
+  // Poll playback position every 200ms for subtitle sync, 10s progress persistence, 90s Trakt sync checkpoint, and near-end Auto-Next check
   LaunchedEffect(player, videoUrl, contentKey) {
     while (true) {
       try {
@@ -588,6 +612,16 @@ fun NativeTvExoPlayer(
         if (!showResumePrompt && player.isPlaying && pos > 15_000L && (nowWall - lastProgressSaveWallMs >= 10_000L)) {
           lastProgressSaveWallMs = nowWall
           latestOnSavePlaybackProgress(pos, dur)
+        }
+
+        // Lightweight periodic Trakt cross-device checkpoint (every 90s when progress shifts >= 3%)
+        if (!showResumePrompt && player.isPlaying && dur > 60_000L && pos > 20_000L && pos < (dur * 0.80).toLong()) {
+          val pct = ((pos.toDouble() / dur.toDouble()) * 100.0).toFloat().coerceIn(1f, 79f)
+          if (nowWall - lastScrobbleCheckpointWallMs >= 90_000L && abs(pct - lastScrobbleCheckpointPct) >= 3f) {
+            lastScrobbleCheckpointWallMs = nowWall
+            lastScrobbleCheckpointPct = pct
+            latestOnScrobbleEvent("pause", pct)
+          }
         }
 
         // Auto-Watched Tracker at 80% completion (marks episode watched & enqueues next episode in Up Next)
@@ -841,6 +875,29 @@ fun NativeTvExoPlayer(
               logChange = false
             )
           }
+          // Resolve exact millisecond position when resuming from Trakt cross-device percentage
+          if (!hasHandledPercentResume &&
+              contentKey.isNotBlank() &&
+              savedResumePercent in 1.0f..94.9f
+          ) {
+            val dur = try { player.duration.coerceAtLeast(0L) } catch (_: Throwable) { 0L }
+            if (dur > 30_000L) {
+              val exactFromPctMs = (dur * (savedResumePercent / 100.0)).toLong()
+              if (exactFromPctMs > 15_000L && exactFromPctMs < (dur * 0.95).toLong()) {
+                hasHandledPercentResume = true
+                if (resumeFromTraktSync || effectiveResumePositionMs <= 15_000L) {
+                  effectiveResumePositionMs = exactFromPctMs
+                  if (!showResumePrompt && lastKnownGoodPositionMs < 15_000L && pendingResumeSeekMs <= 0L) {
+                    try {
+                      player.playWhenReady = false
+                      player.pause()
+                    } catch (_: Throwable) {}
+                    showResumePrompt = true
+                  }
+                }
+              }
+            }
+          }
           if (pendingResumeSeekMs > 0L) {
             val targetMs = pendingResumeSeekMs
             pendingResumeSeekMs = 0L
@@ -867,7 +924,7 @@ fun NativeTvExoPlayer(
               !hasTriggeredAutoNext
           ) {
             if (!showNextEpisodeCountdown) {
-              nextEpisodeCountdownSec = 3
+              nextEpisodeCountdownSec = 5
               showNextEpisodeCountdown = true
               AppDiagnosticsLogger.log("AutoNext", "انتهت الحلقة (STATE_ENDED) - الانتقال التلقائي إلى: $latestNextEpisodeTitle")
             }
@@ -883,25 +940,10 @@ fun NativeTvExoPlayer(
       override fun onAudioSessionIdChanged(audioSessionId: Int) {
         if (audioSessionId != C.AUDIO_SESSION_ID_UNSET && audioSessionId > 0) {
           try {
-            loudnessEnhancerRef?.release()
-          } catch (_: Throwable) {}
-          loudnessEnhancerRef = null
-          try {
-            val enhancer = LoudnessEnhancer(audioSessionId)
-            loudnessEnhancerRef = enhancer
-            val pct = currentAudioBoostPercent.coerceIn(0, 300)
-            if (pct <= 100) {
-              player.volume = pct / 100f
-              enhancer.setTargetGain(0)
-              enhancer.enabled = false
-            } else {
-              player.volume = 1.0f
-              val extraRatio = (pct - 100) / 200.0
-              // Logarithmic soft-limited gain curve up to +12 dB (1200 mB) to prevent clipping/distortion
-              val targetGainMb = (ln(1.0 + extraRatio * 3.0) / ln(4.0) * 1200.0).roundToInt().coerceIn(0, 1200)
-              enhancer.setTargetGain(targetGainMb)
-              enhancer.enabled = true
-            }
+            val pct = CleanAudioBoostMath.clampBoostPercent(currentAudioBoostPercent)
+            player.volume = CleanAudioBoostMath.computePlayerLinearVolume(pct)
+            audioBoostController.apply(audioSessionId, pct)
+            activeAudioDspLabel = audioBoostController.activeEngineLabel
           } catch (_: Throwable) {}
         }
       }
@@ -991,7 +1033,7 @@ fun NativeTvExoPlayer(
   }
 
   fun teardownPlayerAndSurface() {
-    persistPlaybackProgressNow()
+    persistPlaybackProgressNow(sendTraktPauseScrobble = true)
     val pv = playerViewRef
     if (pv != null) {
       try {
@@ -1005,10 +1047,8 @@ fun NativeTvExoPlayer(
     if (!isPlayerReleased) {
       isPlayerReleased = true
       try {
-        loudnessEnhancerRef?.enabled = false
-        loudnessEnhancerRef?.release()
+        audioBoostController.release()
       } catch (_: Throwable) {}
-      loudnessEnhancerRef = null
       try {
         player.playWhenReady = false
         player.stop()
@@ -1026,31 +1066,18 @@ fun NativeTvExoPlayer(
     }
   }
 
-  // Sync Pro Audio Booster (0% - 300%, zero clipping) whenever boost percent changes
+  // Sync Clean Audio Booster (0% - 400%, anti-clipping DSP) whenever boost percent changes
   LaunchedEffect(currentAudioBoostPercent, player) {
     if (isPlayerReleased) return@LaunchedEffect
-    val pct = currentAudioBoostPercent.coerceIn(0, 300)
+    val pct = CleanAudioBoostMath.clampBoostPercent(currentAudioBoostPercent)
     try {
-      if (pct <= 100) {
-        player.volume = pct / 100f
-        loudnessEnhancerRef?.let {
-          it.setTargetGain(0)
-          it.enabled = false
-        }
-      } else {
-        player.volume = 1.0f
-        val sessionId = player.audioSessionId
-        if (sessionId != C.AUDIO_SESSION_ID_UNSET && sessionId > 0) {
-          val enhancer = loudnessEnhancerRef ?: try {
-            LoudnessEnhancer(sessionId).also { loudnessEnhancerRef = it }
-          } catch (_: Throwable) { null }
-          if (enhancer != null) {
-            val extraRatio = (pct - 100) / 200.0
-            val targetGainMb = (ln(1.0 + extraRatio * 3.0) / ln(4.0) * 1200.0).roundToInt().coerceIn(0, 1200)
-            enhancer.setTargetGain(targetGainMb)
-            enhancer.enabled = true
-          }
-        }
+      player.volume = CleanAudioBoostMath.computePlayerLinearVolume(pct)
+      val sessionId = player.audioSessionId
+      if (sessionId != C.AUDIO_SESSION_ID_UNSET && sessionId > 0) {
+        audioBoostController.apply(sessionId, pct)
+        activeAudioDspLabel = audioBoostController.activeEngineLabel
+      } else if (pct <= 100) {
+        activeAudioDspLabel = "صوت أصلي نقي"
       }
     } catch (_: Throwable) {}
   }
@@ -1062,7 +1089,7 @@ fun NativeTvExoPlayer(
       when (event) {
         Lifecycle.Event.ON_STOP -> {
           if (!isPlayerReleased) {
-            persistPlaybackProgressNow()
+            persistPlaybackProgressNow(sendTraktPauseScrobble = true)
             try {
               player.pause()
               player.clearVideoSurface()
@@ -1269,7 +1296,9 @@ fun NativeTvExoPlayer(
   }
 
   BackHandler {
-    if (showGearSettingsMenu) {
+    if (showQuickAudioPanel) {
+      showQuickAudioPanel = false
+    } else if (showGearSettingsMenu) {
       showGearSettingsMenu = false
     } else if (isFullscreen) {
       onToggleFullscreen()
@@ -1398,9 +1427,13 @@ fun NativeTvExoPlayer(
           }
           return@onPreviewKeyEvent false
         }
-        // Let the D-pad navigate freely inside Resume Playback, Gear Settings, Next Episode banner, or ExoPlayer built-in bottom controller
-        if (showResumePrompt || showGearSettingsMenu || showNextEpisodeCountdown || isControllerVisible) {
+        // Let the D-pad navigate freely inside Resume Playback, Quick Audio Panel, Gear Settings, Next Episode banner, or ExoPlayer built-in bottom controller
+        if (showResumePrompt || showQuickAudioPanel || showGearSettingsMenu || showNextEpisodeCountdown || isControllerVisible) {
           if (keyEvent.key == Key.Back && keyEvent.nativeKeyEvent.action == android.view.KeyEvent.ACTION_DOWN) {
+            if (showQuickAudioPanel) {
+              showQuickAudioPanel = false
+              return@onPreviewKeyEvent true
+            }
             if (showGearSettingsMenu) {
               showGearSettingsMenu = false
               return@onPreviewKeyEvent true
@@ -1444,7 +1477,9 @@ fun NativeTvExoPlayer(
           }
           Key.Back -> {
             if (keyEvent.nativeKeyEvent.action == android.view.KeyEvent.ACTION_DOWN) {
-              if (showGearSettingsMenu) {
+              if (showQuickAudioPanel) {
+                showQuickAudioPanel = false
+              } else if (showGearSettingsMenu) {
                 showGearSettingsMenu = false
               } else if (isFullscreen) {
                 onToggleFullscreen()
@@ -1473,7 +1508,7 @@ fun NativeTvExoPlayer(
             clipChildren = true
             clipToPadding = true
             controllerAutoShow = true
-            controllerShowTimeoutMs = 3500
+            controllerShowTimeoutMs = 3000
             layoutParams = FrameLayout.LayoutParams(
               ViewGroup.LayoutParams.MATCH_PARENT,
               ViewGroup.LayoutParams.MATCH_PARENT
@@ -1559,18 +1594,17 @@ fun NativeTvExoPlayer(
       // =========================================================================
       AnimatedVisibility(
         visible = showNextEpisodeCountdown && !nextEpisodeTitle.isNullOrBlank() && !showGearSettingsMenu,
-        enter = fadeIn(),
-        exit = fadeOut(),
+        enter = if (isLightweightMode) EnterTransition.None else fadeIn(),
+        exit = if (isLightweightMode) ExitTransition.None else fadeOut(),
         modifier = Modifier
           .align(Alignment.BottomEnd)
           .padding(horizontal = 14.dp, vertical = if (isControllerVisible) 66.dp else 20.dp)
       ) {
         CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
           Surface(
-            color = CinemaDarkBackground.copy(alpha = 0.96f),
-            shape = RoundedCornerShape(14.dp),
-            border = BorderStroke(1.5.dp, CinemaAccent),
-            shadowElevation = 18.dp,
+            color = AppColors.Surface,
+            shape = AppRadius.CardShape,
+            border = BorderStroke(1.dp, AppColors.Accent),
             modifier = Modifier
               .widthIn(min = 270.dp, max = 370.dp)
               .testTag("exo_next_episode_countdown_card")
@@ -1584,22 +1618,22 @@ fun NativeTvExoPlayer(
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
               ) {
                 Icon(
-                  imageVector = Icons.Default.SkipNext,
+                  imageVector = AppIcons.SkipNext,
                   contentDescription = null,
-                  tint = CinemaAccent,
-                  modifier = Modifier.size(20.dp)
+                  tint = AppColors.Accent,
+                  modifier = Modifier.size(18.dp)
                 )
                 Text(
-                  text = "التالية خلال ${nextEpisodeCountdownSec}ث",
-                  color = CinemaAccent,
+                  text = "التالية خلال ${nextEpisodeCountdownSec}ث".toWesternDigits(),
+                  color = AppColors.Accent,
                   fontSize = 14.sp,
-                  fontWeight = FontWeight.ExtraBold
+                  fontWeight = FontWeight.Bold
                 )
               }
 
               Text(
-                text = nextEpisodeTitle ?: "الحلقة التالية",
-                color = Color.White,
+                text = (nextEpisodeTitle ?: "الحلقة التالية").toWesternDigits(),
+                color = AppColors.TextPrimary,
                 fontSize = 15.sp,
                 fontWeight = FontWeight.Bold,
                 maxLines = 2,
@@ -1608,63 +1642,38 @@ fun NativeTvExoPlayer(
 
               LinearProgressIndicator(
                 progress = { ((5 - nextEpisodeCountdownSec).coerceIn(0, 5)) / 5f },
-                color = CinemaPrimary,
-                trackColor = CinemaSurfaceVariant,
+                color = AppColors.Accent,
+                trackColor = AppColors.SurfaceAlt,
                 modifier = Modifier
                   .fillMaxWidth()
-                  .height(5.dp)
-                  .clip(RoundedCornerShape(4.dp))
+                  .height(4.dp)
+                  .clip(AppRadius.PillShape)
               )
 
               Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
               ) {
-                Button(
+                AppPrimaryButton(
+                  text = "تشغيل",
+                  icon = AppIcons.SkipNext,
                   onClick = {
                     hasTriggeredAutoNext = true
                     showNextEpisodeCountdown = false
                     onPlayNextEpisode()
                   },
-                  colors = ButtonDefaults.buttonColors(
-                    containerColor = CinemaPrimary,
-                    contentColor = Color.White
-                  ),
-                  shape = RoundedCornerShape(8.dp),
-                  contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                  modifier = Modifier
-                    .weight(1f)
-                    .heightIn(min = 44.dp)
-                    .testTag("btn_play_next_episode_now")
-                ) {
-                  Icon(
-                    imageVector = Icons.Default.SkipNext,
-                    contentDescription = null,
-                    modifier = Modifier.size(18.dp)
-                  )
-                  Spacer(modifier = Modifier.width(5.dp))
-                  Text("تشغيل", fontSize = 14.sp, fontWeight = FontWeight.ExtraBold)
-                }
+                  modifier = Modifier.weight(1f),
+                  testTag = "btn_play_next_episode_now"
+                )
 
-                Surface(
+                AppOutlineButton(
+                  text = "إلغاء",
                   onClick = {
                     userCancelledNextEpisode = true
                     showNextEpisodeCountdown = false
                   },
-                  color = CinemaSurface,
-                  shape = RoundedCornerShape(8.dp),
-                  border = BorderStroke(1.dp, CinemaBorder),
-                  modifier = Modifier
-                    .heightIn(min = 44.dp)
-                    .testTag("btn_cancel_next_episode_countdown")
-                ) {
-                  Box(
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
-                    contentAlignment = Alignment.Center
-                  ) {
-                    Text("إلغاء", color = Color.LightGray, fontSize = 14.sp, fontWeight = FontWeight.Bold)
-                  }
-                }
+                  testTag = "btn_cancel_next_episode_countdown"
+                )
               }
             }
           }
@@ -1734,13 +1743,12 @@ fun NativeTvExoPlayer(
       it.isNotBlank() && !it.equals("Asser TV", ignoreCase = true)
     } ?: ""
     AnimatedVisibility(
-      visible = cleanDisplayTitle.isNotBlank() && (isControllerVisible || isPlayerPaused || videoUrl.isBlank()) && !showGearSettingsMenu,
-      enter = fadeIn(),
-      exit = fadeOut(),
+      visible = cleanDisplayTitle.isNotBlank() && (isControllerVisible || isPlayerPaused || videoUrl.isBlank()) && !showGearSettingsMenu && !showQuickAudioPanel,
+      enter = if (isLightweightMode) EnterTransition.None else fadeIn(),
+      exit = if (isLightweightMode) ExitTransition.None else fadeOut(),
       modifier = Modifier
         .align(Alignment.TopStart)
     ) {
-      // Physical LTR layout so the standardized episode/movie title is ALWAYS pinned top-left inside the video frame
       CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
         Row(
           verticalAlignment = Alignment.CenterVertically,
@@ -1749,24 +1757,24 @@ fun NativeTvExoPlayer(
               horizontal = if (isFullscreen) 16.dp else 10.dp,
               vertical = if (isFullscreen) 14.dp else 8.dp
             )
-            .widthIn(max = if (isFullscreen) 420.dp else 280.dp)
-            .background(Color(0xB8070A0E), RoundedCornerShape(10.dp))
-            .border(1.dp, CinemaAccent.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
+            .widthIn(max = if (isFullscreen) 420.dp else 250.dp)
+            .background(AppColors.Surface.copy(alpha = 0.88f), AppRadius.ButtonShape)
+            .border(1.dp, AppColors.Border, AppRadius.ButtonShape)
             .padding(horizontal = 12.dp, vertical = 7.dp)
             .testTag("exo_top_left_episode_title_container")
         ) {
           Box(
             modifier = Modifier
-              .size(8.dp)
+              .size(7.dp)
               .clip(CircleShape)
-              .background(if (isPlayerPaused) CinemaAccent else CinemaSuccess)
+              .background(if (isPlayerPaused) AppColors.TextSecondary else AppColors.Accent)
           )
           Spacer(modifier = Modifier.width(8.dp))
           Text(
-            text = cleanDisplayTitle,
-            color = Color.White,
-            fontSize = if (isFullscreen) 17.sp else 15.sp,
-            fontWeight = FontWeight.ExtraBold,
+            text = cleanDisplayTitle.toWesternDigits(),
+            color = AppColors.TextPrimary,
+            fontSize = if (isFullscreen) 16.sp else 14.sp,
+            fontWeight = FontWeight.Bold,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.testTag("exo_top_left_episode_title")
@@ -1775,18 +1783,131 @@ fun NativeTvExoPlayer(
       }
     }
 
+    // Top-Right Thin Flat Overlay: Single Sheet Trigger (Episodes & Advanced Sources) + Audio Control
+    AnimatedVisibility(
+      visible = videoUrl.isNotBlank() && (isControllerVisible || isPlayerPaused) && !showGearSettingsMenu && !showQuickAudioPanel && !showResumePrompt,
+      enter = if (isLightweightMode) EnterTransition.None else fadeIn(),
+      exit = if (isLightweightMode) ExitTransition.None else fadeOut(),
+      modifier = Modifier
+        .align(Alignment.TopEnd)
+        .padding(
+          horizontal = if (isFullscreen) 16.dp else 10.dp,
+          vertical = if (isFullscreen) 12.dp else 6.dp
+        )
+    ) {
+      Row(
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically
+      ) {
+        if (onOpenEpisodesSheet != null) {
+          val sheetInteraction = remember { MutableInteractionSource() }
+          val isSheetFocused by sheetInteraction.collectIsFocusedAsState()
+          Surface(
+            onClick = {
+              showGearSettingsMenu = false
+              showQuickAudioPanel = false
+              onOpenEpisodesSheet()
+            },
+            interactionSource = sheetInteraction,
+            color = if (isSheetFocused) AppColors.SurfaceAlt else AppColors.Surface.copy(alpha = 0.88f),
+            shape = AppRadius.ButtonShape,
+            border = BorderStroke(
+              width = if (isSheetFocused) 2.dp else 1.dp,
+              color = if (isSheetFocused) AppColors.Accent else AppColors.Border
+            ),
+            modifier = Modifier
+              .heightIn(min = 48.dp)
+              .focusable(interactionSource = sheetInteraction)
+              .testTag("btn_player_open_episodes_sheet")
+          ) {
+            Row(
+              modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+              Icon(
+                imageVector = AppIcons.ListEpisodes,
+                contentDescription = "الحلقات والمصادر",
+                tint = if (isSheetFocused) AppColors.Accent else AppColors.TextPrimary,
+                modifier = Modifier.size(20.dp)
+              )
+              Text(
+                text = "الحلقات",
+                color = if (isSheetFocused) AppColors.Accent else AppColors.TextPrimary,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                softWrap = false
+              )
+            }
+          }
+        }
+
+        val audioBtnInteraction = remember { MutableInteractionSource() }
+        val isAudioBtnFocused by audioBtnInteraction.collectIsFocusedAsState()
+        val isBoostActive = currentAudioBoostPercent > 100
+        val isMutedBoost = currentAudioBoostPercent == 0
+        Surface(
+          onClick = {
+            showGearSettingsMenu = false
+            showQuickAudioPanel = true
+          },
+          interactionSource = audioBtnInteraction,
+          color = if (isAudioBtnFocused) AppColors.SurfaceAlt else AppColors.Surface.copy(alpha = 0.88f),
+          shape = AppRadius.ButtonShape,
+          border = BorderStroke(
+            width = if (isAudioBtnFocused) 2.dp else 1.dp,
+            color = when {
+              isAudioBtnFocused -> AppColors.Accent
+              isMutedBoost -> AppColors.Danger
+              isBoostActive -> AppColors.Accent
+              else -> AppColors.Border
+            }
+          ),
+          modifier = Modifier
+            .heightIn(min = 48.dp)
+            .focusable(interactionSource = audioBtnInteraction)
+            .testTag("btn_player_audio_control")
+        ) {
+          Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+          ) {
+            Icon(
+              imageVector = if (isMutedBoost) AppIcons.VolumeOff else AppIcons.VolumeOn,
+              contentDescription = "التحكم بالصوت وتضخيم الصوت حتى 400%",
+              tint = when {
+                isMutedBoost -> AppColors.Danger
+                isBoostActive || isAudioBtnFocused -> AppColors.Accent
+                else -> AppColors.TextSecondary
+              },
+              modifier = Modifier.size(20.dp)
+            )
+            Text(
+              text = (if (isBoostActive) "$currentAudioBoostPercent%" else "الصوت").toWesternDigits(),
+              color = if (isBoostActive || isAudioBtnFocused) AppColors.Accent else AppColors.TextPrimary,
+              fontSize = 13.sp,
+              fontWeight = FontWeight.SemiBold,
+              maxLines = 1,
+              softWrap = false
+            )
+          }
+        }
+      }
+    }
+
     // Center temporary HUD pill showing exact active Fill / Stretch / Fit mode when switched
     AnimatedVisibility(
-      visible = !resizeHudMessage.isNullOrBlank() && !showGearSettingsMenu,
-      enter = fadeIn(),
-      exit = fadeOut(),
+      visible = !resizeHudMessage.isNullOrBlank() && !showGearSettingsMenu && !showQuickAudioPanel,
+      enter = if (isLightweightMode) EnterTransition.None else fadeIn(),
+      exit = if (isLightweightMode) ExitTransition.None else fadeOut(),
       modifier = Modifier.align(Alignment.Center)
     ) {
       Surface(
-        color = Color(0xE6070A0E),
-        shape = RoundedCornerShape(14.dp),
-        border = BorderStroke(1.5.dp, CinemaAccent),
-        shadowElevation = 16.dp,
+        color = AppColors.Surface,
+        shape = AppRadius.CardShape,
+        border = BorderStroke(1.dp, AppColors.Accent),
         modifier = Modifier.testTag("exo_resize_mode_hud_pill")
       ) {
         Row(
@@ -1795,19 +1916,35 @@ fun NativeTvExoPlayer(
           horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
           Icon(
-            imageVector = Icons.Default.AspectRatio,
+            imageVector = AppIcons.AspectRatio,
             contentDescription = null,
-            tint = CinemaAccent,
-            modifier = Modifier.size(22.dp)
+            tint = AppColors.Accent,
+            modifier = Modifier.size(20.dp)
           )
           Text(
-            text = resizeHudMessage ?: "",
-            color = Color.White,
-            fontSize = 16.5.sp,
-            fontWeight = FontWeight.ExtraBold
+            text = (resizeHudMessage ?: "").toWesternDigits(),
+            color = AppColors.TextPrimary,
+            fontSize = 15.5.sp,
+            fontWeight = FontWeight.Bold
           )
         }
       }
+    }
+
+    // =========================================================================
+    // FLOATING QUICK AUDIO & 400% CLEAN BOOST PANEL (زر الصوت بالمشغل 🔊)
+    // =========================================================================
+    if (showQuickAudioPanel) {
+      PlayerQuickAudioPanel(
+        boostPercent = currentAudioBoostPercent,
+        activeDspEngineLabel = activeAudioDspLabel,
+        onBoostChanged = { pct ->
+          val clamped = CleanAudioBoostMath.clampBoostPercent(pct)
+          currentAudioBoostPercent = clamped
+          onAudioBoostChanged(clamped)
+        },
+        onDismiss = { showQuickAudioPanel = false }
+      )
     }
 
     // =========================================================================
@@ -1829,10 +1966,9 @@ fun NativeTvExoPlayer(
       ) {
         CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
           Surface(
-            color = CinemaDarkBackground.copy(alpha = 0.98f),
-            shape = RoundedCornerShape(16.dp),
-            border = BorderStroke(1.5.dp, CinemaAccent.copy(alpha = 0.7f)),
-            shadowElevation = 18.dp,
+            color = AppColors.Surface,
+            shape = AppRadius.CardShape,
+            border = BorderStroke(1.dp, AppColors.Border),
             modifier = Modifier
               .fillMaxWidth(0.94f)
               .widthIn(max = 490.dp)
@@ -2270,7 +2406,7 @@ fun NativeTvExoPlayer(
                 }
               }
 
-              // 4b. Pro Audio Booster (0% - 300%, VLC-Style Zero-Clipping LoudnessEnhancer)
+              // 4b. Pro Audio Booster (0% - 400%, Clean Anti-Clipping DSP)
               Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -2287,7 +2423,7 @@ fun NativeTvExoPlayer(
                     modifier = Modifier.size(18.dp)
                   )
                   Text(
-                    text = "تضخيم الصوت (Audio Boost):",
+                    text = "تضخيم الصوت النقي (حتى 400%):",
                     color = CinemaAccent,
                     fontSize = 14.sp,
                     fontWeight = FontWeight.ExtraBold
@@ -2312,12 +2448,12 @@ fun NativeTvExoPlayer(
               Slider(
                 value = currentAudioBoostPercent.toFloat(),
                 onValueChange = { v ->
-                  val rounded = ((v / 10f).roundToInt() * 10).coerceIn(0, 300)
+                  val rounded = ((v / 10f).roundToInt() * 10).coerceIn(0, 400)
                   currentAudioBoostPercent = rounded
                   onAudioBoostChanged(rounded)
                 },
-                valueRange = 0f..300f,
-                steps = 29,
+                valueRange = 0f..400f,
+                steps = 39,
                 colors = SliderDefaults.colors(
                   thumbColor = CinemaAccent,
                   activeTrackColor = if (currentAudioBoostPercent > 100) CinemaSuccess else CinemaPrimary,
@@ -2334,7 +2470,7 @@ fun NativeTvExoPlayer(
                   .horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
               ) {
-                listOf(50, 100, 150, 200, 250, 300).forEach { preset ->
+                listOf(50, 100, 150, 200, 300, 400).forEach { preset ->
                   val isSelected = currentAudioBoostPercent == preset
                   val pInteraction = remember { MutableInteractionSource() }
                   val isPFocused by pInteraction.collectIsFocusedAsState()
@@ -2617,8 +2753,8 @@ fun NativeTvExoPlayer(
         } catch (_: Throwable) {}
       }
 
-      val formattedTime = remember(savedResumePositionMs) {
-        val totalSec = (savedResumePositionMs / 1000L).coerceAtLeast(0L)
+      val formattedTime = remember(effectiveResumePositionMs) {
+        val totalSec = (effectiveResumePositionMs / 1000L).coerceAtLeast(0L)
         val hours = totalSec / 3600L
         val mins = (totalSec % 3600L) / 60L
         val secs = totalSec % 60L
@@ -2642,10 +2778,9 @@ fun NativeTvExoPlayer(
       ) {
         CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
           Surface(
-            color = CinemaDarkBackground.copy(alpha = 0.98f),
-            shape = RoundedCornerShape(16.dp),
-            border = BorderStroke(1.5.dp, CinemaAccent),
-            shadowElevation = 22.dp,
+            color = AppColors.Surface,
+            shape = AppRadius.CardShape,
+            border = BorderStroke(1.dp, AppColors.Accent),
             modifier = Modifier
               .fillMaxWidth(0.92f)
               .widthIn(max = 490.dp)
@@ -2676,7 +2811,11 @@ fun NativeTvExoPlayer(
               }
 
               Text(
-                text = "توقفت عند $formattedTime",
+                text = if (resumeFromTraktSync) {
+                  "توقفت عند $formattedTime (متزامن عبر Trakt)"
+                } else {
+                  "توقفت عند $formattedTime"
+                },
                 color = Color.White,
                 fontSize = 16.sp,
                 lineHeight = 23.sp,
@@ -2692,11 +2831,11 @@ fun NativeTvExoPlayer(
                 Surface(
                   onClick = {
                     showResumePrompt = false
-                    pendingResumeSeekMs = savedResumePositionMs
-                    lastKnownGoodPositionMs = savedResumePositionMs
+                    pendingResumeSeekMs = effectiveResumePositionMs
+                    lastKnownGoodPositionMs = effectiveResumePositionMs
                     try {
                       if (player.playbackState == Player.STATE_READY || player.playbackState == Player.STATE_BUFFERING) {
-                        player.seekTo(savedResumePositionMs)
+                        player.seekTo(effectiveResumePositionMs)
                         if (player.playbackState == Player.STATE_READY) {
                           pendingResumeSeekMs = 0L
                         }

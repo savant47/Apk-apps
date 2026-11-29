@@ -89,6 +89,7 @@ import com.example.data.db.AccountAuthRepository
 import com.example.data.db.UserAccountEntity
 import com.example.model.AppMainTab
 import com.example.model.ControlMode
+import com.example.model.HistoryEntry
 import com.example.model.ScrapedEpisodeItem
 import com.example.model.ScrapedSeasonItem
 import com.example.model.ScrapedSeriesStructure
@@ -101,6 +102,8 @@ import com.example.tv.TvKeyHandler
 import com.example.tv.TvPlayerBridge
 import com.example.tv.TvWebChromeClient
 import com.example.tv.TvWebViewClient
+import com.example.ui.theme.AppColors
+import com.example.ui.theme.AppRadius
 import com.example.ui.theme.CinemaAccent
 import com.example.ui.theme.CinemaBorder
 import com.example.ui.theme.CinemaDarkBackground
@@ -109,12 +112,57 @@ import com.example.ui.theme.CinemaSecondary
 import com.example.ui.theme.CinemaSuccess
 import com.example.ui.theme.CinemaSurface
 import com.example.ui.theme.ClipboxWhite
+import com.example.ui.theme.toWesternDigits
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import java.net.URLDecoder
 import java.util.concurrent.atomic.AtomicReference
+
+/**
+ * Pure decision helpers for Continue Watching URL validation and automatic live portal recovery.
+ */
+object ContinueWatchingHelper {
+  fun isDirectlyUsableWatchUrl(
+    url: String,
+    portal: StreamingPortal,
+    isSeries: Boolean,
+    androidSdkInt: Int = Build.VERSION.SDK_INT
+  ): Boolean {
+    val trimmed = url.trim()
+    if (!trimmed.startsWith("http://", ignoreCase = true) &&
+        !trimmed.startsWith("https://", ignoreCase = true)) {
+      return false
+    }
+    if (StreamingPortal.isEmbedIframeUrl(trimmed)) return false
+    val lower = trimmed.lowercase()
+    if (lower.contains("/search") || lower.contains("?s=") || lower.contains("?query=")) {
+      return false
+    }
+    // On Android 7.1.2 and older (SDK <= 25), WatchSeries/Flixer SPA embeds fail on legacy Chromium,
+    // so prefer live multi-portal resolution across direct-stream portals (TopCinema/EgyDead/LaRoza).
+    if (isSeries && androidSdkInt <= Build.VERSION_CODES.N_MR1 &&
+        (portal == StreamingPortal.WATCH_SERIES || portal == StreamingPortal.FLIXER)) {
+      return false
+    }
+    return true
+  }
+
+  fun needsAutoPortalRecovery(
+    scraped: ScrapedSeriesStructure?,
+    allowAutoPortalRecovery: Boolean,
+    titleHint: String
+  ): Boolean {
+    if (!allowAutoPortalRecovery || titleHint.isBlank()) return false
+    if (scraped == null) return true
+    val hasDirect = scraped.directStreamUrl.isNotBlank()
+    val hasBestPlayer = scraped.bestCleanPlayerUrl.isNotBlank()
+    val hasDirectServer = scraped.watchServers.any { it.isDirectEmbed }
+    return !hasDirect && !hasBestPlayer && !hasDirectServer
+  }
+}
 
 private data class EpisodeScrapeRequest(
   val requestKey: String,
@@ -124,7 +172,9 @@ private data class EpisodeScrapeRequest(
   val selectedSeasonNum: Int,
   val selectedEpisodeNum: Int = 0,
   val autoLoadBestEmbed: Boolean,
-  val nonce: Long
+  val nonce: Long,
+  val allowAutoPortalRecovery: Boolean = false,
+  val isMovieHint: Boolean = false
 )
 
 private data class PendingWebViewLoad(
@@ -264,13 +314,15 @@ fun MainScreen(
               stats = finalRes.stats,
               watchedEpisodeKeys = finalRes.watchedEpisodeKeys
             )
+            repository.saveTraktExcludedShows(finalRes.excludedShows)
+            repository.mergeTraktPlaybackProgress(finalRes.playbackProgressItems)
             repository.saveTraktCalendar(emptyList())
             repository.saveTraktWatchlist(emptyList())
             if (showToast) {
               val s = finalRes.stats
               Toast.makeText(
                 context,
-                "تمت المزامنة مع Trakt ✓ (المسحوب ${s.totalWatchedFetched} • المكتمل المستبعد ${s.completedFilteredCount} • الصافي ${finalRes.upNextItems.size})",
+                "تمت المزامنة مع Trakt ✓ (المسحوب ${s.totalWatchedFetched} • المستبعد ${s.completedFilteredCount + s.hiddenFilteredCount + s.noNextEpisodeFilteredCount} • الصافي ${finalRes.upNextItems.size} • استكمال ${finalRes.playbackProgressItems.size})",
                 Toast.LENGTH_LONG
               ).show()
             }
@@ -327,6 +379,51 @@ fun MainScreen(
     return itemForSync to matchedUpNext
   }
 
+  val lastPauseScrobbleKeyRef = remember { AtomicReference("") }
+  val lastPauseScrobbleTimeRef = remember { AtomicReference(0L) }
+  val lastPauseScrobblePctRef = remember { AtomicReference(-1f) }
+
+  fun refreshTraktPlaybackOnly() {
+    if (!repository.isTraktConnected()) return
+    scope.launch {
+      try {
+        val creds = getValidTraktCredentials(forceRefresh = false) ?: return@launch
+        val playbackItems = traktSyncService.fetchPlaybackProgress(
+          clientId = creds.first,
+          accessToken = creds.second
+        )
+        if (playbackItems.isNotEmpty()) {
+          repository.mergeTraktPlaybackProgress(playbackItems)
+        }
+      } catch (e: Exception) {
+        AppDiagnosticsLogger.log("TraktPlayback", "Quick playback refresh failed: ${e.message}")
+      }
+    }
+  }
+
+  fun deleteContinueWatchingEntry(entryId: String) {
+    val removed = repository.removeHistoryEntry(entryId)
+    val playbackId = removed?.traktPlaybackId ?: 0L
+    if (playbackId > 0L && repository.isTraktConnected()) {
+      scope.launch {
+        val creds = getValidTraktCredentials(forceRefresh = false) ?: return@launch
+        traktSyncService.removePlaybackProgress(creds.first, creds.second, playbackId)
+      }
+    }
+  }
+
+  fun clearContinueWatchingHistory() {
+    val removedPlaybackIds = repository.clearHistory()
+    if (removedPlaybackIds.isNotEmpty() && repository.isTraktConnected()) {
+      scope.launch {
+        val creds = getValidTraktCredentials(forceRefresh = false) ?: return@launch
+        for (pid in removedPlaybackIds.take(15)) {
+          traktSyncService.removePlaybackProgress(creds.first, creds.second, pid)
+        }
+      }
+    }
+  }
+
   fun sendPlayerScrobbleToTrakt(
     showTitle: String,
     seasonNumber: Int,
@@ -334,25 +431,66 @@ fun MainScreen(
     action: String,
     progressPercent: Float
   ) {
-    if (!repository.isTraktConnected() || showTitle.isBlank() || episodeNumber <= 0) return
-    val (itemForSync, _) = buildTraktSyncItemForEpisode(showTitle, seasonNumber, episodeNumber)
+    val cleanTitle = SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix(showTitle)
+      .ifBlank { showTitle }
+      .trim()
+    if (!repository.isTraktConnected() || cleanTitle.isBlank()) return
+
+    val isPauseAction = action.equals("pause", ignoreCase = true)
+    val dedupKey = "${cleanTitle.lowercase()}|s${seasonNumber}e${episodeNumber}"
+    if (isPauseAction) {
+      val nowMs = System.currentTimeMillis()
+      val prevKey = lastPauseScrobbleKeyRef.get()
+      val prevTime = lastPauseScrobbleTimeRef.get()
+      val prevPct = lastPauseScrobblePctRef.get()
+      if (prevKey == dedupKey && (nowMs - prevTime) < 8_000L && kotlin.math.abs(progressPercent - prevPct) < 1.0f) {
+        return
+      }
+      lastPauseScrobbleKeyRef.set(dedupKey)
+      lastPauseScrobbleTimeRef.set(nowMs)
+      lastPauseScrobblePctRef.set(progressPercent)
+    }
+
+    val isEpisode = episodeNumber > 0
+    val itemForSync = if (isEpisode) {
+      buildTraktSyncItemForEpisode(cleanTitle, seasonNumber, episodeNumber).first
+    } else {
+      null
+    }
+
     scope.launch {
       val creds = getValidTraktCredentials(forceRefresh = false)
       if (creds == null) {
-        val errMsg = "فشل إرسال حالة التشغيل (Scrobble $action) إلى Trakt: تعذر التحقق من الجلسة"
-        repository.setTraktLastSyncError(errMsg)
+        if (!isPauseAction) {
+          val errMsg = "فشل إرسال حالة التشغيل (Scrobble $action) إلى Trakt: تعذر التحقق من الجلسة"
+          repository.setTraktLastSyncError(errMsg)
+        }
         return@launch
       }
-      val ok = traktSyncService.scrobbleEpisode(
-        clientId = creds.first,
-        accessToken = creds.second,
-        action = action,
-        item = itemForSync,
-        progressPercent = progressPercent
-      )
+      val ok = if (isEpisode && itemForSync != null) {
+        traktSyncService.scrobbleEpisode(
+          clientId = creds.first,
+          accessToken = creds.second,
+          action = action,
+          item = itemForSync,
+          progressPercent = progressPercent
+        )
+      } else {
+        traktSyncService.scrobbleMovie(
+          clientId = creds.first,
+          accessToken = creds.second,
+          action = action,
+          movieTitle = cleanTitle,
+          progressPercent = progressPercent
+        )
+      }
       if (!ok) {
-        val errMsg = "تعذر مزامنة حالة المشاهدة (Scrobble $action) مع Trakt"
-        repository.setTraktLastSyncError(errMsg)
+        if (isPauseAction) {
+          AppDiagnosticsLogger.log("TraktScrobble", "Pause scrobble deferred/failed for $cleanTitle (${progressPercent.toInt()}%)")
+        } else {
+          val errMsg = "تعذر مزامنة حالة المشاهدة (Scrobble $action) مع Trakt"
+          repository.setTraktLastSyncError(errMsg)
+        }
       } else if (action.equals("stop", ignoreCase = true) && progressPercent >= 80f) {
         triggerFullTraktSync(showToast = false, forceRefresh = true)
       }
@@ -480,7 +618,12 @@ fun MainScreen(
       )
     }
     if (repository.isTraktConnected()) {
-      triggerFullTraktSync(showToast = false, forceRefresh = !repository.isTraktUpNextCacheFresh())
+      if (repository.isTraktUpNextCacheFresh()) {
+        // Always pull fresh cross-device Continue Watching progress with a single lightweight request
+        refreshTraktPlaybackOnly()
+      } else {
+        triggerFullTraktSync(showToast = false, forceRefresh = true)
+      }
     }
   }
 
@@ -491,8 +634,8 @@ fun MainScreen(
   var selectedMainTab by remember { mutableStateOf(AppMainTab.ASSER_TV) }
   var isGeneralBrowserSession by remember { mutableStateOf(false) }
 
-  // Watch Side Panel & Scraped Series State
-  var isWatchSidePanelOpen by remember { mutableStateOf(true) }
+  // Unified Player Episodes & Advanced Bottom Sheet State (closed by default so video fills whole screen)
+  var isWatchSidePanelOpen by remember { mutableStateOf(false) }
   var lastSearchQuery by remember { mutableStateOf("") }
   var lastSearchPortalResults by remember {
     mutableStateOf<Map<StreamingPortal, List<SearchResultItem>>>(emptyMap())
@@ -769,9 +912,6 @@ fun MainScreen(
   fun toggleVideoFullscreen(enable: Boolean) {
     isFullscreenVideo = enable
     isBarVisible = !enable
-    if (!enable) {
-      isWatchSidePanelOpen = true
-    }
 
     activity?.let { act ->
       val window = act.window
@@ -1146,7 +1286,9 @@ fun MainScreen(
     selectedSeasonNum: Int = 1,
     selectedEpisodeNum: Int = 0,
     autoLoadBestEmbed: Boolean = false,
-    force: Boolean = false
+    force: Boolean = false,
+    allowAutoPortalRecovery: Boolean = false,
+    isMovieHint: Boolean = false
   ) {
     val normalizedKey = "${portal.id}|${targetUrl.trim().trimEnd('/').lowercase()}|s${selectedSeasonNum}e${selectedEpisodeNum}"
     if (!force && (inFlightScrapeKeyRef.get() == normalizedKey || lastResolvedScrapeKeyRef.get() == normalizedKey)) {
@@ -1179,7 +1321,336 @@ fun MainScreen(
       selectedSeasonNum = selectedSeasonNum,
       selectedEpisodeNum = selectedEpisodeNum,
       autoLoadBestEmbed = autoLoadBestEmbed,
-      nonce = scrapeForceNonce
+      nonce = scrapeForceNonce,
+      allowAutoPortalRecovery = allowAutoPortalRecovery,
+      isMovieHint = isMovieHint
+    )
+  }
+
+  fun navigateTo(
+    url: String,
+    portal: StreamingPortal? = null,
+    title: String? = null,
+    isGeneralBrowser: Boolean = false,
+    autoScrapeAndLoadEmbed: Boolean = !isGeneralBrowser,
+    selectedSeasonNum: Int = 1,
+    selectedEpisodeNum: Int = 0,
+    allowAutoPortalRecovery: Boolean = false,
+    isMovieHint: Boolean = false
+  ) {
+    val targetPortal = portal ?: activePortal
+    val cleanUrl = if (isGeneralBrowser) {
+      url.trim()
+    } else {
+      StreamingPortal.sanitizePortalWatchUrl(url, targetPortal)
+    }
+    val isEmbedTarget = !isGeneralBrowser && StreamingPortal.isEmbedIframeUrl(cleanUrl)
+
+    AppDiagnosticsLogger.recordBreadcrumb(
+      context,
+      if (isGeneralBrowser) "NAV_BROWSER" else "NAV_PORTAL",
+      "${targetPortal.id}: $cleanUrl"
+    )
+
+    activeServerSelectionJob?.cancel()
+    activeServerSelectionJob = null
+    currentUrl = cleanUrl
+    if (!isEmbedTarget) {
+      activeWatchPageUrl = cleanUrl
+    }
+    activeEmbedRefererUrl = cleanUrl
+    activeServerName = ""
+    isCurrentUrlDirectEmbed = isEmbedTarget
+    isGeneralBrowserSession = isGeneralBrowser
+    preferNativePlayer = !isGeneralBrowser
+    userManuallyDismissedNativePlayer = false
+    failedNativeStreamUrls.clear()
+    failedServerEmbedUrls.clear()
+    detectedVideoUrl = null
+    detectedVideoHeaders = emptyMap()
+    detectedVideoQualities = emptyList()
+    playNativeVideoUrl = null
+    // Clear previous episode's subtitle file so it never stays stuck on the new episode
+    if (!isGeneralBrowser) {
+      activeSubtitleItem = null
+      if (selectedEpisodeNum > 0) {
+        seriesStructure = seriesStructure.copy(
+          selectedSeasonNumber = selectedSeasonNum.coerceAtLeast(1),
+          currentSeason = selectedSeasonNum.coerceAtLeast(1),
+          currentEpisodeNumber = selectedEpisodeNum
+        )
+      }
+    }
+    if (title != null) pageTitle = title
+    if (portal != null) {
+      activePortal = portal
+      repository.setActivePortal(portal)
+    }
+    if (!isGeneralBrowser && !isEmbedTarget && cleanUrl.startsWith("http")) {
+      repository.addHistory(
+        title = (title ?: pageTitle).ifBlank { targetPortal.displayNameArabic },
+        url = cleanUrl,
+        portal = targetPortal,
+        seasonNumber = if (selectedEpisodeNum > 0 || selectedSeasonNum > 1) selectedSeasonNum else 0,
+        episodeNumber = selectedEpisodeNum,
+        isSeries = !isMovieHint && (selectedEpisodeNum > 0 || selectedSeasonNum > 1)
+      )
+    }
+    isHomeActive = false
+
+    if (isGeneralBrowser) {
+      val wv = webViewRef
+      if (wv != null && isWebViewMounted) {
+        executeWebViewLoad(
+          wv = wv,
+          cleanTargetUrl = cleanUrl,
+          isDirectEmbed = false,
+          refererPage = targetPortal.homeUrl,
+          isGeneralBrowser = true
+        )
+      } else {
+        pendingWebViewLoad = PendingWebViewLoad(
+          targetUrl = cleanUrl,
+          isDirectEmbed = false,
+          refererPage = targetPortal.homeUrl,
+          isGeneralBrowser = true
+        )
+        isWebViewMounted = true
+      }
+    } else {
+      // Kill any previous portal WebView immediately before starting fresh single-shot OkHttp scraping
+      hardDestroyWebView("Switching to new episode/portal")
+      inFlightScrapeKeyRef.set(null)
+      lastResolvedScrapeKeyRef.set(null)
+      val pureTitleHint = SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix(
+        title ?: seriesStructure.seriesTitle.ifBlank { lastSearchQuery }
+      ).ifBlank { title ?: lastSearchQuery }
+      refreshSeriesSeasonsAndEpisodes(
+        targetUrl = cleanUrl,
+        portal = targetPortal,
+        titleHint = pureTitleHint,
+        selectedSeasonNum = selectedSeasonNum,
+        selectedEpisodeNum = selectedEpisodeNum,
+        autoLoadBestEmbed = autoScrapeAndLoadEmbed,
+        force = true,
+        allowAutoPortalRecovery = allowAutoPortalRecovery,
+        isMovieHint = isMovieHint
+      )
+    }
+  }
+
+  fun resolveAndLaunchShowEpisode(
+    showTitle: String,
+    seasonNumber: Int?,
+    episodeNumber: Int?,
+    isMovie: Boolean,
+    preferredPortal: StreamingPortal,
+    directWatchUrl: String = "",
+    excludeUrl: String = ""
+  ) {
+    val cleanShow = SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix(showTitle)
+      .ifBlank { showTitle }
+      .trim()
+    if (cleanShow.isBlank()) return
+    val targetSeason = (seasonNumber ?: 1).coerceAtLeast(1)
+    val targetEp = if (isMovie) 0 else (episodeNumber ?: 1).coerceAtLeast(1)
+    val epTag = if (!isMovie && targetEp > 0) {
+      " S${targetSeason.toString().padStart(2, '0')}E${targetEp.toString().padStart(2, '0')}"
+    } else {
+      ""
+    }
+
+    if (directWatchUrl.startsWith("http") &&
+        ContinueWatchingHelper.isDirectlyUsableWatchUrl(directWatchUrl, preferredPortal, !isMovie)) {
+      lastSearchQuery = cleanShow
+      isWatchSidePanelOpen = false
+      navigateTo(
+        url = directWatchUrl,
+        portal = preferredPortal,
+        title = "$cleanShow$epTag",
+        isGeneralBrowser = false,
+        autoScrapeAndLoadEmbed = true,
+        selectedSeasonNum = targetSeason,
+        selectedEpisodeNum = targetEp,
+        allowAutoPortalRecovery = true,
+        isMovieHint = isMovie
+      )
+      return
+    }
+
+    Toast.makeText(
+      context,
+      "جاري البحث عن مصادر $cleanShow$epTag...",
+      Toast.LENGTH_SHORT
+    ).show()
+
+    scope.launch {
+      isScrapingSeries = true
+      val allResults = withTimeoutOrNull(18_000L) {
+        searchService.searchAllPortals(cleanShow)
+      } ?: emptyMap()
+      lastSearchQuery = cleanShow
+      if (allResults.isNotEmpty()) {
+        lastSearchPortalResults = allResults
+      }
+
+      val normalizedExcluded = excludeUrl.trim().trimEnd('/').lowercase()
+      val isLegacyAndroidWebView = Build.VERSION.SDK_INT <= Build.VERSION_CODES.N_MR1
+      // On Android 7.1.2 and older, SPA embeds (WatchSeries/Flixer) fail on Chromium v52-58,
+      // so prioritize direct-stream portals (TopCinema / EgyDead / LaRoza) first!
+      val portalOrder = if (isLegacyAndroidWebView) {
+        listOf(
+          StreamingPortal.TOP_CINEMA,
+          StreamingPortal.EGY_DEAD,
+          StreamingPortal.LAROZA,
+          preferredPortal,
+          StreamingPortal.WATCH_SERIES,
+          StreamingPortal.FLIXER
+        ).distinct()
+      } else {
+        listOf(
+          preferredPortal,
+          StreamingPortal.WATCH_SERIES,
+          StreamingPortal.TOP_CINEMA,
+          StreamingPortal.LAROZA,
+          StreamingPortal.EGY_DEAD,
+          StreamingPortal.FLIXER
+        ).distinct()
+      }
+
+      var chosenPortal = preferredPortal
+      var bestResult: SearchResultItem? = null
+      // Pass 1: Prefer genuine scraped results that are not the dead excluded URL
+      for (p in portalOrder) {
+        val realHits = allResults[p].orEmpty().filter { hit ->
+          !SearchAndSubtitlesService.isSyntheticFallbackResult(hit) &&
+            (normalizedExcluded.isBlank() || hit.url.trim().trimEnd('/').lowercase() != normalizedExcluded)
+        }
+        if (realHits.isNotEmpty()) {
+          chosenPortal = p
+          bestResult = realHits.firstOrNull {
+            it.title.contains(cleanShow, ignoreCase = true)
+          } ?: realHits.first()
+          break
+        }
+      }
+      // Pass 2: Fall back to any real scraped result even if URL matched
+      if (bestResult == null) {
+        for (p in portalOrder) {
+          val realHits = allResults[p].orEmpty().filterNot { SearchAndSubtitlesService.isSyntheticFallbackResult(it) }
+          if (realHits.isNotEmpty()) {
+            chosenPortal = p
+            bestResult = realHits.firstOrNull {
+              it.title.contains(cleanShow, ignoreCase = true)
+            } ?: realHits.first()
+            break
+          }
+        }
+      }
+      // Pass 3: Fall back to synthetic fallback links only if every portal had zero real results
+      if (bestResult == null) {
+        for (p in portalOrder) {
+          val hits = allResults[p].orEmpty()
+          if (hits.isNotEmpty()) {
+            chosenPortal = p
+            bestResult = hits.firstOrNull {
+              it.title.contains(cleanShow, ignoreCase = true)
+            } ?: hits.first()
+            break
+          }
+        }
+      }
+
+      if (bestResult != null) {
+        var targetUrl = bestResult.url
+        // For WatchSeries TV URLs (/tv/slug/id or /tv/slug/id/1/1), jump directly to exact S/E!
+        if (!isMovie && chosenPortal == StreamingPortal.WATCH_SERIES && targetUrl.contains("/tv/", ignoreCase = true)) {
+          val wsMatch = Regex("""(https?://[^/]+/tv/[^/]+/\d+)(?:/\d+/\d+)?""", RegexOption.IGNORE_CASE).find(targetUrl)
+          if (wsMatch != null) {
+            targetUrl = "${wsMatch.groupValues[1]}/$targetSeason/$targetEp"
+          }
+        }
+        isWatchSidePanelOpen = false
+        navigateTo(
+          url = targetUrl,
+          portal = chosenPortal,
+          title = "$cleanShow$epTag",
+          isGeneralBrowser = false,
+          autoScrapeAndLoadEmbed = true,
+          selectedSeasonNum = targetSeason,
+          selectedEpisodeNum = targetEp,
+          allowAutoPortalRecovery = false,
+          isMovieHint = isMovie
+        )
+      } else {
+        isScrapingSeries = false
+        // Fallback: open portal search page directly
+        isWatchSidePanelOpen = false
+        navigateTo(
+          url = preferredPortal.buildSearchUrl(cleanShow),
+          portal = preferredPortal,
+          title = cleanShow,
+          isGeneralBrowser = false,
+          autoScrapeAndLoadEmbed = false,
+          allowAutoPortalRecovery = false,
+          isMovieHint = isMovie
+        )
+      }
+    }
+  }
+
+  fun resumeHistoryEntry(entry: HistoryEntry) {
+    val cleanShowTitle = SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix(entry.title)
+      .ifBlank { entry.title }
+      .trim()
+    val isSeriesEntry = entry.isSeries || entry.seasonNumber > 0 || entry.episodeNumber > 0
+    val targetSeason = if (isSeriesEntry) entry.seasonNumber.coerceAtLeast(1) else 1
+    val targetEpisode = if (isSeriesEntry) entry.episodeNumber.coerceAtLeast(1) else 0
+    val usableDirectUrl = ContinueWatchingHelper.isDirectlyUsableWatchUrl(
+      url = entry.url,
+      portal = entry.portal,
+      isSeries = isSeriesEntry
+    )
+
+    lastSearchQuery = cleanShowTitle
+    isWatchSidePanelOpen = false
+
+    if (!usableDirectUrl) {
+      // Cross-device Trakt entry (blank URL), stale embed URL, or legacy Android 7 SPA URL:
+      // resolve live sources immediately across working portals without hanging!
+      resolveAndLaunchShowEpisode(
+        showTitle = cleanShowTitle,
+        seasonNumber = if (isSeriesEntry) targetSeason else null,
+        episodeNumber = if (isSeriesEntry) targetEpisode else null,
+        isMovie = !isSeriesEntry,
+        preferredPortal = entry.portal,
+        directWatchUrl = ""
+      )
+      return
+    }
+
+    // Populate alternative portals list asynchronously so the user can switch portals immediately
+    if (cleanShowTitle.isNotBlank()) {
+      scope.launch {
+        val bgHits = withTimeoutOrNull(14_000L) {
+          searchService.searchAllPortals(cleanShowTitle)
+        }
+        if (!bgHits.isNullOrEmpty() && lastSearchQuery.equals(cleanShowTitle, ignoreCase = true)) {
+          lastSearchPortalResults = bgHits
+        }
+      }
+    }
+
+    navigateTo(
+      url = entry.url,
+      portal = entry.portal,
+      title = entry.title,
+      isGeneralBrowser = false,
+      autoScrapeAndLoadEmbed = true,
+      selectedSeasonNum = targetSeason,
+      selectedEpisodeNum = targetEpisode,
+      allowAutoPortalRecovery = true,
+      isMovieHint = !isSeriesEntry
     )
   }
 
@@ -1203,18 +1674,58 @@ fun MainScreen(
 
     AppDiagnosticsLogger.recordBreadcrumb(context, "SCRAPE_START", "${req.portal.id}: ${req.targetUrl}")
     try {
-      val scraped = searchService.scrapeSeasonsAndEpisodes(
-        pageUrl = req.targetUrl,
-        portal = req.portal,
-        titleHint = req.titleHint,
-        selectedSeasonNumber = req.selectedSeasonNum,
-        selectedEpisodeNumber = req.selectedEpisodeNum
-      )
+      // Hard 18s ceiling prevents infinite black-screen hangs on dead/rotated links (especially on Android 7 1GB RAM)
+      val scraped = withTimeoutOrNull(18_000L) {
+        searchService.scrapeSeasonsAndEpisodes(
+          pageUrl = req.targetUrl,
+          portal = req.portal,
+          titleHint = req.titleHint,
+          selectedSeasonNumber = req.selectedSeasonNum,
+          selectedEpisodeNumber = req.selectedEpisodeNum
+        )
+      }
       // Critical race guard: discard stale scrape results if user navigated elsewhere or started a newer request
       if (!isRequestStillCurrent()) {
         AppDiagnosticsLogger.log("Scraper", "Discarded stale scrape result (nonce=${req.nonce}) for ${req.targetUrl}")
         return@LaunchedEffect
       }
+
+      // Auto-recover seamlessly if a saved Continue Watching link timed out or returned zero playable sources!
+      if (ContinueWatchingHelper.needsAutoPortalRecovery(scraped, req.allowAutoPortalRecovery, req.titleHint)) {
+        AppDiagnosticsLogger.recordBreadcrumb(
+          context,
+          "SCRAPE_AUTO_RECOVER",
+          "timeout=${scraped == null}, portal=${req.portal.id}, title=${req.titleHint}, S${req.selectedSeasonNum}E${req.selectedEpisodeNum}"
+        )
+        Toast.makeText(
+          context,
+          "الرابط المحفوظ لا يستجيب — جاري البحث التلقائي عن مصادر جديدة...",
+          Toast.LENGTH_SHORT
+        ).show()
+        inFlightScrapeKeyRef.compareAndSet(req.requestKey, null)
+        resolveAndLaunchShowEpisode(
+          showTitle = req.titleHint,
+          seasonNumber = if (req.isMovieHint) null else req.selectedSeasonNum.coerceAtLeast(1),
+          episodeNumber = if (req.isMovieHint || req.selectedEpisodeNum <= 0) null else req.selectedEpisodeNum,
+          isMovie = req.isMovieHint,
+          preferredPortal = req.portal,
+          directWatchUrl = "",
+          excludeUrl = req.targetUrl
+        )
+        return@LaunchedEffect
+      }
+
+      if (scraped == null) {
+        AppDiagnosticsLogger.recordBreadcrumb(context, "SCRAPE_TIMEOUT", "${req.portal.id}: ${req.targetUrl}")
+        isScrapingSeries = false
+        Toast.makeText(
+          context,
+          "انتهت مهلة سحب المصادر من ${req.portal.displayNameArabic} — يمكنك التبديل إلى بوابة أخرى",
+          Toast.LENGTH_LONG
+        ).show()
+        return@LaunchedEffect
+      }
+
       lastResolvedScrapeKeyRef.set(req.requestKey)
       val prevBaseTitle = SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix(seriesStructure.seriesTitle)
         .lowercase().replace(Regex("[^a-z0-9\\u0621-\\u064A]+"), " ").trim()
@@ -1284,9 +1795,19 @@ fun MainScreen(
         )
       }
 
+      val rememberedShowKey = SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix(
+        scraped.seriesTitle.ifBlank { req.titleHint.ifBlank { pageTitle } }
+      ).ifBlank { scraped.seriesTitle.ifBlank { req.titleHint } }
+      val savedShowQualityId = if (rememberedShowKey.isNotBlank()) repository.getShowPreferredQuality(rememberedShowKey) else null
+      val savedShowServerName = if (rememberedShowKey.isNotBlank()) repository.getShowPreferredServer(rememberedShowKey) else null
+      val preferredQualityStreamUrl = savedShowQualityId?.let { qId ->
+        scraped.detectedQualities.firstOrNull { it.id.equals(qId, ignoreCase = true) }?.streamUrl
+      }?.takeIf { it.isNotBlank() }
+
       // If the scraper resolved a direct .m3u8 / .mp4 stream URL, kill any WebView and launch NativeTvExoPlayer!
       if (scraped.directStreamUrl.isNotBlank()) {
-        val chosenDirectUrl = selectPreferredDirectStreamUrl(scraped.directStreamUrl, scraped.detectedQualities)
+        val chosenDirectUrl = preferredQualityStreamUrl
+          ?: selectPreferredDirectStreamUrl(scraped.directStreamUrl, scraped.detectedQualities)
         val streamReferer = scraped.directStreamReferer.ifBlank {
           scraped.bestCleanPlayerUrl.ifBlank { resolvedPortalWatchUrl }
         }
@@ -1307,15 +1828,19 @@ fun MainScreen(
 
       // Only mount & load the embed server into WebView if the scraper did NOT resolve a direct stream!
       if (req.autoLoadBestEmbed && scraped.bestCleanPlayerUrl.isNotBlank()) {
-        val bestServer = scraped.watchServers.firstOrNull { it.embedUrl == scraped.bestCleanPlayerUrl }
-        val isDirect = bestServer?.isDirectEmbed ?: (scraped.bestCleanPlayerUrl != resolvedPortalWatchUrl)
+        val rememberedServer = savedShowServerName?.let { savedName ->
+          scraped.watchServers.firstOrNull { it.name.equals(savedName, ignoreCase = true) && it.embedUrl.isNotBlank() }
+        }
+        val bestServer = rememberedServer ?: scraped.watchServers.firstOrNull { it.embedUrl == scraped.bestCleanPlayerUrl }
+        val chosenServerUrl = bestServer?.embedUrl?.takeIf { it.isNotBlank() } ?: scraped.bestCleanPlayerUrl
+        val isDirect = bestServer?.isDirectEmbed ?: (chosenServerUrl != resolvedPortalWatchUrl)
         val resolvedName = bestServer?.name ?: "تلقائي"
         activeServerName = resolvedName
         AppDiagnosticsLogger.activeServerName = resolvedName
         if (scraped.directStreamUrl.isBlank()) {
           loadServerIntoWebView(
             targetWebView = webViewRef,
-            targetServerUrl = scraped.bestCleanPlayerUrl,
+            targetServerUrl = chosenServerUrl,
             isDirectEmbed = isDirect,
             portalRefererPageUrl = resolvedPortalWatchUrl,
             resetNativePlayer = true
@@ -1369,114 +1894,6 @@ fun MainScreen(
       if (activeEpisodeScrapeRequest?.nonce == req.nonce) {
         isScrapingSeries = false
       }
-    }
-  }
-
-  fun navigateTo(
-    url: String,
-    portal: StreamingPortal? = null,
-    title: String? = null,
-    isGeneralBrowser: Boolean = false,
-    autoScrapeAndLoadEmbed: Boolean = !isGeneralBrowser,
-    selectedSeasonNum: Int = 1,
-    selectedEpisodeNum: Int = 0
-  ) {
-    val targetPortal = portal ?: activePortal
-    val cleanUrl = if (isGeneralBrowser) {
-      url.trim()
-    } else {
-      StreamingPortal.sanitizePortalWatchUrl(url, targetPortal)
-    }
-    val isEmbedTarget = !isGeneralBrowser && StreamingPortal.isEmbedIframeUrl(cleanUrl)
-
-    AppDiagnosticsLogger.recordBreadcrumb(
-      context,
-      if (isGeneralBrowser) "NAV_BROWSER" else "NAV_PORTAL",
-      "${targetPortal.id}: $cleanUrl"
-    )
-
-    activeServerSelectionJob?.cancel()
-    activeServerSelectionJob = null
-    currentUrl = cleanUrl
-    if (!isEmbedTarget) {
-      activeWatchPageUrl = cleanUrl
-    }
-    activeEmbedRefererUrl = cleanUrl
-    activeServerName = ""
-    isCurrentUrlDirectEmbed = isEmbedTarget
-    isGeneralBrowserSession = isGeneralBrowser
-    preferNativePlayer = !isGeneralBrowser
-    userManuallyDismissedNativePlayer = false
-    failedNativeStreamUrls.clear()
-    failedServerEmbedUrls.clear()
-    detectedVideoUrl = null
-    detectedVideoHeaders = emptyMap()
-    detectedVideoQualities = emptyList()
-    playNativeVideoUrl = null
-    // Clear previous episode's subtitle file so it never stays stuck on the new episode
-    if (!isGeneralBrowser) {
-      activeSubtitleItem = null
-      if (selectedEpisodeNum > 0) {
-        seriesStructure = seriesStructure.copy(
-          selectedSeasonNumber = selectedSeasonNum.coerceAtLeast(1),
-          currentSeason = selectedSeasonNum.coerceAtLeast(1),
-          currentEpisodeNumber = selectedEpisodeNum
-        )
-      }
-    }
-    if (title != null) pageTitle = title
-    if (portal != null) {
-      activePortal = portal
-      repository.setActivePortal(portal)
-    }
-    if (!isGeneralBrowser && !isEmbedTarget && cleanUrl.startsWith("http")) {
-      repository.addHistory(
-        title = (title ?: pageTitle).ifBlank { targetPortal.displayNameArabic },
-        url = cleanUrl,
-        portal = targetPortal,
-        seasonNumber = if (selectedEpisodeNum > 0 || selectedSeasonNum > 1) selectedSeasonNum else 0,
-        episodeNumber = selectedEpisodeNum,
-        isSeries = selectedEpisodeNum > 0 || selectedSeasonNum > 1
-      )
-    }
-    isHomeActive = false
-
-    if (isGeneralBrowser) {
-      val wv = webViewRef
-      if (wv != null && isWebViewMounted) {
-        executeWebViewLoad(
-          wv = wv,
-          cleanTargetUrl = cleanUrl,
-          isDirectEmbed = false,
-          refererPage = targetPortal.homeUrl,
-          isGeneralBrowser = true
-        )
-      } else {
-        pendingWebViewLoad = PendingWebViewLoad(
-          targetUrl = cleanUrl,
-          isDirectEmbed = false,
-          refererPage = targetPortal.homeUrl,
-          isGeneralBrowser = true
-        )
-        isWebViewMounted = true
-      }
-    } else {
-      // Kill any previous portal WebView immediately before starting fresh single-shot OkHttp scraping
-      hardDestroyWebView("Switching to new episode/portal")
-      inFlightScrapeKeyRef.set(null)
-      lastResolvedScrapeKeyRef.set(null)
-      val pureTitleHint = SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix(
-        title ?: seriesStructure.seriesTitle.ifBlank { lastSearchQuery }
-      ).ifBlank { title ?: lastSearchQuery }
-      refreshSeriesSeasonsAndEpisodes(
-        targetUrl = cleanUrl,
-        portal = targetPortal,
-        titleHint = pureTitleHint,
-        selectedSeasonNum = selectedSeasonNum,
-        selectedEpisodeNum = selectedEpisodeNum,
-        autoLoadBestEmbed = autoScrapeAndLoadEmbed,
-        force = true
-      )
     }
   }
 
@@ -2186,142 +2603,35 @@ fun MainScreen(
           isScrapingSeries &&
           !isWebViewMounted
 
-      // Floating Top-Left Video Fullscreen & Diagnostics Controls when using Embedded WebView Player
+      // Floating top-end single button to open Episodes & Advanced bottom sheet when using WebView player
       if (!isGeneralBrowserSession && !showPrimaryNativePlayer) {
-        Row(
-          modifier = Modifier
-            .align(Alignment.TopStart)
-            .padding(8.dp),
-          horizontalArrangement = Arrangement.spacedBy(6.dp),
-          verticalAlignment = Alignment.CenterVertically
-        ) {
-          Surface(
-            onClick = { toggleVideoFullscreen(!isFullscreenVideo) },
-            color = Color.Black.copy(alpha = 0.78f),
-            shape = RoundedCornerShape(50),
-            border = BorderStroke(1.dp, CinemaAccent.copy(alpha = 0.7f)),
-            modifier = Modifier
-              .heightIn(min = 36.dp)
-              .testTag("btn_embedded_video_fullscreen")
-          ) {
-            Row(
-              modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-              verticalAlignment = Alignment.CenterVertically
-            ) {
-              Icon(
-                imageVector = if (isFullscreenVideo) Icons.Default.FullscreenExit else Icons.Default.Fullscreen,
-                contentDescription = "تكبير",
-                tint = CinemaAccent,
-                modifier = Modifier.size(17.dp)
-              )
-              Spacer(modifier = Modifier.width(5.dp))
-              Text(
-                text = if (isFullscreenVideo) "تصغير" else "تكبير",
-                color = Color.White,
-                fontSize = 13.sp,
-                fontWeight = FontWeight.ExtraBold
-              )
-            }
-          }
-
-          Surface(
-            onClick = { showDiagnosticsDialog = true },
-            color = Color.Black.copy(alpha = 0.78f),
-            shape = RoundedCornerShape(50),
-            border = BorderStroke(1.dp, CinemaSecondary.copy(alpha = 0.7f)),
-            modifier = Modifier
-              .heightIn(min = 36.dp)
-              .testTag("btn_embedded_diagnostics")
-          ) {
-            Row(
-              modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-              verticalAlignment = Alignment.CenterVertically
-            ) {
-              Icon(
-                imageVector = Icons.Default.BugReport,
-                contentDescription = "اللوج",
-                tint = CinemaSecondary,
-                modifier = Modifier.size(16.dp)
-              )
-              Spacer(modifier = Modifier.width(4.dp))
-              Text(
-                text = "اللوج",
-                color = CinemaSecondary,
-                fontSize = 13.sp,
-                fontWeight = FontWeight.Bold
-              )
-            }
-          }
-
-          nextEpisodeItem?.let { nextEp ->
-            Surface(
-              onClick = { playNextEpisodeAutomatically(nextEp) },
-              color = CinemaPrimary.copy(alpha = 0.88f),
-              shape = RoundedCornerShape(50),
-              border = BorderStroke(1.dp, Color.White.copy(alpha = 0.55f)),
-              modifier = Modifier
-                .heightIn(min = 36.dp)
-                .testTag("btn_embedded_next_episode")
-            ) {
-              Row(
-                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically
-              ) {
-                Icon(
-                  imageVector = Icons.Default.SkipNext,
-                  contentDescription = "الحلقة التالية",
-                  tint = Color.White,
-                  modifier = Modifier.size(17.dp)
-                )
-                Spacer(modifier = Modifier.width(4.dp))
-                Text(
-                  text = "التالية",
-                  color = Color.White,
-                  fontSize = 13.sp,
-                  fontWeight = FontWeight.ExtraBold
-                )
-              }
-            }
-          }
-        }
-      }
-
-      // Floating Toggle Button when Top Bar or Side Panel is hidden
-      if (!isGeneralBrowserSession && (!isWatchSidePanelOpen || !isBarVisible || isFullscreenVideo) && !showPrimaryNativePlayer) {
         Surface(
-          onClick = {
-            if (isFullscreenVideo) {
-              toggleVideoFullscreen(false)
-            } else {
-              isBarVisible = true
-              isWatchSidePanelOpen = true
-            }
-          },
-          color = CinemaPrimary.copy(alpha = 0.92f),
-          shape = RoundedCornerShape(50),
-          border = BorderStroke(1.dp, ClipboxWhite.copy(alpha = 0.6f)),
+          onClick = { isWatchSidePanelOpen = true },
+          color = AppColors.Surface.copy(alpha = 0.90f),
+          shape = AppRadius.ButtonShape,
+          border = BorderStroke(1.dp, AppColors.Border),
           modifier = Modifier
             .align(Alignment.TopEnd)
-            .padding(8.dp)
-            .heightIn(min = 38.dp)
+            .padding(10.dp)
+            .heightIn(min = 48.dp)
             .testTag("btn_open_watch_side_panel")
         ) {
           Row(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
-            verticalAlignment = Alignment.CenterVertically
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
           ) {
             Icon(
-              imageVector = Icons.Default.VideoLibrary,
-              contentDescription = null,
-              tint = Color.White,
-              modifier = Modifier.size(17.dp)
+              imageVector = AppIcons.ListEpisodes,
+              contentDescription = "الحلقات والمصادر",
+              tint = AppColors.Accent,
+              modifier = Modifier.size(18.dp)
             )
-            Spacer(modifier = Modifier.width(5.dp))
             Text(
               text = "الحلقات",
-              color = Color.White,
+              color = AppColors.TextPrimary,
               fontSize = 13.sp,
-              fontWeight = FontWeight.ExtraBold,
+              fontWeight = FontWeight.SemiBold,
               maxLines = 1,
               softWrap = false
             )
@@ -2340,28 +2650,38 @@ fun MainScreen(
         )
       }
 
+      // Loading state directly on the video area itself (spinner + title, never a list of servers)
       if (showScrapingStreamOverlay) {
+        val loadingTitle = standardizedMediaInfo.displayTitle
+          .ifBlank { pageTitle.ifBlank { lastSearchQuery.ifBlank { activePortal.displayNameArabic } } }
         Box(
           modifier = Modifier
             .fillMaxSize()
-            .background(Color.Black.copy(alpha = 0.88f)),
+            .background(AppColors.Background),
           contentAlignment = Alignment.Center
         ) {
           Column(
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-            modifier = Modifier.padding(16.dp)
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+            modifier = Modifier.padding(24.dp)
           ) {
             CircularProgressIndicator(
-              color = CinemaAccent,
-              strokeWidth = 3.dp,
-              modifier = Modifier.size(34.dp)
+              color = AppColors.Accent,
+              strokeWidth = 2.5.dp,
+              modifier = Modifier.size(36.dp)
             )
             Text(
-              text = "جاري البحث واستخراج رابط البث المباشر...",
-              color = Color.White,
-              fontSize = 14.sp,
-              fontWeight = FontWeight.Bold
+              text = loadingTitle.toWesternDigits(),
+              color = AppColors.TextPrimary,
+              fontSize = 16.sp,
+              fontWeight = FontWeight.Bold,
+              maxLines = 2,
+              overflow = TextOverflow.Ellipsis
+            )
+            Text(
+              text = "جاري تجهيز التشغيل...",
+              color = AppColors.TextSecondary,
+              fontSize = 13.sp
             )
           }
         }
@@ -2393,8 +2713,8 @@ fun MainScreen(
             isSeries = seriesStructure.isSeries || activeEpNumForKey != null
           )
         }
-        val savedResumePosMs = remember(activeContentKey, currentWatchUrlForKey) {
-          repository.getPlaybackProgress(activeContentKey)?.positionMs ?: 0L
+        val resumeHint = remember(activeContentKey, currentWatchUrlForKey) {
+          repository.getBestResumeHint(activeContentKey)
         }
 
         val activeShowCleanForWatched = SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix(
@@ -2440,7 +2760,9 @@ fun MainScreen(
             nextEpisodeItem?.let { playNextEpisodeAutomatically(it) }
           },
           contentKey = activeContentKey,
-          savedResumePositionMs = savedResumePosMs,
+          savedResumePositionMs = resumeHint.positionMs,
+          savedResumePercent = resumeHint.progressPercent,
+          resumeFromTraktSync = resumeHint.fromTraktSync,
           onSavePlaybackProgress = { posMs, durMs ->
             if (activeContentKey.isNotBlank()) {
               repository.savePlaybackProgress(
@@ -2472,10 +2794,10 @@ fun MainScreen(
           },
           isCurrentEpisodeWatched = isCurrentEpWatchedInPlayer,
           onScrobbleEvent = { action, progressPct ->
-            if (activeEpNumResolved > 0 && activeShowCleanForWatched.isNotBlank()) {
+            if (activeShowCleanForWatched.isNotBlank()) {
               sendPlayerScrobbleToTrakt(
                 showTitle = activeShowCleanForWatched,
-                seasonNumber = activeSeasonResolved,
+                seasonNumber = if (activeEpNumResolved > 0) activeSeasonResolved else 0,
                 episodeNumber = activeEpNumResolved,
                 action = action,
                 progressPercent = progressPct
@@ -2492,6 +2814,14 @@ fun MainScreen(
                 useScrobbleStop = true,
                 showToast = true
               )
+            } else if (activeEpNumResolved == 0 && activeShowCleanForWatched.isNotBlank()) {
+              sendPlayerScrobbleToTrakt(
+                showTitle = activeShowCleanForWatched,
+                seasonNumber = 0,
+                episodeNumber = 0,
+                action = "stop",
+                progressPercent = 95f
+              )
             }
           },
           onToggleWatchedManual = {
@@ -2507,6 +2837,7 @@ fun MainScreen(
             }
           },
           externalPause = showSubtitlesDialog,
+          onOpenEpisodesSheet = { isWatchSidePanelOpen = true },
           onQualitiesDetected = { exoQualities ->
             mergeDetectedQualities(exoQualities)
           },
@@ -2712,124 +3043,65 @@ fun MainScreen(
             modifier = if (displayMode == AppDisplayMode.MOBILE) Modifier.statusBarsPadding() else Modifier
           )
         } else {
-          // Clean, Balanced RTL Top Bar for Asser TV Watch Screen (Mobile & TV/Tablet)
+          // Clean Flat Teal Watch Top Bar: Back + Title + Single Bottom Sheet Trigger + Fullscreen
           CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
             Surface(
-              color = CinemaDarkBackground,
-              border = BorderStroke(1.dp, CinemaBorder),
+              color = AppColors.Background,
               modifier = Modifier
                 .fillMaxWidth()
                 .then(if (displayMode == AppDisplayMode.MOBILE) Modifier.statusBarsPadding() else Modifier)
             ) {
-              Row(
-                modifier = Modifier
-                  .fillMaxWidth()
-                  .padding(horizontal = 10.dp, vertical = 6.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-              ) {
-                // 1. Compact Back Button (Right side in RTL)
-                Surface(
-                  onClick = { isHomeActive = true },
-                  color = CinemaSurface,
-                  shape = RoundedCornerShape(10.dp),
-                  border = BorderStroke(1.dp, CinemaBorder),
+              Column(modifier = Modifier.fillMaxWidth()) {
+                Row(
                   modifier = Modifier
-                    .heightIn(min = 38.dp)
-                    .testTag("btn_back_to_asser_tv_search")
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                  horizontalArrangement = Arrangement.SpaceBetween,
+                  verticalAlignment = Alignment.CenterVertically
                 ) {
+                  AppIconButton(
+                    icon = AppIcons.ArrowRight,
+                    contentDescription = "رجوع",
+                    onClick = { isHomeActive = true },
+                    testTag = "btn_back_to_asser_tv_search"
+                  )
+
+                  Spacer(modifier = Modifier.width(8.dp))
+
+                  Text(
+                    text = standardizedMediaInfo.displayTitle.ifBlank {
+                      standardizedMediaInfo.cleanTitle.ifBlank { activePortal.displayNameArabic }
+                    }.toWesternDigits(),
+                    color = AppColors.TextPrimary,
+                    fontSize = 15.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                  )
+
+                  Spacer(modifier = Modifier.width(8.dp))
+
                   Row(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
                     verticalAlignment = Alignment.CenterVertically
                   ) {
-                    Icon(
-                      imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                      contentDescription = "العودة",
-                      tint = Color.White,
-                      modifier = Modifier.size(17.dp)
+                    AppIconButton(
+                      icon = AppIcons.ListEpisodes,
+                      contentDescription = "الحلقات والمصادر",
+                      isActive = isWatchSidePanelOpen,
+                      onClick = { isWatchSidePanelOpen = !isWatchSidePanelOpen },
+                      testTag = "btn_top_toggle_side_panel"
                     )
-                    Spacer(modifier = Modifier.width(5.dp))
-                    Text(
-                      text = "رجوع",
-                      color = Color.White,
-                      fontSize = 14.sp,
-                      fontWeight = FontWeight.ExtraBold,
-                      maxLines = 1,
-                      softWrap = false
+                    AppIconButton(
+                      icon = AppIcons.Maximize,
+                      contentDescription = "ملء شاشة الفيديو",
+                      onClick = { toggleVideoFullscreen(true) },
+                      testTag = "btn_top_video_fullscreen"
                     )
                   }
                 }
-
-                Spacer(modifier = Modifier.width(8.dp))
-
-                // 2. Clean Portal & Show Header (Exact episode tag SxxExx is shown prominently INSIDE the player)
-                Column(
-                  modifier = Modifier.weight(1f),
-                  horizontalAlignment = Alignment.Start
-                ) {
-                  Text(
-                    text = standardizedMediaInfo.cleanTitle.ifBlank {
-                      activePortal.displayNameArabic
-                    },
-                    color = Color.White,
-                    fontSize = 16.sp,
-                    fontWeight = FontWeight.ExtraBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                  )
-                  Text(
-                    text = activePortal.displayNameArabic,
-                    color = CinemaAccent,
-                    fontSize = 12.5.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                  )
-                }
-
-                Spacer(modifier = Modifier.width(8.dp))
-
-                // 3. Crisp Non-Overlapping 32dp Action Buttons (Left side in RTL)
-                Row(
-                  horizontalArrangement = Arrangement.spacedBy(5.dp),
-                  verticalAlignment = Alignment.CenterVertically
-                ) {
-                  WatchTopBarSquareBtn(
-                    icon = Icons.Default.BugReport,
-                    tint = CinemaAccent,
-                    containerColor = CinemaSurface,
-                    contentDescription = "سجل الأعطال واللوج",
-                    onClick = { showDiagnosticsDialog = true },
-                    testTag = "btn_top_diagnostics_log"
-                  )
-
-                  WatchTopBarSquareBtn(
-                    icon = Icons.Default.SystemUpdate,
-                    tint = CinemaSuccess,
-                    containerColor = CinemaSurface,
-                    contentDescription = "التحديث الداخلي من جيت هب",
-                    onClick = { showUpdateDialog = true },
-                    testTag = "btn_top_github_update"
-                  )
-
-                  WatchTopBarSquareBtn(
-                    icon = Icons.Default.VideoLibrary,
-                    tint = if (isWatchSidePanelOpen) Color.Black else Color.White,
-                    containerColor = if (isWatchSidePanelOpen) ClipboxWhite else CinemaSurface,
-                    contentDescription = "إظهار/إخفاء لوحة البوابات والحلقات",
-                    onClick = { isWatchSidePanelOpen = !isWatchSidePanelOpen },
-                    testTag = "btn_top_toggle_side_panel"
-                  )
-
-                  WatchTopBarSquareBtn(
-                    icon = Icons.Default.Fullscreen,
-                    tint = Color.White,
-                    containerColor = CinemaPrimary,
-                    contentDescription = "ملء شاشة الفيديو",
-                    onClick = { toggleVideoFullscreen(true) },
-                    testTag = "btn_top_video_fullscreen"
-                  )
-                }
+                androidx.compose.material3.HorizontalDivider(color = AppColors.Border, thickness = 1.dp)
               }
             }
           }
@@ -2864,135 +3136,10 @@ fun MainScreen(
           onOpenDiagnostics = { showDiagnosticsDialog = true },
           accountDisplayName = currentAccount?.displayName.orEmpty(),
           onOpenAccount = { showAccountDialog = true },
-          onOpenSettings = { showSettingsDialog = true }
+          onOpenSettings = { showSettingsDialog = true },
+          onTraktSyncNow = { triggerFullTraktSync(showToast = true) },
+          isSyncingTrakt = isSyncingTrakt
         )
-
-        fun resolveAndLaunchShowEpisode(
-          showTitle: String,
-          seasonNumber: Int?,
-          episodeNumber: Int?,
-          isMovie: Boolean,
-          preferredPortal: StreamingPortal,
-          directWatchUrl: String = ""
-        ) {
-          val cleanShow = showTitle.trim()
-          if (cleanShow.isBlank()) return
-          val targetSeason = (seasonNumber ?: 1).coerceAtLeast(1)
-          val targetEp = if (isMovie) 0 else (episodeNumber ?: 1).coerceAtLeast(1)
-          val epTag = if (!isMovie && targetEp > 0) {
-            " S${targetSeason.toString().padStart(2, '0')}E${targetEp.toString().padStart(2, '0')}"
-          } else {
-            ""
-          }
-
-          if (directWatchUrl.startsWith("http")) {
-            lastSearchQuery = cleanShow
-            isWatchSidePanelOpen = true
-            navigateTo(
-              url = directWatchUrl,
-              portal = preferredPortal,
-              title = "$cleanShow$epTag",
-              isGeneralBrowser = false,
-              autoScrapeAndLoadEmbed = true,
-              selectedSeasonNum = targetSeason,
-              selectedEpisodeNum = targetEp
-            )
-            return
-          }
-
-          Toast.makeText(
-            context,
-            "جاري فتح $cleanShow$epTag عبر ${preferredPortal.displayNameArabic}...",
-            Toast.LENGTH_SHORT
-          ).show()
-
-          scope.launch {
-            val allResults = searchService.searchAllPortals(cleanShow)
-            lastSearchQuery = cleanShow
-            lastSearchPortalResults = allResults
-
-            val isLegacyAndroidWebView = Build.VERSION.SDK_INT <= Build.VERSION_CODES.N_MR1
-            // On Android 7.1.2 and older, SPA embeds (WatchSeries/Flixer) fail on Chromium v52-58,
-            // so prioritize direct-stream portals (TopCinema / EgyDead / LaRoza) first!
-            val portalOrder = if (isLegacyAndroidWebView) {
-              listOf(
-                StreamingPortal.TOP_CINEMA,
-                StreamingPortal.EGY_DEAD,
-                StreamingPortal.LAROZA,
-                preferredPortal,
-                StreamingPortal.WATCH_SERIES,
-                StreamingPortal.FLIXER
-              ).distinct()
-            } else {
-              listOf(
-                preferredPortal,
-                StreamingPortal.WATCH_SERIES,
-                StreamingPortal.TOP_CINEMA,
-                StreamingPortal.LAROZA,
-                StreamingPortal.EGY_DEAD,
-                StreamingPortal.FLIXER
-              ).distinct()
-            }
-
-            var chosenPortal = preferredPortal
-            var bestResult: SearchResultItem? = null
-            // Pass 1: Prefer genuine scraped results over synthetic fallback links
-            for (p in portalOrder) {
-              val realHits = allResults[p].orEmpty().filterNot { SearchAndSubtitlesService.isSyntheticFallbackResult(it) }
-              if (realHits.isNotEmpty()) {
-                chosenPortal = p
-                bestResult = realHits.firstOrNull {
-                  it.title.contains(cleanShow, ignoreCase = true)
-                } ?: realHits.first()
-                break
-              }
-            }
-            // Pass 2: Fall back to any available result if every portal returned only synthetic fallback items
-            if (bestResult == null) {
-              for (p in portalOrder) {
-                val hits = allResults[p].orEmpty()
-                if (hits.isNotEmpty()) {
-                  chosenPortal = p
-                  bestResult = hits.firstOrNull {
-                    it.title.contains(cleanShow, ignoreCase = true)
-                  } ?: hits.first()
-                  break
-                }
-              }
-            }
-
-            if (bestResult != null) {
-              var targetUrl = bestResult.url
-              // For WatchSeries TV URLs (/tv/slug/id or /tv/slug/id/1/1), jump directly to exact S/E!
-              if (!isMovie && chosenPortal == StreamingPortal.WATCH_SERIES && targetUrl.contains("/tv/", ignoreCase = true)) {
-                val wsMatch = Regex("""(https?://[^/]+/tv/[^/]+/\d+)(?:/\d+/\d+)?""", RegexOption.IGNORE_CASE).find(targetUrl)
-                if (wsMatch != null) {
-                  targetUrl = "${wsMatch.groupValues[1]}/$targetSeason/$targetEp"
-                }
-              }
-              isWatchSidePanelOpen = true
-              navigateTo(
-                url = targetUrl,
-                portal = chosenPortal,
-                title = "$cleanShow$epTag",
-                isGeneralBrowser = false,
-                autoScrapeAndLoadEmbed = true,
-                selectedSeasonNum = targetSeason,
-                selectedEpisodeNum = targetEp
-              )
-            } else {
-              // Fallback: open portal search page directly
-              isWatchSidePanelOpen = true
-              navigateTo(
-                url = preferredPortal.buildSearchUrl(cleanShow),
-                portal = preferredPortal,
-                title = cleanShow,
-                isGeneralBrowser = false,
-                autoScrapeAndLoadEmbed = false
-              )
-            }
-          }
-        }
 
         when (selectedMainTab) {
           AppMainTab.BROWSER -> {
@@ -3071,13 +3218,13 @@ fun MainScreen(
             HomeDashboardScreen(
               repository = repository,
               onLaunchUrl = { url, portal, title ->
-                isWatchSidePanelOpen = true
+                isWatchSidePanelOpen = false
                 navigateTo(url, portal, title, isGeneralBrowser = false, autoScrapeAndLoadEmbed = true)
               },
               onLaunchResultWithSources = { url, portal, title, query, resultsMap ->
                 lastSearchQuery = query
                 lastSearchPortalResults = resultsMap
-                isWatchSidePanelOpen = true
+                isWatchSidePanelOpen = false
                 navigateTo(url, portal, title, isGeneralBrowser = false, autoScrapeAndLoadEmbed = true)
               },
               onOpenBookmarks = { showFavoritesDialog = true },
@@ -3125,17 +3272,13 @@ fun MainScreen(
                 triggerFullTraktSync(showToast = true)
               },
               onResumeHistory = { entry ->
-                lastSearchQuery = entry.title
-                isWatchSidePanelOpen = true
-                navigateTo(
-                  url = entry.url,
-                  portal = entry.portal,
-                  title = entry.title,
-                  isGeneralBrowser = false,
-                  autoScrapeAndLoadEmbed = true,
-                  selectedSeasonNum = entry.seasonNumber.coerceAtLeast(1),
-                  selectedEpisodeNum = entry.episodeNumber
-                )
+                resumeHistoryEntry(entry)
+              },
+              onDeleteHistoryEntry = { entry ->
+                deleteContinueWatchingEntry(entry.id)
+              },
+              onClearHistoryAll = {
+                clearContinueWatchingHistory()
               },
               modifier = Modifier.weight(1f),
               searchService = searchService
@@ -3144,9 +3287,12 @@ fun MainScreen(
         }
       }
     } else {
-      val showSidePanelLayout = !isGeneralBrowserSession && !isFullscreenVideo && isWatchSidePanelOpen
+      val showUnifiedWatchSheet = !isGeneralBrowserSession && isWatchSidePanelOpen
       val isNativeActiveNow = playNativeVideoUrl != null
       val hasDetectedDirectStream = !detectedVideoUrl.isNullOrBlank()
+      val activeShowKeyForMemory = standardizedMediaInfo.cleanTitle.ifBlank {
+        seriesStructure.seriesTitle.ifBlank { lastSearchQuery }
+      }
 
       fun switchOrRetryNativePlayer() {
         userManuallyDismissedNativePlayer = false
@@ -3186,404 +3332,201 @@ fun MainScreen(
         }
       }
 
-      if (isPortrait) {
-        Column(
-          modifier = Modifier
-            .fillMaxSize()
-            .then(if (isFullscreenVideo) Modifier else Modifier.padding(innerPadding))
-        ) {
-          Box(
-            modifier = if (showSidePanelLayout) {
-              Modifier.weight(0.36f).fillMaxWidth()
-            } else {
-              Modifier.fillMaxSize()
-            }
-          ) {
-            movablePlayerBox()
-          }
-          if (showSidePanelLayout) {
-            WatchSidePanel(
-              activePortal = activePortal,
-              currentUrl = currentUrl,
-              activeWatchPageUrl = activeWatchPageUrl,
-              activeServerName = activeServerName,
-              searchQuery = lastSearchQuery,
-              portalResultsMap = lastSearchPortalResults,
-              seriesStructure = seriesStructure,
-              isScrapingSeries = isScrapingSeries,
-              currentQuality = currentVideoQuality,
-              detectedQualities = detectedVideoQualities,
-              isNativePlayerActive = isNativeActiveNow,
-              hasDetectedDirectStream = hasDetectedDirectStream,
-              onSwitchToNativePlayer = { switchOrRetryNativePlayer() },
-              onToggleVideoFullscreen = { toggleVideoFullscreen(!isFullscreenVideo) },
-              onOpenDiagnostics = { showDiagnosticsDialog = true },
-              onOpenUpdate = { showUpdateDialog = true },
-              onSelectWatchServer = { server ->
-                userManuallyDismissedNativePlayer = false
-                preferNativePlayer = true
-                activeEmbedRefererUrl = server.embedUrl
-                activeServerName = server.name
-                AppDiagnosticsLogger.activeServerName = server.name
-                AppDiagnosticsLogger.recordBreadcrumb(context, "SELECT_SERVER", server.name)
-                activeServerSelectionJob?.cancel()
-                activeServerSelectionJob = scope.launch {
-                  val resolution = searchService.extractDirectStreamFromServer(
-                    embedUrl = server.embedUrl,
-                    refererUrl = activeWatchPageUrl.ifBlank { activePortal.homeUrl }
-                  )
-                  if (resolution.primaryStreamUrl.isNotBlank() && preferNativePlayer) {
-                    val chosenUrl = selectPreferredDirectStreamUrl(resolution.primaryStreamUrl, resolution.detectedQualities)
-                    activeEmbedRefererUrl = resolution.refererUrl.ifBlank { server.embedUrl }
-                    detectedVideoUrl = chosenUrl
-                    detectedVideoHeaders = mapOf(
-                      "Referer" to activeEmbedRefererUrl,
-                      "User-Agent" to desktopChromeUa
-                    )
-                    if (resolution.detectedQualities.isNotEmpty()) {
-                      mergeDetectedQualities(resolution.detectedQualities)
-                    }
-                    hardDestroyWebView("Selected server resolved direct stream")
-                    playNativeVideoUrl = chosenUrl
-                  } else {
-                    val resolvedTarget = resolution.refererUrl.takeIf { it.startsWith("http") }
-                      ?: server.embedUrl.takeIf { it.startsWith("http") }
-                      ?: activeWatchPageUrl.ifBlank { activePortal.homeUrl }
-                    loadServerIntoWebView(
-                      targetWebView = webViewRef,
-                      targetServerUrl = resolvedTarget,
-                      isDirectEmbed = server.isDirectEmbed,
-                      portalRefererPageUrl = activeWatchPageUrl.ifBlank { activePortal.homeUrl },
-                      forceReload = true
-                    )
-                  }
-                }
-                Toast.makeText(context, "جاري تشغيل: ${server.name}", Toast.LENGTH_SHORT).show()
-              },
-              onSelectSearchResult = { item, portal ->
-                val targetSeason = (standardizedMediaInfo.seasonNumber ?: seriesStructure.selectedSeasonNumber).coerceAtLeast(1)
-                val targetEpisode = (standardizedMediaInfo.episodeNumber ?: seriesStructure.currentEpisodeNumber).coerceAtLeast(0)
-                val navTitle = if (targetEpisode > 0) {
-                  buildCleanEpisodeNavTitle(targetSeason, targetEpisode, item.title)
-                } else {
-                  item.title
-                }
-                navigateTo(
-                  url = item.url,
-                  portal = portal,
-                  title = navTitle,
-                  isGeneralBrowser = false,
-                  autoScrapeAndLoadEmbed = true,
-                  selectedSeasonNum = targetSeason,
-                  selectedEpisodeNum = targetEpisode
-                )
-              },
-              onSwitchPortalDirect = { portal ->
-                val cleanShow = SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix(
-                  standardizedMediaInfo.cleanTitle.ifBlank { seriesStructure.seriesTitle.ifBlank { lastSearchQuery } }
-                ).ifBlank { lastSearchQuery }
-                val targetSeason = (standardizedMediaInfo.seasonNumber ?: seriesStructure.selectedSeasonNumber).coerceAtLeast(1)
-                val targetEpisode = (standardizedMediaInfo.episodeNumber ?: seriesStructure.currentEpisodeNumber).coerceAtLeast(0)
-                val existingRealHit = lastSearchPortalResults[portal]
-                  .orEmpty()
-                  .filterNot { SearchAndSubtitlesService.isSyntheticFallbackResult(it) }
-                  .firstOrNull { cleanShow.isBlank() || it.title.contains(cleanShow, ignoreCase = true) }
-                  ?: lastSearchPortalResults[portal]
-                    .orEmpty()
-                    .filterNot { SearchAndSubtitlesService.isSyntheticFallbackResult(it) }
-                    .firstOrNull()
-                val targetUrl = existingRealHit?.url
-                  ?: if (cleanShow.isNotBlank()) portal.buildSearchUrl(cleanShow) else portal.homeUrl
-                val navTitle = when {
-                  cleanShow.isNotBlank() && targetEpisode > 0 -> buildCleanEpisodeNavTitle(targetSeason, targetEpisode, cleanShow)
-                  cleanShow.isNotBlank() -> cleanShow
-                  else -> portal.displayNameArabic
-                }
-                navigateTo(
-                  url = targetUrl,
-                  portal = portal,
-                  title = navTitle,
-                  isGeneralBrowser = false,
-                  autoScrapeAndLoadEmbed = cleanShow.isNotBlank() || existingRealHit != null,
-                  selectedSeasonNum = targetSeason,
-                  selectedEpisodeNum = targetEpisode
-                )
-              },
-              onSelectSeason = { season ->
-                val pureShow = SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix(
-                  standardizedMediaInfo.cleanTitle.ifBlank { seriesStructure.seriesTitle.ifBlank { lastSearchQuery } }
-                )
-                navigateTo(
-                  url = season.url,
-                  portal = activePortal,
-                  title = if (pureShow.isNotBlank()) "$pureShow - ${season.title}" else season.title,
-                  isGeneralBrowser = false,
-                  autoScrapeAndLoadEmbed = true,
-                  selectedSeasonNum = season.seasonNumber,
-                  selectedEpisodeNum = 1
-                )
-              },
-              onSelectEpisode = { episode ->
-                navigateTo(
-                  url = episode.url,
-                  portal = activePortal,
-                  title = buildCleanEpisodeNavTitle(episode.seasonNumber, episode.episodeNumber, episode.title),
-                  isGeneralBrowser = false,
-                  autoScrapeAndLoadEmbed = true,
-                  selectedSeasonNum = episode.seasonNumber,
-                  selectedEpisodeNum = episode.episodeNumber
-                )
-              },
-              onRescrapePage = {
-                userManuallyDismissedNativePlayer = false
-                preferNativePlayer = true
-                refreshSeriesSeasonsAndEpisodes(
-                  targetUrl = activeWatchPageUrl.ifBlank { currentUrl },
-                  portal = activePortal,
-                  titleHint = lastSearchQuery.ifBlank { pageTitle },
-                  selectedSeasonNum = seriesStructure.selectedSeasonNumber,
-                  autoLoadBestEmbed = true,
-                  force = true
-                )
-              },
-              onSelectQuality = { option ->
-                applyVideoQualityInPlayer(option.id, option.label, option.streamUrl)
-              },
-              onOpenSubtitles = { showSubtitlesDialog = true },
-              onClosePanel = { isWatchSidePanelOpen = false },
-              watchedEpisodes = watchedEpisodes,
-              seriesTitleForWatched = standardizedMediaInfo.cleanTitle.ifBlank {
-                seriesStructure.seriesTitle.ifBlank { lastSearchQuery }
-              },
-              isCurrentEpisodeWatched = run {
-                val showT = standardizedMediaInfo.cleanTitle.ifBlank { seriesStructure.seriesTitle.ifBlank { lastSearchQuery } }
-                val sN = (standardizedMediaInfo.seasonNumber ?: seriesStructure.selectedSeasonNumber).coerceAtLeast(1)
-                val eN = (standardizedMediaInfo.episodeNumber ?: seriesStructure.currentEpisodeNumber).coerceAtLeast(0)
-                val k = if (eN > 0) TvPreferencesRepository.buildEpisodeWatchedKey(showT, sN, eN) else ""
-                k.isNotBlank() && watchedEpisodes.contains(k)
-              },
-              onToggleCurrentEpisodeWatched = {
-                val showT = standardizedMediaInfo.cleanTitle.ifBlank { seriesStructure.seriesTitle.ifBlank { lastSearchQuery } }
-                val sN = (standardizedMediaInfo.seasonNumber ?: seriesStructure.selectedSeasonNumber).coerceAtLeast(1)
-                val eN = (standardizedMediaInfo.episodeNumber ?: seriesStructure.currentEpisodeNumber).coerceAtLeast(0)
-                if (showT.isNotBlank() && eN > 0) {
-                  val already = repository.isEpisodeWatched(showT, sN, eN)
-                  syncPlayerEpisodeWithTrakt(
-                    showTitle = showT,
-                    seasonNumber = sN,
-                    episodeNumber = eN,
-                    markWatched = !already,
-                    useScrobbleStop = false,
-                    showToast = true
-                  )
-                }
-              },
-              isCompactMobileSheet = true,
-              modifier = Modifier
-                .weight(0.64f)
-                .fillMaxWidth()
-                .then(if (displayMode == AppDisplayMode.MOBILE) Modifier.navigationBarsPadding() else Modifier)
-            )
-          }
+      // Video ALWAYS fills the whole screen; Episodes + Advanced controls open as a single bottom sheet overlay.
+      Box(
+        modifier = Modifier
+          .fillMaxSize()
+          .then(if (isFullscreenVideo) Modifier else Modifier.padding(innerPadding))
+      ) {
+        Box(modifier = Modifier.fillMaxSize()) {
+          movablePlayerBox()
         }
-      } else {
-        Row(
-          modifier = Modifier
-            .fillMaxSize()
-            .then(if (isFullscreenVideo) Modifier else Modifier.padding(innerPadding))
-        ) {
-          Box(
-            modifier = if (showSidePanelLayout) {
-              Modifier.weight(1f).fillMaxHeight()
-            } else {
-              Modifier.fillMaxSize()
-            }
-          ) {
-            movablePlayerBox()
-          }
-          if (showSidePanelLayout) {
-            WatchSidePanel(
-              activePortal = activePortal,
-              currentUrl = currentUrl,
-              activeWatchPageUrl = activeWatchPageUrl,
-              activeServerName = activeServerName,
-              searchQuery = lastSearchQuery,
-              portalResultsMap = lastSearchPortalResults,
-              seriesStructure = seriesStructure,
-              isScrapingSeries = isScrapingSeries,
-              currentQuality = currentVideoQuality,
-              detectedQualities = detectedVideoQualities,
-              isNativePlayerActive = isNativeActiveNow,
-              hasDetectedDirectStream = hasDetectedDirectStream,
-              onSwitchToNativePlayer = { switchOrRetryNativePlayer() },
-              onToggleVideoFullscreen = { toggleVideoFullscreen(!isFullscreenVideo) },
-              onOpenDiagnostics = { showDiagnosticsDialog = true },
-              onOpenUpdate = { showUpdateDialog = true },
-              onSelectWatchServer = { server ->
-                userManuallyDismissedNativePlayer = false
-                preferNativePlayer = true
-                activeEmbedRefererUrl = server.embedUrl
-                activeServerName = server.name
-                AppDiagnosticsLogger.activeServerName = server.name
-                AppDiagnosticsLogger.recordBreadcrumb(context, "SELECT_SERVER", server.name)
-                activeServerSelectionJob?.cancel()
-                activeServerSelectionJob = scope.launch {
-                  val resolution = searchService.extractDirectStreamFromServer(
-                    embedUrl = server.embedUrl,
-                    refererUrl = activeWatchPageUrl.ifBlank { activePortal.homeUrl }
-                  )
-                  if (resolution.primaryStreamUrl.isNotBlank() && preferNativePlayer) {
-                    val chosenUrl = selectPreferredDirectStreamUrl(resolution.primaryStreamUrl, resolution.detectedQualities)
-                    activeEmbedRefererUrl = resolution.refererUrl.ifBlank { server.embedUrl }
-                    detectedVideoUrl = chosenUrl
-                    detectedVideoHeaders = mapOf(
-                      "Referer" to activeEmbedRefererUrl,
-                      "User-Agent" to desktopChromeUa
-                    )
-                    if (resolution.detectedQualities.isNotEmpty()) {
-                      mergeDetectedQualities(resolution.detectedQualities)
-                    }
-                    hardDestroyWebView("Selected server resolved direct stream")
-                    playNativeVideoUrl = chosenUrl
-                  } else {
-                    val resolvedTarget = resolution.refererUrl.takeIf { it.startsWith("http") }
-                      ?: server.embedUrl.takeIf { it.startsWith("http") }
-                      ?: activeWatchPageUrl.ifBlank { activePortal.homeUrl }
-                    loadServerIntoWebView(
-                      targetWebView = webViewRef,
-                      targetServerUrl = resolvedTarget,
-                      isDirectEmbed = server.isDirectEmbed,
-                      portalRefererPageUrl = activeWatchPageUrl.ifBlank { activePortal.homeUrl },
-                      forceReload = true
-                    )
-                  }
-                }
-                Toast.makeText(context, "جاري تشغيل: ${server.name}", Toast.LENGTH_SHORT).show()
-              },
-              onSelectSearchResult = { item, portal ->
-                val targetSeason = (standardizedMediaInfo.seasonNumber ?: seriesStructure.selectedSeasonNumber).coerceAtLeast(1)
-                val targetEpisode = (standardizedMediaInfo.episodeNumber ?: seriesStructure.currentEpisodeNumber).coerceAtLeast(0)
-                val navTitle = if (targetEpisode > 0) {
-                  buildCleanEpisodeNavTitle(targetSeason, targetEpisode, item.title)
-                } else {
-                  item.title
-                }
-                navigateTo(
-                  url = item.url,
-                  portal = portal,
-                  title = navTitle,
-                  isGeneralBrowser = false,
-                  autoScrapeAndLoadEmbed = true,
-                  selectedSeasonNum = targetSeason,
-                  selectedEpisodeNum = targetEpisode
+
+        if (showUnifiedWatchSheet) {
+          WatchSidePanel(
+            activePortal = activePortal,
+            currentUrl = currentUrl,
+            activeWatchPageUrl = activeWatchPageUrl,
+            activeServerName = activeServerName,
+            searchQuery = lastSearchQuery,
+            portalResultsMap = lastSearchPortalResults,
+            seriesStructure = seriesStructure,
+            isScrapingSeries = isScrapingSeries,
+            currentQuality = currentVideoQuality,
+            detectedQualities = detectedVideoQualities,
+            isNativePlayerActive = isNativeActiveNow,
+            hasDetectedDirectStream = hasDetectedDirectStream,
+            onSwitchToNativePlayer = { switchOrRetryNativePlayer() },
+            onToggleVideoFullscreen = { toggleVideoFullscreen(!isFullscreenVideo) },
+            onOpenDiagnostics = { showDiagnosticsDialog = true },
+            onOpenUpdate = { showUpdateDialog = true },
+            onSelectWatchServer = { server ->
+              userManuallyDismissedNativePlayer = false
+              preferNativePlayer = true
+              activeEmbedRefererUrl = server.embedUrl
+              activeServerName = server.name
+              if (activeShowKeyForMemory.isNotBlank()) {
+                repository.saveShowPlaybackOverride(activeShowKeyForMemory, serverName = server.name)
+              }
+              AppDiagnosticsLogger.activeServerName = server.name
+              AppDiagnosticsLogger.recordBreadcrumb(context, "SELECT_SERVER", server.name)
+              activeServerSelectionJob?.cancel()
+              activeServerSelectionJob = scope.launch {
+                val resolution = searchService.extractDirectStreamFromServer(
+                  embedUrl = server.embedUrl,
+                  refererUrl = activeWatchPageUrl.ifBlank { activePortal.homeUrl }
                 )
-              },
-              onSwitchPortalDirect = { portal ->
-                val cleanShow = SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix(
-                  standardizedMediaInfo.cleanTitle.ifBlank { seriesStructure.seriesTitle.ifBlank { lastSearchQuery } }
-                ).ifBlank { lastSearchQuery }
-                val targetSeason = (standardizedMediaInfo.seasonNumber ?: seriesStructure.selectedSeasonNumber).coerceAtLeast(1)
-                val targetEpisode = (standardizedMediaInfo.episodeNumber ?: seriesStructure.currentEpisodeNumber).coerceAtLeast(0)
-                val existingRealHit = lastSearchPortalResults[portal]
+                if (resolution.primaryStreamUrl.isNotBlank() && preferNativePlayer) {
+                  val chosenUrl = selectPreferredDirectStreamUrl(resolution.primaryStreamUrl, resolution.detectedQualities)
+                  activeEmbedRefererUrl = resolution.refererUrl.ifBlank { server.embedUrl }
+                  detectedVideoUrl = chosenUrl
+                  detectedVideoHeaders = mapOf(
+                    "Referer" to activeEmbedRefererUrl,
+                    "User-Agent" to desktopChromeUa
+                  )
+                  if (resolution.detectedQualities.isNotEmpty()) {
+                    mergeDetectedQualities(resolution.detectedQualities)
+                  }
+                  hardDestroyWebView("Selected server resolved direct stream")
+                  playNativeVideoUrl = chosenUrl
+                } else {
+                  val resolvedTarget = resolution.refererUrl.takeIf { it.startsWith("http") }
+                    ?: server.embedUrl.takeIf { it.startsWith("http") }
+                    ?: activeWatchPageUrl.ifBlank { activePortal.homeUrl }
+                  loadServerIntoWebView(
+                    targetWebView = webViewRef,
+                    targetServerUrl = resolvedTarget,
+                    isDirectEmbed = server.isDirectEmbed,
+                    portalRefererPageUrl = activeWatchPageUrl.ifBlank { activePortal.homeUrl },
+                    forceReload = true
+                  )
+                }
+              }
+              Toast.makeText(context, "جاري تشغيل: ${server.name}", Toast.LENGTH_SHORT).show()
+            },
+            onSelectSearchResult = { item, portal ->
+              val targetSeason = (standardizedMediaInfo.seasonNumber ?: seriesStructure.selectedSeasonNumber).coerceAtLeast(1)
+              val targetEpisode = (standardizedMediaInfo.episodeNumber ?: seriesStructure.currentEpisodeNumber).coerceAtLeast(0)
+              val navTitle = if (targetEpisode > 0) {
+                buildCleanEpisodeNavTitle(targetSeason, targetEpisode, item.title)
+              } else {
+                item.title
+              }
+              navigateTo(
+                url = item.url,
+                portal = portal,
+                title = navTitle,
+                isGeneralBrowser = false,
+                autoScrapeAndLoadEmbed = true,
+                selectedSeasonNum = targetSeason,
+                selectedEpisodeNum = targetEpisode
+              )
+            },
+            onSwitchPortalDirect = { portal ->
+              val cleanShow = SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix(
+                standardizedMediaInfo.cleanTitle.ifBlank { seriesStructure.seriesTitle.ifBlank { lastSearchQuery } }
+              ).ifBlank { lastSearchQuery }
+              val targetSeason = (standardizedMediaInfo.seasonNumber ?: seriesStructure.selectedSeasonNumber).coerceAtLeast(1)
+              val targetEpisode = (standardizedMediaInfo.episodeNumber ?: seriesStructure.currentEpisodeNumber).coerceAtLeast(0)
+              val existingRealHit = lastSearchPortalResults[portal]
+                .orEmpty()
+                .filterNot { SearchAndSubtitlesService.isSyntheticFallbackResult(it) }
+                .firstOrNull { cleanShow.isBlank() || it.title.contains(cleanShow, ignoreCase = true) }
+                ?: lastSearchPortalResults[portal]
                   .orEmpty()
                   .filterNot { SearchAndSubtitlesService.isSyntheticFallbackResult(it) }
-                  .firstOrNull { cleanShow.isBlank() || it.title.contains(cleanShow, ignoreCase = true) }
-                  ?: lastSearchPortalResults[portal]
-                    .orEmpty()
-                    .filterNot { SearchAndSubtitlesService.isSyntheticFallbackResult(it) }
-                    .firstOrNull()
-                val targetUrl = existingRealHit?.url
-                  ?: if (cleanShow.isNotBlank()) portal.buildSearchUrl(cleanShow) else portal.homeUrl
-                val navTitle = when {
-                  cleanShow.isNotBlank() && targetEpisode > 0 -> buildCleanEpisodeNavTitle(targetSeason, targetEpisode, cleanShow)
-                  cleanShow.isNotBlank() -> cleanShow
-                  else -> portal.displayNameArabic
-                }
-                navigateTo(
-                  url = targetUrl,
-                  portal = portal,
-                  title = navTitle,
-                  isGeneralBrowser = false,
-                  autoScrapeAndLoadEmbed = cleanShow.isNotBlank() || existingRealHit != null,
-                  selectedSeasonNum = targetSeason,
-                  selectedEpisodeNum = targetEpisode
+                  .firstOrNull()
+              val targetUrl = existingRealHit?.url
+                ?: if (cleanShow.isNotBlank()) portal.buildSearchUrl(cleanShow) else portal.homeUrl
+              val navTitle = when {
+                cleanShow.isNotBlank() && targetEpisode > 0 -> buildCleanEpisodeNavTitle(targetSeason, targetEpisode, cleanShow)
+                cleanShow.isNotBlank() -> cleanShow
+                else -> portal.displayNameArabic
+              }
+              navigateTo(
+                url = targetUrl,
+                portal = portal,
+                title = navTitle,
+                isGeneralBrowser = false,
+                autoScrapeAndLoadEmbed = cleanShow.isNotBlank() || existingRealHit != null,
+                selectedSeasonNum = targetSeason,
+                selectedEpisodeNum = targetEpisode
+              )
+            },
+            onSelectSeason = { season ->
+              val pureShow = SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix(
+                standardizedMediaInfo.cleanTitle.ifBlank { seriesStructure.seriesTitle.ifBlank { lastSearchQuery } }
+              )
+              navigateTo(
+                url = season.url,
+                portal = activePortal,
+                title = if (pureShow.isNotBlank()) "$pureShow - ${season.title}" else season.title,
+                isGeneralBrowser = false,
+                autoScrapeAndLoadEmbed = true,
+                selectedSeasonNum = season.seasonNumber,
+                selectedEpisodeNum = 1
+              )
+            },
+            onSelectEpisode = { episode ->
+              isWatchSidePanelOpen = false
+              navigateTo(
+                url = episode.url,
+                portal = activePortal,
+                title = buildCleanEpisodeNavTitle(episode.seasonNumber, episode.episodeNumber, episode.title),
+                isGeneralBrowser = false,
+                autoScrapeAndLoadEmbed = true,
+                selectedSeasonNum = episode.seasonNumber,
+                selectedEpisodeNum = episode.episodeNumber
+              )
+            },
+            onRescrapePage = {
+              userManuallyDismissedNativePlayer = false
+              preferNativePlayer = true
+              refreshSeriesSeasonsAndEpisodes(
+                targetUrl = activeWatchPageUrl.ifBlank { currentUrl },
+                portal = activePortal,
+                titleHint = lastSearchQuery.ifBlank { pageTitle },
+                selectedSeasonNum = seriesStructure.selectedSeasonNumber,
+                autoLoadBestEmbed = true,
+                force = true
+              )
+            },
+            onSelectQuality = { option ->
+              if (activeShowKeyForMemory.isNotBlank()) {
+                repository.saveShowPlaybackOverride(activeShowKeyForMemory, qualityId = option.id)
+              }
+              applyVideoQualityInPlayer(option.id, option.label, option.streamUrl)
+            },
+            onOpenSubtitles = { showSubtitlesDialog = true },
+            onClosePanel = { isWatchSidePanelOpen = false },
+            watchedEpisodes = watchedEpisodes,
+            seriesTitleForWatched = activeShowKeyForMemory,
+            isCurrentEpisodeWatched = run {
+              val showT = activeShowKeyForMemory
+              val sN = (standardizedMediaInfo.seasonNumber ?: seriesStructure.selectedSeasonNumber).coerceAtLeast(1)
+              val eN = (standardizedMediaInfo.episodeNumber ?: seriesStructure.currentEpisodeNumber).coerceAtLeast(0)
+              val k = if (eN > 0) TvPreferencesRepository.buildEpisodeWatchedKey(showT, sN, eN) else ""
+              k.isNotBlank() && watchedEpisodes.contains(k)
+            },
+            onToggleCurrentEpisodeWatched = {
+              val showT = activeShowKeyForMemory
+              val sN = (standardizedMediaInfo.seasonNumber ?: seriesStructure.selectedSeasonNumber).coerceAtLeast(1)
+              val eN = (standardizedMediaInfo.episodeNumber ?: seriesStructure.currentEpisodeNumber).coerceAtLeast(0)
+              if (showT.isNotBlank() && eN > 0) {
+                val already = repository.isEpisodeWatched(showT, sN, eN)
+                syncPlayerEpisodeWithTrakt(
+                  showTitle = showT,
+                  seasonNumber = sN,
+                  episodeNumber = eN,
+                  markWatched = !already,
+                  useScrobbleStop = false,
+                  showToast = true
                 )
-              },
-              onSelectSeason = { season ->
-                val pureShow = SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix(
-                  standardizedMediaInfo.cleanTitle.ifBlank { seriesStructure.seriesTitle.ifBlank { lastSearchQuery } }
-                )
-                navigateTo(
-                  url = season.url,
-                  portal = activePortal,
-                  title = if (pureShow.isNotBlank()) "$pureShow - ${season.title}" else season.title,
-                  isGeneralBrowser = false,
-                  autoScrapeAndLoadEmbed = true,
-                  selectedSeasonNum = season.seasonNumber,
-                  selectedEpisodeNum = 1
-                )
-              },
-              onSelectEpisode = { episode ->
-                navigateTo(
-                  url = episode.url,
-                  portal = activePortal,
-                  title = buildCleanEpisodeNavTitle(episode.seasonNumber, episode.episodeNumber, episode.title),
-                  isGeneralBrowser = false,
-                  autoScrapeAndLoadEmbed = true,
-                  selectedSeasonNum = episode.seasonNumber,
-                  selectedEpisodeNum = episode.episodeNumber
-                )
-              },
-              onRescrapePage = {
-                userManuallyDismissedNativePlayer = false
-                preferNativePlayer = true
-                refreshSeriesSeasonsAndEpisodes(
-                  targetUrl = activeWatchPageUrl.ifBlank { currentUrl },
-                  portal = activePortal,
-                  titleHint = lastSearchQuery.ifBlank { pageTitle },
-                  selectedSeasonNum = seriesStructure.selectedSeasonNumber,
-                  autoLoadBestEmbed = true,
-                  force = true
-                )
-              },
-              onSelectQuality = { option ->
-                applyVideoQualityInPlayer(option.id, option.label, option.streamUrl)
-              },
-              onOpenSubtitles = { showSubtitlesDialog = true },
-              onClosePanel = { isWatchSidePanelOpen = false },
-              watchedEpisodes = watchedEpisodes,
-              seriesTitleForWatched = standardizedMediaInfo.cleanTitle.ifBlank {
-                seriesStructure.seriesTitle.ifBlank { lastSearchQuery }
-              },
-              isCurrentEpisodeWatched = run {
-                val showT = standardizedMediaInfo.cleanTitle.ifBlank { seriesStructure.seriesTitle.ifBlank { lastSearchQuery } }
-                val sN = (standardizedMediaInfo.seasonNumber ?: seriesStructure.selectedSeasonNumber).coerceAtLeast(1)
-                val eN = (standardizedMediaInfo.episodeNumber ?: seriesStructure.currentEpisodeNumber).coerceAtLeast(0)
-                val k = if (eN > 0) TvPreferencesRepository.buildEpisodeWatchedKey(showT, sN, eN) else ""
-                k.isNotBlank() && watchedEpisodes.contains(k)
-              },
-              onToggleCurrentEpisodeWatched = {
-                val showT = standardizedMediaInfo.cleanTitle.ifBlank { seriesStructure.seriesTitle.ifBlank { lastSearchQuery } }
-                val sN = (standardizedMediaInfo.seasonNumber ?: seriesStructure.selectedSeasonNumber).coerceAtLeast(1)
-                val eN = (standardizedMediaInfo.episodeNumber ?: seriesStructure.currentEpisodeNumber).coerceAtLeast(0)
-                if (showT.isNotBlank() && eN > 0) {
-                  val already = repository.isEpisodeWatched(showT, sN, eN)
-                  syncPlayerEpisodeWithTrakt(
-                    showTitle = showT,
-                    seasonNumber = sN,
-                    episodeNumber = eN,
-                    markWatched = !already,
-                    useScrobbleStop = false,
-                    showToast = true
-                  )
-                }
-              },
-              isCompactMobileSheet = false,
-              modifier = Modifier
-                .width(340.dp)
-                .fillMaxHeight()
-            )
-          }
+              }
+            },
+            isCompactMobileSheet = true,
+            modifier = Modifier.fillMaxSize()
+          )
         }
       }
     }
@@ -3695,20 +3638,10 @@ fun MainScreen(
       history = history,
       onSelectEntry = { entry ->
         showHistoryDialog = false
-        lastSearchQuery = entry.title
-        isWatchSidePanelOpen = true
-        navigateTo(
-          url = entry.url,
-          portal = entry.portal,
-          title = entry.title,
-          isGeneralBrowser = false,
-          autoScrapeAndLoadEmbed = true,
-          selectedSeasonNum = entry.seasonNumber.coerceAtLeast(1),
-          selectedEpisodeNum = entry.episodeNumber
-        )
+        resumeHistoryEntry(entry)
       },
-      onRemoveEntry = { id -> repository.removeHistoryEntry(id) },
-      onClearHistory = { repository.clearHistory() },
+      onRemoveEntry = { id -> deleteContinueWatchingEntry(id) },
+      onClearHistory = { clearContinueWatchingHistory() },
       onDismiss = { showHistoryDialog = false }
     )
   }

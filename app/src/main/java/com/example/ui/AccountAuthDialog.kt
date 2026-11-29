@@ -1,65 +1,55 @@
 package com.example.ui
 
-import android.widget.Toast
-import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.Logout
-import androidx.compose.material.icons.filled.AccountCircle
-import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.Email
-import androidx.compose.material.icons.filled.Lock
-import androidx.compose.material.icons.filled.Person
-import androidx.compose.material.icons.filled.Visibility
-import androidx.compose.material.icons.filled.VisibilityOff
-import androidx.compose.material3.BasicAlertDialog
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
-import androidx.compose.material3.Surface
-import androidx.compose.material3.Text
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import android.os.Build
 import android.view.View
 import android.view.ViewGroup
 import android.view.accessibility.AccessibilityEvent
+import android.widget.Toast
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Surface
+import androidx.compose.material3.SwipeToDismissBox
+import androidx.compose.material3.SwipeToDismissBoxValue
+import androidx.compose.material3.Text
+import androidx.compose.material3.rememberSwipeToDismissBoxState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalView
@@ -73,18 +63,13 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.DialogProperties
 import com.example.data.db.AccountAuthRepository
 import com.example.data.db.AuthActionResult
 import com.example.data.db.PasswordResetResult
 import com.example.data.db.UserAccountEntity
-import com.example.ui.theme.CinemaAccent
-import com.example.ui.theme.CinemaBorder
-import com.example.ui.theme.CinemaDarkBackground
-import com.example.ui.theme.CinemaPrimary
-import com.example.ui.theme.CinemaSuccess
-import com.example.ui.theme.CinemaSurface
-import com.example.ui.theme.CinemaSurfaceVariant
+import com.example.ui.theme.AppColors
+import com.example.ui.theme.AppRadius
+import com.example.ui.theme.toWesternDigits
 import kotlinx.coroutines.launch
 
 /**
@@ -125,7 +110,7 @@ fun installAndroid7AccessibilityCrashShield(targetView: View?) {
   } catch (_: Throwable) {}
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 fun AccountAuthDialog(
   accountRepository: AccountAuthRepository,
@@ -149,6 +134,20 @@ fun AccountAuthDialog(
   var errorMessage by remember { mutableStateOf<String?>(null) }
   var confirmationMessage by remember { mutableStateOf<String?>(null) }
   var isSubmitting by remember { mutableStateOf(false) }
+  var menuAccount by remember { mutableStateOf<UserAccountEntity?>(null) }
+
+  val screenView = LocalView.current
+  LaunchedEffect(screenView, showPassword, isForgotPasswordMode, isRegisterMode) {
+    installAndroid7AccessibilityCrashShield(screenView)
+  }
+
+  BackHandler(onBack = {
+    if (menuAccount != null) {
+      menuAccount = null
+    } else {
+      onDismiss()
+    }
+  })
 
   fun requestFirebasePasswordResetEmail() {
     if (isSubmitting) return
@@ -214,9 +213,9 @@ fun AccountAuthDialog(
             Toast.makeText(
               context,
               when {
-                isForgotPasswordMode -> "تم تغيير كلمة المرور وتسجيل الدخول بنجاح ✓"
-                isRegisterMode -> "تم إنشاء الحساب وتسجيل الدخول ✓"
-                else -> "مرحباً ${result.account.displayName} ✓"
+                isForgotPasswordMode -> "تم تغيير كلمة المرور وتسجيل الدخول بنجاح"
+                isRegisterMode -> "تم إنشاء الحساب وتسجيل الدخول"
+                else -> "مرحباً ${result.account.displayName}"
               },
               Toast.LENGTH_SHORT
             ).show()
@@ -234,542 +233,445 @@ fun AccountAuthDialog(
     }
   }
 
-  BasicAlertDialog(
-    onDismissRequest = onDismiss,
-    properties = DialogProperties(usePlatformDefaultWidth = false)
-  ) {
-    val dialogView = LocalView.current
-    LaunchedEffect(dialogView, showPassword, isForgotPasswordMode, isRegisterMode) {
-      installAndroid7AccessibilityCrashShield(dialogView)
-    }
-    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
-      Surface(
-        color = CinemaSurface,
-        shape = RoundedCornerShape(20.dp),
-        border = BorderStroke(1.5.dp, CinemaBorder),
+  val fieldColors = OutlinedTextFieldDefaults.colors(
+    focusedBorderColor = AppColors.Accent,
+    unfocusedBorderColor = AppColors.Border,
+    errorBorderColor = AppColors.Danger,
+    focusedTextColor = AppColors.TextPrimary,
+    unfocusedTextColor = AppColors.TextPrimary,
+    focusedContainerColor = AppColors.Background,
+    unfocusedContainerColor = AppColors.Background,
+    focusedLabelColor = AppColors.Accent,
+    unfocusedLabelColor = AppColors.TextSecondary,
+    cursorColor = AppColors.Accent
+  )
+
+  // Avoid duplicating the active account in the saved-accounts list below
+  val otherSavedAccounts = remember(allAccounts, currentAccount) {
+    val activeId = currentAccount?.id
+    if (activeId == null) allAccounts else allAccounts.filter { it.id != activeId }
+  }
+
+  CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+    Box(
+      modifier = Modifier
+        .fillMaxSize()
+        .background(AppColors.Background)
+        .statusBarsPadding()
+        .navigationBarsPadding()
+        .testTag("account_auth_dialog")
+    ) {
+      Column(
         modifier = Modifier
-          .fillMaxWidth(0.92f)
-          .padding(vertical = 12.dp)
-          .testTag("account_auth_dialog")
+          .fillMaxSize()
+          .widthIn(max = 680.dp)
+          .align(Alignment.TopCenter)
       ) {
+        AppFullScreenHeader(
+          title = "الحسابات",
+          subtitle = "تسجيل دخول محلي بالبريد وكلمة المرور",
+          onBack = onDismiss,
+          testTag = "account_header"
+        )
+
         Column(
           modifier = Modifier
-            .fillMaxWidth()
+            .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(18.dp),
-          verticalArrangement = Arrangement.spacedBy(12.dp)
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+          verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-          // Header
-          Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
-          ) {
-            Row(
-              verticalAlignment = Alignment.CenterVertically,
-              horizontalArrangement = Arrangement.spacedBy(10.dp),
-              modifier = Modifier.weight(1f)
-            ) {
-              Box(
-                modifier = Modifier
-                  .size(40.dp)
-                  .clip(CircleShape)
-                  .background(CinemaPrimary.copy(alpha = 0.2f)),
-                contentAlignment = Alignment.Center
-              ) {
-                Icon(
-                  imageVector = Icons.Default.AccountCircle,
-                  contentDescription = null,
-                  tint = CinemaPrimary,
-                  modifier = Modifier.size(26.dp)
-                )
-              }
-              Column {
-                Text(
-                  text = "حسابات Asser TV",
-                  color = Color.White,
-                  fontSize = 18.sp,
-                  fontWeight = FontWeight.ExtraBold
-                )
-                Text(
-                  text = "تسجيل دخول محلي بالبريد وكلمة المرور فقط",
-                  color = Color.LightGray,
-                  fontSize = 12.5.sp
-                )
-              }
-            }
-
-            IconButton(
-              onClick = onDismiss,
-              modifier = Modifier.testTag("btn_close_account_dialog")
-            ) {
-              Icon(Icons.Default.Close, contentDescription = "إغلاق", tint = Color.LightGray)
-            }
-          }
-
-          // Active Logged-In Account Card
+          // Active Account Card (shown once)
           val active = currentAccount
           if (active != null) {
-            Surface(
-              color = CinemaSuccess.copy(alpha = 0.14f),
-              shape = RoundedCornerShape(14.dp),
-              border = BorderStroke(1.dp, CinemaSuccess.copy(alpha = 0.65f)),
-              modifier = Modifier.fillMaxWidth()
+            AppCardContainer(
+              borderColor = AppColors.Accent,
+              modifier = Modifier
+                .clip(AppRadius.CardShape)
+                .combinedClickable(
+                  onClick = {},
+                  onLongClick = { menuAccount = active }
+                )
             ) {
-              Column(
+              Row(
                 modifier = Modifier
                   .fillMaxWidth()
                   .padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
               ) {
-                Row(
-                  modifier = Modifier.fillMaxWidth(),
-                  verticalAlignment = Alignment.CenterVertically,
-                  horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                  Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                      text = active.displayName,
-                      color = Color.White,
-                      fontSize = 17.sp,
-                      fontWeight = FontWeight.ExtraBold,
-                      maxLines = 1,
-                      overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                      text = active.email,
-                      color = CinemaAccent,
-                      fontSize = 13.5.sp,
-                      fontWeight = FontWeight.Medium,
-                      maxLines = 1,
-                      overflow = TextOverflow.Ellipsis
-                    )
-                    if (active.traktUsername.isNotBlank()) {
-                      Text(
-                        text = "حساب Trakt المرتبط: @${active.traktUsername}",
-                        color = CinemaSuccess,
-                        fontSize = 12.5.sp,
-                        fontWeight = FontWeight.Bold
-                      )
-                    }
-                  }
-
-                  Button(
-                    onClick = {
-                      accountRepository.logout()
-                      onAccountLoggedOut()
-                      Toast.makeText(context, "تم تسجيل الخروج", Toast.LENGTH_SHORT).show()
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = CinemaPrimary),
-                    shape = RoundedCornerShape(10.dp),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                    modifier = Modifier
-                      .heightIn(min = 42.dp)
-                      .testTag("btn_account_logout")
-                  ) {
-                    Icon(Icons.AutoMirrored.Filled.Logout, contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
-                    Spacer(modifier = Modifier.width(5.dp))
-                    Text("خروج", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.ExtraBold)
-                  }
-                }
-              }
-            }
-          }
-
-          // Mode Switcher: Sign In vs Create Account
-          Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-          ) {
-            Surface(
-              onClick = {
-                isRegisterMode = false
-                isForgotPasswordMode = false
-                isLocalPasswordChangeExpanded = false
-                errorMessage = null
-                confirmationMessage = null
-              },
-              color = if (!isRegisterMode && !isForgotPasswordMode) CinemaPrimary else CinemaDarkBackground,
-              shape = RoundedCornerShape(12.dp),
-              border = BorderStroke(1.dp, if (!isRegisterMode && !isForgotPasswordMode) CinemaPrimary else CinemaBorder),
-              modifier = Modifier
-                .weight(1f)
-                .heightIn(min = 44.dp)
-                .testTag("tab_account_login")
-            ) {
-              Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(vertical = 10.dp)) {
-                Text(
-                  text = "تسجيل الدخول",
-                  color = Color.White,
-                  fontSize = 14.5.sp,
-                  fontWeight = FontWeight.ExtraBold
+                Icon(
+                  imageVector = AppIcons.User,
+                  contentDescription = null,
+                  tint = AppColors.Accent,
+                  modifier = Modifier.size(22.dp)
                 )
-              }
-            }
-
-            Surface(
-              onClick = {
-                isRegisterMode = true
-                isForgotPasswordMode = false
-                isLocalPasswordChangeExpanded = false
-                errorMessage = null
-                confirmationMessage = null
-              },
-              color = if (isRegisterMode && !isForgotPasswordMode) CinemaPrimary else CinemaDarkBackground,
-              shape = RoundedCornerShape(12.dp),
-              border = BorderStroke(1.dp, if (isRegisterMode && !isForgotPasswordMode) CinemaPrimary else CinemaBorder),
-              modifier = Modifier
-                .weight(1f)
-                .heightIn(min = 44.dp)
-                .testTag("tab_account_register")
-            ) {
-              Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(vertical = 10.dp)) {
-                Text(
-                  text = "حساب جديد",
-                  color = Color.White,
-                  fontSize = 14.5.sp,
-                  fontWeight = FontWeight.ExtraBold
-                )
-              }
-            }
-          }
-
-          if (isRegisterMode) {
-            OutlinedTextField(
-              value = displayNameInput,
-              onValueChange = { displayNameInput = it },
-              label = { Text("الاسم (اختياري)", fontSize = 13.sp) },
-              leadingIcon = { Icon(Icons.Default.Person, contentDescription = null, tint = CinemaAccent) },
-              singleLine = true,
-              colors = OutlinedTextFieldDefaults.colors(
-                focusedBorderColor = CinemaAccent,
-                unfocusedBorderColor = CinemaBorder,
-                focusedTextColor = Color.White,
-                unfocusedTextColor = Color.White,
-                focusedContainerColor = CinemaDarkBackground,
-                unfocusedContainerColor = CinemaDarkBackground
-              ),
-              shape = RoundedCornerShape(12.dp),
-              modifier = Modifier
-                .fillMaxWidth()
-                .testTag("input_account_name")
-            )
-          }
-
-          OutlinedTextField(
-            value = emailInput,
-            onValueChange = {
-              emailInput = it
-              errorMessage = null
-              confirmationMessage = null
-            },
-            label = { Text("البريد الإلكتروني (Email)", fontSize = 13.sp) },
-            leadingIcon = { Icon(Icons.Default.Email, contentDescription = null, tint = CinemaAccent) },
-            singleLine = true,
-            keyboardOptions = KeyboardOptions(
-              keyboardType = KeyboardType.Email,
-              imeAction = if (isForgotPasswordMode && !isLocalPasswordChangeExpanded) ImeAction.Done else ImeAction.Next
-            ),
-            keyboardActions = KeyboardActions(
-              onDone = {
-                if (isForgotPasswordMode && !isLocalPasswordChangeExpanded) {
-                  requestFirebasePasswordResetEmail()
-                }
-              }
-            ),
-            colors = OutlinedTextFieldDefaults.colors(
-              focusedBorderColor = CinemaAccent,
-              unfocusedBorderColor = CinemaBorder,
-              focusedTextColor = Color.White,
-              unfocusedTextColor = Color.White,
-              focusedContainerColor = CinemaDarkBackground,
-              unfocusedContainerColor = CinemaDarkBackground
-            ),
-            shape = RoundedCornerShape(12.dp),
-            modifier = Modifier
-              .fillMaxWidth()
-              .testTag("input_account_email")
-          )
-
-          if (!isForgotPasswordMode || isLocalPasswordChangeExpanded) {
-            // Keyed by showPassword so Android 7.1.2 (SDK 25) cleanly recreates the input node
-            // instead of firing in-place VisualTransformation accessibility events that trigger "Already in the pool!"
-            key(showPassword) {
-              OutlinedTextField(
-                value = passwordInput,
-                onValueChange = {
-                  passwordInput = it
-                  errorMessage = null
-                },
-                label = {
-                  Text(
-                    text = if (isForgotPasswordMode) "كلمة المرور الجديدة (New Password)" else "كلمة المرور (Password)",
-                    fontSize = 13.sp
-                  )
-                },
-                leadingIcon = { Icon(Icons.Default.Lock, contentDescription = null, tint = CinemaAccent) },
-                trailingIcon = {
-                  IconButton(
-                    onClick = {
-                      installAndroid7AccessibilityCrashShield(dialogView)
-                      showPassword = !showPassword
-                    }
-                  ) {
-                    Icon(
-                      imageVector = if (showPassword) Icons.Default.VisibilityOff else Icons.Default.Visibility,
-                      contentDescription = null,
-                      tint = Color.LightGray
-                    )
-                  }
-                },
-                visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
-                singleLine = true,
-                keyboardOptions = KeyboardOptions(
-                  keyboardType = KeyboardType.Password,
-                  imeAction = if (isRegisterMode || isForgotPasswordMode) ImeAction.Next else ImeAction.Done
-                ),
-                keyboardActions = KeyboardActions(
-                  onDone = { if (!isRegisterMode && !isForgotPasswordMode) submitForm() }
-                ),
-                colors = OutlinedTextFieldDefaults.colors(
-                  focusedBorderColor = CinemaAccent,
-                  unfocusedBorderColor = CinemaBorder,
-                  focusedTextColor = Color.White,
-                  unfocusedTextColor = Color.White,
-                  focusedContainerColor = CinemaDarkBackground,
-                  unfocusedContainerColor = CinemaDarkBackground
-                ),
-                shape = RoundedCornerShape(12.dp),
-                modifier = Modifier
-                  .fillMaxWidth()
-                  .testTag("input_account_password")
-              )
-            }
-          }
-
-          if (isRegisterMode || (isForgotPasswordMode && isLocalPasswordChangeExpanded)) {
-            key(showPassword) {
-              OutlinedTextField(
-                value = confirmPasswordInput,
-                onValueChange = {
-                  confirmPasswordInput = it
-                  errorMessage = null
-                },
-                label = { Text("تأكيد كلمة المرور", fontSize = 13.sp) },
-                leadingIcon = { Icon(Icons.Default.Lock, contentDescription = null, tint = CinemaAccent) },
-                visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
-                singleLine = true,
-                keyboardOptions = KeyboardOptions(
-                  keyboardType = KeyboardType.Password,
-                  imeAction = ImeAction.Done
-                ),
-                keyboardActions = KeyboardActions(onDone = { submitForm() }),
-                colors = OutlinedTextFieldDefaults.colors(
-                  focusedBorderColor = CinemaAccent,
-                  unfocusedBorderColor = CinemaBorder,
-                  focusedTextColor = Color.White,
-                  unfocusedTextColor = Color.White,
-                  focusedContainerColor = CinemaDarkBackground,
-                  unfocusedContainerColor = CinemaDarkBackground
-                ),
-                shape = RoundedCornerShape(12.dp),
-                modifier = Modifier
-                  .fillMaxWidth()
-                  .testTag("input_account_confirm_password")
-              )
-            }
-          }
-
-          if (!isRegisterMode) {
-            Surface(
-              onClick = {
-                isForgotPasswordMode = !isForgotPasswordMode
-                isLocalPasswordChangeExpanded = false
-                errorMessage = null
-                confirmationMessage = null
-                if (emailInput.isBlank() && allAccounts.isNotEmpty()) {
-                  emailInput = allAccounts.first().email
-                }
-              },
-              color = if (isForgotPasswordMode) CinemaAccent.copy(alpha = 0.16f) else Color.Transparent,
-              shape = RoundedCornerShape(10.dp),
-              border = if (isForgotPasswordMode) BorderStroke(1.dp, CinemaAccent) else null,
-              modifier = Modifier
-                .fillMaxWidth()
-                .testTag("btn_account_forgot_password")
-            ) {
-              Text(
-                text = if (isForgotPasswordMode) {
-                  "العودة إلى تسجيل الدخول (Back to Sign In)"
-                } else {
-                  "نسيت كلمة المرور؟ (Forgot password)"
-                },
-                color = CinemaAccent,
-                fontSize = 13.sp,
-                fontWeight = FontWeight.ExtraBold,
-                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
-              )
-            }
-          }
-
-          if (!confirmationMessage.isNullOrBlank()) {
-            Surface(
-              color = CinemaSuccess.copy(alpha = 0.18f),
-              shape = RoundedCornerShape(10.dp),
-              border = BorderStroke(1.dp, CinemaSuccess),
-              modifier = Modifier
-                .fillMaxWidth()
-                .testTag("account_reset_confirmation_banner")
-            ) {
-              Text(
-                text = confirmationMessage ?: "",
-                color = CinemaSuccess,
-                fontSize = 13.5.sp,
-                fontWeight = FontWeight.Bold,
-                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
-              )
-            }
-          }
-
-          if (!errorMessage.isNullOrBlank()) {
-            Surface(
-              color = Color(0x33EF4444),
-              shape = RoundedCornerShape(10.dp),
-              border = BorderStroke(1.dp, Color(0xFFEF4444)),
-              modifier = Modifier
-                .fillMaxWidth()
-                .testTag("account_auth_error_banner")
-            ) {
-              Text(
-                text = errorMessage ?: "",
-                color = Color(0xFFFCA5A5),
-                fontSize = 13.5.sp,
-                fontWeight = FontWeight.Bold,
-                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
-              )
-            }
-          }
-
-          Button(
-            onClick = { submitForm() },
-            enabled = !isSubmitting,
-            colors = ButtonDefaults.buttonColors(containerColor = CinemaPrimary),
-            shape = RoundedCornerShape(12.dp),
-            contentPadding = PaddingValues(vertical = 13.dp),
-            modifier = Modifier
-              .fillMaxWidth()
-              .heightIn(min = 48.dp)
-              .testTag("btn_account_submit")
-          ) {
-            if (isSubmitting) {
-              CircularProgressIndicator(color = Color.White, strokeWidth = 2.dp, modifier = Modifier.size(20.dp))
-            } else {
-              Text(
-                text = when {
-                  isForgotPasswordMode && !isLocalPasswordChangeExpanded ->
-                    "إرسال رابط استعادة كلمة المرور للبريد (Send Reset Email)"
-                  isForgotPasswordMode && isLocalPasswordChangeExpanded ->
-                    "حفظ كلمة المرور الجديدة والدخول"
-                  isRegisterMode ->
-                    "حفظ الحساب الجديد والدخول"
-                  else ->
-                    "دخول"
-                },
-                color = Color.White,
-                fontSize = 15.sp,
-                fontWeight = FontWeight.ExtraBold
-              )
-            }
-          }
-
-          if (isForgotPasswordMode) {
-            Surface(
-              onClick = {
-                isLocalPasswordChangeExpanded = !isLocalPasswordChangeExpanded
-                errorMessage = null
-              },
-              color = CinemaDarkBackground,
-              shape = RoundedCornerShape(10.dp),
-              border = BorderStroke(1.dp, CinemaBorder),
-              modifier = Modifier
-                .fillMaxWidth()
-                .testTag("btn_toggle_local_password_reset")
-            ) {
-              Text(
-                text = if (isLocalPasswordChangeExpanded) {
-                  "إرسال رابط عبر البريد الإلكتروني (Firebase Email) بدلاً من ذلك"
-                } else {
-                  "أو تعيين كلمة مرور جديدة على هذا الجهاز مباشرة"
-                },
-                color = Color.LightGray,
-                fontSize = 12.5.sp,
-                fontWeight = FontWeight.Bold,
-                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
-              )
-            }
-          }
-
-          // Saved Accounts list in local Room DB (1-tap fill email on Android TV!)
-          if (allAccounts.isNotEmpty()) {
-            Spacer(modifier = Modifier.height(4.dp))
-            Text(
-              text = "الحسابات المحفوظة في قاعدة البيانات (${allAccounts.size}):",
-              color = Color.LightGray,
-              fontSize = 13.sp,
-              fontWeight = FontWeight.Bold
-            )
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-              allAccounts.forEach { acc ->
-                val isCurrent = currentAccount?.id == acc.id
-                Surface(
-                  onClick = {
-                    emailInput = acc.email
-                    isRegisterMode = false
-                    errorMessage = null
-                  },
-                  color = CinemaDarkBackground,
-                  shape = RoundedCornerShape(10.dp),
-                  border = BorderStroke(1.dp, if (isCurrent) CinemaSuccess else CinemaBorder),
-                  modifier = Modifier.fillMaxWidth()
+                Column(
+                  modifier = Modifier.weight(1f),
+                  verticalArrangement = Arrangement.spacedBy(2.dp)
                 ) {
                   Row(
-                    modifier = Modifier
-                      .fillMaxWidth()
-                      .padding(horizontal = 12.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                   ) {
-                    Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                      text = active.displayName,
+                      color = AppColors.TextPrimary,
+                      fontSize = 16.sp,
+                      fontWeight = FontWeight.Bold,
+                      maxLines = 1,
+                      overflow = TextOverflow.Ellipsis
+                    )
+                    Surface(
+                      color = AppColors.SurfaceAlt,
+                      shape = AppRadius.ChipShape,
+                      border = BorderStroke(1.dp, AppColors.Success)
+                    ) {
                       Text(
-                        text = if (isCurrent) "${acc.displayName} (نشط ✓)" else acc.displayName,
-                        color = if (isCurrent) CinemaSuccess else Color.White,
-                        fontSize = 14.sp,
+                        text = "نشط",
+                        color = AppColors.Success,
+                        fontSize = 11.sp,
                         fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                      )
-                      Text(
-                        text = acc.email,
-                        color = Color.Gray,
-                        fontSize = 12.5.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                       )
                     }
-                    IconButton(
-                      onClick = {
+                  }
+                  Text(
+                    text = active.email,
+                    color = AppColors.TextSecondary,
+                    fontSize = 13.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                  )
+                  if (active.traktUsername.isNotBlank()) {
+                    Text(
+                      text = "Trakt: @${active.traktUsername}",
+                      color = AppColors.Accent,
+                      fontSize = 12.5.sp,
+                      fontWeight = FontWeight.SemiBold,
+                      maxLines = 1,
+                      overflow = TextOverflow.Ellipsis
+                    )
+                  }
+                }
+
+                AppOutlineButton(
+                  text = "خروج",
+                  icon = AppIcons.LogOut,
+                  borderColor = AppColors.Danger,
+                  contentColor = AppColors.Danger,
+                  onClick = {
+                    accountRepository.logout()
+                    onAccountLoggedOut()
+                    Toast.makeText(context, "تم تسجيل الخروج", Toast.LENGTH_SHORT).show()
+                  },
+                  testTag = "btn_account_logout"
+                )
+              }
+            }
+          }
+
+          // Login / New Account Segmented Switch + Form
+          AppCardContainer {
+            Column(
+              modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+              verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+              AppSegmentedSwitch(
+                options = listOf("تسجيل الدخول", "حساب جديد"),
+                selectedIndex = if (isRegisterMode) 1 else 0,
+                onSelect = { index ->
+                  isRegisterMode = index == 1
+                  isForgotPasswordMode = false
+                  isLocalPasswordChangeExpanded = false
+                  errorMessage = null
+                  confirmationMessage = null
+                },
+                testTagPrefix = "tab_account"
+              )
+
+              if (isRegisterMode) {
+                OutlinedTextField(
+                  value = displayNameInput,
+                  onValueChange = { displayNameInput = it },
+                  label = { Text("الاسم (اختياري)", fontSize = 13.sp) },
+                  leadingIcon = {
+                    Icon(AppIcons.User, contentDescription = null, tint = AppColors.TextSecondary, modifier = Modifier.size(18.dp))
+                  },
+                  singleLine = true,
+                  colors = fieldColors,
+                  shape = AppRadius.ButtonShape,
+                  modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("input_account_name")
+                )
+              }
+
+              OutlinedTextField(
+                value = emailInput,
+                onValueChange = {
+                  emailInput = it
+                  errorMessage = null
+                  confirmationMessage = null
+                },
+                label = { Text("البريد الإلكتروني", fontSize = 13.sp) },
+                leadingIcon = {
+                  Icon(AppIcons.Mail, contentDescription = null, tint = AppColors.TextSecondary, modifier = Modifier.size(18.dp))
+                },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(
+                  keyboardType = KeyboardType.Email,
+                  imeAction = if (isForgotPasswordMode && !isLocalPasswordChangeExpanded) ImeAction.Done else ImeAction.Next
+                ),
+                keyboardActions = KeyboardActions(
+                  onDone = {
+                    if (isForgotPasswordMode && !isLocalPasswordChangeExpanded) {
+                      requestFirebasePasswordResetEmail()
+                    }
+                  }
+                ),
+                colors = fieldColors,
+                shape = AppRadius.ButtonShape,
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .testTag("input_account_email")
+              )
+
+              if (!isForgotPasswordMode || isLocalPasswordChangeExpanded) {
+                // Keyed by showPassword so Android 7.1.2 (SDK 25) cleanly recreates the input node
+                // instead of firing in-place VisualTransformation accessibility events.
+                key(showPassword) {
+                  OutlinedTextField(
+                    value = passwordInput,
+                    onValueChange = {
+                      passwordInput = it
+                      errorMessage = null
+                    },
+                    label = {
+                      Text(
+                        text = if (isForgotPasswordMode) "كلمة المرور الجديدة" else "كلمة المرور",
+                        fontSize = 13.sp
+                      )
+                    },
+                    leadingIcon = {
+                      Icon(AppIcons.Lock, contentDescription = null, tint = AppColors.TextSecondary, modifier = Modifier.size(18.dp))
+                    },
+                    trailingIcon = {
+                      AppIconButton(
+                        icon = if (showPassword) AppIcons.EyeOff else AppIcons.Eye,
+                        contentDescription = if (showPassword) "إخفاء كلمة المرور" else "إظهار كلمة المرور",
+                        onClick = {
+                          installAndroid7AccessibilityCrashShield(screenView)
+                          showPassword = !showPassword
+                        }
+                      )
+                    },
+                    visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(
+                      keyboardType = KeyboardType.Password,
+                      imeAction = if (isRegisterMode || isForgotPasswordMode) ImeAction.Next else ImeAction.Done
+                    ),
+                    keyboardActions = KeyboardActions(
+                      onDone = { if (!isRegisterMode && !isForgotPasswordMode) submitForm() }
+                    ),
+                    colors = fieldColors,
+                    shape = AppRadius.ButtonShape,
+                    modifier = Modifier
+                      .fillMaxWidth()
+                      .testTag("input_account_password")
+                  )
+                }
+              }
+
+              if (isRegisterMode || (isForgotPasswordMode && isLocalPasswordChangeExpanded)) {
+                key(showPassword) {
+                  OutlinedTextField(
+                    value = confirmPasswordInput,
+                    onValueChange = {
+                      confirmPasswordInput = it
+                      errorMessage = null
+                    },
+                    label = { Text("تأكيد كلمة المرور", fontSize = 13.sp) },
+                    leadingIcon = {
+                      Icon(AppIcons.Lock, contentDescription = null, tint = AppColors.TextSecondary, modifier = Modifier.size(18.dp))
+                    },
+                    visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(
+                      keyboardType = KeyboardType.Password,
+                      imeAction = ImeAction.Done
+                    ),
+                    keyboardActions = KeyboardActions(onDone = { submitForm() }),
+                    colors = fieldColors,
+                    shape = AppRadius.ButtonShape,
+                    modifier = Modifier
+                      .fillMaxWidth()
+                      .testTag("input_account_confirm_password")
+                  )
+                }
+              }
+
+              if (!isRegisterMode) {
+                AppOutlineButton(
+                  text = if (isForgotPasswordMode) "العودة إلى تسجيل الدخول" else "نسيت كلمة المرور؟",
+                  borderColor = if (isForgotPasswordMode) AppColors.Accent else AppColors.Border,
+                  contentColor = if (isForgotPasswordMode) AppColors.Accent else AppColors.TextSecondary,
+                  onClick = {
+                    isForgotPasswordMode = !isForgotPasswordMode
+                    isLocalPasswordChangeExpanded = false
+                    errorMessage = null
+                    confirmationMessage = null
+                    if (emailInput.isBlank() && allAccounts.isNotEmpty()) {
+                      emailInput = allAccounts.first().email
+                    }
+                  },
+                  modifier = Modifier.fillMaxWidth(),
+                  testTag = "btn_account_forgot_password"
+                )
+              }
+
+              if (!confirmationMessage.isNullOrBlank()) {
+                Surface(
+                  color = AppColors.SurfaceAlt,
+                  shape = AppRadius.ButtonShape,
+                  border = BorderStroke(1.dp, AppColors.Success),
+                  modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("account_reset_confirmation_banner")
+                ) {
+                  Text(
+                    text = confirmationMessage.orEmpty(),
+                    color = AppColors.Success,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                  )
+                }
+              }
+
+              if (!errorMessage.isNullOrBlank()) {
+                Surface(
+                  color = AppColors.SurfaceAlt,
+                  shape = AppRadius.ButtonShape,
+                  border = BorderStroke(1.dp, AppColors.Danger),
+                  modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("account_auth_error_banner")
+                ) {
+                  Text(
+                    text = errorMessage.orEmpty(),
+                    color = AppColors.Danger,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                  )
+                }
+              }
+
+              if (isSubmitting) {
+                Box(
+                  modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp),
+                  contentAlignment = Alignment.Center
+                ) {
+                  CircularProgressIndicator(
+                    color = AppColors.Accent,
+                    strokeWidth = 2.5.dp,
+                    modifier = Modifier.size(24.dp)
+                  )
+                }
+              } else {
+                AppPrimaryButton(
+                  text = when {
+                    isForgotPasswordMode && !isLocalPasswordChangeExpanded -> "إرسال رابط استعادة كلمة المرور"
+                    isForgotPasswordMode && isLocalPasswordChangeExpanded -> "حفظ كلمة المرور الجديدة والدخول"
+                    isRegisterMode -> "إنشاء الحساب والدخول"
+                    else -> "دخول"
+                  },
+                  onClick = { submitForm() },
+                  modifier = Modifier.fillMaxWidth(),
+                  testTag = "btn_account_submit"
+                )
+              }
+
+              if (isForgotPasswordMode) {
+                AppOutlineButton(
+                  text = if (isLocalPasswordChangeExpanded) {
+                    "إرسال رابط عبر البريد الإلكتروني بدلاً من ذلك"
+                  } else {
+                    "تعيين كلمة مرور جديدة على هذا الجهاز مباشرة"
+                  },
+                  contentColor = AppColors.TextSecondary,
+                  onClick = {
+                    isLocalPasswordChangeExpanded = !isLocalPasswordChangeExpanded
+                    errorMessage = null
+                  },
+                  modifier = Modifier.fillMaxWidth(),
+                  testTag = "btn_toggle_local_password_reset"
+                )
+              }
+            }
+          }
+
+          // Saved Accounts List (non-active accounts only, swipe or long-press to delete)
+          if (otherSavedAccounts.isNotEmpty()) {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+              AppGroupLabel(
+                text = "حسابات محفوظة (${otherSavedAccounts.size}) — اسحب أو اضغط مطولاً للحذف".toWesternDigits(),
+                modifier = Modifier.padding(horizontal = 4.dp)
+              )
+              AppCardContainer {
+                otherSavedAccounts.forEachIndexed { idx, acc ->
+                  val dismissState = rememberSwipeToDismissBoxState(
+                    confirmValueChange = { value ->
+                      if (value == SwipeToDismissBoxValue.EndToStart || value == SwipeToDismissBoxValue.StartToEnd) {
                         scope.launch {
                           accountRepository.deleteAccount(acc.id)
-                          if (isCurrent) onAccountLoggedOut()
+                          if (currentAccount?.id == acc.id) onAccountLoggedOut()
                         }
-                      },
-                      modifier = Modifier.size(34.dp)
-                    ) {
-                      Icon(
-                        imageVector = Icons.Default.Delete,
-                        contentDescription = "حذف الحساب",
-                        tint = Color.Gray,
-                        modifier = Modifier.size(18.dp)
+                        true
+                      } else {
+                        false
+                      }
+                    }
+                  )
+                  SwipeToDismissBox(
+                    state = dismissState,
+                    backgroundContent = {
+                      Box(
+                        modifier = Modifier
+                          .fillMaxSize()
+                          .background(AppColors.Danger)
+                          .padding(horizontal = 16.dp),
+                        contentAlignment = Alignment.CenterEnd
+                      ) {
+                        Icon(
+                          imageVector = AppIcons.Trash,
+                          contentDescription = "حذف الحساب",
+                          tint = AppColors.TextPrimary,
+                          modifier = Modifier.size(20.dp)
+                        )
+                      }
+                    }
+                  ) {
+                    Box(modifier = Modifier.background(AppColors.Surface)) {
+                      AppListRow(
+                        icon = AppIcons.User,
+                        title = acc.displayName,
+                        subtitle = acc.email,
+                        showDivider = idx < otherSavedAccounts.lastIndex,
+                        onClick = {
+                          emailInput = acc.email
+                          isRegisterMode = false
+                          isForgotPasswordMode = false
+                          errorMessage = null
+                        },
+                        onLongClick = { menuAccount = acc },
+                        testTag = "saved_account_row_${acc.id}"
                       )
                     }
                   }
@@ -777,7 +679,49 @@ fun AccountAuthDialog(
               }
             }
           }
+
+          Spacer(modifier = Modifier.height(12.dp))
         }
+      }
+
+      // Long-press menu for saved/active account actions (delete / autofill)
+      menuAccount?.let { target ->
+        val isCurrent = currentAccount?.id == target.id
+        val actions = buildList {
+          if (!isCurrent) {
+            add(
+              AppMenuAction(
+                label = "اختيار البريد لتسجيل الدخول",
+                icon = AppIcons.Mail,
+                onClick = {
+                  emailInput = target.email
+                  isRegisterMode = false
+                  isForgotPasswordMode = false
+                  errorMessage = null
+                }
+              )
+            )
+          }
+          add(
+            AppMenuAction(
+              label = "حذف الحساب",
+              icon = AppIcons.Trash,
+              isDestructive = true,
+              onClick = {
+                scope.launch {
+                  accountRepository.deleteAccount(target.id)
+                  if (isCurrent) onAccountLoggedOut()
+                }
+              }
+            )
+          )
+        }
+        AppLongPressMenuSheet(
+          title = target.displayName,
+          subtitle = target.email,
+          actions = actions,
+          onDismiss = { menuAccount = null }
+        )
       }
     }
   }
