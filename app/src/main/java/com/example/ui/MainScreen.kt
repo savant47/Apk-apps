@@ -79,6 +79,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.data.AppDiagnosticsLogger
 import com.example.data.AppDisplayMode
 import com.example.data.SearchAndSubtitlesService
@@ -101,7 +102,7 @@ import com.example.model.StreamingPortal
 import com.example.model.SubtitleItem
 import com.example.model.UpNextItem
 import com.example.model.VideoQualityOption
-import com.example.sports.SportsMatchesRepository
+import com.example.sports.SportsMatchesViewModel
 import com.example.tv.TvKeyHandler
 import com.example.tv.TvPlayerBridge
 import com.example.tv.TvWebChromeClient
@@ -208,7 +209,11 @@ fun MainScreen(
   val scope = rememberCoroutineScope()
   val searchService = remember { SearchAndSubtitlesService() }
   val traktSyncService = remember { TraktSyncService() }
-  val sportsRepository = remember { SportsMatchesRepository(repository) }
+  val sportsViewModel: SportsMatchesViewModel = viewModel(
+    factory = remember(repository, context.applicationContext) {
+      SportsMatchesViewModel.factory(repository, context.applicationContext)
+    }
+  )
   val accountRepository = remember { AccountAuthRepository(context.applicationContext) }
   val currentAccount by accountRepository.currentAccountFlow.collectAsState()
 
@@ -3307,14 +3312,14 @@ fun MainScreen(
               MatchDetailsScreen(
                 match = activeMatch,
                 prefsRepository = repository,
-                sportsRepository = sportsRepository,
+                viewModel = sportsViewModel,
                 isLaunchingStream = isLaunchingSportsStream,
                 onPlayStream = { chosenStream: SportsStreamOption, allStreams: List<SportsStreamOption> ->
                   if (!isLaunchingSportsStream) {
                     isLaunchingSportsStream = true
                     scope.launch {
                       try {
-                        val resolved = sportsRepository.resolvePlayableStream(chosenStream)
+                        val resolved = sportsViewModel.resolvePlayableStream(chosenStream)
                         activeSportsPlayback = ActiveSportsPlayback(
                           matchTitle = "${activeMatch.homeTeam} × ${activeMatch.awayTeam}",
                           streamOption = chosenStream,
@@ -3342,8 +3347,7 @@ fun MainScreen(
               )
             } else {
               MatchesScreen(
-                prefsRepository = repository,
-                sportsRepository = sportsRepository,
+                viewModel = sportsViewModel,
                 onSelectMatch = { match -> selectedSportsMatch = match },
                 modifier = Modifier.weight(1f)
               )
@@ -3829,7 +3833,7 @@ fun MainScreen(
         }
       },
       onSportsSourcesChanged = {
-        sportsRepository.invalidateCache()
+        sportsViewModel.invalidateCache()
       },
       onDismiss = { showSettingsDialog = false }
     )

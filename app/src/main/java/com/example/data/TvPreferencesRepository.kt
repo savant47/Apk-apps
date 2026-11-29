@@ -9,6 +9,7 @@ import com.example.model.HistoryEntry
 import com.example.model.SourceType
 import com.example.model.SportsAdapterType
 import com.example.model.SportsSourceConfig
+import com.example.model.SportsSourceRole
 import com.example.model.StreamingPortal
 import com.example.model.SubtitleEdgeStyle
 import com.example.model.SubtitleStyleConfig
@@ -510,8 +511,10 @@ class TvPreferencesRepository(context: Context) {
 
   private fun loadSportsSources() {
     val raw = prefs.getString(KEY_SPORTS_SOURCES_JSON, null)
+    val savedSchema = prefs.getInt(KEY_SPORTS_SOURCES_SCHEMA_VERSION, 1)
     if (raw.isNullOrBlank()) {
       _sportsSourcesFlow.value = SportsSourceConfig.DEFAULT_SPORTS_SOURCES
+      prefs.edit().putInt(KEY_SPORTS_SOURCES_SCHEMA_VERSION, SPORTS_SOURCES_SCHEMA_VERSION).apply()
       return
     }
     try {
@@ -524,7 +527,22 @@ class TvPreferencesRepository(context: Context) {
         if (name.isBlank() || baseUrl.isBlank()) continue
         val id = obj.optString("id", "sports_${UUID.randomUUID().toString().take(8)}")
         val adapterId = obj.optString("adapterType", "")
-        val adapter = if (adapterId.isNotBlank()) SportsAdapterType.fromId(adapterId) else SportsAdapterType.inferFromUrl(baseUrl)
+        val adapter = if (adapterId.isNotBlank()) {
+          SportsAdapterType.fromId(adapterId)
+        } else {
+          SportsAdapterType.inferFromUrl(baseUrl)
+        }
+        val roleRaw = obj.optString("sourceRole", "")
+        val role = if (roleRaw.isNotBlank()) {
+          SportsSourceRole.fromId(roleRaw)
+        } else {
+          adapter.defaultRole
+        }
+        val experimental = if (obj.has("isExperimental")) {
+          obj.optBoolean("isExperimental", adapter == SportsAdapterType.YACINE)
+        } else {
+          adapter == SportsAdapterType.YACINE
+        }
         loaded.add(
           SportsSourceConfig(
             id = id,
@@ -532,11 +550,40 @@ class TvPreferencesRepository(context: Context) {
             baseUrl = baseUrl,
             enabled = obj.optBoolean("enabled", true),
             adapterType = adapter,
+            sourceRole = role,
+            isExperimental = experimental,
             sourceType = SourceType.SPORTS
           )
         )
       }
-      _sportsSourcesFlow.value = if (loaded.isEmpty()) SportsSourceConfig.DEFAULT_SPORTS_SOURCES else loaded
+      if (loaded.isEmpty()) {
+        _sportsSourcesFlow.value = SportsSourceConfig.DEFAULT_SPORTS_SOURCES
+        return
+      }
+      // One-time v1 -> v2 migration: enforce Prof Match = SCORES and append missing new defaults (LiveHD, Yacine, Goal)
+      if (savedSchema < SPORTS_SOURCES_SCHEMA_VERSION) {
+        val migrated = loaded.map { src ->
+          val inferred = SportsAdapterType.inferFromUrl(src.baseUrl)
+          if (inferred == SportsAdapterType.PROF_MATCH || inferred == SportsAdapterType.GOAL) {
+            src.copy(adapterType = inferred, sourceRole = SportsSourceRole.SCORES)
+          } else {
+            src
+          }
+        }.toMutableList()
+        for (def in SportsSourceConfig.DEFAULT_SPORTS_SOURCES) {
+          val exists = migrated.any {
+            it.id == def.id ||
+              SportsAdBlockPolicy.extractHost(it.baseUrl).equals(SportsAdBlockPolicy.extractHost(def.baseUrl), ignoreCase = true)
+          }
+          if (!exists) {
+            migrated.add(def)
+          }
+        }
+        persistSportsSources(migrated)
+        prefs.edit().putInt(KEY_SPORTS_SOURCES_SCHEMA_VERSION, SPORTS_SOURCES_SCHEMA_VERSION).apply()
+      } else {
+        _sportsSourcesFlow.value = loaded
+      }
     } catch (_: Exception) {
       _sportsSourcesFlow.value = SportsSourceConfig.DEFAULT_SPORTS_SOURCES
     }
@@ -553,26 +600,38 @@ class TvPreferencesRepository(context: Context) {
           put("baseUrl", src.baseUrl)
           put("enabled", src.enabled)
           put("adapterType", src.adapterType.id)
+          put("sourceRole", src.sourceRole.id)
+          put("isExperimental", src.isExperimental)
           put("sourceType", SourceType.SPORTS.name)
         }
       )
     }
-    prefs.edit().putString(KEY_SPORTS_SOURCES_JSON, arr.toString()).commit()
+    prefs.edit()
+      .putString(KEY_SPORTS_SOURCES_JSON, arr.toString())
+      .putInt(KEY_SPORTS_SOURCES_SCHEMA_VERSION, SPORTS_SOURCES_SCHEMA_VERSION)
+      .commit()
   }
 
   fun getSportsSources(): List<SportsSourceConfig> = _sportsSourcesFlow.value
 
   @Synchronized
-  fun addSportsSource(name: String, rawBaseUrl: String): SportsSourceConfig? {
+  fun addSportsSource(
+    name: String,
+    rawBaseUrl: String,
+    sourceRole: SportsSourceRole = SportsSourceRole.STREAMS
+  ): SportsSourceConfig? {
     val cleanName = name.trim()
     val cleanUrl = normalizeSportsBaseUrl(rawBaseUrl)
     if (cleanName.isBlank() || cleanUrl.isBlank()) return null
+    val inferredAdapter = SportsAdapterType.inferFromUrl(cleanUrl)
     val entry = SportsSourceConfig(
       id = "sports_${UUID.randomUUID().toString().take(8)}",
       name = cleanName,
       baseUrl = cleanUrl,
       enabled = true,
-      adapterType = SportsAdapterType.inferFromUrl(cleanUrl),
+      adapterType = inferredAdapter,
+      sourceRole = sourceRole,
+      isExperimental = inferredAdapter == SportsAdapterType.YACINE,
       sourceType = SourceType.SPORTS
     )
     persistSportsSources(_sportsSourcesFlow.value + entry)
@@ -580,17 +639,26 @@ class TvPreferencesRepository(context: Context) {
   }
 
   @Synchronized
-  fun updateSportsSource(id: String, name: String, rawBaseUrl: String, enabled: Boolean): Boolean {
+  fun updateSportsSource(
+    id: String,
+    name: String,
+    rawBaseUrl: String,
+    enabled: Boolean,
+    sourceRole: SportsSourceRole? = null
+  ): Boolean {
     val cleanName = name.trim()
     val cleanUrl = normalizeSportsBaseUrl(rawBaseUrl)
     if (cleanName.isBlank() || cleanUrl.isBlank()) return false
+    val inferredAdapter = SportsAdapterType.inferFromUrl(cleanUrl)
     val updated = _sportsSourcesFlow.value.map { existing ->
       if (existing.id == id) {
         existing.copy(
           name = cleanName,
           baseUrl = cleanUrl,
           enabled = enabled,
-          adapterType = SportsAdapterType.inferFromUrl(cleanUrl),
+          adapterType = inferredAdapter,
+          sourceRole = sourceRole ?: existing.sourceRole,
+          isExperimental = existing.isExperimental || inferredAdapter == SportsAdapterType.YACINE,
           sourceType = SourceType.SPORTS
         )
       } else existing
@@ -615,7 +683,10 @@ class TvPreferencesRepository(context: Context) {
 
   @Synchronized
   fun resetDefaultSportsSources() {
-    prefs.edit().remove(KEY_SPORTS_SOURCES_JSON).commit()
+    prefs.edit()
+      .remove(KEY_SPORTS_SOURCES_JSON)
+      .putInt(KEY_SPORTS_SOURCES_SCHEMA_VERSION, SPORTS_SOURCES_SCHEMA_VERSION)
+      .commit()
     _sportsSourcesFlow.value = SportsSourceConfig.DEFAULT_SPORTS_SOURCES
   }
 
@@ -645,7 +716,8 @@ class TvPreferencesRepository(context: Context) {
     } else {
       "https://$trimmed"
     }
-    return if (withScheme.endsWith("/")) withScheme else "$withScheme/"
+    // Preserve path URLs like https://www.goal.com/ar without forcing a trailing slash when path has segments
+    return withScheme.trim()
   }
 
   fun isAdGuardDnsEnabled(): Boolean {
@@ -1796,6 +1868,8 @@ class TvPreferencesRepository(context: Context) {
     private const val KEY_SHOW_OVERRIDES_JSON = "show_server_quality_overrides_v1"
     private const val KEY_AD_BLOCK_DOMAINS_JSON = "ad_block_domains_json_v1"
     private const val KEY_SPORTS_SOURCES_JSON = "sports_sources_json_v1"
+    private const val KEY_SPORTS_SOURCES_SCHEMA_VERSION = "sports_sources_schema_version"
+    private const val SPORTS_SOURCES_SCHEMA_VERSION = 2
     private const val KEY_SPORTS_PREFERRED_QUALITY = "sports_preferred_quality_v1"
     private const val KEY_SPORTS_PREFERRED_LANG = "sports_preferred_lang_v1"
     const val QUALITY_LOWEST = "lowest"

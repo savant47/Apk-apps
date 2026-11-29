@@ -9,11 +9,33 @@ enum class SourceType {
   SPORTS
 }
 
-enum class SportsAdapterType(val id: String, val displayLabel: String) {
-  YALLA_SHOOT("yalla_shoot", "Yalla Shoot"),
-  PROF_MATCH("prof_match", "Prof Match"),
-  EGY_LIVE("egy_live", "EgyLive"),
-  GENERIC("generic", "مصدر رياضي مخصص");
+/**
+ * Defines whether a sports source provides playable stream servers or match scores/results only.
+ * SCORES sources NEVER create streams or a play button.
+ */
+enum class SportsSourceRole(val id: String, val arabicBadge: String) {
+  STREAMS("streams", "بث"),
+  SCORES("scores", "نتائج");
+
+  companion object {
+    fun fromId(raw: String?): SportsSourceRole {
+      return values().firstOrNull { it.id.equals(raw?.trim(), ignoreCase = true) } ?: STREAMS
+    }
+  }
+}
+
+enum class SportsAdapterType(
+  val id: String,
+  val displayLabel: String,
+  val defaultRole: SportsSourceRole
+) {
+  YALLA_SHOOT("yalla_shoot", "Yalla Shoot", SportsSourceRole.STREAMS),
+  EGY_LIVE("egy_live", "EgyLive", SportsSourceRole.STREAMS),
+  LIVE_HD("live_hd", "LiveHD", SportsSourceRole.STREAMS),
+  YACINE("yacine", "Yacine", SportsSourceRole.STREAMS),
+  PROF_MATCH("prof_match", "Prof Match", SportsSourceRole.SCORES),
+  GOAL("goal", "Goal", SportsSourceRole.SCORES),
+  GENERIC("generic", "مصدر رياضي مخصص", SportsSourceRole.STREAMS);
 
   companion object {
     fun fromId(raw: String?): SportsAdapterType {
@@ -24,8 +46,11 @@ enum class SportsAdapterType(val id: String, val displayLabel: String) {
       val lower = url.lowercase()
       return when {
         lower.contains("yalla-shoot") || lower.contains("yallashoot") -> YALLA_SHOOT
-        lower.contains("prof-match") || lower.contains("profmatch") -> PROF_MATCH
         lower.contains("egylive") || lower.contains("egy-live") -> EGY_LIVE
+        lower.contains("livehdfutball") || lower.contains("livehd") -> LIVE_HD
+        lower.contains("yacinews") || lower.contains("yacine") -> YACINE
+        lower.contains("prof-match") || lower.contains("profmatch") -> PROF_MATCH
+        lower.contains("goal.com") -> GOAL
         else -> GENERIC
       }
     }
@@ -38,6 +63,8 @@ data class SportsSourceConfig(
   val baseUrl: String,
   val enabled: Boolean = true,
   val adapterType: SportsAdapterType = SportsAdapterType.inferFromUrl(baseUrl),
+  val sourceRole: SportsSourceRole = adapterType.defaultRole,
+  val isExperimental: Boolean = adapterType == SportsAdapterType.YACINE,
   val sourceType: SourceType = SourceType.SPORTS
 ) {
   companion object {
@@ -48,14 +75,8 @@ data class SportsSourceConfig(
         baseUrl = "https://yalla-shoot.direct/",
         enabled = true,
         adapterType = SportsAdapterType.YALLA_SHOOT,
-        sourceType = SourceType.SPORTS
-      ),
-      SportsSourceConfig(
-        id = "sports_prof_match",
-        name = "Prof Match",
-        baseUrl = "https://prof-match.com/",
-        enabled = true,
-        adapterType = SportsAdapterType.PROF_MATCH,
+        sourceRole = SportsSourceRole.STREAMS,
+        isExperimental = false,
         sourceType = SourceType.SPORTS
       ),
       SportsSourceConfig(
@@ -64,6 +85,48 @@ data class SportsSourceConfig(
         baseUrl = "https://egylive.tv/",
         enabled = true,
         adapterType = SportsAdapterType.EGY_LIVE,
+        sourceRole = SportsSourceRole.STREAMS,
+        isExperimental = false,
+        sourceType = SourceType.SPORTS
+      ),
+      SportsSourceConfig(
+        id = "sports_livehd",
+        name = "LiveHD",
+        baseUrl = "https://livehdfutball.live/",
+        enabled = true,
+        adapterType = SportsAdapterType.LIVE_HD,
+        sourceRole = SportsSourceRole.STREAMS,
+        isExperimental = false,
+        sourceType = SourceType.SPORTS
+      ),
+      SportsSourceConfig(
+        id = "sports_yacine",
+        name = "Yacine",
+        baseUrl = "https://yacinews.com/",
+        enabled = true,
+        adapterType = SportsAdapterType.YACINE,
+        sourceRole = SportsSourceRole.STREAMS,
+        isExperimental = true,
+        sourceType = SourceType.SPORTS
+      ),
+      SportsSourceConfig(
+        id = "sports_prof_match",
+        name = "Prof Match",
+        baseUrl = "https://prof-match.com/",
+        enabled = true,
+        adapterType = SportsAdapterType.PROF_MATCH,
+        sourceRole = SportsSourceRole.SCORES,
+        isExperimental = false,
+        sourceType = SourceType.SPORTS
+      ),
+      SportsSourceConfig(
+        id = "sports_goal",
+        name = "Goal",
+        baseUrl = "https://www.goal.com/ar",
+        enabled = true,
+        adapterType = SportsAdapterType.GOAL,
+        sourceRole = SportsSourceRole.SCORES,
+        isExperimental = false,
         sourceType = SourceType.SPORTS
       )
     )
@@ -73,17 +136,20 @@ data class SportsSourceConfig(
 enum class MatchStatus {
   LIVE,
   UPCOMING,
-  FINISHED
+  FINISHED,
+  POSTPONED
 }
 
 /**
  * A single match record parsed from one sports source adapter.
- * Every optional field stays blank/null if the source HTML does not provide it (never invented).
+ * Every optional field stays blank if the source HTML does not provide it (never invented).
  */
 data class SportsMatch(
   val id: String,
   val sourceId: String,
   val sourceName: String,
+  val sourceRole: SportsSourceRole = SportsSourceRole.STREAMS,
+  val adapterType: SportsAdapterType = SportsAdapterType.GENERIC,
   val matchUrl: String,
   val homeTeam: String,
   val awayTeam: String,
@@ -94,6 +160,7 @@ data class SportsMatch(
   val kickoffEpochMs: Long = 0L,
   val kickoffTimeCairo24: String = "",
   val status: MatchStatus = MatchStatus.UPCOMING,
+  val statusText: String = "",
   val liveMinute: String = "",
   val scoreHome: String = "",
   val scoreAway: String = "",
@@ -105,12 +172,14 @@ data class SportsMatch(
 data class MatchSourceRef(
   val sourceId: String,
   val sourceName: String,
+  val sourceRole: SportsSourceRole = SportsSourceRole.STREAMS,
+  val adapterType: SportsAdapterType = SportsAdapterType.GENERIC,
   val matchId: String,
   val matchUrl: String
 )
 
 /**
- * Deduplicated match merged across all enabled sports sources.
+ * Deduplicated match merged across all enabled sports sources (STREAMS + SCORES).
  */
 data class MergedSportsMatch(
   val mergedKey: String,
@@ -123,6 +192,7 @@ data class MergedSportsMatch(
   val kickoffEpochMs: Long = 0L,
   val kickoffTimeCairo24: String = "",
   val status: MatchStatus = MatchStatus.UPCOMING,
+  val statusText: String = "",
   val liveMinute: String = "",
   val scoreHome: String = "",
   val scoreAway: String = "",
@@ -130,7 +200,13 @@ data class MergedSportsMatch(
   val commentatorName: String = "",
   val stadiumName: String = "",
   val sourceRefs: List<MatchSourceRef> = emptyList()
-)
+) {
+  val hasStreams: Boolean
+    get() = sourceRefs.any { it.sourceRole == SportsSourceRole.STREAMS }
+
+  val streamSourceRefs: List<MatchSourceRef>
+    get() = sourceRefs.filter { it.sourceRole == SportsSourceRole.STREAMS }
+}
 
 data class MatchGoalEvent(
   val minute: String,
@@ -146,7 +222,7 @@ data class MatchLineup(
 
 /**
  * Optional rich match details fetched from source detail pages.
- * Empty/null fields are hidden automatically in the UI.
+ * Empty fields are hidden automatically in the UI.
  */
 data class SportsMatchDetails(
   val homeTeam: String,
@@ -157,12 +233,14 @@ data class SportsMatchDetails(
   val leagueLogoUrl: String = "",
   val matchDateTimeCairo: String = "",
   val status: MatchStatus = MatchStatus.UPCOMING,
+  val statusText: String = "",
   val liveMinute: String = "",
   val scoreHome: String = "",
   val scoreAway: String = "",
   val stadiumName: String = "",
   val channelName: String = "",
   val commentators: List<String> = emptyList(),
+  val summaryText: String = "",
   val goals: List<MatchGoalEvent> = emptyList(),
   val lineups: List<MatchLineup> = emptyList()
 )
@@ -186,17 +264,22 @@ data class SourceFetchError(
   val sourceId: String,
   val sourceName: String,
   val url: String,
-  val message: String
+  val message: String,
+  val isStale: Boolean = false
 )
 
 data class MatchesFeedSnapshot(
   val liveMatches: List<MergedSportsMatch> = emptyList(),
   val todayMatches: List<MergedSportsMatch> = emptyList(),
+  val finishedMatches: List<MergedSportsMatch> = emptyList(),
   val sourceErrors: List<SourceFetchError> = emptyList(),
-  val fetchedAtMs: Long = 0L
+  val fetchedAtMs: Long = 0L,
+  val isPartial: Boolean = false,
+  val loadedSourcesCount: Int = 0,
+  val totalSourcesCount: Int = 0
 ) {
   val allMatches: List<MergedSportsMatch>
-    get() = liveMatches + todayMatches
+    get() = liveMatches + todayMatches + finishedMatches
 }
 
 data class MatchDetailsBundle(

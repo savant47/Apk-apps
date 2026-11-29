@@ -29,12 +29,11 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -49,64 +48,48 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
-import com.example.data.TvPreferencesRepository
 import com.example.model.MatchStatus
-import com.example.model.MatchesFeedSnapshot
 import com.example.model.MergedSportsMatch
 import com.example.model.SourceFetchError
 import com.example.sports.SportsHtmlToolkit
 import com.example.sports.SportsMatchMergerAndSelector
-import com.example.sports.SportsMatchesRepository
+import com.example.sports.SportsMatchesViewModel
 import com.example.ui.theme.AppColors
 import com.example.ui.theme.AppRadius
 import com.example.ui.theme.toWesternDigits
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
-import kotlinx.coroutines.launch
 
 private enum class MatchesFilterMode(val label: String) {
   ALL("الكل"),
   LIVE("مباشر"),
+  FINISHED("انتهت"),
   BY_LEAGUE("حسب البطولة")
 }
 
 @Composable
 fun MatchesScreen(
-  prefsRepository: TvPreferencesRepository,
-  sportsRepository: SportsMatchesRepository,
+  viewModel: SportsMatchesViewModel,
   onSelectMatch: (MergedSportsMatch) -> Unit,
   modifier: Modifier = Modifier
 ) {
-  val scope = rememberCoroutineScope()
-  val sportsSources by prefsRepository.sportsSourcesFlow.collectAsState()
+  val feedState by viewModel.feedState.collectAsState()
+  val snapshot = feedState.snapshot
+  val isLoading = feedState.isLoading
+  val isRefreshing = feedState.isRefreshing
 
-  var snapshot by remember { mutableStateOf<MatchesFeedSnapshot?>(null) }
-  var isLoading by remember { mutableStateOf(true) }
-  var isRefreshing by remember { mutableStateOf(false) }
   var filterMode by remember { mutableStateOf(MatchesFilterMode.ALL) }
   var selectedLeague by remember { mutableStateOf<String?>(null) }
 
-  suspend fun loadFeed(forceRefresh: Boolean) {
-    if (snapshot == null) isLoading = true else isRefreshing = true
-    try {
-      snapshot = sportsRepository.getMatchesFeed(forceRefresh = forceRefresh)
-    } finally {
-      isLoading = false
-      isRefreshing = false
-    }
-  }
-
-  // Reload immediately whenever sports sources change, plus auto-refresh every 60 seconds
-  LaunchedEffect(sportsSources) {
-    loadFeed(forceRefresh = false)
-    while (isActive) {
-      delay(SportsMatchesRepository.CACHE_TTL_MS)
-      loadFeed(forceRefresh = true)
+  // Activate 60-second ViewModel auto-refresh while visible; leaving does NOT cancel in-flight fetches
+  DisposableEffect(viewModel) {
+    viewModel.setMatchesTabVisible(true)
+    onDispose {
+      viewModel.setMatchesTabVisible(false)
     }
   }
 
   val liveMatches = snapshot?.liveMatches.orEmpty()
   val todayMatches = snapshot?.todayMatches.orEmpty()
+  val finishedMatches = snapshot?.finishedMatches.orEmpty()
   val allMatches = snapshot?.allMatches.orEmpty()
   val sourceErrors = snapshot?.sourceErrors.orEmpty()
 
@@ -116,6 +99,7 @@ fun MatchesScreen(
 
   val displayedLive = remember(liveMatches, filterMode, selectedLeague) {
     when (filterMode) {
+      MatchesFilterMode.FINISHED -> emptyList()
       MatchesFilterMode.BY_LEAGUE -> {
         val target = selectedLeague
         if (target.isNullOrBlank()) liveMatches
@@ -127,7 +111,7 @@ fun MatchesScreen(
 
   val displayedToday = remember(todayMatches, filterMode, selectedLeague) {
     when (filterMode) {
-      MatchesFilterMode.LIVE -> emptyList()
+      MatchesFilterMode.LIVE, MatchesFilterMode.FINISHED -> emptyList()
       MatchesFilterMode.BY_LEAGUE -> {
         val target = selectedLeague
         if (target.isNullOrBlank()) todayMatches
@@ -137,8 +121,21 @@ fun MatchesScreen(
     }
   }
 
+  val displayedFinished = remember(finishedMatches, filterMode, selectedLeague) {
+    when (filterMode) {
+      MatchesFilterMode.LIVE -> emptyList()
+      MatchesFilterMode.BY_LEAGUE -> {
+        val target = selectedLeague
+        if (target.isNullOrBlank()) finishedMatches
+        else finishedMatches.filter { it.leagueName.ifBlank { "بطولات ومباريات أخرى" } == target }
+      }
+      MatchesFilterMode.ALL, MatchesFilterMode.FINISHED -> finishedMatches
+    }
+  }
+
   val groupedLive = remember(displayedLive) { SportsMatchMergerAndSelector.groupByLeague(displayedLive) }
   val groupedToday = remember(displayedToday) { SportsMatchMergerAndSelector.groupByLeague(displayedToday) }
+  val groupedFinished = remember(displayedFinished) { SportsMatchMergerAndSelector.groupByLeague(displayedFinished) }
 
   Column(
     modifier = modifier
@@ -163,6 +160,7 @@ fun MatchesScreen(
           val countSuffix = when (mode) {
             MatchesFilterMode.ALL -> if (allMatches.isNotEmpty()) " (${allMatches.size})" else ""
             MatchesFilterMode.LIVE -> if (liveMatches.isNotEmpty()) " (${liveMatches.size})" else ""
+            MatchesFilterMode.FINISHED -> if (finishedMatches.isNotEmpty()) " (${finishedMatches.size})" else ""
             MatchesFilterMode.BY_LEAGUE -> ""
           }
           MatchesFilterPill(
@@ -180,7 +178,7 @@ fun MatchesScreen(
       Surface(
         onClick = {
           if (!isRefreshing && !isLoading) {
-            scope.launch { loadFeed(forceRefresh = true) }
+            viewModel.refreshFeed(forceRefresh = true)
           }
         },
         color = AppColors.Surface,
@@ -256,7 +254,39 @@ fun MatchesScreen(
       contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
       verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-      // Compact Per-Source Error Banner (never blocks working sources)
+      // Progressive loading strip while slower sources finish in the background
+      if (snapshot != null && snapshot.isPartial && snapshot.totalSourcesCount > 0) {
+        item(key = "progressive_loading_strip") {
+          Surface(
+            color = AppColors.SurfaceAlt,
+            shape = AppRadius.ButtonShape,
+            border = BorderStroke(1.dp, AppColors.Border),
+            modifier = Modifier
+              .fillMaxWidth()
+              .testTag("matches_progressive_loading_strip")
+          ) {
+            Row(
+              modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+              CircularProgressIndicator(
+                color = AppColors.Accent,
+                strokeWidth = 2.dp,
+                modifier = Modifier.size(14.dp)
+              )
+              Text(
+                text = "جاري استكمال باقي المصادر (${snapshot.loadedSourcesCount}/${snapshot.totalSourcesCount})...".toWesternDigits(),
+                color = AppColors.TextSecondary,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium
+              )
+            }
+          }
+        }
+      }
+
+      // Compact Per-Source Error / Stale Warning Banner (never blocks working sources)
       if (sourceErrors.isNotEmpty()) {
         item(key = "source_errors_strip") {
           SportsSourceErrorsStrip(errors = sourceErrors)
@@ -271,13 +301,13 @@ fun MatchesScreen(
             testTag = "matches_loading_state"
           )
         }
-      } else if (displayedLive.isEmpty() && displayedToday.isEmpty()) {
+      } else if (displayedLive.isEmpty() && displayedToday.isEmpty() && displayedFinished.isEmpty()) {
         item(key = "matches_empty") {
           AppStatusState(
             message = "مفيش مباريات دلوقتي",
             icon = AppIcons.Football,
             actionLabel = "إعادة المحاولة",
-            onAction = { scope.launch { loadFeed(forceRefresh = true) } },
+            onAction = { viewModel.refreshFeed(forceRefresh = true) },
             testTag = "matches_empty_state"
           )
         }
@@ -288,7 +318,7 @@ fun MatchesScreen(
             MatchesSectionHeader(
               title = "مباشر الآن",
               count = displayedLive.size,
-              isLiveSection = true
+              accentType = SectionAccentType.LIVE
             )
           }
           groupedLive.forEach { (leagueName, matchesInLeague) ->
@@ -314,7 +344,7 @@ fun MatchesScreen(
             MatchesSectionHeader(
               title = "مباريات اليوم",
               count = displayedToday.size,
-              isLiveSection = false
+              accentType = SectionAccentType.TODAY
             )
           }
           groupedToday.forEach { (leagueName, matchesInLeague) ->
@@ -325,6 +355,32 @@ fun MatchesScreen(
               )
             }
             items(matchesInLeague, key = { "today_${it.mergedKey}" }) { match ->
+              MatchCardItem(
+                match = match,
+                onClick = { onSelectMatch(match) }
+              )
+            }
+          }
+        }
+
+        // Section 3: Finished Matches (انتهت)
+        if (groupedFinished.isNotEmpty()) {
+          item(key = "section_finished_matches") {
+            Spacer(modifier = Modifier.height(4.dp))
+            MatchesSectionHeader(
+              title = "انتهت",
+              count = displayedFinished.size,
+              accentType = SectionAccentType.FINISHED
+            )
+          }
+          groupedFinished.forEach { (leagueName, matchesInLeague) ->
+            item(key = "finished_league_$leagueName") {
+              LeagueGroupHeader(
+                leagueName = leagueName,
+                leagueLogoUrl = matchesInLeague.firstOrNull { it.leagueLogoUrl.isNotBlank() }?.leagueLogoUrl.orEmpty()
+              )
+            }
+            items(matchesInLeague, key = { "finished_${it.mergedKey}" }) { match ->
               MatchCardItem(
                 match = match,
                 onClick = { onSelectMatch(match) }
@@ -353,15 +409,22 @@ fun MatchesScreen(
   }
 }
 
+private enum class SectionAccentType {
+  LIVE,
+  TODAY,
+  FINISHED
+}
+
 @Composable
 internal fun SportsSourceErrorsStrip(
   errors: List<SourceFetchError>,
   modifier: Modifier = Modifier
 ) {
+  val hasHardError = errors.any { !it.isStale }
   Surface(
     color = AppColors.Surface,
     shape = AppRadius.CardShape,
-    border = BorderStroke(1.dp, AppColors.Danger),
+    border = BorderStroke(1.dp, if (hasHardError) AppColors.Danger else AppColors.Border),
     modifier = modifier
       .fillMaxWidth()
       .testTag("matches_source_errors_strip")
@@ -371,19 +434,20 @@ internal fun SportsSourceErrorsStrip(
       verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
       errors.forEach { err ->
+        val itemTint = if (err.isStale) AppColors.Accent else AppColors.Danger
         Row(
           verticalAlignment = Alignment.CenterVertically,
           horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
           Icon(
-            imageVector = AppIcons.AlertCircle,
+            imageVector = if (err.isStale) AppIcons.Info else AppIcons.AlertCircle,
             contentDescription = null,
-            tint = AppColors.Danger,
+            tint = itemTint,
             modifier = Modifier.size(16.dp)
           )
           Text(
             text = "${err.sourceName}: ${err.message}".toWesternDigits(),
-            color = AppColors.TextPrimary,
+            color = if (err.isStale) AppColors.TextSecondary else AppColors.TextPrimary,
             fontSize = 12.5.sp,
             fontWeight = FontWeight.Medium,
             maxLines = 1,
@@ -399,8 +463,24 @@ internal fun SportsSourceErrorsStrip(
 private fun MatchesSectionHeader(
   title: String,
   count: Int,
-  isLiveSection: Boolean
+  accentType: SectionAccentType
 ) {
+  val dotColor = when (accentType) {
+    SectionAccentType.LIVE -> AppColors.Danger
+    SectionAccentType.TODAY -> AppColors.Accent
+    SectionAccentType.FINISHED -> AppColors.TextSecondary
+  }
+  val chipBorderColor = when (accentType) {
+    SectionAccentType.LIVE -> AppColors.Danger
+    SectionAccentType.TODAY -> AppColors.Border
+    SectionAccentType.FINISHED -> AppColors.Border
+  }
+  val chipTextColor = when (accentType) {
+    SectionAccentType.LIVE -> AppColors.Danger
+    SectionAccentType.TODAY -> AppColors.Accent
+    SectionAccentType.FINISHED -> AppColors.TextSecondary
+  }
+
   Row(
     modifier = Modifier
       .fillMaxWidth()
@@ -412,7 +492,7 @@ private fun MatchesSectionHeader(
       modifier = Modifier
         .size(8.dp)
         .clip(AppRadius.ChipShape)
-        .background(if (isLiveSection) AppColors.Danger else AppColors.Accent)
+        .background(dotColor)
     )
     Text(
       text = title,
@@ -423,11 +503,11 @@ private fun MatchesSectionHeader(
     Surface(
       color = AppColors.SurfaceAlt,
       shape = AppRadius.ChipShape,
-      border = BorderStroke(1.dp, if (isLiveSection) AppColors.Danger else AppColors.Border)
+      border = BorderStroke(1.dp, chipBorderColor)
     ) {
       Text(
         text = count.toString().toWesternDigits(),
-        color = if (isLiveSection) AppColors.Danger else AppColors.Accent,
+        color = chipTextColor,
         fontSize = 12.sp,
         fontWeight = FontWeight.Bold,
         modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
@@ -492,7 +572,9 @@ private fun MatchCardItem(
   val isFocused by interactionSource.collectIsFocusedAsState()
 
   val isLive = match.status == MatchStatus.LIVE
-  val hasScore = match.scoreHome.isNotBlank() && match.scoreAway.isNotBlank()
+  val isFinished = match.status == MatchStatus.FINISHED
+  val isPostponed = match.status == MatchStatus.POSTPONED
+  val hasRealScore = (isLive || isFinished) && match.scoreHome.isNotBlank() && match.scoreAway.isNotBlank()
 
   Box(
     modifier = Modifier
@@ -547,36 +629,62 @@ private fun MatchCardItem(
           TeamLogoBadge(logoUrl = match.homeLogoUrl, teamName = match.homeTeam, context = context)
         }
 
-        // Center Score / Cairo Time / Live Badge
+        // Center Score / Cairo Time / Status Badge (NEVER shows fake "0 - 0")
         Column(
-          modifier = Modifier.widthIn(min = 82.dp),
+          modifier = Modifier.widthIn(min = 86.dp),
           horizontalAlignment = Alignment.CenterHorizontally,
           verticalArrangement = Arrangement.spacedBy(3.dp)
         ) {
-          if (isLive) {
-            Surface(
-              color = AppColors.Danger,
-              shape = AppRadius.ChipShape
-            ) {
+          when (match.status) {
+            MatchStatus.LIVE -> {
+              Surface(
+                color = AppColors.Danger,
+                shape = AppRadius.ChipShape
+              ) {
+                Text(
+                  text = if (match.liveMinute.isNotBlank()) "مباشر ${match.liveMinute}".toWesternDigits() else "مباشر",
+                  color = AppColors.TextPrimary,
+                  fontSize = 11.sp,
+                  fontWeight = FontWeight.Bold,
+                  maxLines = 1,
+                  modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                )
+              }
+            }
+            MatchStatus.FINISHED -> {
               Text(
-                text = if (match.liveMinute.isNotBlank()) "مباشر ${match.liveMinute}".toWesternDigits() else "مباشر",
-                color = AppColors.TextPrimary,
+                text = "انتهت",
+                color = AppColors.TextSecondary,
                 fontSize = 11.sp,
-                fontWeight = FontWeight.Bold,
-                maxLines = 1,
-                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                fontWeight = FontWeight.SemiBold
               )
             }
-          } else if (match.status == MatchStatus.FINISHED) {
-            Text(
-              text = "انتهت",
-              color = AppColors.TextSecondary,
-              fontSize = 11.sp,
-              fontWeight = FontWeight.SemiBold
-            )
+            MatchStatus.POSTPONED -> {
+              Surface(
+                color = AppColors.SurfaceAlt,
+                shape = AppRadius.ChipShape,
+                border = BorderStroke(1.dp, AppColors.Border)
+              ) {
+                Text(
+                  text = "مؤجلة",
+                  color = AppColors.TextSecondary,
+                  fontSize = 11.sp,
+                  fontWeight = FontWeight.SemiBold,
+                  modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                )
+              }
+            }
+            MatchStatus.UPCOMING -> {
+              Text(
+                text = "لم تبدأ",
+                color = AppColors.TextSecondary,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Medium
+              )
+            }
           }
 
-          if (hasScore) {
+          if (hasRealScore) {
             Text(
               text = "${match.scoreHome} - ${match.scoreAway}".toWesternDigits(),
               color = if (isLive) AppColors.Accent else AppColors.TextPrimary,
@@ -584,7 +692,7 @@ private fun MatchCardItem(
               fontWeight = FontWeight.Bold,
               maxLines = 1
             )
-          } else if (match.kickoffTimeCairo24.isNotBlank()) {
+          } else if (!isPostponed && !isFinished && match.kickoffTimeCairo24.isNotBlank()) {
             Text(
               text = match.kickoffTimeCairo24.toWesternDigits(),
               color = AppColors.Accent,
@@ -592,7 +700,7 @@ private fun MatchCardItem(
               fontWeight = FontWeight.Bold,
               maxLines = 1
             )
-          } else {
+          } else if (!isPostponed && !isFinished) {
             Text(
               text = "VS",
               color = AppColors.TextSecondary,
@@ -623,23 +731,50 @@ private fun MatchCardItem(
         }
       }
 
-      // Optional bottom meta row (only real non-empty fields: channel / commentator / source count)
+      // Bottom meta row: channel / commentator / sources + "لا يوجد بث" chip for SCORES-only cards
       val metaParts = buildList {
         if (match.channelName.isNotBlank()) add(match.channelName)
         if (match.commentatorName.isNotBlank()) add(match.commentatorName)
         if (match.sourceRefs.size > 1) add("${match.sourceRefs.size} مصادر")
         else if (match.sourceRefs.size == 1) add(match.sourceRefs.first().sourceName)
       }
-      if (metaParts.isNotEmpty()) {
-        Text(
-          text = metaParts.joinToString(" • ").toWesternDigits(),
-          color = AppColors.TextSecondary,
-          fontSize = 11.5.sp,
-          maxLines = 1,
-          overflow = TextOverflow.Ellipsis,
-          textAlign = TextAlign.Center,
-          modifier = Modifier.fillMaxWidth()
-        )
+      if (metaParts.isNotEmpty() || !match.hasStreams) {
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.Center,
+          verticalAlignment = Alignment.CenterVertically
+        ) {
+          if (!match.hasStreams) {
+            Surface(
+              color = AppColors.SurfaceAlt,
+              shape = AppRadius.ChipShape,
+              border = BorderStroke(1.dp, AppColors.Border),
+              modifier = Modifier.testTag("badge_no_stream_${match.mergedKey}")
+            ) {
+              Text(
+                text = "لا يوجد بث",
+                color = AppColors.TextSecondary,
+                fontSize = 10.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                modifier = Modifier.padding(horizontal = 7.dp, vertical = 1.dp)
+              )
+            }
+            if (metaParts.isNotEmpty()) {
+              Spacer(modifier = Modifier.width(8.dp))
+            }
+          }
+          if (metaParts.isNotEmpty()) {
+            Text(
+              text = metaParts.joinToString(" • ").toWesternDigits(),
+              color = AppColors.TextSecondary,
+              fontSize = 11.5.sp,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+              textAlign = TextAlign.Center
+            )
+          }
+        }
       }
     }
   }

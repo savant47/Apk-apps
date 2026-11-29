@@ -8,6 +8,7 @@ import com.example.model.SportsMatch
 import com.example.model.SportsMatchDetails
 import com.example.model.SportsSourceConfig
 import com.example.model.SportsStreamOption
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -38,13 +39,20 @@ interface SportsSourceAdapter {
   suspend fun getStreams(matchId: String): List<SportsStreamOption>
 }
 
+data class SportsHttpFetchResult(
+  val httpStatus: Int,
+  val html: String,
+  val durationMs: Long
+)
+
 /**
- * Lightweight, Android 7-safe HTTP, Cairo-time formatting, team normalization,
- * and direct stream extraction helpers shared by all sports adapters.
+ * Lightweight, Android 7-safe HTTP (20s timeout + 2 retries), real TimeZone conversion,
+ * diagnostic logging, and direct stream extraction helpers shared by all sports adapters.
  */
 object SportsHtmlToolkit {
 
   val CAIRO_TZ: TimeZone = TimeZone.getTimeZone("Africa/Cairo")
+  val CASABLANCA_TZ: TimeZone = TimeZone.getTimeZone("Africa/Casablanca")
   private val UTC_TZ: TimeZone = TimeZone.getTimeZone("UTC")
 
   const val DESKTOP_USER_AGENT =
@@ -53,27 +61,31 @@ object SportsHtmlToolkit {
   private val baseSportsHttpClient: OkHttpClient by lazy {
     SearchAndSubtitlesService.buildSslTolerantHttpClient()
       .newBuilder()
-      .connectTimeout(9, TimeUnit.SECONDS)
-      .readTimeout(10, TimeUnit.SECONDS)
-      .writeTimeout(10, TimeUnit.SECONDS)
-      .callTimeout(12, TimeUnit.SECONDS)
+      .connectTimeout(20, TimeUnit.SECONDS)
+      .readTimeout(20, TimeUnit.SECONDS)
+      .writeTimeout(20, TimeUnit.SECONDS)
+      .callTimeout(25, TimeUnit.SECONDS)
       .followRedirects(true)
       .followSslRedirects(true)
       .build()
   }
 
   /**
-   * Fetches an HTML page with bounded timeout + 1 retry.
-   * Logs failure with source name & URL (zero personal data) to AppDiagnosticsLogger.
+   * Fetches an HTML page with 20s timeout + 2 retries (3 total attempts).
+   * Always rethrows [CancellationException] immediately so lifecycle cancellation is never logged as a failure.
    */
-  suspend fun fetchHtmlWithRetry(
+  suspend fun fetchHtmlDetailed(
     url: String,
     sourceName: String,
     referer: String = "",
-    maxAttempts: Int = 2
-  ): String = withContext(Dispatchers.IO) {
+    retries: Int = 2
+  ): SportsHttpFetchResult = withContext(Dispatchers.IO) {
+    val startedAt = System.currentTimeMillis()
+    val totalAttempts = (retries + 1).coerceAtLeast(1)
     var lastError: Throwable? = null
-    for (attempt in 1..maxAttempts) {
+    var lastStatus = 0
+
+    for (attempt in 1..totalAttempts) {
       try {
         val reqBuilder = Request.Builder()
           .url(url)
@@ -86,35 +98,84 @@ object SportsHtmlToolkit {
         }
         baseSportsHttpClient.newCall(reqBuilder.build()).execute().use { resp ->
           val code = resp.code
+          lastStatus = code
           val bodyStr = resp.body?.string().orEmpty()
           if (!resp.isSuccessful || bodyStr.isBlank()) {
             throw IOException("HTTP $code")
           }
-          return@withContext bodyStr
+          val elapsed = (System.currentTimeMillis() - startedAt).coerceAtLeast(0L)
+          return@withContext SportsHttpFetchResult(
+            httpStatus = code,
+            html = bodyStr,
+            durationMs = elapsed
+          )
         }
+      } catch (ce: CancellationException) {
+        throw ce
       } catch (t: Throwable) {
         lastError = t
-        if (attempt < maxAttempts) {
-          delay(450L)
+        if (attempt < totalAttempts) {
+          delay(500L * attempt)
         }
       }
     }
+    val elapsed = (System.currentTimeMillis() - startedAt).coerceAtLeast(0L)
     AppDiagnosticsLogger.log(
       tag = "Matches",
-      message = "Source failed [$sourceName] url=$url error=${lastError?.javaClass?.simpleName}: ${lastError?.message}",
+      message = "[$sourceName] HTTP=$lastStatus cards=0 duration=${elapsed}ms url=$url error=${lastError?.javaClass?.simpleName}: ${lastError?.message}",
       isError = true
     )
-    throw lastError ?: IOException("Failed to fetch $url")
+    throw lastError ?: IOException("Failed to fetch $url (HTTP $lastStatus)")
   }
 
-  suspend fun fetchDocumentWithRetry(
+  suspend fun fetchHtmlWithRetry(
     url: String,
     sourceName: String,
     referer: String = "",
-    maxAttempts: Int = 2
-  ): Document {
-    val html = fetchHtmlWithRetry(url = url, sourceName = sourceName, referer = referer, maxAttempts = maxAttempts)
-    return Jsoup.parse(html, url)
+    retries: Int = 2
+  ): String = fetchHtmlDetailed(url, sourceName, referer, retries).html
+
+  suspend fun fetchDocumentDetailed(
+    url: String,
+    sourceName: String,
+    referer: String = "",
+    retries: Int = 2
+  ): Pair<Document, SportsHttpFetchResult> {
+    val res = fetchHtmlDetailed(url = url, sourceName = sourceName, referer = referer, retries = retries)
+    val doc = Jsoup.parse(res.html, url)
+    return doc to res
+  }
+
+  /**
+   * Logs per-source HTTP status, card count, and duration; if parsed count == 0,
+   * also logs the page title and the first 200 characters of the body text.
+   */
+  fun logSourceParseMetrics(
+    sourceName: String,
+    httpStatus: Int,
+    cardsCount: Int,
+    durationMs: Long,
+    doc: Document? = null,
+    explicitTitle: String? = null,
+    explicitBodyText: String? = null
+  ) {
+    AppDiagnosticsLogger.log(
+      tag = "Matches",
+      message = "[$sourceName] HTTP=$httpStatus cards=$cardsCount duration=${durationMs}ms",
+      isError = false
+    )
+    if (cardsCount == 0) {
+      val title = (explicitTitle ?: doc?.title().orEmpty()).replace(Regex("\\s+"), " ").trim()
+      val body = (explicitBodyText ?: doc?.body()?.text().orEmpty())
+        .replace(Regex("\\s+"), " ")
+        .trim()
+        .take(200)
+      AppDiagnosticsLogger.log(
+        tag = "Matches",
+        message = "[$sourceName] 0 cards | title=\"$title\" | body=\"$body\"",
+        isError = false
+      )
+    }
   }
 
   fun toWesternDigits(input: String): String {
@@ -168,16 +229,52 @@ object SportsHtmlToolkit {
   }
 
   /**
+   * Converts a local clock time (`HH:mm` or `hh:mm AM/PM` or `hh:mm م/ص`) from a real [sourceTimeZone]
+   * (e.g. `Africa/Casablanca` for Prof Match) to `Africa/Cairo` using Java TimeZone DST rules —
+   * NEVER a hard-coded hour offset.
+   */
+  fun parseClockInTimeZoneToCairo(
+    visibleTimeText: String,
+    sourceTimeZone: TimeZone,
+    referenceDateMs: Long = System.currentTimeMillis()
+  ): Pair<Long, String> {
+    val cleanText = toWesternDigits(visibleTimeText).trim()
+    val match = Regex("(\\d{1,2})\\s*[:.]\\s*(\\d{2})\\s*(AM|PM|am|pm|ص|م|صباحا|مساء)?").find(cleanText)
+      ?: return 0L to ""
+    var hour = match.groupValues[1].toIntOrNull() ?: return 0L to ""
+    val minute = match.groupValues[2].toIntOrNull() ?: 0
+    val amPm = match.groupValues[3].lowercase()
+    when {
+      amPm == "pm" || amPm == "م" || amPm.startsWith("مساء") -> {
+        if (hour in 1..11) hour += 12
+      }
+      amPm == "am" || amPm == "ص" || amPm.startsWith("صباح") -> {
+        if (hour == 12) hour = 0
+      }
+    }
+    if (hour !in 0..23 || minute !in 0..59) return 0L to ""
+
+    val cal = Calendar.getInstance(sourceTimeZone).apply {
+      timeInMillis = referenceDateMs
+      set(Calendar.HOUR_OF_DAY, hour)
+      set(Calendar.MINUTE, minute)
+      set(Calendar.SECOND, 0)
+      set(Calendar.MILLISECOND, 0)
+    }
+    val epoch = cal.timeInMillis
+    return epoch to formatCairoTime24(epoch)
+  }
+
+  /**
    * Parses ISO-8601 (`2026-11-29T18:30:00+02:00`, `2026-11-29T16:30:00Z`), Unix timestamps,
-   * or Arabic/English 12h/24h match clocks (`9:30 م`, `21:30`, `8:00 PM`) into Cairo epochMs + `HH:mm`.
+   * or Arabic/English 12h/24h match clocks into Cairo epochMs + `HH:mm`.
    */
   fun parseKickoffToCairo(
     isoOrAttr: String,
     visibleTimeText: String,
-    sourceOffsetHoursFromUtc: Int = 2
+    sourceTimeZone: TimeZone = CAIRO_TZ
   ): Pair<Long, String> {
     val cleanAttr = toWesternDigits(isoOrAttr).trim()
-    // 1. Unix seconds or millis in data attribute
     if (cleanAttr.matches(Regex("^\\d{10,13}$"))) {
       val raw = cleanAttr.toLongOrNull() ?: 0L
       val epoch = if (cleanAttr.length == 10) raw * 1000L else raw
@@ -186,48 +283,17 @@ object SportsHtmlToolkit {
       }
     }
 
-    // 2. ISO-8601 datetime attribute (e.g. data-start="2026-11-29T19:00:00+02:00" or "...Z")
     if (cleanAttr.contains("T") || cleanAttr.matches(Regex("^\\d{4}-\\d{2}-\\d{2}.*"))) {
-      val epoch = parseIsoTimestamp(cleanAttr)
+      val epoch = parseIsoTimestamp(cleanAttr, sourceTimeZone)
       if (epoch > 0L) {
         return epoch to formatCairoTime24(epoch)
       }
     }
 
-    // 3. Visible clock string such as "21:30", "9:30 م", "08:45 PM", "7:00 ص"
-    val cleanText = toWesternDigits(visibleTimeText).trim()
-    val match = Regex("(\\d{1,2})\\s*[:.]\\s*(\\d{2})\\s*(AM|PM|am|pm|ص|م|صباحا|مساء)?").find(cleanText)
-    if (match != null) {
-      var hour = match.groupValues[1].toIntOrNull() ?: return 0L to ""
-      val minute = match.groupValues[2].toIntOrNull() ?: 0
-      val amPm = match.groupValues[3].lowercase()
-      when {
-        amPm == "pm" || amPm == "م" || amPm.startsWith("مساء") -> {
-          if (hour in 1..11) hour += 12
-        }
-        amPm == "am" || amPm == "ص" || amPm.startsWith("صباح") -> {
-          if (hour == 12) hour = 0
-        }
-      }
-      if (hour in 0..23 && minute in 0..59) {
-        // Compute today's timestamp in the source timezone, then convert to Cairo 24h
-        val srcTz = if (sourceOffsetHoursFromUtc == 2) CAIRO_TZ else TimeZone.getTimeZone(
-          if (sourceOffsetHoursFromUtc >= 0) "GMT+$sourceOffsetHoursFromUtc" else "GMT$sourceOffsetHoursFromUtc"
-        )
-        val cal = Calendar.getInstance(srcTz).apply {
-          set(Calendar.HOUR_OF_DAY, hour)
-          set(Calendar.MINUTE, minute)
-          set(Calendar.SECOND, 0)
-          set(Calendar.MILLISECOND, 0)
-        }
-        val epoch = cal.timeInMillis
-        return epoch to formatCairoTime24(epoch)
-      }
-    }
-    return 0L to ""
+    return parseClockInTimeZoneToCairo(visibleTimeText, sourceTimeZone)
   }
 
-  private fun parseIsoTimestamp(raw: String): Long {
+  private fun parseIsoTimestamp(raw: String, fallbackTz: TimeZone): Long {
     val normalized = raw.trim().replace(" ", "T")
     val patterns = listOf(
       "yyyy-MM-dd'T'HH:mm:ssXXX",
@@ -241,15 +307,13 @@ object SportsHtmlToolkit {
       try {
         val sdf = SimpleDateFormat(pattern, Locale.US).apply {
           isLenient = false
-          timeZone = if (pattern.contains("'Z'")) UTC_TZ else CAIRO_TZ
+          timeZone = if (pattern.contains("'Z'")) UTC_TZ else fallbackTz
         }
         val parsed = sdf.parse(normalized)
         if (parsed != null) return parsed.time
       } catch (_: Exception) {
-        // Try next pattern
       }
     }
-    // Manual fallback for SDK 25 where XXX may reject "+0200" without colon
     try {
       val noColon = normalized.replace(Regex("([+-]\\d{2}):(\\d{2})$"), "$1$2")
       val sdf = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssZ", Locale.US)
@@ -260,11 +324,32 @@ object SportsHtmlToolkit {
   }
 
   /**
-   * Detects LIVE / FINISHED / UPCOMING status from real Arabic/English status badges and CSS classes.
+   * Detects LIVE / FINISHED / POSTPONED / UPCOMING status from real Arabic/English status badges and CSS classes.
    */
   fun inferMatchStatus(rawStatusText: String, cssClasses: String = ""): Pair<MatchStatus, String> {
-    val combined = "${toWesternDigits(rawStatusText)} $cssClasses".lowercase()
-    val minuteMatch = Regex("(\\d{1,3}\\s*\\+?\\s*\\d{0,2}\\s*['’]|دقيقة\\s*\\d{1,3}|\\b\\d{1,3}')").find(toWesternDigits(rawStatusText))
+    val westernText = toWesternDigits(rawStatusText)
+    val combined = "$westernText $cssClasses".lowercase()
+
+    if (combined.contains("مؤجل") || combined.contains("تأجيل") || combined.contains("postponed") ||
+      Regex("\\bpst\\b").containsMatchIn(combined)
+    ) {
+      return MatchStatus.POSTPONED to ""
+    }
+
+    val isFinished = combined.contains("انتهت") ||
+      combined.contains("منتهية") ||
+      combined.contains("منتهيه") ||
+      combined.contains("finished") ||
+      combined.contains("ended") ||
+      combined.contains("result") ||
+      combined.contains("full time") ||
+      Regex("\\b(?:ft|aet|pen|awd|abd)\\b").containsMatchIn(combined)
+
+    if (isFinished) {
+      return MatchStatus.FINISHED to ""
+    }
+
+    val minuteMatch = Regex("(\\d{1,3}\\s*\\+?\\s*\\d{0,2}\\s*['’]|دقيقة\\s*\\d{1,3}|\\b\\d{1,3}')").find(westernText)
     val extractedMinute = minuteMatch?.value?.replace("’", "'")?.trim().orEmpty()
 
     val isLive = combined.contains("جارية") ||
@@ -277,25 +362,12 @@ object SportsHtmlToolkit {
       combined.contains("استراحه") ||
       combined.contains("live") ||
       combined.contains("inplay") ||
-      combined.contains("started") ||
-      combined.contains("half") ||
+      combined.contains("started") && !combined.contains("not-started") && !combined.contains("not_started") ||
+      Regex("\\b(?:1h|2h|ht|et|int)\\b").containsMatchIn(combined) ||
       extractedMinute.isNotBlank()
 
-    if (isLive && !combined.contains("انتهت") && !combined.contains("finished") && !combined.contains("ended") && !combined.contains("ft")) {
+    if (isLive) {
       return MatchStatus.LIVE to extractedMinute
-    }
-
-    val isFinished = combined.contains("انتهت") ||
-      combined.contains("منتهية") ||
-      combined.contains("منتهيه") ||
-      combined.contains("finished") ||
-      combined.contains("ended") ||
-      combined.contains("done") ||
-      combined.contains("full time") ||
-      Regex("\\bft\\b").containsMatchIn(combined)
-
-    if (isFinished) {
-      return MatchStatus.FINISHED to ""
     }
 
     return MatchStatus.UPCOMING to ""
@@ -346,7 +418,7 @@ object SportsHtmlToolkit {
 
   /**
    * Attempts to extract a direct `.m3u8` / `.mp4` stream URL from an embed or server page
-   * (following up to 2 nested player iframes) so playback runs inside our NativeTvExoPlayer
+   * (following up to 2 nested player iframes) so playback runs inside NativeTvExoPlayer
    * whenever possible, falling back to the hardened Sports WebView only if no direct stream exists.
    */
   suspend fun extractDirectStreamFromEmbed(
@@ -384,7 +456,7 @@ object SportsHtmlToolkit {
         url = cleanUrl,
         sourceName = sourceName,
         referer = refererUrl,
-        maxAttempts = 1
+        retries = 1
       )
       val direct = findDirectMediaUrlInHtml(html, cleanUrl)
       if (direct.isNotBlank()) {
@@ -407,7 +479,6 @@ object SportsHtmlToolkit {
         )
       }
 
-      // Check nested player iframe if present
       if (depth < 2) {
         val doc = Jsoup.parse(html, cleanUrl)
         val nestedIframe = doc.select("iframe[src], iframe[data-src]")
@@ -431,6 +502,8 @@ object SportsHtmlToolkit {
           if (nestedResult.isDirectMedia) return@withContext nestedResult
         }
       }
+    } catch (ce: CancellationException) {
+      throw ce
     } catch (t: Throwable) {
       AppDiagnosticsLogger.log(
         tag = "Matches",
@@ -453,21 +526,18 @@ object SportsHtmlToolkit {
       .replace("\\/", "/")
       .replace("&amp;", "&")
 
-    // Priority 1: HLS m3u8 manifest
     val m3u8Regex = Regex("""https?://[^\s"'<>\\`]+\.m3u8(?:\?[^\s"'<>\\`]*)?""", RegexOption.IGNORE_CASE)
     m3u8Regex.findAll(unescaped)
       .map { it.value.trimEnd(',', ';', ')', ']') }
       .firstOrNull { !SportsAdBlockPolicy.isBlockedAdRequest(it, SportsAdBlockPolicy.DEFAULT_AD_BLOCK_DOMAINS, true) }
       ?.let { return it }
 
-    // Priority 2: Direct mp4 stream
     val mp4Regex = Regex("""https?://[^\s"'<>\\`]+\.mp4(?:\?[^\s"'<>\\`]*)?""", RegexOption.IGNORE_CASE)
     mp4Regex.findAll(unescaped)
       .map { it.value.trimEnd(',', ';', ')', ']') }
       .firstOrNull { !it.contains("preview", ignoreCase = true) && !SportsAdBlockPolicy.isBlockedAdRequest(it, SportsAdBlockPolicy.DEFAULT_AD_BLOCK_DOMAINS, true) }
       ?.let { return it }
 
-    // Priority 3: Relative source/file attribute pointing to .m3u8
     val relM3u8 = Regex("""(?:file|source|src)\s*[:=]\s*["']([^"']+\.m3u8[^"']*)["']""", RegexOption.IGNORE_CASE)
       .find(unescaped)?.groupValues?.getOrNull(1)
     if (!relM3u8.isNullOrBlank()) {

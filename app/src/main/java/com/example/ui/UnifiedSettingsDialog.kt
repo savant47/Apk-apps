@@ -63,6 +63,7 @@ import com.example.data.AppDisplayMode
 import com.example.data.TraktSyncService
 import com.example.data.TvPreferencesRepository
 import com.example.model.ControlMode
+import com.example.model.SportsSourceRole
 import com.example.model.StreamingPortal
 import com.example.ui.theme.AppColors
 import com.example.ui.theme.AppRadius
@@ -102,6 +103,7 @@ fun UnifiedSettingsDialog(
   var editingSportsSourceId by remember { mutableStateOf<String?>(null) }
   var sportsNameInput by remember { mutableStateOf("") }
   var sportsUrlInput by remember { mutableStateOf("") }
+  var sportsRoleInput by remember { mutableStateOf(SportsSourceRole.STREAMS) }
 
   // Portal edit state
   var selectedPortalForEdit by remember { mutableStateOf<StreamingPortal?>(null) }
@@ -640,6 +642,42 @@ fun UnifiedSettingsDialog(
                           )
                         }
 
+                        // Source Role Selector (بث / نتائج)
+                        Row(
+                          modifier = Modifier.fillMaxWidth(),
+                          verticalAlignment = Alignment.CenterVertically,
+                          horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                          Text(
+                            text = "نوع المصدر:",
+                            color = AppColors.TextSecondary,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.SemiBold
+                          )
+                          SportsSourceRole.values().forEach { roleOption ->
+                            val isSelected = sportsRoleInput == roleOption
+                            Surface(
+                              onClick = { sportsRoleInput = roleOption },
+                              color = if (isSelected) AppColors.AccentSubtle else AppColors.SurfaceAlt,
+                              shape = AppRadius.ButtonShape,
+                              border = BorderStroke(1.dp, if (isSelected) AppColors.Accent else AppColors.Border),
+                              modifier = Modifier
+                                .weight(1f)
+                                .testTag("admin_sports_role_${roleOption.id}")
+                            ) {
+                              Text(
+                                text = if (roleOption == SportsSourceRole.STREAMS) "بث (سيرفرات مشاهدة)" else "نتائج (نتائج فقط)",
+                                color = if (isSelected) AppColors.Accent else AppColors.TextPrimary,
+                                fontSize = 12.sp,
+                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp)
+                              )
+                            }
+                          }
+                        }
+
                         Row(
                           modifier = Modifier.fillMaxWidth(),
                           horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -656,16 +694,17 @@ fun UnifiedSettingsDialog(
                               }
                               val editId = editingSportsSourceId
                               if (editId == null) {
-                                repository.addSportsSource(cleanName, cleanUrl)
+                                repository.addSportsSource(cleanName, cleanUrl, sportsRoleInput)
                                 Toast.makeText(context, "تمت إضافة مصدر المباريات", Toast.LENGTH_SHORT).show()
                               } else {
                                 val existingEnabled = sportsSources.firstOrNull { it.id == editId }?.enabled ?: true
-                                repository.updateSportsSource(editId, cleanName, cleanUrl, existingEnabled)
+                                repository.updateSportsSource(editId, cleanName, cleanUrl, existingEnabled, sportsRoleInput)
                                 editingSportsSourceId = null
                                 Toast.makeText(context, "تم تحديث مصدر المباريات", Toast.LENGTH_SHORT).show()
                               }
                               sportsNameInput = ""
                               sportsUrlInput = ""
+                              sportsRoleInput = SportsSourceRole.STREAMS
                               onSportsSourcesChanged()
                             },
                             modifier = Modifier.weight(1f),
@@ -679,6 +718,7 @@ fun UnifiedSettingsDialog(
                                 editingSportsSourceId = null
                                 sportsNameInput = ""
                                 sportsUrlInput = ""
+                                sportsRoleInput = SportsSourceRole.STREAMS
                               },
                               testTag = "btn_admin_cancel_edit_sports_source"
                             )
@@ -686,14 +726,20 @@ fun UnifiedSettingsDialog(
                         }
                       }
 
-                      // Configured Sports Sources List
+                      // Configured Sports Sources List (with role badge "بث" / "نتائج", "رياضة فقط", and "تجريبي")
                       Column {
                         sportsSources.forEachIndexed { idx, src ->
+                          val roleBadge = src.sourceRole.arabicBadge
+                          val badgeLabel = buildString {
+                            append(roleBadge)
+                            append(" • رياضة فقط")
+                            if (src.isExperimental) append(" • تجريبي")
+                          }
                           AppListRow(
                             icon = AppIcons.Football,
                             title = src.name,
                             subtitle = src.baseUrl,
-                            badgeText = "رياضة فقط",
+                            badgeText = badgeLabel,
                             isActive = src.enabled,
                             showDivider = idx < sportsSources.lastIndex,
                             trailingContent = {
@@ -720,6 +766,7 @@ fun UnifiedSettingsDialog(
                                     editingSportsSourceId = src.id
                                     sportsNameInput = src.name
                                     sportsUrlInput = src.baseUrl
+                                    sportsRoleInput = src.sourceRole
                                   },
                                   testTag = "btn_edit_sports_source_${src.id}"
                                 )
@@ -732,6 +779,7 @@ fun UnifiedSettingsDialog(
                                       editingSportsSourceId = null
                                       sportsNameInput = ""
                                       sportsUrlInput = ""
+                                      sportsRoleInput = SportsSourceRole.STREAMS
                                     }
                                     repository.removeSportsSource(src.id)
                                     onSportsSourcesChanged()
@@ -746,15 +794,16 @@ fun UnifiedSettingsDialog(
                       }
 
                       AppOutlineButton(
-                        text = "استعادة المصادر الرياضية الافتراضية (3 مصادر)",
+                        text = "استعادة المصادر الرياضية الافتراضية (6 مصادر)".toWesternDigits(),
                         icon = AppIcons.Refresh,
                         onClick = {
                           repository.resetDefaultSportsSources()
                           editingSportsSourceId = null
                           sportsNameInput = ""
                           sportsUrlInput = ""
+                          sportsRoleInput = SportsSourceRole.STREAMS
                           onSportsSourcesChanged()
-                          Toast.makeText(context, "تمت استعادة المصادر الافتراضية", Toast.LENGTH_SHORT).show()
+                          Toast.makeText(context, "تمت استعادة المصادر الافتراضية (6 مصادر)".toWesternDigits(), Toast.LENGTH_SHORT).show()
                         },
                         modifier = Modifier.fillMaxWidth(),
                         testTag = "btn_admin_reset_sports_sources"

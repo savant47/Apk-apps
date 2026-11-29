@@ -1,5 +1,6 @@
 package com.example.sports
 
+import android.content.Context
 import com.example.data.AppDiagnosticsLogger
 import com.example.model.MatchGoalEvent
 import com.example.model.MatchLineup
@@ -8,28 +9,36 @@ import com.example.model.SportsAdapterType
 import com.example.model.SportsMatch
 import com.example.model.SportsMatchDetails
 import com.example.model.SportsSourceConfig
+import com.example.model.SportsSourceRole
 import com.example.model.SportsStreamOption
+import kotlinx.coroutines.CancellationException
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
+import java.util.TimeZone
 
 /**
  * Factory creating the dedicated adapter implementation for each configured sports source.
  */
 object SportsAdapterFactory {
-  fun create(config: SportsSourceConfig): SportsSourceAdapter {
+  fun create(config: SportsSourceConfig, appContext: Context? = null): SportsSourceAdapter {
     return when (config.adapterType) {
       SportsAdapterType.YALLA_SHOOT -> YallaShootAdapter(config)
-      SportsAdapterType.PROF_MATCH -> ProfMatchAdapter(config)
       SportsAdapterType.EGY_LIVE -> EgyLiveAdapter(config)
+      SportsAdapterType.LIVE_HD -> LiveHdAdapter(config)
+      SportsAdapterType.YACINE -> YacineAdapter(config, appContext)
+      SportsAdapterType.PROF_MATCH -> ProfMatchAdapter(config)
+      SportsAdapterType.GOAL -> GoalAdapter(config)
       SportsAdapterType.GENERIC -> GenericSportsSiteAdapter(config)
     }
   }
 }
 
 /**
- * Shared resilient Jsoup parser base for Arabic football streaming portals.
- * Each concrete site adapter overrides site-specific CSS selectors and timezone assumptions,
- * while strictly extracting ONLY real fields present in the HTML (never inventing matches/data).
+ * Shared resilient Jsoup parser base for sports portals.
+ * Enforces:
+ * - SCORES sources NEVER return streams (`getStreams` -> `emptyList()`).
+ * - Per-source logging of HTTP status, parsed card count, duration, and (when 0) page title + first 200 chars of body.
+ * - Never invents fake matches or fake `0 - 0` scores.
  */
 abstract class BaseSportsHtmlAdapter(
   override val sourceConfig: SportsSourceConfig
@@ -71,6 +80,7 @@ abstract class BaseSportsHtmlAdapter(
   )
 
   protected open val homeLogoSelectors: List<String> = listOf(
+    ".MT_Team.TM1 .TM_Logo img",
     ".MT_Team.TM1 img",
     ".team-a img",
     ".right-team img",
@@ -80,6 +90,7 @@ abstract class BaseSportsHtmlAdapter(
   )
 
   protected open val awayLogoSelectors: List<String> = listOf(
+    ".MT_Team.TM2 .TM_Logo img",
     ".MT_Team.TM2 img",
     ".team-b img",
     ".left-team img",
@@ -97,6 +108,7 @@ abstract class BaseSportsHtmlAdapter(
   )
 
   protected open val timeSelectors: List<String> = listOf(
+    "span.MT_Time",
     ".MT_Time",
     ".match-time",
     ".match-timing",
@@ -105,6 +117,7 @@ abstract class BaseSportsHtmlAdapter(
   )
 
   protected open val statusSelectors: List<String> = listOf(
+    "div.MT_Stat",
     ".MT_Stat",
     ".match-status",
     ".status",
@@ -115,31 +128,43 @@ abstract class BaseSportsHtmlAdapter(
 
   protected open val leagueSelectors: List<String> = listOf(
     ".MT_Info li:last-child",
+    ".match-info li:last-child",
+    ".info-match li:last-child",
+    ".alba_sports_events-league",
     ".league-name",
+    ".competition",
     ".championship",
     ".tournament",
     ".cup",
     ".match-info li:contains(الدوري), .match-info li:contains(كأس), .match-info li:contains(دوري), .match-info li:contains(بطولة)"
   )
 
-  protected open val defaultOffsetHoursFromUtc: Int = 2 // Cairo UTC+2
+  protected open val sourceTimeZone: TimeZone = SportsHtmlToolkit.CAIRO_TZ
 
   override suspend fun getLiveMatches(): List<SportsMatch> {
     return getTodayMatches().filter { it.status == MatchStatus.LIVE }
   }
 
   override suspend fun getTodayMatches(): List<SportsMatch> {
-    val doc = SportsHtmlToolkit.fetchDocumentWithRetry(
+    val (doc, res) = SportsHtmlToolkit.fetchDocumentDetailed(
       url = sourceConfig.baseUrl,
       sourceName = sourceConfig.name
     )
-    return parseMatchesDocument(doc)
+    val parsed = parseMatchesDocument(doc)
+    SportsHtmlToolkit.logSourceParseMetrics(
+      sourceName = sourceConfig.name,
+      httpStatus = res.httpStatus,
+      cardsCount = parsed.size,
+      durationMs = res.durationMs,
+      doc = doc
+    )
+    return parsed
   }
 
   override suspend fun getMatchDetails(matchId: String): SportsMatchDetails? {
     val matchUrl = matchId.trim()
     if (!matchUrl.startsWith("http", ignoreCase = true)) return null
-    val doc = SportsHtmlToolkit.fetchDocumentWithRetry(
+    val (doc, _) = SportsHtmlToolkit.fetchDocumentDetailed(
       url = matchUrl,
       sourceName = sourceConfig.name,
       referer = sourceConfig.baseUrl
@@ -148,9 +173,10 @@ abstract class BaseSportsHtmlAdapter(
   }
 
   override suspend fun getStreams(matchId: String): List<SportsStreamOption> {
+    if (sourceConfig.sourceRole == SportsSourceRole.SCORES) return emptyList()
     val matchUrl = matchId.trim()
     if (!matchUrl.startsWith("http", ignoreCase = true)) return emptyList()
-    val doc = SportsHtmlToolkit.fetchDocumentWithRetry(
+    val (doc, _) = SportsHtmlToolkit.fetchDocumentDetailed(
       url = matchUrl,
       sourceName = sourceConfig.name,
       referer = sourceConfig.baseUrl
@@ -158,7 +184,7 @@ abstract class BaseSportsHtmlAdapter(
     return parseStreamsDocument(doc, matchUrl)
   }
 
-  protected open fun parseMatchesDocument(doc: Document): List<SportsMatch> {
+  open fun parseMatchesDocument(doc: Document): List<SportsMatch> {
     val results = mutableListOf<SportsMatch>()
     val seenUrlsOrPairs = mutableSetOf<String>()
 
@@ -171,7 +197,6 @@ abstract class BaseSportsHtmlAdapter(
       }
     }
 
-    // Fallback structural discovery if site updated class names: look for containers holding 2 team images + a link
     if (cardElements.isEmpty()) {
       cardElements = doc.select("a[href]").filter { anchor ->
         val imgs = anchor.select("img")
@@ -187,14 +212,6 @@ abstract class BaseSportsHtmlAdapter(
         results.add(parsed)
       }
     }
-
-    if (results.isEmpty()) {
-      AppDiagnosticsLogger.log(
-        tag = "Matches",
-        message = "Parser found 0 match cards on [${sourceConfig.name}] (${sourceConfig.baseUrl})",
-        isError = false
-      )
-    }
     return results
   }
 
@@ -202,7 +219,6 @@ abstract class BaseSportsHtmlAdapter(
     var homeTeam = firstNonBlankText(card, homeNameSelectors)
     var awayTeam = firstNonBlankText(card, awayNameSelectors)
 
-    // Generic 2-team extraction fallback from img alt / title attributes inside the card
     if (homeTeam.isBlank() || awayTeam.isBlank()) {
       val teamImgs = card.select("img").filter { img ->
         val alt = img.attr("alt").trim()
@@ -225,16 +241,14 @@ abstract class BaseSportsHtmlAdapter(
       sourceConfig.baseUrl,
       linkEl?.attr("href").orEmpty()
     )
-    if (matchUrl.isBlank()) return null
+    if (matchUrl.isBlank() && sourceConfig.sourceRole == SportsSourceRole.STREAMS) return null
 
     val homeLogo = extractImageUrl(card, homeLogoSelectors, fallbackIndex = 0)
     val awayLogo = extractImageUrl(card, awayLogoSelectors, fallbackIndex = 1)
 
-    // Score parsing (only when real digits exist)
     val rawScoreText = SportsHtmlToolkit.toWesternDigits(firstNonBlankText(card, scoreSelectors))
     val scorePair = extractScorePair(rawScoreText)
 
-    // Kickoff time parsing (ISO/unix data attributes preferred, else visible text)
     val timeEl = firstMatchingElement(card, timeSelectors)
     val isoAttr = listOf(
       card.attr("data-start"),
@@ -251,16 +265,14 @@ abstract class BaseSportsHtmlAdapter(
     val (kickoffEpochMs, kickoffCairo24) = SportsHtmlToolkit.parseKickoffToCairo(
       isoOrAttr = isoAttr,
       visibleTimeText = visibleTime,
-      sourceOffsetHoursFromUtc = defaultOffsetHoursFromUtc
+      sourceTimeZone = sourceTimeZone
     )
 
-    // Match status + live minute
     val statusEl = firstMatchingElement(card, statusSelectors)
-    val rawStatus = statusEl?.text().orEmpty()
+    val rawStatus = statusEl?.text()?.trim().orEmpty()
     val cssClasses = "${card.className()} ${statusEl?.className().orEmpty()}"
     val (status, liveMinute) = SportsHtmlToolkit.inferMatchStatus(rawStatus, cssClasses)
 
-    // Metadata list items (channel / commentator / league)
     val infoItems = card.select(".MT_Info li, .match-info li, .info-match li, .match-meta li")
       .map { it.text().trim() }
       .filter { it.isNotBlank() }
@@ -280,8 +292,13 @@ abstract class BaseSportsHtmlAdapter(
           item != channelName && item != leagueName -> commentatorName = item
       }
     }
+    if (leagueName.isBlank() && infoItems.isNotEmpty()) {
+      val candidate = infoItems.lastOrNull { it != channelName && it != commentatorName && it.length in 3..70 }.orEmpty()
+      if (candidate.isNotBlank() && !candidate.contains("غير معروف") && !candidate.contains("لم يحدد")) {
+        leagueName = candidate
+      }
+    }
 
-    // Try nearest parent section heading for league name & logo if card did not carry it
     var leagueLogo = ""
     if (leagueName.isBlank()) {
       val sectionHeader = card.parents().firstOrNull { p ->
@@ -294,10 +311,13 @@ abstract class BaseSportsHtmlAdapter(
       }
     }
 
+    val allowScore = status == MatchStatus.LIVE || status == MatchStatus.FINISHED
     return SportsMatch(
-      id = matchUrl,
+      id = matchUrl.ifBlank { "${sourceConfig.id}_${homeTeam}_${awayTeam}" },
       sourceId = sourceConfig.id,
       sourceName = sourceConfig.name,
+      sourceRole = sourceConfig.sourceRole,
+      adapterType = sourceConfig.adapterType,
       matchUrl = matchUrl,
       homeTeam = homeTeam,
       awayTeam = awayTeam,
@@ -308,21 +328,21 @@ abstract class BaseSportsHtmlAdapter(
       kickoffEpochMs = kickoffEpochMs,
       kickoffTimeCairo24 = kickoffCairo24,
       status = status,
+      statusText = rawStatus,
       liveMinute = liveMinute,
-      scoreHome = if (status == MatchStatus.UPCOMING) "" else scorePair.first,
-      scoreAway = if (status == MatchStatus.UPCOMING) "" else scorePair.second,
+      scoreHome = if (allowScore) scorePair.first else "",
+      scoreAway = if (allowScore) scorePair.second else "",
       channelName = cleanMetaLabel(channelName),
       commentatorName = cleanMetaLabel(commentatorName)
     )
   }
 
-  protected open fun parseDetailsDocument(doc: Document, matchUrl: String): SportsMatchDetails {
+  open fun parseDetailsDocument(doc: Document, matchUrl: String): SportsMatchDetails {
     var homeTeam = firstNonBlankText(doc, homeNameSelectors)
     var awayTeam = firstNonBlankText(doc, awayNameSelectors)
     val homeLogo = extractImageUrl(doc, homeLogoSelectors, fallbackIndex = -1)
     val awayLogo = extractImageUrl(doc, awayLogoSelectors, fallbackIndex = -1)
 
-    // Fallback from page title e.g. "بث مباشر مباراة الأهلي والزمالك"
     if (homeTeam.isBlank() || awayTeam.isBlank()) {
       val h1 = doc.selectFirst("h1")?.text().orEmpty()
       val vsMatch = Regex("(.+?)\\s+(?:ضد|vs|VS|×|-)\\s+(.+)").find(h1)
@@ -335,8 +355,9 @@ abstract class BaseSportsHtmlAdapter(
     val rawScore = SportsHtmlToolkit.toWesternDigits(firstNonBlankText(doc, scoreSelectors))
     val scorePair = extractScorePair(rawScore)
     val statusEl = firstMatchingElement(doc, statusSelectors)
+    val rawStatusText = statusEl?.text()?.trim().orEmpty()
     val (status, liveMinute) = SportsHtmlToolkit.inferMatchStatus(
-      statusEl?.text().orEmpty(),
+      rawStatusText,
       statusEl?.className().orEmpty()
     )
 
@@ -346,7 +367,6 @@ abstract class BaseSportsHtmlAdapter(
     val commentators = mutableListOf<String>()
     var matchDateTimeCairo = ""
 
-    // Parse info tables / definition lists common across Arabic sports sites (بطولة / ملعب / معلق / القناة / الموعد)
     val rows = doc.select("table tr, .match-info li, .MT_Info li, .match-details li, .details-list li")
     for (row in rows) {
       val cells = row.select("th, td")
@@ -378,14 +398,13 @@ abstract class BaseSportsHtmlAdapter(
             .forEach { commentators.add(it) }
         }
         matchDateTimeCairo.isBlank() && (label.contains("الموعد") || label.contains("توقيت") || label.contains("التاريخ")) -> {
-          val (epoch, hhmm) = SportsHtmlToolkit.parseKickoffToCairo("", value, defaultOffsetHoursFromUtc)
+          val (epoch, hhmm) = SportsHtmlToolkit.parseKickoffToCairo("", value, sourceTimeZone)
           matchDateTimeCairo = if (epoch > 0L) SportsHtmlToolkit.formatCairoDateTime24(epoch) else SportsHtmlToolkit.toWesternDigits(value)
           if (matchDateTimeCairo.isBlank() && hhmm.isNotBlank()) matchDateTimeCairo = hhmm
         }
       }
     }
 
-    // Parse real goals timeline if present on the page
     val goals = mutableListOf<MatchGoalEvent>()
     val goalElements = doc.select(".goals li, .match-goals li, .goal-event, .scorer-item, .events-list .goal")
     for (el in goalElements) {
@@ -404,7 +423,6 @@ abstract class BaseSportsHtmlAdapter(
       }
     }
 
-    // Parse real lineups / formations if present on the page
     val lineups = mutableListOf<MatchLineup>()
     val lineupBlocks = doc.select(".lineup, .formation, .team-lineup, .tashkil")
     for (block in lineupBlocks) {
@@ -428,6 +446,9 @@ abstract class BaseSportsHtmlAdapter(
       }
     }
 
+    val summaryText = extractSummaryText(doc, homeTeam, awayTeam)
+
+    val allowScore = status == MatchStatus.LIVE || status == MatchStatus.FINISHED
     return SportsMatchDetails(
       homeTeam = cleanTeamLabel(homeTeam),
       awayTeam = cleanTeamLabel(awayTeam),
@@ -436,30 +457,50 @@ abstract class BaseSportsHtmlAdapter(
       leagueName = leagueName,
       matchDateTimeCairo = matchDateTimeCairo,
       status = status,
+      statusText = rawStatusText,
       liveMinute = liveMinute,
-      scoreHome = if (status == MatchStatus.UPCOMING) "" else scorePair.first,
-      scoreAway = if (status == MatchStatus.UPCOMING) "" else scorePair.second,
+      scoreHome = if (allowScore) scorePair.first else "",
+      scoreAway = if (allowScore) scorePair.second else "",
       stadiumName = stadiumName,
       channelName = channelName,
       commentators = commentators,
+      summaryText = summaryText,
       goals = goals,
       lineups = lineups
     )
   }
 
-  protected open fun parseStreamsDocument(doc: Document, matchUrl: String): List<SportsStreamOption> {
+  protected fun extractSummaryText(doc: Document, homeTeam: String, awayTeam: String): String {
+    val candidates = listOf(
+      doc.selectFirst(".match-summary, .match-overview, .match-preview, .match-description")?.text().orEmpty(),
+      doc.selectFirst("meta[name=description]")?.attr("content").orEmpty(),
+      doc.selectFirst("meta[property='og:description']")?.attr("content").orEmpty()
+    )
+    for (raw in candidates) {
+      val clean = raw.replace(Regex("\\s+"), " ").trim()
+      if (clean.length in 25..360 &&
+        !clean.contains("بث مباشر بدون تقطيع", ignoreCase = true) &&
+        (homeTeam.isBlank() || clean.contains(homeTeam.take(4), ignoreCase = true) ||
+          awayTeam.isBlank() || clean.contains(awayTeam.take(4), ignoreCase = true))
+      ) {
+        return clean
+      }
+    }
+    return ""
+  }
+
+  open fun parseStreamsDocument(doc: Document, matchUrl: String): List<SportsStreamOption> {
+    if (sourceConfig.sourceRole == SportsSourceRole.SCORES) return emptyList()
     val streams = mutableListOf<SportsStreamOption>()
     val seenUrls = mutableSetOf<String>()
-
-    // Page-level commentator hint if individual server tabs omit commentator name
     val pageCommentator = extractPageCommentator(doc)
 
-    // 1. Server switcher buttons/links with data-url / data-embed / data-src / onclick
     val serverCandidates = doc.select(
       ".servers-list a, .servers-list button, .servers-list li, " +
         ".aplr-menu a, .aplr-menu li, .server-btn, .channel-btn, " +
         "[data-embed], [data-url], [data-src], [data-iframe], [data-link], " +
-        ".watch-servers a, .watch-servers li, .live-servers a, .live-servers button"
+        ".watch-servers a, .watch-servers li, .live-servers a, .live-servers button, " +
+        ".tabs-servers a, .tabs-servers button, .servers a, .servers button"
     )
     var index = 1
     for (el in serverCandidates) {
@@ -503,7 +544,7 @@ abstract class BaseSportsHtmlAdapter(
       )
     }
 
-    // 2. Embedded iframes directly on the match page
+    // Embedded iframes on the match page (also serves as fallback embed stream)
     val iframes = doc.select("iframe[src], iframe[data-src]")
     for (iframe in iframes) {
       val rawSrc = iframe.attr("src").ifBlank { iframe.attr("data-src") }
@@ -520,7 +561,7 @@ abstract class BaseSportsHtmlAdapter(
           id = "${sourceConfig.id}_iframe_${index++}",
           sourceId = sourceConfig.id,
           sourceName = sourceConfig.name,
-          serverName = titleHint.ifBlank { "بث مباشر ${index - 1}" },
+          serverName = titleHint.ifBlank { "مشغل مدمج ${index - 1}" },
           streamUrl = resolved,
           refererUrl = matchUrl,
           isDirectMedia = SportsAdBlockPolicy.isDirectMediaUrl(resolved),
@@ -533,7 +574,7 @@ abstract class BaseSportsHtmlAdapter(
       )
     }
 
-    // 3. Direct m3u8/mp4 URLs embedded inside inline <script> tags
+    // Direct m3u8/mp4 links inside scripts or HTML
     val directUrl = SportsHtmlToolkit.findDirectMediaUrlInHtml(doc.html(), matchUrl)
     if (directUrl.isNotBlank() && seenUrls.add(directUrl)) {
       val (qualityH, qualityLabel) = SportsHtmlToolkit.parseQualityHeight(directUrl)
@@ -541,10 +582,10 @@ abstract class BaseSportsHtmlAdapter(
       streams.add(
         0,
         SportsStreamOption(
-          id = "${sourceConfig.id}_direct_${index}",
+          id = "${sourceConfig.id}_direct_$index",
           sourceId = sourceConfig.id,
           sourceName = sourceConfig.name,
-          serverName = "بث مباشر HD (مباشر)",
+          serverName = "بث مباشر (مباشر)",
           streamUrl = directUrl,
           refererUrl = matchUrl,
           isDirectMedia = true,
@@ -560,7 +601,7 @@ abstract class BaseSportsHtmlAdapter(
     return streams
   }
 
-  private fun extractPageCommentator(doc: Document): String {
+  protected fun extractPageCommentator(doc: Document): String {
     val rows = doc.select("table tr, .match-info li, .MT_Info li, .match-details li")
     for (row in rows) {
       val txt = row.text().trim()
@@ -575,7 +616,7 @@ abstract class BaseSportsHtmlAdapter(
     return ""
   }
 
-  private fun isValidStreamCandidateUrl(url: String, matchUrl: String): Boolean {
+  protected fun isValidStreamCandidateUrl(url: String, matchUrl: String): Boolean {
     if (!url.startsWith("http://", ignoreCase = true) && !url.startsWith("https://", ignoreCase = true)) {
       return false
     }
@@ -593,7 +634,7 @@ abstract class BaseSportsHtmlAdapter(
     return true
   }
 
-  private fun extractUrlFromOnclick(onclick: String): String {
+  protected fun extractUrlFromOnclick(onclick: String): String {
     if (onclick.isBlank()) return ""
     val m = Regex("""['"](https?://[^'"]+|//[^'"]+|/[^'"]+)['"]""").find(onclick)
     return m?.groupValues?.getOrNull(1).orEmpty()
@@ -601,11 +642,7 @@ abstract class BaseSportsHtmlAdapter(
 
   protected fun firstMatchingElement(root: Element, selectors: List<String>): Element? {
     for (sel in selectors) {
-      val el = try {
-        root.selectFirst(sel)
-      } catch (_: Exception) {
-        null
-      }
+      val el = try { root.selectFirst(sel) } catch (_: Exception) { null }
       if (el != null) return el
     }
     return null
@@ -613,11 +650,7 @@ abstract class BaseSportsHtmlAdapter(
 
   protected fun firstNonBlankText(root: Element, selectors: List<String>): String {
     for (sel in selectors) {
-      val txt = try {
-        root.selectFirst(sel)?.text()?.trim().orEmpty()
-      } catch (_: Exception) {
-        ""
-      }
+      val txt = try { root.selectFirst(sel)?.text()?.trim().orEmpty() } catch (_: Exception) { "" }
       if (txt.isNotBlank()) return txt
     }
     return ""
@@ -625,11 +658,7 @@ abstract class BaseSportsHtmlAdapter(
 
   protected fun extractImageUrl(root: Element, selectors: List<String>, fallbackIndex: Int): String {
     for (sel in selectors) {
-      val img = try {
-        root.selectFirst(sel)
-      } catch (_: Exception) {
-        null
-      }
+      val img = try { root.selectFirst(sel) } catch (_: Exception) { null }
       val resolved = img?.let { resolveImgAttr(it) }.orEmpty()
       if (resolved.isNotBlank()) return resolved
     }
@@ -648,12 +677,14 @@ abstract class BaseSportsHtmlAdapter(
       img.attr("data-lazy-src"),
       img.attr("data-original"),
       img.attr("src")
-    ).firstOrNull { it.isNotBlank() && !it.startsWith("data:image", ignoreCase = true) }.orEmpty()
+    ).firstOrNull {
+      it.isNotBlank() && !it.startsWith("data:image", ignoreCase = true)
+    }.orEmpty()
     return SportsHtmlToolkit.resolveUrl(sourceConfig.baseUrl, raw)
   }
 
   protected fun extractScorePair(rawScore: String): Pair<String, String> {
-    val m = Regex("(\\d{1,2})\\s*[-:]\\s*(\\d{1,2})").find(rawScore)
+    val m = Regex("(\\d{1,2})\\s*[-:–—]\\s*(\\d{1,2})").find(rawScore)
     return if (m != null) m.groupValues[1] to m.groupValues[2] else "" to ""
   }
 
@@ -671,7 +702,7 @@ abstract class BaseSportsHtmlAdapter(
 }
 
 /**
- * Dedicated adapter #1: https://yalla-shoot.direct/
+ * STREAMS Adapter #1: https://yalla-shoot.direct/
  */
 class YallaShootAdapter(config: SportsSourceConfig) : BaseSportsHtmlAdapter(config) {
   override val matchCardSelectors: List<String> = listOf(
@@ -681,50 +712,10 @@ class YallaShootAdapter(config: SportsSourceConfig) : BaseSportsHtmlAdapter(conf
     ".match-card",
     ".matches-table .match-item"
   )
-  override val homeNameSelectors: List<String> = listOf(
-    ".MT_Team.TM1 .TM_Name",
-    ".right-team .team-name",
-    ".team-a .team-name",
-    ".TM_Name:eq(0)"
-  )
-  override val awayNameSelectors: List<String> = listOf(
-    ".MT_Team.TM2 .TM_Name",
-    ".left-team .team-name",
-    ".team-b .team-name",
-    ".TM_Name:eq(1)"
-  )
-  override val defaultOffsetHoursFromUtc: Int = 2
 }
 
 /**
- * Dedicated adapter #2: https://prof-match.com/
- */
-class ProfMatchAdapter(config: SportsSourceConfig) : BaseSportsHtmlAdapter(config) {
-  override val matchCardSelectors: List<String> = listOf(
-    ".match-container",
-    ".AY_Match",
-    ".match-event",
-    ".match-card",
-    ".match-box",
-    "article.match"
-  )
-  override val homeNameSelectors: List<String> = listOf(
-    ".right-team .team-name",
-    ".MT_Team.TM1 .TM_Name",
-    ".team1 .team-name",
-    ".team-name:eq(0)"
-  )
-  override val awayNameSelectors: List<String> = listOf(
-    ".left-team .team-name",
-    ".MT_Team.TM2 .TM_Name",
-    ".team2 .team-name",
-    ".team-name:eq(1)"
-  )
-  override val defaultOffsetHoursFromUtc: Int = 2
-}
-
-/**
- * Dedicated adapter #3: https://egylive.tv/
+ * STREAMS Adapter #2: https://egylive.tv/
  */
 class EgyLiveAdapter(config: SportsSourceConfig) : BaseSportsHtmlAdapter(config) {
   override val matchCardSelectors: List<String> = listOf(
@@ -735,22 +726,941 @@ class EgyLiveAdapter(config: SportsSourceConfig) : BaseSportsHtmlAdapter(config)
     ".matches-list .match",
     ".event-item"
   )
-  override val homeNameSelectors: List<String> = listOf(
-    ".MT_Team.TM1 .TM_Name",
-    ".right-team .team-name",
-    ".first-team .team-name",
-    ".team-name:eq(0)"
-  )
-  override val awayNameSelectors: List<String> = listOf(
-    ".MT_Team.TM2 .TM_Name",
-    ".left-team .team-name",
-    ".second-team .team-name",
-    ".team-name:eq(1)"
-  )
-  override val defaultOffsetHoursFromUtc: Int = 2
 }
 
 /**
- * Dedicated adapter #4+: Any custom sports site URL added later by the user in Admin Settings.
+ * STREAMS Adapter #3: LiveHD (https://livehdfutball.live/)
+ * Verified HTML structure:
+ * - Each match: `div.AY_Match` with extra class `live`, `finished`, or `not-started`.
+ * - Home: `div.MT_Team.TM1`, Away: `div.MT_Team.TM2` -> `.TM_Name`, `.TM_Logo img[data-src]`.
+ * - Time: `span.MT_Time` (12h e.g. "06:00 PM").
+ * - Score: two `span.RS-goals` elements.
+ * - Status: `div.MT_Stat` (e.g. "جارية الآن").
+ * - Info: `div.MT_Info li` where the last `li` is `"country, league"`.
+ * - Match link: `a[href]` opens server page (parse buttons/iframes/m3u8/mp4 + embed iframe fallback).
+ */
+class LiveHdAdapter(config: SportsSourceConfig) : BaseSportsHtmlAdapter(config) {
+
+  override fun parseMatchesDocument(doc: Document): List<SportsMatch> {
+    val cards = doc.select("div.AY_Match")
+    val results = mutableListOf<SportsMatch>()
+    val seen = mutableSetOf<String>()
+
+    for (card in cards) {
+      val homeEl = card.selectFirst("div.MT_Team.TM1") ?: continue
+      val awayEl = card.selectFirst("div.MT_Team.TM2") ?: continue
+
+      val homeTeam = cleanTeamLabel(homeEl.selectFirst(".TM_Name")?.text().orEmpty())
+      val awayTeam = cleanTeamLabel(awayEl.selectFirst(".TM_Name")?.text().orEmpty())
+      if (homeTeam.isBlank() || awayTeam.isBlank()) continue
+
+      // Real logo URL is in data-src, not placeholder src
+      val homeLogo = resolveLiveHdLogo(homeEl.selectFirst(".TM_Logo img"))
+      val awayLogo = resolveLiveHdLogo(awayEl.selectFirst(".TM_Logo img"))
+
+      val anchorHref = card.selectFirst("a[href]")?.attr("href").orEmpty()
+      val matchUrl = SportsHtmlToolkit.resolveUrl(sourceConfig.baseUrl, anchorHref)
+      if (matchUrl.isBlank()) continue
+
+      val cardClasses = card.classNames().map { it.lowercase() }.toSet()
+      val statText = SportsHtmlToolkit.toWesternDigits(card.selectFirst("div.MT_Stat")?.text()?.trim().orEmpty())
+
+      val status: MatchStatus
+      val liveMinute: String
+      when {
+        "live" in cardClasses -> {
+          status = MatchStatus.LIVE
+          liveMinute = SportsHtmlToolkit.inferMatchStatus(statText, "live").second
+        }
+        "finished" in cardClasses -> {
+          status = MatchStatus.FINISHED
+          liveMinute = ""
+        }
+        "not-started" in cardClasses -> {
+          val inferred = SportsHtmlToolkit.inferMatchStatus(statText, "not-started")
+          status = if (inferred.first == MatchStatus.POSTPONED) MatchStatus.POSTPONED else MatchStatus.UPCOMING
+          liveMinute = ""
+        }
+        else -> {
+          val inferred = SportsHtmlToolkit.inferMatchStatus(statText, card.className())
+          status = inferred.first
+          liveMinute = inferred.second
+        }
+      }
+
+      // Two span.RS-goals elements (only when live or finished — never fake 0-0 for not-started)
+      val goalSpans = card.select("span.RS-goals")
+      val rawHomeScore = if (goalSpans.size >= 2) SportsHtmlToolkit.toWesternDigits(goalSpans[0].text().trim()) else ""
+      val rawAwayScore = if (goalSpans.size >= 2) SportsHtmlToolkit.toWesternDigits(goalSpans[1].text().trim()) else ""
+      val allowScore = (status == MatchStatus.LIVE || status == MatchStatus.FINISHED) &&
+        rawHomeScore.matches(Regex("^\\d{1,2}$")) && rawAwayScore.matches(Regex("^\\d{1,2}$"))
+
+      val timeText = card.selectFirst("span.MT_Time")?.text()?.trim().orEmpty()
+      val (kickoffEpochMs, kickoffCairo24) = SportsHtmlToolkit.parseKickoffToCairo(
+        isoOrAttr = card.attr("data-start").ifBlank { card.selectFirst("span.MT_Time")?.attr("data-start").orEmpty() },
+        visibleTimeText = timeText,
+        sourceTimeZone = SportsHtmlToolkit.CAIRO_TZ
+      )
+
+      val infoItems = card.select("div.MT_Info li")
+        .map { cleanMetaLabel(it.text()) }
+        .filter { it.isNotBlank() }
+
+      // Last li is "country, league"
+      val leagueName = infoItems.lastOrNull().orEmpty()
+      var channelName = ""
+      var commentatorName = ""
+      for (item in infoItems.dropLast(1)) {
+        when {
+          channelName.isBlank() && (item.contains("beIN", ignoreCase = true) || item.contains("SSC", ignoreCase = true) ||
+            item.contains("قناة") || item.contains("Sport", ignoreCase = true) || item.contains("أون تايم")) -> channelName = item
+          commentatorName.isBlank() && !item.contains("غير معروف") && !item.contains("لم يحدد") -> commentatorName = item
+        }
+      }
+
+      if (!seen.add(matchUrl)) continue
+
+      results.add(
+        SportsMatch(
+          id = matchUrl,
+          sourceId = sourceConfig.id,
+          sourceName = sourceConfig.name,
+          sourceRole = sourceConfig.sourceRole,
+          adapterType = SportsAdapterType.LIVE_HD,
+          matchUrl = matchUrl,
+          homeTeam = homeTeam,
+          awayTeam = awayTeam,
+          homeLogoUrl = homeLogo,
+          awayLogoUrl = awayLogo,
+          leagueName = leagueName,
+          kickoffEpochMs = kickoffEpochMs,
+          kickoffTimeCairo24 = kickoffCairo24,
+          status = status,
+          statusText = statText,
+          liveMinute = liveMinute,
+          scoreHome = if (allowScore) rawHomeScore else "",
+          scoreAway = if (allowScore) rawAwayScore else "",
+          channelName = channelName,
+          commentatorName = commentatorName
+        )
+      )
+    }
+    return results
+  }
+
+  private fun resolveLiveHdLogo(img: Element?): String {
+    if (img == null) return ""
+    val dataSrc = img.attr("data-src").trim()
+    val chosen = when {
+      dataSrc.isNotBlank() && !dataSrc.startsWith("data:image", ignoreCase = true) -> dataSrc
+      img.attr("data-lazy-src").isNotBlank() -> img.attr("data-lazy-src").trim()
+      else -> img.attr("src").trim().takeIf { !it.startsWith("data:image", ignoreCase = true) }.orEmpty()
+    }
+    return SportsHtmlToolkit.resolveUrl(sourceConfig.baseUrl, chosen)
+  }
+
+  override fun parseStreamsDocument(doc: Document, matchUrl: String): List<SportsStreamOption> {
+    val streams = super.parseStreamsDocument(doc, matchUrl).toMutableList()
+    // Guarantee an embed iframe fallback stream is exposed if any non-ad iframe exists on the match page
+    val existingUrls = streams.map { it.streamUrl }.toMutableSet()
+    val pageCommentator = extractPageCommentator(doc)
+    val iframes = doc.select("iframe[src], iframe[data-src]")
+    for ((idx, iframe) in iframes.withIndex()) {
+      val raw = iframe.attr("src").ifBlank { iframe.attr("data-src") }
+      val resolved = SportsHtmlToolkit.resolveUrl(matchUrl, raw)
+      if (!isValidStreamCandidateUrl(resolved, matchUrl)) continue
+      if (existingUrls.add(resolved)) {
+        val (langCode, langLabel) = SportsHtmlToolkit.detectCommentaryLanguage(doc.title(), pageCommentator)
+        streams.add(
+          SportsStreamOption(
+            id = "${sourceConfig.id}_embed_fallback_${idx + 1}",
+            sourceId = sourceConfig.id,
+            sourceName = sourceConfig.name,
+            serverName = "مشغل LiveHD المدمج ${idx + 1}",
+            streamUrl = resolved,
+            refererUrl = matchUrl,
+            isDirectMedia = false,
+            commentatorName = pageCommentator,
+            languageCode = langCode,
+            languageLabel = langLabel
+          )
+        )
+      }
+    }
+    return streams
+  }
+}
+
+/**
+ * SCORES Adapter #1: Prof Match (https://prof-match.com/)
+ * Verified HTML structure:
+ * - Each match: `div.prof-match` with `data-prof-status` (NS, 1H, HT, 2H, FT, PEN, INT, PST, ABD, AWD),
+ *   `data-prof-fixture`, `data-prof-match-title`.
+ * - Two `div.prof-team` (first = home, second = away) with `img[src]` and `span.prof-team-name` (English).
+ * - `div.prof-score`:
+ *   - If started: three `<b>` elements (`home`, `"–"`, `away`).
+ *   - If not started: `span[dir=ltr]` with `HH:mm` in Morocco time (`Africa/Casablanca` -> `Africa/Cairo`).
+ *   - Small `span` with Arabic status text.
+ * - Other days URL: `?page_id=1087&prof_day=-1` / `0` / `1`.
+ * - NEVER returns streams (`SCORES` only).
+ */
+class ProfMatchAdapter(config: SportsSourceConfig) : BaseSportsHtmlAdapter(config) {
+
+  override val sourceTimeZone: TimeZone = SportsHtmlToolkit.CASABLANCA_TZ
+
+  fun buildDayUrl(profDayOffset: Int): String {
+    val root = sourceConfig.baseUrl.substringBefore("?").trimEnd('/')
+    return "$root/?page_id=1087&prof_day=$profDayOffset"
+  }
+
+  override suspend fun getStreams(matchId: String): List<SportsStreamOption> = emptyList()
+
+  override fun parseMatchesDocument(doc: Document): List<SportsMatch> {
+    val cards = doc.select("div.prof-match")
+    val results = mutableListOf<SportsMatch>()
+    val seen = mutableSetOf<String>()
+
+    for (card in cards) {
+      val rawStatusCode = card.attr("data-prof-status").trim().uppercase()
+      val fixtureId = card.attr("data-prof-fixture").trim()
+      val matchTitleAttr = card.attr("data-prof-match-title").trim()
+
+      val teams = card.select("div.prof-team")
+      if (teams.size < 2) continue
+
+      val homeEl = teams[0]
+      val awayEl = teams[1]
+      val homeTeam = cleanTeamLabel(homeEl.selectFirst("span.prof-team-name")?.text().orEmpty())
+      val awayTeam = cleanTeamLabel(awayEl.selectFirst("span.prof-team-name")?.text().orEmpty())
+      if (homeTeam.isBlank() || awayTeam.isBlank()) continue
+
+      val homeLogo = resolveImgAttr(homeEl.selectFirst("img") ?: Element("img"))
+      val awayLogo = resolveImgAttr(awayEl.selectFirst("img") ?: Element("img"))
+
+      val scoreBox = card.selectFirst("div.prof-score")
+      val bolds = scoreBox?.select("b").orEmpty()
+      val timeSpanText = scoreBox?.selectFirst("span[dir=ltr]")?.text()?.trim().orEmpty()
+      val arabicStatusText = scoreBox?.select("span")
+        ?.firstOrNull { !it.attr("dir").equals("ltr", ignoreCase = true) && it.text().isNotBlank() }
+        ?.text()?.trim().orEmpty()
+
+      val status = mapProfStatus(rawStatusCode, arabicStatusText)
+      val liveMinute = if (status == MatchStatus.LIVE) {
+        val m = Regex("(\\d{1,3}\\s*\\+?\\s*\\d{0,2}\\s*')").find(SportsHtmlToolkit.toWesternDigits(arabicStatusText))?.value
+        when {
+          !m.isNullOrBlank() -> m
+          rawStatusCode == "HT" -> "استراحة"
+          arabicStatusText.isNotBlank() -> arabicStatusText
+          else -> ""
+        }
+      } else ""
+
+      // Started matches have three <b> tags: home score, "–", away score
+      var scoreHome = ""
+      var scoreAway = ""
+      if ((status == MatchStatus.LIVE || status == MatchStatus.FINISHED) && bolds.size >= 3) {
+        val h = SportsHtmlToolkit.toWesternDigits(bolds[0].text().trim())
+        val a = SportsHtmlToolkit.toWesternDigits(bolds[2].text().trim())
+        if (h.matches(Regex("^\\d{1,2}$")) && a.matches(Regex("^\\d{1,2}$"))) {
+          scoreHome = h
+          scoreAway = a
+        }
+      }
+
+      // Convert Morocco time (Africa/Casablanca) -> Cairo time (Africa/Cairo) using real TimeZones
+      val (kickoffEpochMs, kickoffCairo24) = if (timeSpanText.isNotBlank()) {
+        SportsHtmlToolkit.parseClockInTimeZoneToCairo(
+          visibleTimeText = timeSpanText,
+          sourceTimeZone = SportsHtmlToolkit.CASABLANCA_TZ
+        )
+      } else {
+        0L to ""
+      }
+
+      // League name from nearest parent league/group heading if available
+      val leagueHeader = card.parents().firstOrNull { parent ->
+        parent.selectFirst(".prof-league-name, .prof-league-title, .league-title, h2, h3") != null
+      }?.selectFirst(".prof-league-name, .prof-league-title, .league-title, h2, h3")?.text()?.trim().orEmpty()
+
+      val matchHref = card.selectFirst("a[href]")?.attr("href").orEmpty()
+      val matchUrl = if (matchHref.isNotBlank()) {
+        SportsHtmlToolkit.resolveUrl(sourceConfig.baseUrl, matchHref)
+      } else {
+        ""
+      }
+      val uniqueId = fixtureId.ifBlank { matchUrl.ifBlank { "$homeTeam|$awayTeam|$matchTitleAttr" } }
+      if (!seen.add(uniqueId)) continue
+
+      results.add(
+        SportsMatch(
+          id = uniqueId,
+          sourceId = sourceConfig.id,
+          sourceName = sourceConfig.name,
+          sourceRole = SportsSourceRole.SCORES,
+          adapterType = SportsAdapterType.PROF_MATCH,
+          matchUrl = matchUrl,
+          homeTeam = homeTeam,
+          awayTeam = awayTeam,
+          homeLogoUrl = homeLogo,
+          awayLogoUrl = awayLogo,
+          leagueName = cleanMetaLabel(leagueHeader),
+          kickoffEpochMs = kickoffEpochMs,
+          kickoffTimeCairo24 = kickoffCairo24,
+          status = status,
+          statusText = arabicStatusText.ifBlank { defaultArabicStatus(status, rawStatusCode) },
+          liveMinute = liveMinute,
+          scoreHome = scoreHome,
+          scoreAway = scoreAway
+        )
+      )
+    }
+    return results
+  }
+
+  private fun mapProfStatus(code: String, arabicText: String): MatchStatus {
+    return when (code) {
+      "1H", "HT", "2H", "ET", "INT", "LIVE" -> MatchStatus.LIVE
+      "FT", "PEN", "AET", "AWD", "ABD" -> MatchStatus.FINISHED
+      "PST", "CANC" -> MatchStatus.POSTPONED
+      "NS", "TBD" -> MatchStatus.UPCOMING
+      else -> SportsHtmlToolkit.inferMatchStatus(arabicText, code).first
+    }
+  }
+
+  private fun defaultArabicStatus(status: MatchStatus, code: String): String = when {
+    code == "PEN" -> "انتهت (ركلات ترجيح)"
+    code == "HT" -> "استراحة"
+    status == MatchStatus.FINISHED -> "انتهت"
+    status == MatchStatus.POSTPONED -> "مؤجلة"
+    status == MatchStatus.UPCOMING -> "لم تبدأ"
+    else -> "مباشر"
+  }
+}
+
+/**
+ * SCORES Adapter #2: Goal (https://www.goal.com/ar)
+ * Verified HTML structure:
+ * - Each match: `a.fco-match-card` (attributes `status` e.g. `RESULT`, `data-state`, `href`).
+ * - Dedupe by `href` (scoreboard header cards can duplicate body cards).
+ * - Competition: `span.fco-match-card__competition`.
+ * - State text: `span.fco-match-state` (e.g. "انتهت" or kickoff time or live minute).
+ * - Teams: two `.fco-match-card__team` (`--home` and `--away`) with `.fco-team-name.fco-long-name` & `img[src]`.
+ * - Scores: `.fco-match-card__score` elements (logs raw score HTML snippet if empty on started/finished cards).
+ * - NEVER returns streams (`SCORES` only).
+ */
+class GoalAdapter(config: SportsSourceConfig) : BaseSportsHtmlAdapter(config) {
+
+  override suspend fun getStreams(matchId: String): List<SportsStreamOption> = emptyList()
+
+  override suspend fun getTodayMatches(): List<SportsMatch> {
+    val (primaryDoc, primaryRes) = SportsHtmlToolkit.fetchDocumentDetailed(
+      url = sourceConfig.baseUrl,
+      sourceName = sourceConfig.name
+    )
+    val combined = parseMatchesDocument(primaryDoc).toMutableList()
+    val seenUrls = combined.map { it.matchUrl.ifBlank { it.id } }.toMutableSet()
+
+    // Goal Arabic root (/ar) sometimes shows only the top scoreboard strip; supplement with /ar/live-scores
+    // so all today's & finished matches (including Egyptian/Arab/European leagues) appear with full scores.
+    val cleanBase = sourceConfig.baseUrl.trimEnd('/')
+    if (cleanBase.endsWith("/ar", ignoreCase = true) && combined.size < 20) {
+      val liveScoresUrl = "$cleanBase/live-scores"
+      try {
+        val (scoresDoc, _) = SportsHtmlToolkit.fetchDocumentDetailed(
+          url = liveScoresUrl,
+          sourceName = sourceConfig.name,
+          referer = sourceConfig.baseUrl,
+          retries = 1
+        )
+        for (m in parseMatchesDocument(scoresDoc)) {
+          val key = m.matchUrl.ifBlank { m.id }
+          if (seenUrls.add(key)) {
+            combined.add(m)
+          }
+        }
+      } catch (ce: CancellationException) {
+        throw ce
+      } catch (_: Throwable) {
+        // Primary page already succeeded; ignore optional live-scores supplement failure
+      }
+    }
+
+    SportsHtmlToolkit.logSourceParseMetrics(
+      sourceName = sourceConfig.name,
+      httpStatus = primaryRes.httpStatus,
+      cardsCount = combined.size,
+      durationMs = primaryRes.durationMs,
+      doc = primaryDoc
+    )
+    return combined
+  }
+
+  override fun parseMatchesDocument(doc: Document): List<SportsMatch> {
+    val cards = doc.select("a.fco-match-card")
+    val results = mutableListOf<SportsMatch>()
+    val seenHrefs = mutableSetOf<String>()
+    var loggedMissingScoreMarkup = false
+
+    for (card in cards) {
+      val rawHref = card.attr("href").trim()
+      val matchUrl = SportsHtmlToolkit.resolveUrl(sourceConfig.baseUrl, rawHref)
+      val dedupeKey = matchUrl.ifBlank { rawHref }
+      if (dedupeKey.isNotBlank() && !seenHrefs.add(dedupeKey)) {
+        continue
+      }
+
+      val statusAttr = card.attr("status").trim().uppercase()
+      val dataStateAttr = card.attr("data-state").trim().uppercase()
+      val stateText = SportsHtmlToolkit.toWesternDigits(
+        card.selectFirst("span.fco-match-state")?.text()?.trim().orEmpty()
+      )
+      val competition = cleanMetaLabel(
+        card.selectFirst("span.fco-match-card__competition")?.text().orEmpty()
+      )
+
+      val homeTeamEl = card.selectFirst(".fco-match-card__team--home")
+        ?: card.select(".fco-match-card__team").firstOrNull { it.className().contains("--home") }
+        ?: card.select(".fco-match-card__team").getOrNull(0)
+      val awayTeamEl = card.selectFirst(".fco-match-card__team--away")
+        ?: card.select(".fco-match-card__team").firstOrNull { it.className().contains("--away") }
+        ?: card.select(".fco-match-card__team").getOrNull(1)
+
+      if (homeTeamEl == null || awayTeamEl == null) continue
+
+      val homeTeam = cleanTeamLabel(
+        homeTeamEl.selectFirst(".fco-team-name.fco-long-name")?.text()
+          ?: homeTeamEl.selectFirst(".fco-team-name")?.text().orEmpty()
+      )
+      val awayTeam = cleanTeamLabel(
+        awayTeamEl.selectFirst(".fco-team-name.fco-long-name")?.text()
+          ?: awayTeamEl.selectFirst(".fco-team-name")?.text().orEmpty()
+      )
+      if (homeTeam.isBlank() || awayTeam.isBlank()) continue
+
+      val homeLogo = homeTeamEl.selectFirst("img")?.let { resolveImgAttr(it) }.orEmpty()
+      val awayLogo = awayTeamEl.selectFirst("img")?.let { resolveImgAttr(it) }.orEmpty()
+
+      val status = mapGoalStatus(statusAttr, dataStateAttr, stateText)
+      val liveMinute = if (status == MatchStatus.LIVE) {
+        Regex("(\\d{1,3}\\s*\\+?\\s*\\d{0,2}\\s*')").find(stateText)?.value
+          ?: stateText.takeIf { it.isNotBlank() && it.length <= 16 }.orEmpty()
+      } else ""
+
+      // Extract real score from .fco-match-card__score elements
+      val scoreElements = card.select(".fco-match-card__score")
+      var scoreHome = ""
+      var scoreAway = ""
+      if (status == MatchStatus.LIVE || status == MatchStatus.FINISHED) {
+        if (scoreElements.size >= 2) {
+          val h = SportsHtmlToolkit.toWesternDigits(scoreElements[0].text().trim())
+          val a = SportsHtmlToolkit.toWesternDigits(scoreElements[1].text().trim())
+          if (h.matches(Regex("^\\d{1,2}$")) && a.matches(Regex("^\\d{1,2}$"))) {
+            scoreHome = h
+            scoreAway = a
+          }
+        }
+        // Fallback: inspect score node directly inside each team container
+        if (scoreHome.isBlank() || scoreAway.isBlank()) {
+          val hAlt = SportsHtmlToolkit.toWesternDigits(
+            homeTeamEl.selectFirst("[class*='score']")?.text()?.trim().orEmpty()
+          )
+          val aAlt = SportsHtmlToolkit.toWesternDigits(
+            awayTeamEl.selectFirst("[class*='score']")?.text()?.trim().orEmpty()
+          )
+          if (hAlt.matches(Regex("^\\d{1,2}$")) && aAlt.matches(Regex("^\\d{1,2}$"))) {
+            scoreHome = hAlt
+            scoreAway = aAlt
+          }
+        }
+        // Log real score markup if empty so selector changes are immediately visible in diagnostics
+        if ((scoreHome.isBlank() || scoreAway.isBlank()) && !loggedMissingScoreMarkup) {
+          loggedMissingScoreMarkup = true
+          val rawScoreHtml = card.select("[class*='score']").outerHtml()
+            .ifBlank { card.outerHtml() }
+            .replace(Regex("\\s+"), " ")
+            .take(240)
+          AppDiagnosticsLogger.log(
+            tag = "Matches",
+            message = "[Goal] Empty score for $homeTeam vs $awayTeam (status=$statusAttr/$dataStateAttr) | scoreHtml=$rawScoreHtml",
+            isError = false
+          )
+        }
+      }
+
+      // Kickoff time (if upcoming or datetime attr exists)
+      val timeAttr = card.selectFirst("time[datetime]")?.attr("datetime").orEmpty()
+      val (kickoffEpochMs, kickoffCairo24) = SportsHtmlToolkit.parseKickoffToCairo(
+        isoOrAttr = timeAttr,
+        visibleTimeText = if (status == MatchStatus.UPCOMING) stateText else "",
+        sourceTimeZone = SportsHtmlToolkit.CAIRO_TZ
+      )
+
+      results.add(
+        SportsMatch(
+          id = dedupeKey.ifBlank { "goal_${homeTeam}_$awayTeam" },
+          sourceId = sourceConfig.id,
+          sourceName = sourceConfig.name,
+          sourceRole = SportsSourceRole.SCORES,
+          adapterType = SportsAdapterType.GOAL,
+          matchUrl = matchUrl,
+          homeTeam = homeTeam,
+          awayTeam = awayTeam,
+          homeLogoUrl = homeLogo,
+          awayLogoUrl = awayLogo,
+          leagueName = competition,
+          kickoffEpochMs = kickoffEpochMs,
+          kickoffTimeCairo24 = kickoffCairo24,
+          status = status,
+          statusText = stateText.ifBlank {
+            when (status) {
+              MatchStatus.FINISHED -> "انتهت"
+              MatchStatus.POSTPONED -> "مؤجلة"
+              MatchStatus.UPCOMING -> "لم تبدأ"
+              MatchStatus.LIVE -> "مباشر"
+            }
+          },
+          liveMinute = liveMinute,
+          scoreHome = scoreHome,
+          scoreAway = scoreAway
+        )
+      )
+    }
+    return results
+  }
+
+  override fun parseDetailsDocument(doc: Document, matchUrl: String): SportsMatchDetails {
+    val base = super.parseDetailsDocument(doc, matchUrl)
+    val goals = base.goals.toMutableList()
+    val lineups = base.lineups.toMutableList()
+    var stadium = base.stadiumName
+    var league = base.leagueName
+    var summary = base.summaryText
+
+    // 1. Parse Goal.com __NEXT_DATA__ structured JSON (real goals, scorers, lineups, players, venue)
+    val nextDataRaw = doc.selectFirst("script#__NEXT_DATA__")?.data().orEmpty()
+    if (nextDataRaw.isNotBlank()) {
+      try {
+        val root = SportsMiniJsonParser.parse(nextDataRaw)
+        if (root != null) {
+          val parsedNext = parseGoalNextData(root, base.homeTeam, base.awayTeam)
+          if (parsedNext.goals.size > goals.size) {
+            goals.clear()
+            goals.addAll(parsedNext.goals)
+          }
+          if (parsedNext.lineups.sumOf { it.players.size } > lineups.sumOf { it.players.size }) {
+            lineups.clear()
+            lineups.addAll(parsedNext.lineups)
+          }
+          if (stadium.isBlank() && parsedNext.stadium.isNotBlank()) stadium = parsedNext.stadium
+          if (league.isBlank() && parsedNext.league.isNotBlank()) league = parsedNext.league
+          if (summary.isBlank() && parsedNext.summary.isNotBlank()) summary = parsedNext.summary
+        }
+      } catch (_: Throwable) {
+      }
+    }
+
+    // 2. Goal DOM fallback for goals & lineups if __NEXT_DATA__ didn't carry them
+    if (goals.isEmpty()) {
+      val domGoalNodes = doc.select("[class*='goal-event'], [class*='match-event'], [class*='scorer']")
+      for (node in domGoalNodes) {
+        val txt = SportsHtmlToolkit.toWesternDigits(node.text().trim())
+        if (txt.length !in 3..80) continue
+        val min = Regex("(\\d{1,3}\\s*\\+?\\s*\\d{0,2}\\s*')").find(txt)?.value.orEmpty()
+        val scorer = txt.replace(min, "").trim(' ', '-', ':', '•')
+        if (scorer.length >= 2 && goals.none { it.scorer == scorer && it.minute == min }) {
+          val cls = node.className().lowercase()
+          val side = when {
+            cls.contains("home") -> "home"
+            cls.contains("away") -> "away"
+            else -> ""
+          }
+          goals.add(MatchGoalEvent(minute = min, scorer = scorer, teamSide = side))
+        }
+      }
+    }
+
+    if (lineups.isEmpty()) {
+      val lineupContainers = doc.select("[class*='lineup__team'], [class*='lineup-team'], [class*='formation']")
+      for ((idx, container) in lineupContainers.take(2).withIndex()) {
+        val players = container.select("[class*='player-name'], [class*='player__name'], li")
+          .map { it.text().trim() }
+          .filter { it.length in 2..45 }
+          .distinct()
+          .take(15)
+        if (players.size >= 5) {
+          val formation = SportsHtmlToolkit.toWesternDigits(
+            Regex("\\b\\d-\\d-\\d(?:-\\d)?\\b").find(container.text())?.value.orEmpty()
+          )
+          lineups.add(
+            MatchLineup(
+              teamName = if (idx == 0) base.homeTeam.ifBlank { "الفريق المضيف" } else base.awayTeam.ifBlank { "الفريق الضيف" },
+              formation = formation,
+              players = players
+            )
+          )
+        }
+      }
+    }
+
+    return base.copy(
+      leagueName = league,
+      stadiumName = stadium,
+      summaryText = summary,
+      goals = goals,
+      lineups = lineups
+    )
+  }
+
+  private data class GoalNextDataExtracted(
+    val goals: List<MatchGoalEvent>,
+    val lineups: List<MatchLineup>,
+    val stadium: String,
+    val league: String,
+    val summary: String
+  )
+
+  private fun parseGoalNextData(root: Any, homeFallback: String, awayFallback: String): GoalNextDataExtracted {
+    val goals = mutableListOf<MatchGoalEvent>()
+    val lineups = mutableListOf<MatchLineup>()
+    var stadium = ""
+    var league = ""
+    var summary = ""
+
+    fun walk(node: Any?, depth: Int) {
+      if (node == null || depth > 12) return
+      when (node) {
+        is Map<*, *> -> {
+          if (stadium.isBlank()) {
+            val venueMap = node["venue"] as? Map<*, *>
+            val vName = (venueMap?.get("name") as? String)?.trim().orEmpty()
+              .ifBlank { (node["stadiumName"] as? String)?.trim().orEmpty() }
+            if (vName.length in 3..80) stadium = vName
+          }
+          if (league.isBlank()) {
+            val compMap = node["competition"] as? Map<*, *>
+            val cName = (compMap?.get("name") as? String)?.trim().orEmpty()
+            if (cName.length in 3..80) league = cName
+          }
+          if (summary.isBlank()) {
+            val desc = (node["description"] as? String)?.trim().orEmpty()
+            if (desc.length in 30..360) summary = desc
+          }
+
+          val eventsList = (node["goals"] as? List<*>) ?: (node["events"] as? List<*>)
+          if (eventsList != null && goals.isEmpty()) {
+            for (item in eventsList) {
+              val ev = item as? Map<*, *> ?: continue
+              val type = (ev["type"] as? String)?.lowercase().orEmpty()
+              val isGoal = type.isBlank() || type.contains("goal") || type.contains("penalty")
+              if (!isGoal) continue
+              val scorerName = ((ev["scorer"] as? Map<*, *>)?.get("name") as? String)?.trim().orEmpty()
+                .ifBlank { ((ev["player"] as? Map<*, *>)?.get("name") as? String)?.trim().orEmpty() }
+                .ifBlank { (ev["scorerName"] as? String)?.trim().orEmpty() }
+                .ifBlank { (ev["playerName"] as? String)?.trim().orEmpty() }
+              if (scorerName.length < 2) continue
+              val minRaw = (ev["minute"]?.toString() ?: ev["time"]?.toString()).orEmpty().trim()
+              val minFormatted = if (minRaw.isNotBlank()) {
+                val w = SportsHtmlToolkit.toWesternDigits(minRaw)
+                if (w.endsWith("'")) w else "$w'"
+              } else ""
+              val sideRaw = ((ev["side"] as? String) ?: (ev["teamSide"] as? String)).orEmpty().lowercase()
+              val side = when {
+                sideRaw.contains("home") -> "home"
+                sideRaw.contains("away") -> "away"
+                else -> ""
+              }
+              if (goals.none { it.scorer == scorerName && it.minute == minFormatted }) {
+                goals.add(MatchGoalEvent(minute = minFormatted, scorer = scorerName, teamSide = side))
+              }
+            }
+          }
+
+          val lineupsMap = node["lineups"] as? Map<*, *>
+          if (lineupsMap != null && lineups.isEmpty()) {
+            extractGoalLineupTeam(lineupsMap["home"] as? Map<*, *>, homeFallback.ifBlank { "الفريق المضيف" })?.let { lineups.add(it) }
+            extractGoalLineupTeam(lineupsMap["away"] as? Map<*, *>, awayFallback.ifBlank { "الفريق الضيف" })?.let { lineups.add(it) }
+          }
+          val homeLineupMap = node["homeLineup"] as? Map<*, *>
+          val awayLineupMap = node["awayLineup"] as? Map<*, *>
+          if (lineups.isEmpty() && (homeLineupMap != null || awayLineupMap != null)) {
+            extractGoalLineupTeam(homeLineupMap, homeFallback.ifBlank { "الفريق المضيف" })?.let { lineups.add(it) }
+            extractGoalLineupTeam(awayLineupMap, awayFallback.ifBlank { "الفريق الضيف" })?.let { lineups.add(it) }
+          }
+
+          for ((_, child) in node) {
+            if (child is Map<*, *> || child is List<*>) {
+              walk(child, depth + 1)
+            }
+          }
+        }
+        is List<*> -> {
+          for (i in 0 until minOf(node.size, 40)) {
+            walk(node[i], depth + 1)
+          }
+        }
+      }
+    }
+
+    walk(root, 0)
+    return GoalNextDataExtracted(
+      goals = goals,
+      lineups = lineups,
+      stadium = stadium,
+      league = league,
+      summary = summary
+    )
+  }
+
+  private fun extractGoalLineupTeam(obj: Map<*, *>?, fallbackTeamName: String): MatchLineup? {
+    if (obj == null) return null
+    val teamName = (obj["teamName"] as? String)?.trim().orEmpty()
+      .ifBlank { ((obj["team"] as? Map<*, *>)?.get("name") as? String)?.trim().orEmpty() }
+      .ifBlank { fallbackTeamName }
+    val formation = SportsHtmlToolkit.toWesternDigits((obj["formation"] as? String)?.trim().orEmpty())
+    val playersList = (obj["startingXI"] as? List<*>)
+      ?: (obj["starters"] as? List<*>)
+      ?: (obj["players"] as? List<*>)
+      ?: (obj["lineup"] as? List<*>)
+      ?: return null
+
+    val players = mutableListOf<String>()
+    for (p in playersList) {
+      val name = when (p) {
+        is Map<*, *> -> (p["name"] as? String)?.trim().orEmpty()
+          .ifBlank { (p["matchName"] as? String)?.trim().orEmpty() }
+          .ifBlank { (p["shortName"] as? String)?.trim().orEmpty() }
+          .ifBlank { ((p["player"] as? Map<*, *>)?.get("name") as? String)?.trim().orEmpty() }
+        is String -> p.trim()
+        else -> ""
+      }
+      if (name.length in 2..45 && !players.contains(name)) {
+        players.add(name)
+      }
+    }
+    if (players.isEmpty()) return null
+    return MatchLineup(teamName = teamName, formation = formation, players = players.take(15))
+  }
+
+  private fun mapGoalStatus(statusAttr: String, dataStateAttr: String, stateText: String): MatchStatus {
+    val combined = "$statusAttr $dataStateAttr".uppercase()
+    return when {
+      combined.contains("RESULT") || combined.contains("PLAYED") || combined.contains("FT") ||
+        combined.contains("FINISHED") || stateText.contains("انتهت") -> MatchStatus.FINISHED
+      combined.contains("POSTPONED") || combined.contains("CANCELLED") || stateText.contains("مؤجل") -> MatchStatus.POSTPONED
+      combined.contains("LIVE") || combined.contains("PLAYING") || combined.contains("INPLAY") ||
+        combined.contains("HALF_TIME") -> MatchStatus.LIVE
+      combined.contains("FIXTURE") || combined.contains("PRE_MATCH") || combined.contains("SCHEDULED") -> MatchStatus.UPCOMING
+      else -> SportsHtmlToolkit.inferMatchStatus(stateText, combined).first
+    }
+  }
+}
+
+/**
+ * STREAMS Adapter #4 (Experimental): Yacine (https://yacinews.com/)
+ * Never calls Yacine's encrypted API. Renders the page in a hidden WebView via [YacineHiddenWebViewScraper],
+ * reads decrypted cards from the rendered DOM, and destroys the WebView immediately.
+ */
+class YacineAdapter(
+  config: SportsSourceConfig,
+  private val appContext: Context?
+) : BaseSportsHtmlAdapter(config) {
+
+  override suspend fun getTodayMatches(): List<SportsMatch> {
+    val ctx = appContext
+    if (ctx == null) {
+      AppDiagnosticsLogger.log("Matches", "Yacine: no cards (no Android context available)", isError = false)
+      return emptyList()
+    }
+    val scraped = YacineHiddenWebViewScraper.scrapeRenderedDom(ctx, sourceConfig.baseUrl)
+    val parsed = parseYacineDomJson(scraped.cardsJson, sourceConfig)
+    SportsHtmlToolkit.logSourceParseMetrics(
+      sourceName = sourceConfig.name,
+      httpStatus = 200,
+      cardsCount = parsed.size,
+      durationMs = scraped.durationMs,
+      explicitTitle = scraped.pageTitle,
+      explicitBodyText = scraped.bodySnippet
+    )
+    if (parsed.isEmpty()) {
+      AppDiagnosticsLogger.log("Matches", "Yacine: no cards", isError = false)
+    }
+    return parsed
+  }
+
+  companion object {
+    /**
+     * Pure, unit-testable parser converting the JSON array read from Yacine's rendered DOM into [SportsMatch] items.
+     */
+    fun parseYacineDomJson(cardsJson: String, config: SportsSourceConfig): List<SportsMatch> {
+      val trimmed = cardsJson.trim()
+      if (trimmed.isBlank() || trimmed == "[]") return emptyList()
+      val results = mutableListOf<SportsMatch>()
+      val seen = mutableSetOf<String>()
+      try {
+        val arr = SportsMiniJsonParser.parse(trimmed) as? List<*> ?: return emptyList()
+        for ((i, item) in arr.withIndex()) {
+          val obj = item as? Map<*, *> ?: continue
+          val homeTeam = (obj["homeTeam"] as? String)?.trim().orEmpty()
+          val awayTeam = (obj["awayTeam"] as? String)?.trim().orEmpty()
+          if (homeTeam.isBlank() || awayTeam.isBlank() || homeTeam.equals(awayTeam, ignoreCase = true)) continue
+
+          val watchUrl = SportsHtmlToolkit.resolveUrl(config.baseUrl, (obj["watchUrl"] as? String).orEmpty())
+          val dedupeKey = watchUrl.ifBlank { "$homeTeam|$awayTeam" }
+          if (!seen.add(dedupeKey)) continue
+
+          val timeText = (obj["timeText"] as? String)?.trim().orEmpty()
+          val statusText = SportsHtmlToolkit.toWesternDigits((obj["statusText"] as? String)?.trim().orEmpty())
+          val scoreText = SportsHtmlToolkit.toWesternDigits((obj["scoreText"] as? String)?.trim().orEmpty())
+          val (status, liveMinute) = SportsHtmlToolkit.inferMatchStatus(statusText)
+          val scoreMatch = Regex("(\\d{1,2})\\s*[-:–—]\\s*(\\d{1,2})").find(scoreText)
+          val allowScore = (status == MatchStatus.LIVE || status == MatchStatus.FINISHED) && scoreMatch != null
+
+          val (kickoffEpochMs, kickoffCairo24) = SportsHtmlToolkit.parseKickoffToCairo(
+            isoOrAttr = "",
+            visibleTimeText = timeText,
+            sourceTimeZone = SportsHtmlToolkit.CAIRO_TZ
+          )
+
+          results.add(
+            SportsMatch(
+              id = watchUrl.ifBlank { "yacine_${i}_${homeTeam}_$awayTeam" },
+              sourceId = config.id,
+              sourceName = config.name,
+              sourceRole = config.sourceRole,
+              adapterType = SportsAdapterType.YACINE,
+              matchUrl = watchUrl,
+              homeTeam = homeTeam,
+              awayTeam = awayTeam,
+              homeLogoUrl = SportsHtmlToolkit.resolveUrl(config.baseUrl, (obj["homeLogo"] as? String).orEmpty()),
+              awayLogoUrl = SportsHtmlToolkit.resolveUrl(config.baseUrl, (obj["awayLogo"] as? String).orEmpty()),
+              leagueName = (obj["leagueName"] as? String)?.trim().orEmpty(),
+              kickoffEpochMs = kickoffEpochMs,
+              kickoffTimeCairo24 = kickoffCairo24,
+              status = status,
+              statusText = statusText,
+              liveMinute = liveMinute,
+              scoreHome = if (allowScore) scoreMatch!!.groupValues[1] else "",
+              scoreAway = if (allowScore) scoreMatch!!.groupValues[2] else ""
+            )
+          )
+        }
+      } catch (_: Throwable) {
+      }
+      return results
+    }
+  }
+}
+
+/**
+ * Generic adapter for any custom sports URL added later by the user in Admin Settings.
  */
 class GenericSportsSiteAdapter(config: SportsSourceConfig) : BaseSportsHtmlAdapter(config)
+
+/**
+ * Zero-dependency, lightweight pure-Kotlin JSON parser used by GoalAdapter (__NEXT_DATA__)
+ * and YacineAdapter (rendered DOM JSON) so parsing works identically on Android 7+, Android 13,
+ * and local JVM unit tests without relying on Android SDK org.json stubs.
+ */
+internal object SportsMiniJsonParser {
+  fun parse(raw: String): Any? {
+    val p = Cursor(raw)
+    return p.parseValue()
+  }
+
+  private class Cursor(private val s: String) {
+    private var i = 0
+
+    private fun skipWs() {
+      while (i < s.length && s[i] <= ' ') i++
+    }
+
+    fun parseValue(): Any? {
+      skipWs()
+      if (i >= s.length) return null
+      return when (s[i]) {
+        '{' -> parseObject()
+        '[' -> parseArray()
+        '"' -> parseString()
+        't' -> if (s.startsWith("true", i)) { i += 4; true } else null
+        'f' -> if (s.startsWith("false", i)) { i += 5; false } else null
+        'n' -> if (s.startsWith("null", i)) { i += 4; null } else null
+        else -> parseNumber()
+      }
+    }
+
+    private fun parseObject(): Map<String, Any?> {
+      val map = LinkedHashMap<String, Any?>()
+      i++ // '{'
+      skipWs()
+      if (i < s.length && s[i] == '}') { i++; return map }
+      while (i < s.length) {
+        skipWs()
+        if (i >= s.length || s[i] != '"') break
+        val key = parseString()
+        skipWs()
+        if (i >= s.length || s[i] != ':') break
+        i++
+        val value = parseValue()
+        map[key] = value
+        skipWs()
+        if (i < s.length && s[i] == ',') { i++; continue }
+        if (i < s.length && s[i] == '}') { i++; break }
+        break
+      }
+      return map
+    }
+
+    private fun parseArray(): List<Any?> {
+      val list = ArrayList<Any?>()
+      i++ // '['
+      skipWs()
+      if (i < s.length && s[i] == ']') { i++; return list }
+      while (i < s.length) {
+        list.add(parseValue())
+        skipWs()
+        if (i < s.length && s[i] == ',') { i++; continue }
+        if (i < s.length && s[i] == ']') { i++; break }
+        break
+      }
+      return list
+    }
+
+    private fun parseString(): String {
+      val sb = StringBuilder()
+      i++ // opening '"'
+      while (i < s.length) {
+        val ch = s[i++]
+        when (ch) {
+          '"' -> return sb.toString()
+          '\\' -> {
+            if (i >= s.length) break
+            when (val esc = s[i++]) {
+              '"', '\\', '/' -> sb.append(esc)
+              'b' -> sb.append('\b')
+              'f' -> sb.append('\u000C')
+              'n' -> sb.append('\n')
+              'r' -> sb.append('\r')
+              't' -> sb.append('\t')
+              'u' -> {
+                if (i + 4 <= s.length) {
+                  val hex = s.substring(i, i + 4).toIntOrNull(16)
+                  if (hex != null) sb.append(hex.toChar())
+                  i += 4
+                }
+              }
+              else -> sb.append(esc)
+            }
+          }
+          else -> sb.append(ch)
+        }
+      }
+      return sb.toString()
+    }
+
+    private fun parseNumber(): String {
+      val start = i
+      while (i < s.length && s[i] in "0123456789+-.eE") i++
+      return s.substring(start, i)
+    }
+  }
+}

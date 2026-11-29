@@ -1,5 +1,8 @@
 package com.example.sports
 
+import android.app.ActivityManager
+import android.content.Context
+import android.os.Build
 import com.example.data.AppDiagnosticsLogger
 import com.example.data.TvPreferencesRepository
 import com.example.model.MatchDetailsBundle
@@ -9,27 +12,58 @@ import com.example.model.MergedSportsMatch
 import com.example.model.ResolvedSportsStream
 import com.example.model.SourceFetchError
 import com.example.model.SourceType
+import com.example.model.SportsAdapterType
 import com.example.model.SportsMatch
 import com.example.model.SportsMatchDetails
+import com.example.model.SportsSourceConfig
+import com.example.model.SportsSourceRole
 import com.example.model.SportsStreamOption
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.supervisorScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import java.util.concurrent.ConcurrentHashMap
 
 /**
- * Coordinates parallel fetching across all enabled SPORTS-only sources,
- * 60-second in-memory caching, isolated per-source error tracking,
- * cross-source match merging, details aggregation, and direct stream extraction.
+ * Coordinates parallel fetching across all enabled SPORTS-only sources (STREAMS + SCORES):
+ * - Progressive emission via [onPartialUpdate]: fast sources (Goal, Prof Match, LiveHD, Yalla Shoot)
+ *   render immediately in 1-2s without waiting for slow/failing sources (EgyLive timeout or Yacine WebView).
+ * - Concurrency cap: 3 on low-RAM devices (e.g., Android 7 / 1 GB RAM), 6 on normal devices.
+ * - Fresh in-memory feed cache: 60 seconds.
+ * - Per-source stale cache up to 10 minutes: if a source times out or fails, its last good matches
+ *   stay visible with a compact `"اسم المصدر: بيانات قديمة"` warning instead of dropping matches.
+ * - Always rethrows [CancellationException] so composition/lifecycle cancellation is NEVER logged
+ *   or displayed as a source failure.
+ * - Strictly enforces that SCORES sources NEVER produce streams or play buttons.
  */
 class SportsMatchesRepository(
-  private val prefsRepository: TvPreferencesRepository
+  private val prefsRepository: TvPreferencesRepository,
+  private val appContext: Context? = null,
+  private val adapterFactory: (SportsSourceConfig) -> SportsSourceAdapter = { cfg ->
+    SportsAdapterFactory.create(cfg, appContext)
+  },
+  private val clockMs: () -> Long = { System.currentTimeMillis() },
+  private val sourcesProvider: () -> List<SportsSourceConfig> = { prefsRepository.getSportsSources() },
+  private val lowRamOverride: Boolean? = null
 ) {
 
   companion object {
     const val CACHE_TTL_MS = 60_000L
+    const val STALE_CACHE_TTL_MS = 10L * 60L * 1000L // 10 minutes per-source stale retention
+    const val LOW_RAM_CONCURRENCY = 3
+    const val NORMAL_CONCURRENCY = 6
   }
+
+  private data class CachedSourceEntry(
+    val matches: List<SportsMatch>,
+    val fetchedAtMs: Long
+  )
+
+  private val perSourceCache = ConcurrentHashMap<String, CachedSourceEntry>()
 
   @Volatile
   private var cachedSnapshot: MatchesFeedSnapshot? = null
@@ -37,24 +71,68 @@ class SportsMatchesRepository(
   @Volatile
   private var cachedSourcesSignature: String = ""
 
-  fun invalidateCache() {
+  /**
+   * Invalidates the 60s fresh snapshot cache (for manual refresh or settings changes).
+   * Keeps per-source stale cache entries intact unless [clearStaleCache] is true.
+   */
+  fun invalidateCache(clearStaleCache: Boolean = false) {
     cachedSnapshot = null
     cachedSourcesSignature = ""
+    if (clearStaleCache) {
+      perSourceCache.clear()
+    }
+  }
+
+  fun isLowRamDevice(): Boolean {
+    lowRamOverride?.let { return it }
+    if (prefsRepository.isLightweightModeEnabled()) return true
+    if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.N_MR1) return true
+    val ctx = appContext ?: return false
+    return try {
+      val am = ctx.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+      am?.isLowRamDevice == true
+    } catch (_: Throwable) {
+      false
+    }
+  }
+
+  fun maxParallelSources(): Int = if (isLowRamDevice()) LOW_RAM_CONCURRENCY else NORMAL_CONCURRENCY
+
+  /**
+   * Orders sources so fast HTTP sources run first under low-RAM concurrency limits,
+   * while slower WebView/flaky sources run after without blocking initial UI rendering.
+   */
+  private fun fetchPriorityRank(cfg: SportsSourceConfig): Int = when (cfg.adapterType) {
+    SportsAdapterType.YALLA_SHOOT -> 0
+    SportsAdapterType.LIVE_HD -> 1
+    SportsAdapterType.PROF_MATCH -> 2
+    SportsAdapterType.GOAL -> 3
+    SportsAdapterType.GENERIC -> 4
+    SportsAdapterType.EGY_LIVE -> 5
+    SportsAdapterType.YACINE -> 6
   }
 
   /**
-   * Returns merged live + today matches from all enabled sports sources.
-   * Uses a 60-second in-memory cache unless [forceRefresh] is true or sports source configs changed.
+   * Fetches live, today, and finished matches across all enabled SPORTS sources in parallel
+   * with a concurrency cap (3 on low-RAM, 6 on normal devices), emitting progressive partial
+   * snapshots via [onPartialUpdate] as each source finishes so the screen loads in 1-2 seconds.
    */
-  suspend fun getMatchesFeed(forceRefresh: Boolean = false): MatchesFeedSnapshot = withContext(Dispatchers.IO) {
-    val enabledSources = prefsRepository.getSportsSources()
+  suspend fun getMatchesFeed(
+    forceRefresh: Boolean = false,
+    onPartialUpdate: ((MatchesFeedSnapshot) -> Unit)? = null
+  ): MatchesFeedSnapshot = withContext(Dispatchers.IO) {
+    val enabledSources = sourcesProvider()
       .filter { it.enabled && it.sourceType == SourceType.SPORTS && it.baseUrl.isNotBlank() }
+      .sortedBy { fetchPriorityRank(it) }
 
-    val signature = enabledSources.joinToString("|") { "${it.id}:${it.baseUrl}:${it.adapterType.id}" }
-    val now = System.currentTimeMillis()
+    val signature = enabledSources.joinToString("|") {
+      "${it.id}:${it.baseUrl}:${it.adapterType.id}:${it.sourceRole.id}"
+    }
+    val now = clockMs()
     val existing = cachedSnapshot
     if (!forceRefresh &&
       existing != null &&
+      !existing.isPartial &&
       cachedSourcesSignature == signature &&
       (now - existing.fetchedAtMs) in 0 until CACHE_TTL_MS
     ) {
@@ -62,112 +140,182 @@ class SportsMatchesRepository(
     }
 
     if (enabledSources.isEmpty()) {
-      val emptySnap = MatchesFeedSnapshot(fetchedAtMs = now)
+      val emptySnap = MatchesFeedSnapshot(fetchedAtMs = now, isPartial = false, loadedSourcesCount = 0, totalSourcesCount = 0)
       cachedSnapshot = emptySnap
       cachedSourcesSignature = signature
       return@withContext emptySnap
     }
 
-    val perSourceResults = supervisorScope {
+    val semaphore = Semaphore(permits = maxParallelSources())
+    val totalSources = enabledSources.size
+    val lock = Any()
+    val completedMatchesBySource = LinkedHashMap<String, List<SportsMatch>>()
+    val completedErrors = mutableListOf<SourceFetchError>()
+    var completedCount = 0
+
+    // Pre-populate any valid cached source matches so a refresh never blanks out existing matches
+    for (src in enabledSources) {
+      val cached = perSourceCache[src.id]
+      if (cached != null && (now - cached.fetchedAtMs) in 0..STALE_CACHE_TTL_MS && cached.matches.isNotEmpty()) {
+        completedMatchesBySource[src.id] = cached.matches
+      }
+    }
+
+    fun buildCurrentSnapshot(isFinal: Boolean): MatchesFeedSnapshot {
+      val combinedRaw = mutableListOf<SportsMatch>()
+      val snapshotErrors: List<SourceFetchError>
+      val done: Int
+      synchronized(lock) {
+        completedMatchesBySource.values.forEach { combinedRaw.addAll(it) }
+        snapshotErrors = completedErrors.toList()
+        done = completedCount
+      }
+      val merged = SportsMatchMergerAndSelector.mergeAndSortMatches(combinedRaw)
+      return MatchesFeedSnapshot(
+        liveMatches = merged.filter { it.status == MatchStatus.LIVE },
+        todayMatches = merged.filter { it.status == MatchStatus.UPCOMING || it.status == MatchStatus.POSTPONED },
+        finishedMatches = merged.filter { it.status == MatchStatus.FINISHED },
+        sourceErrors = snapshotErrors,
+        fetchedAtMs = clockMs(),
+        isPartial = !isFinal && done < totalSources,
+        loadedSourcesCount = done,
+        totalSourcesCount = totalSources
+      )
+    }
+
+    supervisorScope {
       enabledSources.map { srcConfig ->
         async {
-          val adapter = SportsAdapterFactory.create(srcConfig)
-          try {
-            val matches = adapter.getTodayMatches()
-            Result.success(srcConfig to matches)
-          } catch (t: Throwable) {
-            val err = SourceFetchError(
-              sourceId = srcConfig.id,
-              sourceName = srcConfig.name,
-              url = srcConfig.baseUrl,
-              message = "المصدر مش شغال"
-            )
-            AppDiagnosticsLogger.log(
-              tag = "Matches",
-              message = "Fetch failed for [${srcConfig.name}] (${srcConfig.baseUrl}): ${t.message}",
-              isError = true
-            )
-            Result.failure<Pair<com.example.model.SportsSourceConfig, List<SportsMatch>>>(
-              SourceErrorWrapper(err)
-            )
+          semaphore.withPermit {
+            val adapter = adapterFactory(srcConfig)
+            try {
+              val matches = adapter.getTodayMatches()
+              val fetchedAt = clockMs()
+              if (matches.isNotEmpty() || !perSourceCache.containsKey(srcConfig.id)) {
+                perSourceCache[srcConfig.id] = CachedSourceEntry(matches = matches, fetchedAtMs = fetchedAt)
+              }
+              synchronized(lock) {
+                completedMatchesBySource[srcConfig.id] = matches
+                completedCount++
+              }
+            } catch (ce: CancellationException) {
+              // NEVER report coroutine cancellation as a source failure
+              throw ce
+            } catch (t: Throwable) {
+              val failTime = clockMs()
+              val staleEntry = perSourceCache[srcConfig.id]
+              val staleAgeMs = if (staleEntry != null) failTime - staleEntry.fetchedAtMs else Long.MAX_VALUE
+              if (staleEntry != null && staleAgeMs in 0..STALE_CACHE_TTL_MS && staleEntry.matches.isNotEmpty()) {
+                val warn = SourceFetchError(
+                  sourceId = srcConfig.id,
+                  sourceName = srcConfig.name,
+                  url = srcConfig.baseUrl,
+                  message = "بيانات قديمة",
+                  isStale = true
+                )
+                AppDiagnosticsLogger.log(
+                  tag = "Matches",
+                  message = "[${srcConfig.name}] Fetch failed (${t.message}) -> serving ${staleEntry.matches.size} stale cached matches (age=${staleAgeMs / 1000}s)",
+                  isError = false
+                )
+                synchronized(lock) {
+                  completedMatchesBySource[srcConfig.id] = staleEntry.matches
+                  completedErrors.add(warn)
+                  completedCount++
+                }
+              } else {
+                val err = SourceFetchError(
+                  sourceId = srcConfig.id,
+                  sourceName = srcConfig.name,
+                  url = srcConfig.baseUrl,
+                  message = "المصدر مش شغال",
+                  isStale = false
+                )
+                AppDiagnosticsLogger.log(
+                  tag = "Matches",
+                  message = "Fetch failed for [${srcConfig.name}] (${srcConfig.baseUrl}): ${t.message}",
+                  isError = true
+                )
+                synchronized(lock) {
+                  completedMatchesBySource.remove(srcConfig.id)
+                  completedErrors.add(err)
+                  completedCount++
+                }
+              }
+            }
+
+            // Emit progressive update immediately after each source finishes
+            if (onPartialUpdate != null) {
+              val partial = buildCurrentSnapshot(isFinal = false)
+              onPartialUpdate(partial)
+            }
           }
         }
       }.awaitAll()
     }
 
-    val allRawMatches = mutableListOf<SportsMatch>()
-    val errors = mutableListOf<SourceFetchError>()
-
-    for (res in perSourceResults) {
-      res.onSuccess { (_, matches) ->
-        allRawMatches.addAll(matches)
-      }.onFailure { throwable ->
-        if (throwable is SourceErrorWrapper) {
-          errors.add(throwable.error)
-        }
-      }
-    }
-
-    val merged = SportsMatchMergerAndSelector.mergeAndSortMatches(allRawMatches)
-    val liveList = merged.filter { it.status == MatchStatus.LIVE }
-    val nonLiveList = merged.filter { it.status != MatchStatus.LIVE }
-
-    val snapshot = MatchesFeedSnapshot(
-      liveMatches = liveList,
-      todayMatches = nonLiveList,
-      sourceErrors = errors,
-      fetchedAtMs = System.currentTimeMillis()
-    )
+    val snapshot = buildCurrentSnapshot(isFinal = true)
     cachedSnapshot = snapshot
     cachedSourcesSignature = signature
 
     AppDiagnosticsLogger.log(
       tag = "Matches",
-      message = "Fetched sports feed: sources=${enabledSources.size}, live=${liveList.size}, today=${nonLiveList.size}, errors=${errors.size}"
+      message = "Fetched sports feed: sources=${enabledSources.size}, concurrency=${maxParallelSources()}, live=${snapshot.liveMatches.size}, today=${snapshot.todayMatches.size}, finished=${snapshot.finishedMatches.size}, notices=${snapshot.sourceErrors.size}"
     )
     snapshot
   }
 
   /**
-   * Loads real match details and streams from every source attached to [mergedMatch] in parallel.
-   * Auto-selects the recommended stream using Arabic -> 480p (or remembered user preference).
+   * Loads real match details from attached sources and streams ONLY from STREAMS sources.
+   * SCORES sources NEVER produce streams or a play button.
    */
   suspend fun fetchMatchDetailsBundle(mergedMatch: MergedSportsMatch): MatchDetailsBundle = withContext(Dispatchers.IO) {
-    val allSourcesById = prefsRepository.getSportsSources().associateBy { it.id }
+    val allSourcesById = sourcesProvider().associateBy { it.id }
     val errors = mutableListOf<SourceFetchError>()
-    val fetchedDetails = mutableListOf<SportsMatchDetails>()
+    val fetchedDetails = mutableListOf<Pair<SportsSourceConfig, SportsMatchDetails>>()
     val allStreams = mutableListOf<SportsStreamOption>()
+    val semaphore = Semaphore(permits = maxParallelSources())
 
     val tasks = supervisorScope {
       mergedMatch.sourceRefs.map { ref ->
         async {
-          val cfg = allSourcesById[ref.sourceId] ?: return@async null
-          val adapter = SportsAdapterFactory.create(cfg)
-          try {
-            val details = adapter.getMatchDetails(ref.matchUrl)
-            val streams = adapter.getStreams(ref.matchUrl)
-            Triple(cfg, details, streams)
-          } catch (t: Throwable) {
-            val err = SourceFetchError(
-              sourceId = cfg.id,
-              sourceName = cfg.name,
-              url = ref.matchUrl,
-              message = "المصدر مش شغال"
-            )
-            AppDiagnosticsLogger.log(
-              tag = "Matches",
-              message = "Match details failed for [${cfg.name}] (${ref.matchUrl}): ${t.message}",
-              isError = true
-            )
-            synchronized(errors) { errors.add(err) }
-            null
+          semaphore.withPermit {
+            val cfg = allSourcesById[ref.sourceId] ?: return@withPermit null
+            val adapter = adapterFactory(cfg)
+            try {
+              val details = adapter.getMatchDetails(ref.matchUrl)
+              // Strict role enforcement: SCORES sources NEVER fetch or create streams
+              val streams = if (cfg.sourceRole == SportsSourceRole.STREAMS && ref.sourceRole == SportsSourceRole.STREAMS) {
+                adapter.getStreams(ref.matchUrl)
+              } else {
+                emptyList()
+              }
+              Triple(cfg, details, streams)
+            } catch (ce: CancellationException) {
+              throw ce
+            } catch (t: Throwable) {
+              val err = SourceFetchError(
+                sourceId = cfg.id,
+                sourceName = cfg.name,
+                url = ref.matchUrl,
+                message = "المصدر مش شغال",
+                isStale = false
+              )
+              AppDiagnosticsLogger.log(
+                tag = "Matches",
+                message = "Match details failed for [${cfg.name}] (${ref.matchUrl}): ${t.message}",
+                isError = true
+              )
+              synchronized(errors) { errors.add(err) }
+              null
+            }
           }
         }
       }.awaitAll()
     }
 
     for (triple in tasks.filterNotNull()) {
-      triple.second?.let { fetchedDetails.add(it) }
+      triple.second?.let { fetchedDetails.add(triple.first to it) }
       allStreams.addAll(triple.third)
     }
 
@@ -201,41 +349,69 @@ class SportsMatchesRepository(
     )
   }
 
+  private fun detailsPriorityRank(cfg: SportsSourceConfig): Int = when {
+    cfg.adapterType == SportsAdapterType.GOAL -> 0
+    cfg.adapterType == SportsAdapterType.PROF_MATCH -> 1
+    cfg.sourceRole == SportsSourceRole.SCORES -> 2
+    else -> 3
+  }
+
   private fun mergeMatchDetails(
     base: MergedSportsMatch,
-    detailsList: List<SportsMatchDetails>
+    detailsWithConfig: List<Pair<SportsSourceConfig, SportsMatchDetails>>
   ): SportsMatchDetails {
+    val ordered = detailsWithConfig.sortedBy { detailsPriorityRank(it.first) }.map { it.second }
+
     val allCommentators = buildList {
       if (base.commentatorName.isNotBlank()) add(base.commentatorName)
-      detailsList.flatMap { it.commentators }.forEach { c ->
+      ordered.flatMap { it.commentators }.forEach { c ->
         if (c.isNotBlank() && none { it.equals(c, ignoreCase = true) }) add(c)
       }
     }
-    val bestGoals = detailsList.maxByOrNull { it.goals.size }?.goals.orEmpty()
-    val bestLineups = detailsList.maxByOrNull { it.lineups.size }?.lineups.orEmpty()
-    val dateTimeCairo = detailsList.firstOrNull { it.matchDateTimeCairo.isNotBlank() }?.matchDateTimeCairo
+    val bestGoals = ordered.maxByOrNull { it.goals.size }?.goals.orEmpty()
+    val bestLineups = ordered.maxByOrNull { it.lineups.sumOf { l -> l.players.size } }?.lineups.orEmpty()
+    val bestSummary = ordered.firstOrNull { it.summaryText.length >= 20 }?.summaryText.orEmpty()
+    val dateTimeCairo = ordered.firstOrNull { it.matchDateTimeCairo.isNotBlank() }?.matchDateTimeCairo
       ?: if (base.kickoffEpochMs > 0L) SportsHtmlToolkit.formatCairoDateTime24(base.kickoffEpochMs)
       else base.kickoffTimeCairo24
+
+    val resolvedStatus = ordered.firstOrNull { it.status == MatchStatus.LIVE }?.status
+      ?: ordered.firstOrNull { it.status == MatchStatus.FINISHED }?.status
+      ?: base.status
+
+    val allowScore = resolvedStatus == MatchStatus.LIVE || resolvedStatus == MatchStatus.FINISHED
+    val scoreSource = if (allowScore) {
+      ordered.firstOrNull { it.scoreHome.isNotBlank() && it.scoreAway.isNotBlank() }
+    } else null
+
+    val resolvedScoreHome = if (allowScore) {
+      scoreSource?.scoreHome ?: base.scoreHome
+    } else ""
+    val resolvedScoreAway = if (allowScore) {
+      scoreSource?.scoreAway ?: base.scoreAway
+    } else ""
 
     return SportsMatchDetails(
       homeTeam = base.homeTeam,
       awayTeam = base.awayTeam,
-      homeLogoUrl = base.homeLogoUrl.ifBlank { detailsList.firstOrNull { it.homeLogoUrl.isNotBlank() }?.homeLogoUrl.orEmpty() },
-      awayLogoUrl = base.awayLogoUrl.ifBlank { detailsList.firstOrNull { it.awayLogoUrl.isNotBlank() }?.awayLogoUrl.orEmpty() },
-      leagueName = base.leagueName.ifBlank { detailsList.firstOrNull { it.leagueName.isNotBlank() }?.leagueName.orEmpty() },
-      leagueLogoUrl = base.leagueLogoUrl.ifBlank { detailsList.firstOrNull { it.leagueLogoUrl.isNotBlank() }?.leagueLogoUrl.orEmpty() },
+      homeLogoUrl = base.homeLogoUrl.ifBlank { ordered.firstOrNull { it.homeLogoUrl.isNotBlank() }?.homeLogoUrl.orEmpty() },
+      awayLogoUrl = base.awayLogoUrl.ifBlank { ordered.firstOrNull { it.awayLogoUrl.isNotBlank() }?.awayLogoUrl.orEmpty() },
+      leagueName = base.leagueName.ifBlank { ordered.firstOrNull { it.leagueName.isNotBlank() }?.leagueName.orEmpty() },
+      leagueLogoUrl = base.leagueLogoUrl.ifBlank { ordered.firstOrNull { it.leagueLogoUrl.isNotBlank() }?.leagueLogoUrl.orEmpty() },
       matchDateTimeCairo = dateTimeCairo,
-      status = detailsList.firstOrNull { it.status == MatchStatus.LIVE }?.status ?: base.status,
-      liveMinute = detailsList.firstOrNull { it.liveMinute.isNotBlank() }?.liveMinute ?: base.liveMinute,
-      scoreHome = detailsList.firstOrNull { it.scoreHome.isNotBlank() }?.scoreHome ?: base.scoreHome,
-      scoreAway = detailsList.firstOrNull { it.scoreAway.isNotBlank() }?.scoreAway ?: base.scoreAway,
-      stadiumName = base.stadiumName.ifBlank { detailsList.firstOrNull { it.stadiumName.isNotBlank() }?.stadiumName.orEmpty() },
-      channelName = base.channelName.ifBlank { detailsList.firstOrNull { it.channelName.isNotBlank() }?.channelName.orEmpty() },
+      status = resolvedStatus,
+      statusText = ordered.firstOrNull { it.statusText.isNotBlank() }?.statusText ?: base.statusText,
+      liveMinute = if (resolvedStatus == MatchStatus.LIVE) {
+        ordered.firstOrNull { it.liveMinute.isNotBlank() }?.liveMinute ?: base.liveMinute
+      } else "",
+      scoreHome = resolvedScoreHome,
+      scoreAway = resolvedScoreAway,
+      stadiumName = base.stadiumName.ifBlank { ordered.firstOrNull { it.stadiumName.isNotBlank() }?.stadiumName.orEmpty() },
+      channelName = base.channelName.ifBlank { ordered.firstOrNull { it.channelName.isNotBlank() }?.channelName.orEmpty() },
       commentators = allCommentators,
+      summaryText = bestSummary,
       goals = bestGoals,
       lineups = bestLineups
     )
   }
-
-  private class SourceErrorWrapper(val error: SourceFetchError) : Exception(error.message)
 }
