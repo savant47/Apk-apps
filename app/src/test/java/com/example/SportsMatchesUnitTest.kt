@@ -826,76 +826,101 @@ class SportsMatchesUnitTest {
 
   @Test
   fun ahlyVsPrimeiroDeAgosto_4_0_normalizesAndMergesAcrossArabicAndEnglishSources() {
-    // 1. All variants of Primeiro de Agosto (أول أغسطس / بريميرو دي أغوستو / 1º de Agosto) normalize identically
+    // 1. All variants of Primeiro de Agosto (أول أغسطس / بريميرو دي أغوستو / بريميرو دي اوجوستو / 1º de Agosto) normalize identically
     val normArabic1 = SportsMatchMergerAndSelector.normalizeTeamName("أول أغسطس")
     val normArabic2 = SportsMatchMergerAndSelector.normalizeTeamName("بريميرو دي أغوستو (أنجولا)")
+    val normArabic3 = SportsMatchMergerAndSelector.normalizeTeamName("بريميرو دي اوجوستو")
     val normEnglish1 = SportsMatchMergerAndSelector.normalizeTeamName("Primeiro de Agosto")
     val normEnglish2 = SportsMatchMergerAndSelector.normalizeTeamName("1º de Agosto")
     assertEquals("primeiro de agosto", normArabic1)
     assertEquals(normArabic1, normArabic2)
+    assertEquals(normArabic1, normArabic3)
     assertEquals(normArabic1, normEnglish1)
     assertEquals(normArabic1, normEnglish2)
 
-    // 2. Yalla Shoot card with separate span.RS-goals elements ("4" and "0") parses 4-0 FINISHED properly
+    // 2. Yalla Shoot multiple cards sharing the same channel href (/sport-hd3/) must NOT drop Al Ahly vs Primeiro de Agosto (4-0)
     val yallaCfg = SportsSourceConfig.DEFAULT_SPORTS_SOURCES.first { it.adapterType == SportsAdapterType.YALLA_SHOOT }
     val yallaHtml = """
       <html><body>
         <div class="AY_Match finished">
-          <a href="https://yalla-shoot.direct/matches/ahly-vs-agosto/"></a>
+          <a href="https://w8.mkooraa.com/sport-hd3/"></a>
+          <div class="MT_Team TM1"><div class="TM_Name">اتحاد العاصمة</div></div>
+          <div class="MT_Data">
+            <span class="MT_Time">03:00 PM</span>
+            <div class="MT_Result"><span class="RS-goals">2</span><span>-</span><span class="RS-goals">1</span></div>
+            <div class="MT_Stat">انتهت</div>
+          </div>
+          <div class="MT_Team TM2"><div class="TM_Name">ريال باماكو</div></div>
+          <div class="MT_Info"><ul><li>beIN Sports HD 3</li><li>غير معروف</li><li><div class="TourName">أفريقيا, الكونفدرالية الافريقية</div></li></ul></div>
+        </div>
+        <div class="AY_Match finished">
+          <a href="https://w8.mkooraa.com/sport-hd3/"></a>
           <div class="MT_Team TM1"><div class="TM_Name">الأهلي</div></div>
           <div class="MT_Data">
             <span class="MT_Time">06:00 PM</span>
-            <div class="MT_Result"><span class="RS-goals">4</span><span class="RS-goals">0</span></div>
+            <div class="MT_Result"><span class="RS-goals">4</span><span>-</span><span class="RS-goals">0</span></div>
             <div class="MT_Stat">انتهت</div>
           </div>
-          <div class="MT_Team TM2"><div class="TM_Name">أول أغسطس</div></div>
-          <div class="MT_Info"><ul><li>دوري أبطال أفريقيا</li></ul></div>
+          <div class="MT_Team TM2"><div class="TM_Name">بريميرو دي اوجوستو</div></div>
+          <div class="MT_Info"><ul><li>beIN Sports HD 3</li><li>غير معروف</li><li><div class="TourName">أفريقيا, الكونفدرالية الافريقية</div></li></ul></div>
         </div>
       </body></html>
     """.trimIndent()
     val yallaMatches = YallaShootAdapter(yallaCfg).parseMatchesDocument(Jsoup.parse(yallaHtml, yallaCfg.baseUrl))
-    assertEquals(1, yallaMatches.size)
-    assertEquals(MatchStatus.FINISHED, yallaMatches[0].status)
-    assertEquals(4, yallaMatches[0].homeScore)
-    assertEquals(0, yallaMatches[0].awayScore)
+    assertEquals(2, yallaMatches.size)
+    val ahlyYalla = yallaMatches.first { it.homeTeam == "الأهلي" }
+    assertEquals(MatchStatus.FINISHED, ahlyYalla.status)
+    assertEquals(4, ahlyYalla.homeScore)
+    assertEquals(0, ahlyYalla.awayScore)
 
-    // 3. Goal __NEXT_DATA__ fixture with Al Ahly 4 - 0 بريميرو دي أغوستو is extracted and merges with Yalla Shoot
-    val goalCfg = SportsSourceConfig.DEFAULT_SPORTS_SOURCES.first { it.adapterType == SportsAdapterType.GOAL }
-    val goalNextDataHtml = """
+    // 3. LiveHD locked finished card without <a href> is kept as FINISHED match
+    val liveHdCfg = SportsSourceConfig.DEFAULT_SPORTS_SOURCES.first { it.adapterType == SportsAdapterType.LIVE_HD }
+    val liveHdHtml = """
       <html><body>
-        <script id="__NEXT_DATA__" type="application/json">
-        {
-          "props": {
-            "pageProps": {
-              "liveScores": [
-                {
-                  "competition": { "name": "دوري أبطال أفريقيا" },
-                  "matches": [
-                    {
-                      "id": "caf_ahly_agosto_2026",
-                      "status": "RESULT",
-                      "stateText": "انتهت",
-                      "startDate": "2026-11-29T18:00:00+02:00",
-                      "home": { "name": "الأهلي", "score": 4 },
-                      "away": { "name": "بريميرو دي أغوستو", "score": 0 },
-                      "url": "/ar/match/al-ahly-vs-primeiro-de-agosto/caf_ahly_agosto_2026"
-                    }
-                  ]
-                }
-              ]
-            }
-          }
-        }
-        </script>
+        <div class="AY_Match finished AY_MatchLocked">
+          <div class="MT_Team TM1"><div class="TM_Name">الاهلي المصري</div></div>
+          <div class="MT_Data">
+            <span class="MT_Time">06:00 PM</span>
+            <div class="MT_Result"><span class="RS-goals">0</span><span class="RS-goals">0</span></div>
+            <div class="MT_Stat">انتهت</div>
+          </div>
+          <div class="MT_Team TM2"><div class="TM_Name">بريميرو دي اوجوستو</div></div>
+          <div class="MT_Info"><ul><li>دوري أبطال أفريقيا</li></ul></div>
+        </div>
       </body></html>
     """.trimIndent()
-    val goalMatches = GoalAdapter(goalCfg).parseMatchesDocument(Jsoup.parse(goalNextDataHtml, goalCfg.baseUrl))
+    val liveHdMatches = LiveHdAdapter(liveHdCfg).parseMatchesDocument(Jsoup.parse(liveHdHtml, liveHdCfg.baseUrl))
+    assertEquals(1, liveHdMatches.size)
+    assertEquals(MatchStatus.FINISHED, liveHdMatches[0].status)
+
+    // 4. Goal Arabic live-scores DOM (div.fco-match-list-item) + __NEXT_DATA__ with الأهلي 4 - 0 بريميرو دي اوجوستو
+    val goalCfg = SportsSourceConfig.DEFAULT_SPORTS_SOURCES.first { it.adapterType == SportsAdapterType.GOAL }
+    val goalHtml = """
+      <html><body>
+        <div class="fco-match-list-item" data-match-id="nDyOIbGAdiieisfXYfB85" data-match-status="RESULT">
+          <a href="/ar/match/%D8%A7%D9%84%D8%A3%D9%87%D9%84%D9%8A-vs-%D8%A8%D8%B1%D9%8A%D9%85%D9%8A%D8%B1%D9%88/nDyOIbGAdiieisfXYfB85">
+            <div class="fco-match-state"><div class="fco-match-state__label">انتهت</div></div>
+            <div class="fco-match-team" data-side="team-a">
+              <div class="fco-team-name fco-long-name">الأهلي</div>
+            </div>
+            <div class="fco-match-scores">
+              <div class="fco-team-score" data-side="team-a"><span class="fco-team-score__value">4</span></div>
+              <div class="fco-team-score" data-side="team-b"><span class="fco-team-score__value">0</span></div>
+            </div>
+            <div class="fco-match-team" data-side="team-b">
+              <div class="fco-team-name fco-long-name">بريميرو دي اوجوستو</div>
+            </div>
+          </a>
+        </div>
+      </body></html>
+    """.trimIndent()
+    val goalMatches = GoalAdapter(goalCfg).parseMatchesDocument(Jsoup.parse(goalHtml, goalCfg.baseUrl))
     assertEquals(1, goalMatches.size)
     assertEquals(MatchStatus.FINISHED, goalMatches[0].status)
     assertEquals(4, goalMatches[0].homeScore)
     assertEquals(0, goalMatches[0].awayScore)
 
-    val merged = SportsMatchMergerAndSelector.mergeAndSortMatches(yallaMatches + goalMatches)
+    val merged = SportsMatchMergerAndSelector.mergeAndSortMatches(listOf(ahlyYalla) + liveHdMatches + goalMatches)
     assertEquals(1, merged.size)
     assertEquals(MatchStatus.FINISHED, merged[0].status)
     assertEquals(4, merged[0].homeScore)

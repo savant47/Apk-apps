@@ -64,11 +64,12 @@ object SportsMatchMergerAndSelector {
       "primeiro de agosto",
       "أول أغسطس", "اول اغسطس", "أول اغسطس", "اول أغسطس",
       "بريميرو دي أغوستو", "بريميرو دي اغوستو", "بريميرو دي أجوستو", "بريميرو دي اجوستو",
+      "بريميرو دي اوجوستو", "بريميرو دي أوجوستو", "بريميرو دى اوجوستو", "بريميرو دى أوجوستو",
       "بريميرو دى اغسطس", "بريميرو دي أغسطس", "بريميرو دى اجوستو",
       "primeiro de agosto", "1 de agosto", "1º de agosto", "1o de agosto",
       "cd primeiro de agosto", "clube desportivo primeiro de agosto", "primero de agosto"
     )
-    register("petro atletico", "بترو أتلتيكو", "بترو اتلتيكو", "أتلتيكو بتروليوس", "petro atletico", "petro de luanda", "atletico petroleos")
+    register("petro atletico", "بترو أتلتيكو", "بترو اتلتيكو", "بترو اتليتكو", "بترو أتليتكو", "أتلتيكو بتروليوس", "petro atletico", "petro de luanda", "atletico petroleos")
     register("tp mazembe", "مازيمبي", "تي بي مازيمبي", "مازيمبى", "tp mazembe", "mazembe")
     register("simba", "سيمبا", "سيمبا التنزاني", "simba", "simba sc")
     register("young africans", "يانج أفريكانز", "يانغ أفريكانز", "يانج افريكانز", "young africans", "yanga")
@@ -88,6 +89,10 @@ object SportsMatchMergerAndSelector {
     register("kaizer chiefs", "كايزر تشيفز", "kaizer chiefs")
     register("stade malien", "الملعب المالي", "stade malien")
     register("sagrada esperanca", "ساجرادا", "ساغرادا إسبيرانسا", "sagrada esperanca")
+    register("black bulls", "بلاك بولز", "بلاك بولز مابوتو", "black bulls", "black bulls maputo", "associação black bulls")
+    register("nouadhibou", "نواذيبو", "إف سي نواذيبو", "اف سي نواذيبو", "fc nouadhibou", "nouadhibou")
+    register("horoya", "حوريا", "حوريا كوناكري", "horoya", "horoya ac")
+    register("real bamako", "ريال باماكو", "اس ريال باماكو", "real bamako", "as real bamako")
     register("zamalek", "الزمالك", "نادي الزمالك", "الزمالك المصري", "zamalek", "zamalek sc")
     register("pyramids", "بيراميدز", "بيراميدز اف سي", "pyramids", "pyramids fc")
     register("al masry", "المصري", "المصري البورسعيدي", "al masry", "masry")
