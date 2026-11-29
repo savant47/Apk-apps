@@ -1,0 +1,465 @@
+package com.example.ui
+
+import android.annotation.SuppressLint
+import android.graphics.Color as AndroidColor
+import android.net.http.SslError
+import android.os.Build
+import android.view.ViewGroup
+import android.webkit.DownloadListener
+import android.webkit.SslErrorHandler
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import com.example.data.AppDiagnosticsLogger
+import com.example.data.TvPreferencesRepository
+import com.example.sports.SportsAdBlockPolicy
+import com.example.sports.SportsHtmlToolkit
+import com.example.ui.theme.AppColors
+import com.example.ui.theme.AppRadius
+import com.example.ui.theme.toWesternDigits
+import kotlinx.coroutines.delay
+import java.io.ByteArrayInputStream
+
+/**
+ * Hardened Zero-Escape Sports Embed WebView Player.
+ *
+ * Security & Ad-Lockdown guarantees:
+ * - Total block on ALL external links, popups, new windows, intents, market links, and downloads.
+ * - Sub-resource ad/tracker blocker using the user's editable ad-domain list (when AdBlock is ON).
+ * - Lightweight CSS/JS shield hiding ad overlays and neutralizing window.open / target="_blank".
+ * - Full-bleed Compose click-hijack shield over the WebView so invisible ad layers can NEVER be clicked;
+ *   all playback actions route safely to the HTML5 <video> element via JS.
+ * - Sniffs real .m3u8/.mp4 network streams loaded inside the embed so it can upgrade seamlessly to
+ *   NativeTvExoPlayer (with 400% clean audio boost).
+ * - Full WebView teardown on exit to protect 1 GB RAM Android 7 devices.
+ */
+@SuppressLint("SetJavaScriptEnabled")
+@Composable
+fun SportsEmbedWebViewPlayer(
+  matchTitle: String,
+  serverLabel: String,
+  embedUrl: String,
+  refererUrl: String,
+  repository: TvPreferencesRepository,
+  isFullscreen: Boolean,
+  onToggleFullscreen: () -> Unit,
+  onDirectStreamSniffed: (streamUrl: String, headers: Map<String, String>) -> Unit,
+  onBack: () -> Unit,
+  modifier: Modifier = Modifier
+) {
+  BackHandler(onBack = onBack)
+
+  val context = LocalContext.current
+  val adBlockEnabled by repository.adBlockEnabledFlow.collectAsState()
+  val adBlockDomains by repository.adBlockDomainsFlow.collectAsState()
+
+  var webViewRef by remember { mutableStateOf<WebView?>(null) }
+  var isPageLoading by remember(embedUrl) { mutableStateOf(true) }
+  var controlsVisible by remember { mutableStateOf(true) }
+  var controlsInteractionNonce by remember { mutableIntStateOf(0) }
+  var blockedOnThisStream by remember(embedUrl) { mutableIntStateOf(0) }
+  var isMuted by remember { mutableStateOf(false) }
+  var sniffedDirectUrl by remember(embedUrl) { mutableStateOf<String?>(null) }
+  var sniffedHeaders by remember(embedUrl) { mutableStateOf<Map<String, String>>(emptyMap()) }
+  var hasAutoUpgraded by remember(embedUrl) { mutableStateOf(false) }
+
+  val allowedHosts = remember(embedUrl, refererUrl) {
+    buildSet {
+      val embedHost = SportsAdBlockPolicy.extractHost(embedUrl)
+      if (embedHost.isNotBlank()) add(embedHost)
+      val refHost = SportsAdBlockPolicy.extractHost(refererUrl)
+      if (refHost.isNotBlank()) add(refHost)
+    }
+  }
+
+  // Auto-hide controls overlay after 5 seconds of inactivity
+  LaunchedEffect(controlsVisible, controlsInteractionNonce) {
+    if (controlsVisible) {
+      delay(5_000L)
+      controlsVisible = false
+    }
+  }
+
+  // Upgrade automatically to NativeTvExoPlayer if a real HLS/MP4 stream is intercepted
+  LaunchedEffect(sniffedDirectUrl) {
+    val found = sniffedDirectUrl
+    if (!found.isNullOrBlank() && !hasAutoUpgraded) {
+      hasAutoUpgraded = true
+      AppDiagnosticsLogger.log("Matches", "Upgrading embed to NativeTvExoPlayer stream=$found")
+      onDirectStreamSniffed(found, sniffedHeaders)
+    }
+  }
+
+  // Clean, full WebView release on dispose (critical for Android 7.1.2 1 GB RAM)
+  DisposableEffect(embedUrl) {
+    onDispose {
+      val wv = webViewRef
+      webViewRef = null
+      if (wv != null) {
+        try {
+          wv.onPause()
+          wv.stopLoading()
+          wv.loadUrl("about:blank")
+          wv.clearHistory()
+          wv.clearCache(false)
+          wv.removeAllViews()
+          wv.destroy()
+        } catch (_: Throwable) {
+        }
+      }
+    }
+  }
+
+  Box(
+    modifier = modifier
+      .fillMaxSize()
+      .background(Color.Black)
+      .testTag("sports_embed_webview_player")
+  ) {
+    AndroidView(
+      factory = { ctx ->
+        WebView(ctx).apply {
+          layoutParams = ViewGroup.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.MATCH_PARENT
+          )
+          setBackgroundColor(AndroidColor.BLACK)
+
+          settings.apply {
+            javaScriptEnabled = true
+            domStorageEnabled = true
+            mediaPlaybackRequiresUserGesture = false
+            // Total popup & multi-window lockdown
+            setSupportMultipleWindows(false)
+            javaScriptCanOpenWindowsAutomatically = false
+            allowFileAccess = false
+            allowContentAccess = false
+            cacheMode = WebSettings.LOAD_NO_CACHE
+            useWideViewPort = true
+            loadWithOverviewMode = true
+            userAgentString = SportsHtmlToolkit.DESKTOP_USER_AGENT
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+              mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+            }
+          }
+
+          // Block ALL file/APK downloads completely
+          setDownloadListener(DownloadListener { url, _, _, _, _ ->
+            blockedOnThisStream++
+            repository.incrementBlockedAdsCount(1)
+            AppDiagnosticsLogger.log("Matches", "Blocked download in sports embed: $url")
+          })
+
+          // Block ALL popups / window.open requests
+          webChromeClient = object : WebChromeClient() {
+            override fun onCreateWindow(
+              view: WebView?,
+              isDialog: Boolean,
+              isUserGesture: Boolean,
+              resultMsg: android.os.Message?
+            ): Boolean {
+              blockedOnThisStream++
+              repository.incrementBlockedAdsCount(1)
+              return false
+            }
+          }
+
+          webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+              val target = request?.url?.toString().orEmpty()
+              return handleNavigationDecision(target)
+            }
+
+            @Deprecated("Deprecated in Java")
+            override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean {
+              return handleNavigationDecision(url.orEmpty())
+            }
+
+            private fun handleNavigationDecision(targetUrl: String): Boolean {
+              val allowed = SportsAdBlockPolicy.isAllowedNavigationUrl(
+                targetUrl = targetUrl,
+                embedPageUrl = embedUrl,
+                allowedHosts = allowedHosts,
+                blocklistDomains = adBlockDomains,
+                adBlockEnabled = adBlockEnabled
+              )
+              if (!allowed) {
+                blockedOnThisStream++
+                repository.incrementBlockedAdsCount(1)
+                AppDiagnosticsLogger.log("Matches", "Blocked external/ad redirect: $targetUrl")
+                return true // Swallow navigation completely
+              }
+              return false
+            }
+
+            override fun shouldInterceptRequest(
+              view: WebView?,
+              request: WebResourceRequest?
+            ): WebResourceResponse? {
+              val reqUrl = request?.url?.toString().orEmpty()
+              if (reqUrl.isBlank()) return null
+
+              // 1. Block ad & tracker requests using editable blocklist
+              if (SportsAdBlockPolicy.isBlockedAdRequest(reqUrl, adBlockDomains, adBlockEnabled)) {
+                blockedOnThisStream++
+                repository.incrementBlockedAdsCount(1)
+                return WebResourceResponse(
+                  "text/plain",
+                  "utf-8",
+                  ByteArrayInputStream(ByteArray(0))
+                )
+              }
+
+              // 2. Sniff real HLS/MP4 stream URLs so we can upgrade to NativeTvExoPlayer
+              if (sniffedDirectUrl == null &&
+                (reqUrl.contains(".m3u8", ignoreCase = true) || reqUrl.contains(".mp4", ignoreCase = true)) &&
+                !reqUrl.contains("preview", ignoreCase = true)
+              ) {
+                val hdrs = buildMap {
+                  put("User-Agent", SportsHtmlToolkit.DESKTOP_USER_AGENT)
+                  put("Referer", embedUrl)
+                  request?.requestHeaders?.forEach { (k, v) ->
+                    if (k.equals("Referer", ignoreCase = true) || k.equals("Origin", ignoreCase = true)) {
+                      put(k, v)
+                    }
+                  }
+                }
+                sniffedHeaders = hdrs
+                sniffedDirectUrl = reqUrl
+              }
+
+              return super.shouldInterceptRequest(view, request)
+            }
+
+            override fun onPageFinished(view: WebView?, url: String?) {
+              isPageLoading = false
+              view?.evaluateJavascript(SportsAdBlockPolicy.buildAntiAdShieldJs(adBlockEnabled), null)
+            }
+
+            override fun onReceivedSslError(view: WebView?, handler: SslErrorHandler?, error: SslError?) {
+              // Android 7.1.2 often lacks modern Let's Encrypt root CAs on sports CDNs
+              handler?.proceed()
+            }
+          }
+
+          webViewRef = this
+          val headers = buildMap {
+            if (refererUrl.isNotBlank()) put("Referer", refererUrl)
+          }
+          loadUrl(embedUrl, headers)
+        }
+      },
+      modifier = Modifier.fillMaxSize()
+    )
+
+    // Total click-hijack shield layer: intercepts ALL stray clicks over the embed WebView
+    // so transparent ad overlays can NEVER hijack user taps or trigger popunders.
+    Box(
+      modifier = Modifier
+        .fillMaxSize()
+        .clickable(
+          interactionSource = remember { MutableInteractionSource() },
+          indication = null
+        ) {
+          controlsVisible = !controlsVisible
+          controlsInteractionNonce++
+        }
+        .testTag("sports_embed_click_shield")
+    )
+
+    if (isPageLoading) {
+      Surface(
+        color = AppColors.Background.copy(alpha = 0.85f),
+        shape = AppRadius.CardShape,
+        border = BorderStroke(1.dp, AppColors.Border),
+        modifier = Modifier.align(Alignment.Center)
+      ) {
+        Row(
+          modifier = Modifier.padding(horizontal = 18.dp, vertical = 14.dp),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+          CircularProgressIndicator(
+            color = AppColors.Accent,
+            strokeWidth = 2.5.dp,
+            modifier = Modifier.size(22.dp)
+          )
+          Text(
+            text = "جاري تجهيز البث المحصن...",
+            color = AppColors.TextPrimary,
+            fontSize = 14.sp,
+            fontWeight = FontWeight.SemiBold
+          )
+        }
+      }
+    }
+
+    if (controlsVisible) {
+      // Top locked-down header bar
+      Surface(
+        color = AppColors.Background.copy(alpha = 0.92f),
+        border = BorderStroke(1.dp, AppColors.Border),
+        modifier = Modifier
+          .align(Alignment.TopCenter)
+          .fillMaxWidth()
+          .then(if (!isFullscreen) Modifier.statusBarsPadding() else Modifier)
+      ) {
+        Row(
+          modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+          AppOutlineButton(
+            text = "رجوع",
+            icon = AppIcons.ArrowRight,
+            onClick = onBack,
+            testTag = "btn_sports_embed_back"
+          )
+
+          Column(modifier = Modifier.weight(1f)) {
+            Text(
+              text = matchTitle.toWesternDigits(),
+              color = AppColors.TextPrimary,
+              fontSize = 14.sp,
+              fontWeight = FontWeight.Bold,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis
+            )
+            Text(
+              text = "$serverLabel • حماية الإعلانات: ${if (adBlockEnabled) "مفعّلة" else "متوقفة"}${if (blockedOnThisStream > 0) " (تم حجب $blockedOnThisStream)" else ""}".toWesternDigits(),
+              color = if (adBlockEnabled) AppColors.Success else AppColors.TextSecondary,
+              fontSize = 11.5.sp,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis
+            )
+          }
+
+          AppIconButton(
+            icon = if (isFullscreen) AppIcons.Minimize else AppIcons.Maximize,
+            contentDescription = if (isFullscreen) "إنهاء ملء الشاشة" else "ملء الشاشة",
+            onClick = {
+              controlsInteractionNonce++
+              onToggleFullscreen()
+            },
+            testTag = "btn_sports_embed_fullscreen"
+          )
+        }
+      }
+
+      // Bottom safe playback controls (direct JS bridge to <video>, zero risk of ad clicks)
+      Surface(
+        color = AppColors.Background.copy(alpha = 0.92f),
+        border = BorderStroke(1.dp, AppColors.Border),
+        modifier = Modifier
+          .align(Alignment.BottomCenter)
+          .fillMaxWidth()
+          .then(if (!isFullscreen) Modifier.navigationBarsPadding() else Modifier)
+      ) {
+        Row(
+          modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+          horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+          verticalAlignment = Alignment.CenterVertically
+        ) {
+          AppPrimaryButton(
+            text = "تشغيل / إيقاف",
+            icon = AppIcons.Play,
+            onClick = {
+              controlsInteractionNonce++
+              webViewRef?.evaluateJavascript(SportsAdBlockPolicy.buildToggleVideoPlayPauseJs(), null)
+            },
+            testTag = "btn_sports_embed_play_pause"
+          )
+
+          AppOutlineButton(
+            text = "-10s",
+            onClick = {
+              controlsInteractionNonce++
+              webViewRef?.evaluateJavascript(SportsAdBlockPolicy.buildSeekRelativeJs(-10), null)
+            },
+            testTag = "btn_sports_embed_seek_back"
+          )
+
+          AppOutlineButton(
+            text = "+10s",
+            onClick = {
+              controlsInteractionNonce++
+              webViewRef?.evaluateJavascript(SportsAdBlockPolicy.buildSeekRelativeJs(10), null)
+            },
+            testTag = "btn_sports_embed_seek_fwd"
+          )
+
+          AppIconButton(
+            icon = if (isMuted) AppIcons.VolumeOff else AppIcons.VolumeOn,
+            contentDescription = if (isMuted) "تشغيل الصوت" else "كتم الصوت",
+            isActive = !isMuted,
+            onClick = {
+              controlsInteractionNonce++
+              isMuted = !isMuted
+              webViewRef?.evaluateJavascript(SportsAdBlockPolicy.buildToggleMuteJs(), null)
+            },
+            testTag = "btn_sports_embed_mute"
+          )
+
+          AppIconButton(
+            icon = AppIcons.Refresh,
+            contentDescription = "إعادة تحميل البث",
+            onClick = {
+              controlsInteractionNonce++
+              isPageLoading = true
+              webViewRef?.reload()
+            },
+            testTag = "btn_sports_embed_reload"
+          )
+        }
+      }
+    }
+  }
+}

@@ -20,10 +20,14 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -33,9 +37,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.TvPreferencesRepository
@@ -50,17 +56,32 @@ fun AdBlockSettingsDialog(
   onSettingsChanged: () -> Unit = {}
 ) {
   val context = LocalContext.current
-  val isAdBlockEnabled by remember { mutableStateOf(repository.isAdBlockEnabled()) }
+  val isAdBlockEnabled by repository.adBlockEnabledFlow.collectAsState()
   var isStrictPopupBlocker by remember { mutableStateOf(repository.isStrictPopupBlockerEnabled()) }
   var isStrictIframeSandbox by remember { mutableStateOf(repository.isStrictIframeSandboxEnabled()) }
   var isAdGuardDnsEnabled by remember { mutableStateOf(repository.isAdGuardDnsEnabled()) }
   val blockedAdsCount by repository.blockedAdsCountFlow.collectAsState()
+  val adBlockDomains by repository.adBlockDomainsFlow.collectAsState()
+  var newDomainInput by remember { mutableStateOf("") }
+  var showDomainList by remember { mutableStateOf(false) }
 
   val adguardDnsHost = "dns.adguard-dns.com"
 
+  val fieldColors = OutlinedTextFieldDefaults.colors(
+    focusedBorderColor = AppColors.Accent,
+    unfocusedBorderColor = AppColors.Border,
+    focusedTextColor = AppColors.TextPrimary,
+    unfocusedTextColor = AppColors.TextPrimary,
+    focusedContainerColor = AppColors.Background,
+    unfocusedContainerColor = AppColors.Background,
+    focusedLabelColor = AppColors.Accent,
+    unfocusedLabelColor = AppColors.TextSecondary,
+    cursorColor = AppColors.Accent
+  )
+
   AppBottomSheetContainer(
     title = "مانع الإعلانات والحماية",
-    subtitle = "حظر الإعلانات والنوافذ المنبثقة",
+    subtitle = "حظر الإعلانات والنوافذ المنبثقة والروابط الخارجية",
     onDismiss = onDismiss,
     testTag = "dialog_adblock_settings"
   ) {
@@ -96,7 +117,7 @@ fun AdBlockSettingsDialog(
           )
           Column(modifier = Modifier.weight(1f)) {
             Text(
-              text = if (isAdBlockEnabled && isStrictPopupBlocker) "الحماية مفعّلة" else "الحماية جزئية",
+              text = if (isAdBlockEnabled && isStrictPopupBlocker) "الحماية مفعّلة بالكامل" else if (isAdBlockEnabled) "الحماية جزئية" else "حظر الإعلانات متوقف",
               color = AppColors.TextPrimary,
               fontSize = 15.sp,
               fontWeight = FontWeight.Bold
@@ -123,8 +144,19 @@ fun AdBlockSettingsDialog(
       AppCardContainer {
         AppListRow(
           icon = AppIcons.Shield,
+          title = "حظر الإعلانات",
+          subtitle = "تفعيل الحظر التام لإعلانات البث والمباريات (مفعّل افتراضياً)",
+          checked = isAdBlockEnabled,
+          onCheckedChange = { checked ->
+            repository.setAdBlockEnabled(checked)
+            onSettingsChanged()
+          },
+          testTag = "switch_master_adblock"
+        )
+        AppListRow(
+          icon = AppIcons.Lock,
           title = "حظر النوافذ المنبثقة",
-          subtitle = "منع الإعلانات والتحويلات التلقائية",
+          subtitle = "منع الإعلانات والتحويلات التلقائية والروابط الخارجية",
           checked = isStrictPopupBlocker,
           onCheckedChange = { checked ->
             isStrictPopupBlocker = checked
@@ -158,6 +190,115 @@ fun AdBlockSettingsDialog(
           showDivider = false,
           testTag = "switch_adguard_filter"
         )
+      }
+
+      // Editable Ad Domains Blocklist
+      AppCardContainer {
+        AppListRow(
+          icon = AppIcons.Sliders,
+          title = "قائمة النطاقات المحظورة (${adBlockDomains.size})".toWesternDigits(),
+          subtitle = if (showDomainList) "اضغط لإخفاء القائمة" else "تعديل وإضافة نطاقات إعلانات جديدة",
+          isActive = showDomainList,
+          showDivider = showDomainList,
+          onClick = { showDomainList = !showDomainList },
+          testTag = "row_toggle_adblock_domains"
+        )
+
+        if (showDomainList) {
+          Column(
+            modifier = Modifier
+              .fillMaxWidth()
+              .padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+          ) {
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
+              verticalAlignment = Alignment.CenterVertically
+            ) {
+              CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                OutlinedTextField(
+                  value = newDomainInput,
+                  onValueChange = { newDomainInput = it },
+                  label = { Text("ad-domain.com", fontSize = 12.5.sp) },
+                  singleLine = true,
+                  colors = fieldColors,
+                  shape = AppRadius.ButtonShape,
+                  modifier = Modifier
+                    .weight(1f)
+                    .testTag("input_adblock_domain")
+                )
+              }
+              AppPrimaryButton(
+                text = "إضافة",
+                icon = AppIcons.Plus,
+                onClick = {
+                  if (repository.addAdBlockDomain(newDomainInput)) {
+                    newDomainInput = ""
+                    onSettingsChanged()
+                    Toast.makeText(context, "تمت إضافة النطاق لقائمة الحظر", Toast.LENGTH_SHORT).show()
+                  } else {
+                    Toast.makeText(context, "أدخل نطاقاً صحيحاً غير مكرر", Toast.LENGTH_SHORT).show()
+                  }
+                },
+                testTag = "btn_add_adblock_domain"
+              )
+            }
+
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+              adBlockDomains.take(25).forEachIndexed { idx, domain ->
+                if (idx > 0) HorizontalDivider(color = AppColors.Border, thickness = 1.dp)
+                Row(
+                  modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 2.dp),
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                  CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                    Text(
+                      text = domain,
+                      color = AppColors.TextPrimary,
+                      fontSize = 13.sp,
+                      maxLines = 1,
+                      overflow = TextOverflow.Ellipsis,
+                      modifier = Modifier.weight(1f)
+                    )
+                  }
+                  AppIconButton(
+                    icon = AppIcons.Trash,
+                    contentDescription = "إزالة $domain",
+                    tint = AppColors.Danger,
+                    iconSize = 18.dp,
+                    onClick = {
+                      repository.removeAdBlockDomain(domain)
+                      onSettingsChanged()
+                    }
+                  )
+                }
+              }
+              if (adBlockDomains.size > 25) {
+                Text(
+                  text = "+ ${adBlockDomains.size - 25} نطاق إضافي محظور".toWesternDigits(),
+                  color = AppColors.TextSecondary,
+                  fontSize = 12.sp
+                )
+              }
+            }
+
+            AppOutlineButton(
+              text = "استعادة القائمة الافتراضية",
+              icon = AppIcons.Refresh,
+              onClick = {
+                repository.resetAdBlockDomains()
+                onSettingsChanged()
+                Toast.makeText(context, "تمت استعادة قائمة الحظر الافتراضية", Toast.LENGTH_SHORT).show()
+              },
+              modifier = Modifier.fillMaxWidth(),
+              testTag = "btn_reset_adblock_domains"
+            )
+          }
+        }
       }
 
       // AdGuard Private DNS Guidance

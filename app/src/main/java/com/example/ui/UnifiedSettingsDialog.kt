@@ -79,12 +79,14 @@ fun UnifiedSettingsDialog(
   onOpenUpdate: () -> Unit,
   onOpenDiagnostics: () -> Unit,
   onAdminTraktKeysUpdated: () -> Unit = {},
+  onSportsSourcesChanged: () -> Unit = {},
   onDismiss: () -> Unit
 ) {
   val context = LocalContext.current
   val blockedAdsCount by repository.blockedAdsCountFlow.collectAsState()
   val traktKeysVersion by repository.traktKeysVersionFlow.collectAsState()
   val isLightweightMode by repository.lightweightModeFlow.collectAsState()
+  val sportsSources by repository.sportsSourcesFlow.collectAsState()
 
   // Admin lock state
   var isAdminUnlocked by remember { mutableStateOf(false) }
@@ -93,8 +95,13 @@ fun UnifiedSettingsDialog(
   var passwordError by remember { mutableStateOf(false) }
   var showPasswordText by remember { mutableStateOf(false) }
 
-  // Admin sub-tabs: 0 = Portals & URLs, 1 = Trakt Developer Keys
+  // Admin sub-tabs: 0 = Portals & URLs, 1 = Sports Sources, 2 = Trakt Developer Keys
   var adminTab by remember { mutableIntStateOf(0) }
+
+  // Sports Sources Admin form state
+  var editingSportsSourceId by remember { mutableStateOf<String?>(null) }
+  var sportsNameInput by remember { mutableStateOf("") }
+  var sportsUrlInput by remember { mutableStateOf("") }
 
   // Portal edit state
   var selectedPortalForEdit by remember { mutableStateOf<StreamingPortal?>(null) }
@@ -499,7 +506,7 @@ fun UnifiedSettingsDialog(
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                   ) {
                     AppSegmentedSwitch(
-                      options = listOf("البوابات والروابط", "مفاتيح Trakt"),
+                      options = listOf("البوابات", "مصادر المباريات", "مفاتيح Trakt"),
                       selectedIndex = adminTab,
                       onSelect = { adminTab = it },
                       testTagPrefix = "tab_admin"
@@ -557,8 +564,203 @@ fun UnifiedSettingsDialog(
                           )
                         }
                       }
+                    } else if (adminTab == 1) {
+                      // Admin Tab 1: Sports-Only Sources (never mixed with movies/series search)
+                      Surface(
+                        color = AppColors.SurfaceAlt,
+                        shape = AppRadius.ButtonShape,
+                        border = BorderStroke(1.dp, AppColors.Accent),
+                        modifier = Modifier.fillMaxWidth()
+                      ) {
+                        Row(
+                          modifier = Modifier.padding(12.dp),
+                          verticalAlignment = Alignment.CenterVertically,
+                          horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                          Icon(
+                            imageVector = AppIcons.Football,
+                            contentDescription = null,
+                            tint = AppColors.Accent,
+                            modifier = Modifier.size(20.dp)
+                          )
+                          Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                              text = "مصادر المباريات (${sportsSources.size})".toWesternDigits(),
+                              color = AppColors.TextPrimary,
+                              fontSize = 13.5.sp,
+                              fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                              text = "تعمل داخل قسم المباريات فقط ولا تظهر أبداً في بحث الأفلام والمسلسلات.",
+                              color = AppColors.TextSecondary,
+                              fontSize = 12.sp
+                            )
+                          }
+                          Surface(
+                            color = AppColors.AccentSubtle,
+                            shape = AppRadius.ChipShape,
+                            border = BorderStroke(1.dp, AppColors.Accent)
+                          ) {
+                            Text(
+                              text = "رياضة فقط",
+                              color = AppColors.Accent,
+                              fontSize = 11.sp,
+                              fontWeight = FontWeight.Bold,
+                              modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                            )
+                          }
+                        }
+                      }
+
+                      // Add / Edit Sports Source Form
+                      Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(
+                          value = sportsNameInput,
+                          onValueChange = { sportsNameInput = it },
+                          label = { Text("اسم المصدر الرياضي (مثال: Koora Live)", fontSize = 13.sp) },
+                          singleLine = true,
+                          colors = fieldColors,
+                          shape = AppRadius.ButtonShape,
+                          modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("admin_input_sports_source_name")
+                        )
+
+                        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                          OutlinedTextField(
+                            value = sportsUrlInput,
+                            onValueChange = { sportsUrlInput = it },
+                            label = { Text("Base URL (https://...)", fontSize = 13.sp) },
+                            singleLine = true,
+                            colors = fieldColors,
+                            shape = AppRadius.ButtonShape,
+                            modifier = Modifier
+                              .fillMaxWidth()
+                              .testTag("admin_input_sports_source_url")
+                          )
+                        }
+
+                        Row(
+                          modifier = Modifier.fillMaxWidth(),
+                          horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                          AppPrimaryButton(
+                            text = if (editingSportsSourceId == null) "إضافة مصدر رياضي" else "حفظ التعديل",
+                            icon = if (editingSportsSourceId == null) AppIcons.Plus else AppIcons.Check,
+                            onClick = {
+                              val cleanName = sportsNameInput.trim()
+                              val cleanUrl = sportsUrlInput.trim()
+                              if (cleanName.isBlank() || cleanUrl.isBlank()) {
+                                Toast.makeText(context, "يرجى إدخال الاسم والرابط أولاً", Toast.LENGTH_SHORT).show()
+                                return@AppPrimaryButton
+                              }
+                              val editId = editingSportsSourceId
+                              if (editId == null) {
+                                repository.addSportsSource(cleanName, cleanUrl)
+                                Toast.makeText(context, "تمت إضافة مصدر المباريات", Toast.LENGTH_SHORT).show()
+                              } else {
+                                val existingEnabled = sportsSources.firstOrNull { it.id == editId }?.enabled ?: true
+                                repository.updateSportsSource(editId, cleanName, cleanUrl, existingEnabled)
+                                editingSportsSourceId = null
+                                Toast.makeText(context, "تم تحديث مصدر المباريات", Toast.LENGTH_SHORT).show()
+                              }
+                              sportsNameInput = ""
+                              sportsUrlInput = ""
+                              onSportsSourcesChanged()
+                            },
+                            modifier = Modifier.weight(1f),
+                            testTag = "btn_admin_save_sports_source"
+                          )
+
+                          if (editingSportsSourceId != null) {
+                            AppOutlineButton(
+                              text = "إلغاء",
+                              onClick = {
+                                editingSportsSourceId = null
+                                sportsNameInput = ""
+                                sportsUrlInput = ""
+                              },
+                              testTag = "btn_admin_cancel_edit_sports_source"
+                            )
+                          }
+                        }
+                      }
+
+                      // Configured Sports Sources List
+                      Column {
+                        sportsSources.forEachIndexed { idx, src ->
+                          AppListRow(
+                            icon = AppIcons.Football,
+                            title = src.name,
+                            subtitle = src.baseUrl,
+                            badgeText = "رياضة فقط",
+                            isActive = src.enabled,
+                            showDivider = idx < sportsSources.lastIndex,
+                            trailingContent = {
+                              Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                              ) {
+                                Checkbox(
+                                  checked = src.enabled,
+                                  onCheckedChange = { checked ->
+                                    repository.toggleSportsSource(src.id, checked)
+                                    onSportsSourcesChanged()
+                                  },
+                                  colors = CheckboxDefaults.colors(
+                                    checkedColor = AppColors.Accent,
+                                    uncheckedColor = AppColors.TextSecondary,
+                                    checkmarkColor = AppColors.OnAccent
+                                  ),
+                                  modifier = Modifier.testTag("chk_sports_source_${src.id}")
+                                )
+                                AppOutlineButton(
+                                  text = "تعديل",
+                                  onClick = {
+                                    editingSportsSourceId = src.id
+                                    sportsNameInput = src.name
+                                    sportsUrlInput = src.baseUrl
+                                  },
+                                  testTag = "btn_edit_sports_source_${src.id}"
+                                )
+                                AppIconButton(
+                                  icon = AppIcons.Trash,
+                                  contentDescription = "حذف ${src.name}",
+                                  tint = AppColors.Danger,
+                                  onClick = {
+                                    if (editingSportsSourceId == src.id) {
+                                      editingSportsSourceId = null
+                                      sportsNameInput = ""
+                                      sportsUrlInput = ""
+                                    }
+                                    repository.removeSportsSource(src.id)
+                                    onSportsSourcesChanged()
+                                    Toast.makeText(context, "تم حذف المصدر: ${src.name}", Toast.LENGTH_SHORT).show()
+                                  },
+                                  testTag = "btn_delete_sports_source_${src.id}"
+                                )
+                              }
+                            }
+                          )
+                        }
+                      }
+
+                      AppOutlineButton(
+                        text = "استعادة المصادر الرياضية الافتراضية (3 مصادر)",
+                        icon = AppIcons.Refresh,
+                        onClick = {
+                          repository.resetDefaultSportsSources()
+                          editingSportsSourceId = null
+                          sportsNameInput = ""
+                          sportsUrlInput = ""
+                          onSportsSourcesChanged()
+                          Toast.makeText(context, "تمت استعادة المصادر الافتراضية", Toast.LENGTH_SHORT).show()
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        testTag = "btn_admin_reset_sports_sources"
+                      )
                     } else {
-                      // Admin Tab 1: Trakt Developer Keys
+                      // Admin Tab 2: Trakt Developer Keys
                       Surface(
                         color = AppColors.SurfaceAlt,
                         shape = AppRadius.ButtonShape,

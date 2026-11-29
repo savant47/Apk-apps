@@ -6,6 +6,9 @@ import com.example.BuildConfig
 import com.example.model.Bookmark
 import com.example.model.ControlMode
 import com.example.model.HistoryEntry
+import com.example.model.SourceType
+import com.example.model.SportsAdapterType
+import com.example.model.SportsSourceConfig
 import com.example.model.StreamingPortal
 import com.example.model.SubtitleEdgeStyle
 import com.example.model.SubtitleStyleConfig
@@ -15,6 +18,7 @@ import com.example.model.TraktExcludedShow
 import com.example.model.TraktPlaybackProgressItem
 import com.example.model.TraktWatchlistItem
 import com.example.model.UpNextItem
+import com.example.sports.SportsAdBlockPolicy
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -118,6 +122,21 @@ class TvPreferencesRepository(context: Context) {
   private val _traktLastSyncErrorFlow = MutableStateFlow<String?>(null)
   val traktLastSyncErrorFlow: StateFlow<String?> = _traktLastSyncErrorFlow.asStateFlow()
 
+  private val _adBlockEnabledFlow = MutableStateFlow(true)
+  val adBlockEnabledFlow: StateFlow<Boolean> = _adBlockEnabledFlow.asStateFlow()
+
+  private val _adBlockDomainsFlow = MutableStateFlow(SportsAdBlockPolicy.DEFAULT_AD_BLOCK_DOMAINS)
+  val adBlockDomainsFlow: StateFlow<List<String>> = _adBlockDomainsFlow.asStateFlow()
+
+  private val _sportsSourcesFlow = MutableStateFlow(SportsSourceConfig.DEFAULT_SPORTS_SOURCES)
+  val sportsSourcesFlow: StateFlow<List<SportsSourceConfig>> = _sportsSourcesFlow.asStateFlow()
+
+  private val _preferredSportsQualityFlow = MutableStateFlow(480)
+  val preferredSportsQualityFlow: StateFlow<Int> = _preferredSportsQualityFlow.asStateFlow()
+
+  private val _preferredSportsCommentatorLangFlow = MutableStateFlow("ar")
+  val preferredSportsCommentatorLangFlow: StateFlow<String> = _preferredSportsCommentatorLangFlow.asStateFlow()
+
   init {
     loadBookmarks()
     loadHistory()
@@ -147,9 +166,14 @@ class TvPreferencesRepository(context: Context) {
     loadTraktCalendar()
     loadTraktWatchlist()
     loadPortals()
+    _adBlockEnabledFlow.value = prefs.getBoolean(KEY_AD_BLOCK, true)
+    loadAdBlockDomains()
+    loadSportsSources()
+    _preferredSportsQualityFlow.value = prefs.getInt(KEY_SPORTS_PREFERRED_QUALITY, 480).coerceIn(144, 2160)
+    _preferredSportsCommentatorLangFlow.value = (prefs.getString(KEY_SPORTS_PREFERRED_LANG, "ar") ?: "ar").ifBlank { "ar" }
     AppDiagnosticsLogger.log(
       "Prefs",
-      "Loaded prefs: quality=${_preferredQualityFlow.value}, resize=${_videoResizeModeFlow.value}, audioBoost=${_audioBoostPercentFlow.value}%, subSize=${_subtitleStyleFlow.value.fontSizeSp.toInt()}sp"
+      "Loaded prefs: quality=${_preferredQualityFlow.value}, resize=${_videoResizeModeFlow.value}, audioBoost=${_audioBoostPercentFlow.value}%, subSize=${_subtitleStyleFlow.value.fontSizeSp.toInt()}sp, sportsSources=${_sportsSourcesFlow.value.size}"
     )
   }
 
@@ -421,11 +445,207 @@ class TvPreferencesRepository(context: Context) {
   }
 
   fun isAdBlockEnabled(): Boolean {
-    return prefs.getBoolean(KEY_AD_BLOCK, true)
+    return _adBlockEnabledFlow.value
   }
 
   fun setAdBlockEnabled(enabled: Boolean) {
+    _adBlockEnabledFlow.value = enabled
     prefs.edit().putBoolean(KEY_AD_BLOCK, enabled).apply()
+  }
+
+  private fun loadAdBlockDomains() {
+    val raw = prefs.getString(KEY_AD_BLOCK_DOMAINS_JSON, null)
+    if (raw.isNullOrBlank()) {
+      _adBlockDomainsFlow.value = SportsAdBlockPolicy.DEFAULT_AD_BLOCK_DOMAINS
+      return
+    }
+    try {
+      val arr = JSONArray(raw)
+      val list = mutableListOf<String>()
+      for (i in 0 until arr.length()) {
+        val d = SportsAdBlockPolicy.normalizeDomainEntry(arr.optString(i, ""))
+        if (d.isNotBlank() && !list.contains(d)) list.add(d)
+      }
+      _adBlockDomainsFlow.value = if (list.isEmpty()) SportsAdBlockPolicy.DEFAULT_AD_BLOCK_DOMAINS else list
+    } catch (_: Exception) {
+      _adBlockDomainsFlow.value = SportsAdBlockPolicy.DEFAULT_AD_BLOCK_DOMAINS
+    }
+  }
+
+  private fun persistAdBlockDomains(domains: List<String>) {
+    _adBlockDomainsFlow.value = domains
+    val arr = JSONArray()
+    domains.forEach { arr.put(it) }
+    prefs.edit().putString(KEY_AD_BLOCK_DOMAINS_JSON, arr.toString()).apply()
+  }
+
+  fun getAdBlockDomains(): List<String> = _adBlockDomainsFlow.value
+
+  @Synchronized
+  fun addAdBlockDomain(rawDomain: String): Boolean {
+    val clean = SportsAdBlockPolicy.normalizeDomainEntry(rawDomain)
+    if (clean.isBlank()) return false
+    val current = _adBlockDomainsFlow.value.toMutableList()
+    if (current.any { it.equals(clean, ignoreCase = true) }) return false
+    current.add(0, clean)
+    persistAdBlockDomains(current)
+    return true
+  }
+
+  @Synchronized
+  fun removeAdBlockDomain(domain: String) {
+    val updated = _adBlockDomainsFlow.value.filterNot { it.equals(domain, ignoreCase = true) }
+    persistAdBlockDomains(updated)
+  }
+
+  @Synchronized
+  fun resetAdBlockDomains() {
+    prefs.edit().remove(KEY_AD_BLOCK_DOMAINS_JSON).apply()
+    _adBlockDomainsFlow.value = SportsAdBlockPolicy.DEFAULT_AD_BLOCK_DOMAINS
+  }
+
+  // =========================================================================
+  // SPORTS-ONLY SOURCES & MATCH STREAM PREFERENCES (Isolated from Movies/Series)
+  // =========================================================================
+
+  private fun loadSportsSources() {
+    val raw = prefs.getString(KEY_SPORTS_SOURCES_JSON, null)
+    if (raw.isNullOrBlank()) {
+      _sportsSourcesFlow.value = SportsSourceConfig.DEFAULT_SPORTS_SOURCES
+      return
+    }
+    try {
+      val arr = JSONArray(raw)
+      val loaded = mutableListOf<SportsSourceConfig>()
+      for (i in 0 until arr.length()) {
+        val obj = arr.optJSONObject(i) ?: continue
+        val name = obj.optString("name", "").trim()
+        val baseUrl = normalizeSportsBaseUrl(obj.optString("baseUrl", ""))
+        if (name.isBlank() || baseUrl.isBlank()) continue
+        val id = obj.optString("id", "sports_${UUID.randomUUID().toString().take(8)}")
+        val adapterId = obj.optString("adapterType", "")
+        val adapter = if (adapterId.isNotBlank()) SportsAdapterType.fromId(adapterId) else SportsAdapterType.inferFromUrl(baseUrl)
+        loaded.add(
+          SportsSourceConfig(
+            id = id,
+            name = name,
+            baseUrl = baseUrl,
+            enabled = obj.optBoolean("enabled", true),
+            adapterType = adapter,
+            sourceType = SourceType.SPORTS
+          )
+        )
+      }
+      _sportsSourcesFlow.value = if (loaded.isEmpty()) SportsSourceConfig.DEFAULT_SPORTS_SOURCES else loaded
+    } catch (_: Exception) {
+      _sportsSourcesFlow.value = SportsSourceConfig.DEFAULT_SPORTS_SOURCES
+    }
+  }
+
+  private fun persistSportsSources(list: List<SportsSourceConfig>) {
+    _sportsSourcesFlow.value = list
+    val arr = JSONArray()
+    for (src in list) {
+      arr.put(
+        JSONObject().apply {
+          put("id", src.id)
+          put("name", src.name)
+          put("baseUrl", src.baseUrl)
+          put("enabled", src.enabled)
+          put("adapterType", src.adapterType.id)
+          put("sourceType", SourceType.SPORTS.name)
+        }
+      )
+    }
+    prefs.edit().putString(KEY_SPORTS_SOURCES_JSON, arr.toString()).commit()
+  }
+
+  fun getSportsSources(): List<SportsSourceConfig> = _sportsSourcesFlow.value
+
+  @Synchronized
+  fun addSportsSource(name: String, rawBaseUrl: String): SportsSourceConfig? {
+    val cleanName = name.trim()
+    val cleanUrl = normalizeSportsBaseUrl(rawBaseUrl)
+    if (cleanName.isBlank() || cleanUrl.isBlank()) return null
+    val entry = SportsSourceConfig(
+      id = "sports_${UUID.randomUUID().toString().take(8)}",
+      name = cleanName,
+      baseUrl = cleanUrl,
+      enabled = true,
+      adapterType = SportsAdapterType.inferFromUrl(cleanUrl),
+      sourceType = SourceType.SPORTS
+    )
+    persistSportsSources(_sportsSourcesFlow.value + entry)
+    return entry
+  }
+
+  @Synchronized
+  fun updateSportsSource(id: String, name: String, rawBaseUrl: String, enabled: Boolean): Boolean {
+    val cleanName = name.trim()
+    val cleanUrl = normalizeSportsBaseUrl(rawBaseUrl)
+    if (cleanName.isBlank() || cleanUrl.isBlank()) return false
+    val updated = _sportsSourcesFlow.value.map { existing ->
+      if (existing.id == id) {
+        existing.copy(
+          name = cleanName,
+          baseUrl = cleanUrl,
+          enabled = enabled,
+          adapterType = SportsAdapterType.inferFromUrl(cleanUrl),
+          sourceType = SourceType.SPORTS
+        )
+      } else existing
+    }
+    persistSportsSources(updated)
+    return true
+  }
+
+  @Synchronized
+  fun toggleSportsSource(id: String, enabled: Boolean) {
+    val updated = _sportsSourcesFlow.value.map { existing ->
+      if (existing.id == id) existing.copy(enabled = enabled) else existing
+    }
+    persistSportsSources(updated)
+  }
+
+  @Synchronized
+  fun removeSportsSource(id: String) {
+    val updated = _sportsSourcesFlow.value.filterNot { it.id == id }
+    persistSportsSources(updated)
+  }
+
+  @Synchronized
+  fun resetDefaultSportsSources() {
+    prefs.edit().remove(KEY_SPORTS_SOURCES_JSON).commit()
+    _sportsSourcesFlow.value = SportsSourceConfig.DEFAULT_SPORTS_SOURCES
+  }
+
+  fun getPreferredSportsQuality(): Int = _preferredSportsQualityFlow.value
+
+  fun setPreferredSportsQuality(qualityHeight: Int) {
+    if (qualityHeight <= 0) return
+    val clamped = qualityHeight.coerceIn(144, 2160)
+    _preferredSportsQualityFlow.value = clamped
+    prefs.edit().putInt(KEY_SPORTS_PREFERRED_QUALITY, clamped).apply()
+  }
+
+  fun getPreferredSportsCommentatorLang(): String = _preferredSportsCommentatorLangFlow.value
+
+  fun setPreferredSportsCommentatorLang(langCode: String) {
+    val clean = langCode.trim().lowercase()
+    if (clean.isBlank()) return
+    _preferredSportsCommentatorLangFlow.value = clean
+    prefs.edit().putString(KEY_SPORTS_PREFERRED_LANG, clean).apply()
+  }
+
+  private fun normalizeSportsBaseUrl(raw: String): String {
+    val trimmed = raw.trim()
+    if (trimmed.isBlank()) return ""
+    val withScheme = if (trimmed.startsWith("http://", ignoreCase = true) || trimmed.startsWith("https://", ignoreCase = true)) {
+      trimmed
+    } else {
+      "https://$trimmed"
+    }
+    return if (withScheme.endsWith("/")) withScheme else "$withScheme/"
   }
 
   fun isAdGuardDnsEnabled(): Boolean {
@@ -1574,6 +1794,10 @@ class TvPreferencesRepository(context: Context) {
     private const val KEY_VIDEO_RESIZE_MODE = "video_resize_mode_v1"
     private const val KEY_LIGHTWEIGHT_MODE = "lightweight_mode_v1"
     private const val KEY_SHOW_OVERRIDES_JSON = "show_server_quality_overrides_v1"
+    private const val KEY_AD_BLOCK_DOMAINS_JSON = "ad_block_domains_json_v1"
+    private const val KEY_SPORTS_SOURCES_JSON = "sports_sources_json_v1"
+    private const val KEY_SPORTS_PREFERRED_QUALITY = "sports_preferred_quality_v1"
+    private const val KEY_SPORTS_PREFERRED_LANG = "sports_preferred_lang_v1"
     const val QUALITY_LOWEST = "lowest"
     const val QUALITY_AUTO = "auto"
     const val RESIZE_MODE_FILL = "fill"

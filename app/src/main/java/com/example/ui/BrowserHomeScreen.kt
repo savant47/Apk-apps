@@ -178,13 +178,13 @@ fun AppMainTabSwitcherBar(
       }
     }
 
-    // 2. Three Navigation Cards directly under Top Bar on every page (compact single row)
+    // 2. Four Navigation Cards directly under Top Bar on every page (compact single row)
     Row(
       modifier = Modifier
         .fillMaxWidth()
-        .padding(horizontal = 12.dp)
+        .padding(horizontal = 10.dp)
         .padding(bottom = 10.dp),
-      horizontalArrangement = Arrangement.spacedBy(8.dp),
+      horizontalArrangement = Arrangement.spacedBy(6.dp),
       verticalAlignment = Alignment.CenterVertically
     ) {
       MainModeTabItem(
@@ -214,6 +214,16 @@ fun AppMainTabSwitcherBar(
         isSelected = selectedTab == AppMainTab.TRAKT,
         onClick = { onSelectTab(AppMainTab.TRAKT) },
         testTag = "tab_trakt",
+        modifier = Modifier.weight(1f)
+      )
+
+      MainModeTabItem(
+        title = "المباريات",
+        subtitle = "بث مباشر",
+        icon = AppIcons.Football,
+        isSelected = selectedTab == AppMainTab.MATCHES,
+        onClick = { onSelectTab(AppMainTab.MATCHES) },
+        testTag = "tab_matches",
         modifier = Modifier.weight(1f)
       )
     }
@@ -261,7 +271,7 @@ private fun MainModeTabItem(
       )
       .clickable(interactionSource = interactionSource, indication = null) { onClick() }
       .focusable(interactionSource = interactionSource)
-      .padding(horizontal = 8.dp, vertical = 7.dp)
+      .padding(horizontal = 4.dp, vertical = 6.dp)
       .testTag(testTag),
     contentAlignment = Alignment.Center
   ) {
@@ -271,19 +281,19 @@ private fun MainModeTabItem(
     ) {
       Row(
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp)
+        horizontalArrangement = Arrangement.spacedBy(4.dp)
       ) {
         Icon(
           imageVector = icon,
           contentDescription = title,
           tint = iconTint,
-          modifier = Modifier.size(20.dp)
+          modifier = Modifier.size(17.dp)
         )
         Text(
           text = title,
           color = contentColor,
-          fontSize = 13.5.sp,
-          lineHeight = 17.sp,
+          fontSize = 12.sp,
+          lineHeight = 15.sp,
           fontWeight = FontWeight.Bold,
           maxLines = 1,
           softWrap = false,
@@ -293,8 +303,8 @@ private fun MainModeTabItem(
       Text(
         text = subtitle,
         color = if (isSelected) AppColors.Accent else AppColors.TextSecondary,
-        fontSize = 11.sp,
-        lineHeight = 14.sp,
+        fontSize = 10.sp,
+        lineHeight = 13.sp,
         fontWeight = FontWeight.Medium,
         maxLines = 1,
         softWrap = false,

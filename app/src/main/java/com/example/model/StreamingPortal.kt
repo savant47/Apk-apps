@@ -9,7 +9,8 @@ enum class StreamingPortal(
   var homeUrl: String,
   var searchBaseUrl: String,
   val description: String,
-  var isEnabled: Boolean = true
+  var isEnabled: Boolean = true,
+  val sourceType: SourceType = SourceType.GENERAL
 ) {
   TOP_CINEMA(
     id = "topcinema",
@@ -257,7 +258,8 @@ enum class ControlMode {
 enum class AppMainTab {
   BROWSER,
   ASSER_TV,
-  TRAKT
+  TRAKT,
+  MATCHES
 }
 
 data class QuickWebSite(

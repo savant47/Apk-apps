@@ -1158,4 +1158,45 @@ object AppIcons {
       }
     }
   }
+
+  val Football: ImageVector by lazy {
+    lucide("Football") {
+      // Outer ball circle (cx=12, cy=12, r=10)
+      stroke {
+        moveTo(22f, 12f)
+        arcTo(10f, 10f, 0f, true, true, 2f, 12f)
+        arcTo(10f, 10f, 0f, true, true, 22f, 12f)
+      }
+      // Center pentagon
+      stroke {
+        moveTo(12f, 7.6f)
+        lineTo(15.8f, 10.4f)
+        lineTo(14.3f, 14.9f)
+        lineTo(9.7f, 14.9f)
+        lineTo(8.2f, 10.4f)
+        close()
+      }
+      // Seam spokes from pentagon vertices toward perimeter
+      stroke {
+        moveTo(12f, 7.6f)
+        lineTo(12f, 2.2f)
+      }
+      stroke {
+        moveTo(15.8f, 10.4f)
+        lineTo(21.2f, 8.6f)
+      }
+      stroke {
+        moveTo(14.3f, 14.9f)
+        lineTo(17.7f, 20.1f)
+      }
+      stroke {
+        moveTo(9.7f, 14.9f)
+        lineTo(6.3f, 20.1f)
+      }
+      stroke {
+        moveTo(8.2f, 10.4f)
+        lineTo(2.8f, 8.6f)
+      }
+    }
+  }
 }

@@ -48,6 +48,7 @@ fun TvNavBar(
   onGoToBrowserHome: () -> Unit,
   onGoToAsserTvHome: () -> Unit = onGoToBrowserHome,
   onGoToTrakt: () -> Unit = {},
+  onGoToMatches: () -> Unit = {},
   onSelectPortal: (StreamingPortal) -> Unit,
   onOpenBookmarks: () -> Unit,
   onOpenHistory: () -> Unit,
@@ -100,6 +101,16 @@ fun TvNavBar(
           isActive = isHomeActive && selectedMainTab == AppMainTab.TRAKT,
           onClick = onGoToTrakt,
           testTag = "btn_nav_trakt"
+        )
+      }
+
+      item {
+        TvNavFlatButton(
+          label = "المباريات",
+          icon = AppIcons.Football,
+          isActive = isHomeActive && selectedMainTab == AppMainTab.MATCHES,
+          onClick = onGoToMatches,
+          testTag = "btn_nav_matches"
         )
       }
 

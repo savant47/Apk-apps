@@ -87,17 +87,21 @@ import com.example.data.TraktSyncService
 import com.example.data.TvPreferencesRepository
 import com.example.data.db.AccountAuthRepository
 import com.example.data.db.UserAccountEntity
+import com.example.model.ActiveSportsPlayback
 import com.example.model.AppMainTab
 import com.example.model.ControlMode
 import com.example.model.HistoryEntry
+import com.example.model.MergedSportsMatch
 import com.example.model.ScrapedEpisodeItem
 import com.example.model.ScrapedSeasonItem
 import com.example.model.ScrapedSeriesStructure
 import com.example.model.SearchResultItem
+import com.example.model.SportsStreamOption
 import com.example.model.StreamingPortal
 import com.example.model.SubtitleItem
 import com.example.model.UpNextItem
 import com.example.model.VideoQualityOption
+import com.example.sports.SportsMatchesRepository
 import com.example.tv.TvKeyHandler
 import com.example.tv.TvPlayerBridge
 import com.example.tv.TvWebChromeClient
@@ -204,8 +208,14 @@ fun MainScreen(
   val scope = rememberCoroutineScope()
   val searchService = remember { SearchAndSubtitlesService() }
   val traktSyncService = remember { TraktSyncService() }
+  val sportsRepository = remember { SportsMatchesRepository(repository) }
   val accountRepository = remember { AccountAuthRepository(context.applicationContext) }
   val currentAccount by accountRepository.currentAccountFlow.collectAsState()
+
+  // Matches Feature State (completely isolated from Movies/Series & Trakt)
+  var selectedSportsMatch by remember { mutableStateOf<MergedSportsMatch?>(null) }
+  var activeSportsPlayback by remember { mutableStateOf<ActiveSportsPlayback?>(null) }
+  var isLaunchingSportsStream by remember { mutableStateOf(false) }
 
   // Display Mode & Dialogs
   val displayMode by repository.displayModeFlow.collectAsState()
@@ -3119,7 +3129,12 @@ fun MainScreen(
       ) {
         AppMainTabSwitcherBar(
           selectedTab = selectedMainTab,
-          onSelectTab = { tab -> selectedMainTab = tab },
+          onSelectTab = { tab ->
+            if (tab != AppMainTab.MATCHES) {
+              selectedSportsMatch = null
+            }
+            selectedMainTab = tab
+          },
           controlMode = controlMode,
           displayMode = displayMode,
           onToggleControlMode = {
@@ -3284,6 +3299,55 @@ fun MainScreen(
               modifier = Modifier.weight(1f),
               searchService = searchService
             )
+          }
+
+          AppMainTab.MATCHES -> {
+            val activeMatch = selectedSportsMatch
+            if (activeMatch != null) {
+              MatchDetailsScreen(
+                match = activeMatch,
+                prefsRepository = repository,
+                sportsRepository = sportsRepository,
+                isLaunchingStream = isLaunchingSportsStream,
+                onPlayStream = { chosenStream: SportsStreamOption, allStreams: List<SportsStreamOption> ->
+                  if (!isLaunchingSportsStream) {
+                    isLaunchingSportsStream = true
+                    scope.launch {
+                      try {
+                        val resolved = sportsRepository.resolvePlayableStream(chosenStream)
+                        activeSportsPlayback = ActiveSportsPlayback(
+                          matchTitle = "${activeMatch.homeTeam} × ${activeMatch.awayTeam}",
+                          streamOption = chosenStream,
+                          playbackUrl = resolved.playbackUrl,
+                          refererUrl = resolved.refererUrl,
+                          isDirectMedia = resolved.isDirectMedia,
+                          headers = resolved.headers,
+                          allStreams = allStreams
+                        )
+                      } catch (t: Throwable) {
+                        AppDiagnosticsLogger.log(
+                          tag = "Matches",
+                          message = "Failed to launch stream [${chosenStream.sourceName}] ${chosenStream.streamUrl}: ${t.message}",
+                          isError = true
+                        )
+                        Toast.makeText(context, "المصدر مش شغال، جرب سيرفر آخر", Toast.LENGTH_SHORT).show()
+                      } finally {
+                        isLaunchingSportsStream = false
+                      }
+                    }
+                  }
+                },
+                onBack = { selectedSportsMatch = null },
+                modifier = Modifier.weight(1f)
+              )
+            } else {
+              MatchesScreen(
+                prefsRepository = repository,
+                sportsRepository = sportsRepository,
+                onSelectMatch = { match -> selectedSportsMatch = match },
+                modifier = Modifier.weight(1f)
+              )
+            }
           }
         }
       }
@@ -3764,8 +3828,80 @@ fun MainScreen(
           triggerFullTraktSync(showToast = false)
         }
       },
+      onSportsSourcesChanged = {
+        sportsRepository.invalidateCache()
+      },
       onDismiss = { showSettingsDialog = false }
     )
+  }
+
+  // Dedicated Full-Screen Sports Playback Overlay (NativeTvExoPlayer first, hardened WebView fallback)
+  val sportsPlayback = activeSportsPlayback
+  if (sportsPlayback != null) {
+    val closeSportsPlayback: () -> Unit = {
+      if (isFullscreenVideo) {
+        toggleVideoFullscreen(false)
+      }
+      activeSportsPlayback = null
+    }
+    Box(
+      modifier = Modifier
+        .fillMaxSize()
+        .background(Color.Black)
+    ) {
+      if (sportsPlayback.isDirectMedia) {
+        NativeTvExoPlayer(
+          videoUrl = sportsPlayback.playbackUrl,
+          title = "${sportsPlayback.matchTitle} • ${sportsPlayback.streamOption.serverName}",
+          onDismiss = closeSportsPlayback,
+          refererUrl = sportsPlayback.refererUrl,
+          capturedHeaders = sportsPlayback.headers,
+          selectedQuality = TvPreferencesRepository.QUALITY_AUTO,
+          selectedResizeMode = currentVideoResizeMode,
+          onSelectResizeMode = { mode ->
+            repository.setVideoResizeMode(mode)
+          },
+          isFullscreen = isFullscreenVideo,
+          onToggleFullscreen = { toggleVideoFullscreen(!isFullscreenVideo) },
+          onOpenDiagnostics = { showDiagnosticsDialog = true },
+          audioBoostPercent = audioBoostPercent,
+          onAudioBoostChanged = { pct -> repository.setAudioBoostPercent(pct) },
+          onFallbackToWebPlayer = {
+            // Seamlessly fall back to hardened SportsEmbedWebViewPlayer using original embed URL
+            val embedFallback = sportsPlayback.streamOption.streamUrl
+            if (embedFallback.isNotBlank() && !embedFallback.equals(sportsPlayback.playbackUrl, ignoreCase = true)) {
+              activeSportsPlayback = sportsPlayback.copy(
+                playbackUrl = embedFallback,
+                isDirectMedia = false
+              )
+            } else {
+              Toast.makeText(context, "المصدر مش شغال، جرب سيرفر آخر", Toast.LENGTH_SHORT).show()
+              closeSportsPlayback()
+            }
+          },
+          modifier = Modifier.fillMaxSize()
+        )
+      } else {
+        SportsEmbedWebViewPlayer(
+          matchTitle = sportsPlayback.matchTitle,
+          serverLabel = "${sportsPlayback.streamOption.sourceName} • ${sportsPlayback.streamOption.serverName}",
+          embedUrl = sportsPlayback.playbackUrl,
+          refererUrl = sportsPlayback.refererUrl,
+          repository = repository,
+          isFullscreen = isFullscreenVideo,
+          onToggleFullscreen = { toggleVideoFullscreen(!isFullscreenVideo) },
+          onDirectStreamSniffed = { directUrl, hdrs ->
+            activeSportsPlayback = sportsPlayback.copy(
+              playbackUrl = directUrl,
+              isDirectMedia = true,
+              headers = hdrs
+            )
+          },
+          onBack = closeSportsPlayback,
+          modifier = Modifier.fillMaxSize()
+        )
+      }
+    }
   }
   }
 }
