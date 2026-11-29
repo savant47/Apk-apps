@@ -247,8 +247,8 @@ object SportsAdBlockPolicy {
           style = document.createElement('style');
           style.id = 'asser-sports-ad-shield';
           style.textContent = [
-            'ins.adsbygoogle, [id*="ad-"], [class*="ad-banner"], [class*="adsbox"], [class*="popunder"], [id*="pop"], .overlay-ad, .ad-overlay, .ads, .advertisement { display: none !important; visibility: hidden !important; pointer-events: none !important; width: 0 !important; height: 0 !important; }',
-            'a[target="_blank"], a[href*="bet"], a[href*="1xbet"], a[href*="pop"], a[href*="click"] { pointer-events: none !important; display: none !important; }',
+            'ins.adsbygoogle, [id*="ad-"], [class*="ad-banner"], [class*="adsbox"], [class*="popunder"], [id*="pop"], .overlay-ad, .ad-overlay, .ads, .advertisement, [class*="e3lan-"], .albayalla-e3lan { display: none !important; visibility: hidden !important; pointer-events: none !important; width: 0 !important; height: 0 !important; }',
+            'a[href*="1xbet"], a[href*="bet365"], a[href*="melbet"], a[href*="mostbet"] { pointer-events: none !important; display: none !important; }',
             'html, body { background: #000 !important; margin: 0 !important; padding: 0 !important; overflow: hidden !important; }'
           ].join('\n');
           (document.head || document.documentElement).appendChild(style);
@@ -263,7 +263,9 @@ object SportsAdBlockPolicy {
               if (el.tagName === 'A') {
                 el.removeAttribute('target');
                 var href = (el.getAttribute('href') || '').toLowerCase();
-                if (href && href.indexOf('javascript:') !== 0 && href.indexOf('#') !== 0) {
+                var isAdLink = href.indexOf('1xbet') >= 0 || href.indexOf('bet365') >= 0 || href.indexOf('melbet') >= 0 || href.indexOf('doubleclick') >= 0;
+                if (isAdLink) {
+                  el.style.display = 'none';
                   el.style.pointerEvents = 'none';
                   el.onclick = function(e){ if(e){e.preventDefault(); e.stopPropagation();} return false; };
                 }
@@ -282,7 +284,9 @@ object SportsAdBlockPolicy {
                 var bg = cs.backgroundColor || '';
                 var isTransparentCover = (op < 0.15 || bg === 'rgba(0, 0, 0, 0)' || bg === 'transparent');
                 if ((z >= 999 || (isTransparentCover && z >= 10)) && el.offsetWidth > 120 && el.offsetHeight > 120) {
-                  var hasControls = el.className && (String(el.className).toLowerCase().indexOf('vjs') >= 0 || String(el.className).toLowerCase().indexOf('jw-') >= 0 || String(el.className).toLowerCase().indexOf('plyr') >= 0 || String(el.className).toLowerCase().indexOf('clappr') >= 0);
+                  var cls = (el.className ? String(el.className) : '').toLowerCase();
+                  var id = (el.id ? String(el.id) : '').toLowerCase();
+                  var hasControls = cls.indexOf('vjs') >= 0 || cls.indexOf('jw-') >= 0 || cls.indexOf('plyr') >= 0 || cls.indexOf('clappr') >= 0 || cls.indexOf('aplr') >= 0 || cls.indexOf('player') >= 0 || cls.indexOf('video') >= 0 || id.indexOf('player') >= 0 || id.indexOf('video') >= 0;
                   if (!hasControls) {
                     el.style.display = 'none';
                     el.style.pointerEvents = 'none';
@@ -335,7 +339,7 @@ object SportsAdBlockPolicy {
           if (v.paused) { v.muted = false; var p = v.play(); if(p && p.catch) p.catch(function(){}); return 'playing'; }
           else { v.pause(); return 'paused'; }
         }
-        var btn = document.querySelector('.vjs-big-play-button, .jw-icon-playback, .plyr__control--overlaid, button[aria-label*="Play"], button[title*="Play"]');
+        var btn = document.querySelector('.vjs-big-play-button, .jw-icon-playback, .plyr__control--overlaid, button[aria-label*="Play"], button[title*="Play"], .play-btn, .btn-play, #play, #play-button, .play-button, .aplr-player-btn, [class*="play"], [id*="play"]');
         if (btn) { btn.click(); return 'clicked_play'; }
       } catch(e) {}
       return 'none';

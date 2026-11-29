@@ -653,7 +653,7 @@ fun MatchDetailsScreen(
             verticalAlignment = Alignment.CenterVertically
           ) {
             Text(
-              text = "سيرفرات البث (${streams.size})".toWesternDigits(),
+              text = if (match.status == MatchStatus.FINISHED) "سيرفرات البث (المباراة انتهت)" else "سيرفرات البث (${streams.size})".toWesternDigits(),
               color = AppColors.TextPrimary,
               fontSize = 15.sp,
               fontWeight = FontWeight.Bold
@@ -677,10 +677,10 @@ fun MatchDetailsScreen(
         } else if (streams.isEmpty()) {
           item(key = "no_streams", contentType = "status_state") {
             AppStatusState(
-              message = "لا توجد سيرفرات بث متاحة حالياً لهذه المباراة",
+              message = if (match.status == MatchStatus.FINISHED) "المباراة انتهت — البث المباشر غير متوفر" else "لا توجد سيرفرات بث متاحة حالياً لهذه المباراة",
               icon = AppIcons.Server,
-              actionLabel = "تحديث السيرفرات",
-              onAction = { viewModel.loadMatchDetails(match, forceRefresh = true) },
+              actionLabel = if (match.status == MatchStatus.FINISHED) "" else "تحديث السيرفرات",
+              onAction = { if (match.status != MatchStatus.FINISHED) viewModel.loadMatchDetails(match, forceRefresh = true) },
               testTag = "match_details_no_streams"
             )
           }

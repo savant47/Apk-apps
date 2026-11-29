@@ -1019,6 +1019,49 @@ class SportsMatchesUnitTest {
     )
   }
 
+  @Test
+  fun parseStreams_rejectsImagesScriptsAndLineups_onlyKeepsRealStreams() = runBlocking {
+    val liveHdCfg = SportsSourceConfig.DEFAULT_SPORTS_SOURCES.first { it.adapterType == SportsAdapterType.LIVE_HD }
+    val adapter = LiveHdAdapter(liveHdCfg)
+
+    val html = """
+      <html>
+        <head><title>اتحاد تواركة × الكوكب المراكشي</title></head>
+        <body>
+          <div class="lineup aspi_lineup">
+            <img class="team-logo" data-src="https://livehdfutball.live/wp-content/uploads/2026/11/5274.png" />
+            <img class="player-photo" data-src="https://egylive.tv/uploads/players/123.jpg" />
+          </div>
+          <script data-src="https://egylive.tv/js/watch.js"></script>
+          <div class="servers-list">
+            <a href="https://livehdfutball.live/albaplayer/ch1/" class="server-btn">سيرفر HD 1080p</a>
+            <button data-url="https://livehdfutball.live/albaplayer/ch2/" class="server-btn">سيرفر HD 720p</button>
+            <img data-src="https://livehdfutball.live/wp-content/uploads/2026/11/kawkab.png" />
+          </div>
+          <div class="player-container">
+            <iframe src="https://livehdfutball.live/albaplayer/main/"></iframe>
+            <iframe src="https://livehdfutball.live/wp-content/uploads/2026/11/ad_banner.png"></iframe>
+          </div>
+        </body>
+      </html>
+    """.trimIndent()
+
+    val doc = Jsoup.parse(html)
+    val streams = adapter.parseStreamsDocument(doc, "https://livehdfutball.live/match/1")
+
+    // Must NOT contain any .png, .jpg, or .js files
+    assertTrue(streams.none { it.streamUrl.endsWith(".png") })
+    assertTrue(streams.none { it.streamUrl.endsWith(".jpg") })
+    assertTrue(streams.none { it.streamUrl.endsWith(".js") })
+    assertTrue(streams.none { it.streamUrl.contains("/uploads/") })
+
+    // Must strictly contain the genuine albaplayer stream options
+    assertEquals(3, streams.size)
+    assertTrue(streams.any { it.streamUrl.contains("albaplayer/ch1") })
+    assertTrue(streams.any { it.streamUrl.contains("albaplayer/ch2") })
+    assertTrue(streams.any { it.streamUrl.contains("albaplayer/main") })
+  }
+
   private object UnsafePrefsHolder {
     fun unusedPrefs(): com.example.data.TvPreferencesRepository {
       val unsafeClass = Class.forName("sun.misc.Unsafe")

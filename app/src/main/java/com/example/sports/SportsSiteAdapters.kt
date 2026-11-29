@@ -531,20 +531,39 @@ abstract class BaseSportsHtmlAdapter(
     val serverCandidates = doc.select(
       ".servers-list a, .servers-list button, .servers-list li, " +
         ".aplr-menu a, .aplr-menu li, .server-btn, .channel-btn, " +
-        "[data-embed], [data-url], [data-src], [data-iframe], [data-link], " +
+        "a[data-embed], button[data-embed], li[data-embed], div[data-embed], " +
+        "a[data-url], button[data-url], li[data-url], div[data-url], " +
+        "a[data-iframe], button[data-iframe], li[data-iframe], div[data-iframe], " +
+        "a[data-link], button[data-link], li[data-link], " +
         ".watch-servers a, .watch-servers li, .live-servers a, .live-servers button, " +
-        ".tabs-servers a, .tabs-servers button, .servers a, .servers button"
+        ".tabs-servers a, .tabs-servers button, .servers a, .servers button, " +
+        ".video-serv a, .video-serv span, .server-body a"
     )
     var index = 1
     for (el in serverCandidates) {
+      val tag = el.tagName().lowercase()
+      if (tag in setOf("img", "script", "link", "style", "meta", "picture", "source", "svg", "path", "head", "input", "textarea", "form", "p", "h1", "h2", "h3", "h4", "h5", "h6")) {
+        continue
+      }
+      if (el.parents().any { parent ->
+          val cls = parent.className().lowercase()
+          val pid = parent.id().lowercase()
+          cls.contains("lineup") || cls.contains("aspi_lineup") || cls.contains("team") ||
+            cls.contains("flag") || cls.contains("logo") || cls.contains("comment") ||
+            cls.contains("sidebar") || cls.contains("footer") || cls.contains("header") ||
+            pid.contains("lineup") || pid.contains("logo") || pid.contains("comment")
+        }) {
+        continue
+      }
+
       val rawUrl = listOf(
         el.attr("data-embed"),
         el.attr("data-url"),
-        el.attr("data-src"),
         el.attr("data-iframe"),
         el.attr("data-link"),
         extractUrlFromOnclick(el.attr("onclick")),
-        el.attr("href")
+        if (tag == "a") el.attr("href") else "",
+        if (el.hasClass("server") || el.hasClass("player") || el.hasClass("btn") || el.hasClass("channel")) el.attr("data-src") else ""
       ).firstOrNull { it.isNotBlank() && !it.startsWith("#") && !it.startsWith("javascript:", ignoreCase = true) }.orEmpty()
 
       val resolved = SportsHtmlToolkit.resolveUrl(matchUrl, rawUrl)
@@ -654,16 +673,54 @@ abstract class BaseSportsHtmlAdapter(
       return false
     }
     if (url.equals(matchUrl, ignoreCase = true)) return false
-    val lower = url.lowercase()
-    if (lower.contains("facebook.com") || lower.contains("twitter.com") || lower.contains("x.com/") ||
-      lower.contains("instagram.com") || lower.contains("t.me/") || lower.contains("whatsapp.com") ||
-      lower.contains("youtube.com/subscribe") || lower.contains("google.com/recaptcha")
+    val lower = url.lowercase().trim()
+
+    // 1. Never accept static media assets, images, icons, scripts, stylesheets, fonts, archives
+    val pathNoQuery = lower.substringBefore('?').substringBefore('#')
+    val nonStreamExtensions = setOf(
+      ".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg", ".ico", ".bmp", ".tiff", ".avif",
+      ".js", ".mjs", ".css", ".json", ".xml",
+      ".woff", ".woff2", ".ttf", ".otf", ".eot",
+      ".pdf", ".zip", ".rar", ".tar", ".gz", ".apk", ".exe", ".dmg"
+    )
+    if (nonStreamExtensions.any { pathNoQuery.endsWith(it) }) {
+      return false
+    }
+
+    // 2. Reject image upload directories and media asset paths
+    if (pathNoQuery.contains("/wp-content/uploads/") ||
+      pathNoQuery.contains("/uploads/players/") ||
+      pathNoQuery.contains("/uploads/teams/") ||
+      pathNoQuery.contains("/uploads/clubs/") ||
+      pathNoQuery.contains("/assets/images/") ||
+      pathNoQuery.contains("/public/img/") ||
+      pathNoQuery.contains("/img/logos/")
     ) {
       return false
     }
+
+    // 3. Reject social media, messaging, and search/recaptcha links
+    if (lower.contains("facebook.com") || lower.contains("twitter.com") || lower.contains("x.com/") ||
+      lower.contains("instagram.com") || lower.contains("t.me/") || lower.contains("whatsapp.com") ||
+      lower.contains("youtube.com/subscribe") || lower.contains("google.com/recaptcha") ||
+      lower.contains("telegram.me") || lower.contains("tiktok.com")
+    ) {
+      return false
+    }
+
+    // 4. Reject feeds, sitemaps, and WordPress utility endpoints
+    if (pathNoQuery.endsWith("/feed/") || pathNoQuery.endsWith("/feed") ||
+      pathNoQuery.contains("/wp-json/") || pathNoQuery.contains("/wp-admin/") ||
+      pathNoQuery.contains("/xmlrpc.php")
+    ) {
+      return false
+    }
+
+    // 5. Reject known ad/tracker domains
     if (SportsAdBlockPolicy.isBlockedAdRequest(lower, SportsAdBlockPolicy.DEFAULT_AD_BLOCK_DOMAINS, true)) {
       return false
     }
+
     return true
   }
 

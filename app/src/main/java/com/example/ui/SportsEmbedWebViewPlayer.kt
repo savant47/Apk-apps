@@ -329,20 +329,30 @@ fun SportsEmbedWebViewPlayer(
       )
     }
 
-    // Total click-hijack shield layer: intercepts ALL stray clicks over the embed WebView
-    // so transparent ad overlays can NEVER hijack user taps or trigger popunders.
-    Box(
-      modifier = Modifier
-        .fillMaxSize()
-        .clickable(
-          interactionSource = remember { MutableInteractionSource() },
-          indication = null
+    if (!controlsVisible) {
+      Box(
+        modifier = Modifier
+          .align(Alignment.TopEnd)
+          .then(if (!isFullscreen) Modifier.statusBarsPadding() else Modifier)
+          .padding(12.dp)
+      ) {
+        Surface(
+          color = AppColors.Background.copy(alpha = 0.85f),
+          shape = AppRadius.ChipShape,
+          border = BorderStroke(1.dp, AppColors.Border)
         ) {
-          controlsVisible = !controlsVisible
-          controlsInteractionNonce++
+          AppIconButton(
+            icon = AppIcons.Sliders,
+            contentDescription = "إظهار عناصر التحكم",
+            onClick = {
+              controlsVisible = true
+              controlsInteractionNonce++
+            },
+            testTag = "btn_show_sports_embed_controls"
+          )
         }
-        .testTag("sports_embed_click_shield")
-    )
+      }
+    }
 
     if (isPageLoading) {
       Surface(
@@ -412,6 +422,16 @@ fun SportsEmbedWebViewPlayer(
               overflow = TextOverflow.Ellipsis
             )
           }
+
+          AppIconButton(
+            icon = AppIcons.EyeOff,
+            contentDescription = "إخفاء عناصر التحكم",
+            onClick = {
+              controlsVisible = false
+              controlsInteractionNonce++
+            },
+            testTag = "btn_hide_sports_embed_controls"
+          )
 
           AppIconButton(
             icon = if (isFullscreen) AppIcons.Minimize else AppIcons.Maximize,
