@@ -28,6 +28,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -87,9 +88,13 @@ fun MatchDetailsScreen(
   val details = bundle?.details
   val streams = if (match.hasStreams) bundle?.streams.orEmpty() else emptyList()
   val sourceErrors = bundle?.sourceErrors.orEmpty()
-  val groupedStreams = remember(streams) { streams.groupBy { it.sourceName } }
-  val activeStream = remember(streams, selectedStreamId) {
-    streams.firstOrNull { it.id == selectedStreamId } ?: streams.firstOrNull()
+  val groupedStreams by remember(streams) {
+    derivedStateOf { streams.groupBy { it.sourceName } }
+  }
+  val activeStream by remember(streams, selectedStreamId) {
+    derivedStateOf {
+      streams.firstOrNull { it.id == selectedStreamId } ?: streams.firstOrNull()
+    }
   }
 
   fun rememberUserStreamChoice(option: SportsStreamOption) {
@@ -149,7 +154,7 @@ fun MatchDetailsScreen(
       verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
       // Scoreboard Card (real fields only; missing fields stay hidden; never fake 0-0)
-      item(key = "match_scoreboard") {
+      item(key = "match_scoreboard", contentType = "scoreboard") {
         val showStatus = details?.status ?: match.status
         val showMinute = details?.liveMinute?.ifBlank { match.liveMinute } ?: match.liveMinute
         val showScoreH = details?.homeScore ?: match.homeScore
@@ -160,6 +165,20 @@ fun MatchDetailsScreen(
         val showChannel = details?.channelName?.ifBlank { match.channelName } ?: match.channelName
         val hasRealScore = (showStatus == MatchStatus.LIVE || showStatus == MatchStatus.FINISHED) &&
           showScoreH != null && showScoreA != null
+
+        val infoLines = remember(showDateTime, showStadium, showChannel, details?.commentators, match.commentatorName) {
+          buildList {
+            if (showDateTime.isNotBlank()) add("الموعد (القاهرة): $showDateTime")
+            if (showStadium.isNotBlank()) add("الملعب: $showStadium")
+            if (showChannel.isNotBlank()) add("القناة: $showChannel")
+            val commentators = details?.commentators.orEmpty()
+            if (commentators.isNotEmpty()) {
+              add("المعلق: ${commentators.joinToString(" • ")}")
+            } else if (match.commentatorName.isNotBlank()) {
+              add("المعلق: ${match.commentatorName}")
+            }
+          }
+        }
 
         AppCardContainer {
           Column(
@@ -325,18 +344,6 @@ fun MatchDetailsScreen(
               }
             }
 
-            // Real metadata pills (strictly omitted if empty)
-            val infoLines = buildList {
-              if (showDateTime.isNotBlank()) add("الموعد (القاهرة): $showDateTime")
-              if (showStadium.isNotBlank()) add("الملعب: $showStadium")
-              if (showChannel.isNotBlank()) add("القناة: $showChannel")
-              val commentators = details?.commentators.orEmpty()
-              if (commentators.isNotEmpty()) {
-                add("المعلق: ${commentators.joinToString(" • ")}")
-              } else if (match.commentatorName.isNotBlank()) {
-                add("المعلق: ${match.commentatorName}")
-              }
-            }
             if (infoLines.isNotEmpty()) {
               HorizontalDivider(color = AppColors.Border, thickness = 1.dp)
               Column(
@@ -354,14 +361,15 @@ fun MatchDetailsScreen(
             }
 
             // Primary Play Selected Stream CTA — NEVER rendered for SCORES-only matches
-            if (match.hasStreams && activeStream != null) {
+            val chosenStream = activeStream
+            if (match.hasStreams && chosenStream != null) {
               AppPrimaryButton(
-                text = if (isLaunchingStream) "جاري فتح البث..." else "تشغيل البث (${activeStream.serverName})",
+                text = if (isLaunchingStream) "جاري فتح البث..." else "تشغيل البث (${chosenStream.serverName})",
                 icon = AppIcons.Play,
                 enabled = !isLaunchingStream,
                 onClick = {
-                  rememberUserStreamChoice(activeStream)
-                  onPlayStream(activeStream, streams)
+                  rememberUserStreamChoice(chosenStream)
+                  onPlayStream(chosenStream, streams)
                 },
                 modifier = Modifier.fillMaxWidth(),
                 testTag = "btn_play_selected_sports_stream"
@@ -372,53 +380,55 @@ fun MatchDetailsScreen(
       }
 
       // Match Summary Card (مختصر المباراة — strictly built from real parsed fields, never invented)
-      item(key = "match_summary_card") {
-        val sumStatus = details?.status ?: match.status
-        val sumMinute = details?.liveMinute?.ifBlank { match.liveMinute } ?: match.liveMinute
-        val sumScoreH = details?.homeScore ?: match.homeScore
-        val sumScoreA = details?.awayScore ?: match.awayScore
-        val sumLeague = details?.leagueName?.ifBlank { match.leagueName } ?: match.leagueName
-        val sumStadium = details?.stadiumName?.ifBlank { match.stadiumName } ?: match.stadiumName
-        val sumChannel = details?.channelName?.ifBlank { match.channelName } ?: match.channelName
-        val sumTime = details?.matchDateTimeCairo?.ifBlank { match.kickoffTimeCairo24 } ?: match.kickoffTimeCairo24
-        val sumCommentator = details?.commentators?.firstOrNull().orEmpty().ifBlank { match.commentatorName }
-        val sumRealScore = (sumStatus == MatchStatus.LIVE || sumStatus == MatchStatus.FINISHED) &&
-          sumScoreH != null && sumScoreA != null
+      item(key = "match_summary_card", contentType = "summary") {
+        val factualSummary = remember(details, match) {
+          val sumStatus = details?.status ?: match.status
+          val sumMinute = details?.liveMinute?.ifBlank { match.liveMinute } ?: match.liveMinute
+          val sumScoreH = details?.homeScore ?: match.homeScore
+          val sumScoreA = details?.awayScore ?: match.awayScore
+          val sumLeague = details?.leagueName?.ifBlank { match.leagueName } ?: match.leagueName
+          val sumStadium = details?.stadiumName?.ifBlank { match.stadiumName } ?: match.stadiumName
+          val sumChannel = details?.channelName?.ifBlank { match.channelName } ?: match.channelName
+          val sumTime = details?.matchDateTimeCairo?.ifBlank { match.kickoffTimeCairo24 } ?: match.kickoffTimeCairo24
+          val sumCommentator = details?.commentators?.firstOrNull().orEmpty().ifBlank { match.commentatorName }
+          val sumRealScore = (sumStatus == MatchStatus.LIVE || sumStatus == MatchStatus.FINISHED) &&
+            sumScoreH != null && sumScoreA != null
 
-        val factualSummary = buildString {
-          append("مواجهة تجمع بين ")
-          append(match.homeTeam)
-          append(" و")
-          append(match.awayTeam)
-          if (sumLeague.isNotBlank()) {
-            append(" ضمن منافسات ")
-            append(sumLeague)
-          }
-          append(".")
-          when (sumStatus) {
-            MatchStatus.LIVE -> {
-              append(" المباراة جارية الآن")
-              if (sumMinute.isNotBlank()) append(" ($sumMinute)")
-              if (sumRealScore) append(" والنتيجة الحالية $sumScoreH - $sumScoreA")
-              append(".")
+          buildString {
+            append("مواجهة تجمع بين ")
+            append(match.homeTeam)
+            append(" و")
+            append(match.awayTeam)
+            if (sumLeague.isNotBlank()) {
+              append(" ضمن منافسات ")
+              append(sumLeague)
             }
-            MatchStatus.FINISHED -> {
-              append(" انتهت المباراة")
-              if (sumRealScore) append(" بنتيجة $sumScoreH - $sumScoreA")
-              append(".")
-            }
-            MatchStatus.POSTPONED -> {
-              append(" تم تأجيل هذه المباراة.")
-            }
-            MatchStatus.UPCOMING -> {
-              if (sumTime.isNotBlank()) {
-                append(" تنطلق المباراة بتوقيت القاهرة: $sumTime.")
+            append(".")
+            when (sumStatus) {
+              MatchStatus.LIVE -> {
+                append(" المباراة جارية الآن")
+                if (sumMinute.isNotBlank()) append(" ($sumMinute)")
+                if (sumRealScore) append(" والنتيجة الحالية $sumScoreH - $sumScoreA")
+                append(".")
+              }
+              MatchStatus.FINISHED -> {
+                append(" انتهت المباراة")
+                if (sumRealScore) append(" بنتيجة $sumScoreH - $sumScoreA")
+                append(".")
+              }
+              MatchStatus.POSTPONED -> {
+                append(" تم تأجيل هذه المباراة.")
+              }
+              MatchStatus.UPCOMING -> {
+                if (sumTime.isNotBlank()) {
+                  append(" تنطلق المباراة بتوقيت القاهرة: $sumTime.")
+                }
               }
             }
-          }
-          if (sumStadium.isNotBlank()) append(" الملعب: $sumStadium.")
-          if (sumChannel.isNotBlank()) append(" القناة الناقلة: $sumChannel.")
-          if (sumCommentator.isNotBlank()) append(" التعليق: $sumCommentator.")
+            if (sumStadium.isNotBlank()) append(" الملعب: $sumStadium.")
+            if (sumChannel.isNotBlank()) append(" القناة الناقلة: $sumChannel.")
+            if (sumCommentator.isNotBlank()) append(" التعليق: $sumCommentator.")
+          }.toWesternDigits()
         }
 
         AppCardContainer {
@@ -436,7 +446,7 @@ fun MatchDetailsScreen(
               fontWeight = FontWeight.Bold
             )
             Text(
-              text = factualSummary.toWesternDigits(),
+              text = factualSummary,
               color = AppColors.TextPrimary,
               fontSize = 13.sp,
               lineHeight = 20.sp
@@ -455,7 +465,7 @@ fun MatchDetailsScreen(
       }
 
       if (sourceErrors.isNotEmpty()) {
-        item(key = "details_source_errors") {
+        item(key = "details_source_errors", contentType = "errors_strip") {
           SportsSourceErrorsStrip(errors = sourceErrors)
         }
       }
@@ -467,7 +477,7 @@ fun MatchDetailsScreen(
       val effScoreA = details?.awayScore ?: match.awayScore
       val totalGoalsScored = (effScoreH ?: 0) + (effScoreA ?: 0)
       if (goals.isNotEmpty() || ((effStatusForGoals == MatchStatus.LIVE || effStatusForGoals == MatchStatus.FINISHED) && totalGoalsScored > 0)) {
-        item(key = "match_goals_section") {
+        item(key = "match_goals_section", contentType = "goals_section") {
           AppCardContainer {
             Column(
               modifier = Modifier
@@ -553,7 +563,7 @@ fun MatchDetailsScreen(
 
       // Team Lineups & Players Section (التشكيل وأسماء اللاعبين)
       val lineups = details?.lineups.orEmpty()
-      item(key = "match_lineups_section") {
+      item(key = "match_lineups_section", contentType = "lineups_section") {
         AppCardContainer {
           Column(
             modifier = Modifier
@@ -628,7 +638,7 @@ fun MatchDetailsScreen(
 
       // Servers & Streams Section
       if (!match.hasStreams) {
-        item(key = "scores_only_notice") {
+        item(key = "scores_only_notice", contentType = "status_state") {
           AppStatusState(
             message = "لا يوجد بث لهذه المباراة (متوفرة من مصادر النتائج فقط)",
             icon = AppIcons.Info,
@@ -636,7 +646,7 @@ fun MatchDetailsScreen(
           )
         }
       } else {
-        item(key = "streams_section_header") {
+        item(key = "streams_section_header", contentType = "section_header") {
           Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -657,7 +667,7 @@ fun MatchDetailsScreen(
         }
 
         if (isLoading && bundle == null) {
-          item(key = "details_loading") {
+          item(key = "details_loading", contentType = "status_state") {
             AppStatusState(
               message = "جاري جلب تفاصيل المباراة وسيرفرات البث...",
               isLoading = true,
@@ -665,7 +675,7 @@ fun MatchDetailsScreen(
             )
           }
         } else if (streams.isEmpty()) {
-          item(key = "no_streams") {
+          item(key = "no_streams", contentType = "status_state") {
             AppStatusState(
               message = "لا توجد سيرفرات بث متاحة حالياً لهذه المباراة",
               icon = AppIcons.Server,
@@ -676,7 +686,7 @@ fun MatchDetailsScreen(
           }
         } else {
           groupedStreams.forEach { (sourceName, sourceStreams) ->
-            item(key = "stream_source_header_$sourceName") {
+            item(key = "stream_source_header_$sourceName", contentType = "stream_source_header") {
               Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -697,7 +707,11 @@ fun MatchDetailsScreen(
               }
             }
 
-            items(sourceStreams, key = { it.id }) { option ->
+            items(
+              items = sourceStreams,
+              key = { it.id },
+              contentType = { "stream_option" }
+            ) { option ->
               val isSelected = option.id == activeStream?.id
               val isRecommended = option.id == bundle?.recommendedStreamId
               SportsStreamOptionRow(
@@ -728,6 +742,14 @@ private fun SportsStreamOptionRow(
 ) {
   val interactionSource = remember { MutableInteractionSource() }
   val isFocused by interactionSource.collectIsFocusedAsState()
+  val badgesText = remember(option.id, option.commentatorName, option.languageLabel, option.qualityLabel, option.isDirectMedia) {
+    val badges = ArrayList<String>(4)
+    if (option.commentatorName.isNotBlank()) badges.add("المعلق: ${option.commentatorName}")
+    if (option.languageLabel.isNotBlank()) badges.add(option.languageLabel)
+    if (option.qualityLabel.isNotBlank()) badges.add(option.qualityLabel)
+    if (option.isDirectMedia) badges.add("مشغل مباشر")
+    badges.joinToString(" • ").toWesternDigits()
+  }
 
   Box(
     modifier = Modifier
@@ -803,15 +825,9 @@ private fun SportsStreamOptionRow(
           }
         }
 
-        val badges = buildList {
-          if (option.commentatorName.isNotBlank()) add("المعلق: ${option.commentatorName}")
-          if (option.languageLabel.isNotBlank()) add(option.languageLabel)
-          if (option.qualityLabel.isNotBlank()) add(option.qualityLabel)
-          if (option.isDirectMedia) add("مشغل مباشر")
-        }
-        if (badges.isNotEmpty()) {
+        if (badgesText.isNotEmpty()) {
           Text(
-            text = badges.joinToString(" • ").toWesternDigits(),
+            text = badgesText,
             color = AppColors.TextSecondary,
             fontSize = 12.sp,
             maxLines = 1,

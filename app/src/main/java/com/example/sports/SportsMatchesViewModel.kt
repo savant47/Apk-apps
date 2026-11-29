@@ -1,9 +1,12 @@
 package com.example.sports
 
 import android.content.Context
+import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.Stable
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.example.data.AppDiagnosticsLogger
 import com.example.data.TvPreferencesRepository
 import com.example.model.MatchDetailsBundle
 import com.example.model.MatchesFeedSnapshot
@@ -21,12 +24,16 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
+@Immutable
+@Stable
 data class MatchesFeedUiState(
   val snapshot: MatchesFeedSnapshot? = null,
   val isLoading: Boolean = false,
   val isRefreshing: Boolean = false
 )
 
+@Immutable
+@Stable
 data class MatchDetailsUiState(
   val matchKey: String = "",
   val bundle: MatchDetailsBundle? = null,
@@ -51,6 +58,7 @@ class SportsMatchesViewModel(
 
   private var activeFeedJob: Job? = null
   private var autoRefreshJob: Job? = null
+  private var memoryDiagnosticsJob: Job? = null
   private var activeDetailsJob: Job? = null
   private var hasRequestedInitialFeed = false
 
@@ -67,9 +75,26 @@ class SportsMatchesViewModel(
   }
 
   /**
+   * Logs heap used/max, number of cards in memory, and fetch count to [AppDiagnosticsLogger].
+   */
+  fun logMemoryDiagnosticsSnapshot(trigger: String = "30s") {
+    val rt = Runtime.getRuntime()
+    val usedMb = ((rt.totalMemory() - rt.freeMemory()) / (1024L * 1024L)).coerceAtLeast(0L)
+    val maxMb = (rt.maxMemory() / (1024L * 1024L)).coerceAtLeast(1L)
+    val mergedCards = _feedState.value.snapshot?.allMatches?.size ?: sportsRepository.getCachedCardsCount()
+    val rawCards = sportsRepository.getRawCachedCardsCount()
+    val fetches = sportsRepository.getFetchCount()
+    AppDiagnosticsLogger.log(
+      tag = "Matches",
+      message = "[MatchesMem] ($trigger) heap=${usedMb}/${maxMb}MB cards=$mergedCards rawCached=$rawCards fetches=$fetches",
+      isError = false
+    )
+  }
+
+  /**
    * Called by MatchesScreen when entering/leaving the Matches tab.
-   * Starts initial load + 60-second auto-refresh when visible; pauses the periodic timer
-   * when hidden WITHOUT cancelling any already running feed fetch.
+   * Starts initial load, 60-second auto-refresh, and 30-second memory heartbeat when visible;
+   * pauses the periodic timers when hidden WITHOUT cancelling any already running feed fetch.
    */
   fun setMatchesTabVisible(visible: Boolean) {
     if (visible) {
@@ -85,9 +110,19 @@ class SportsMatchesViewModel(
           }
         }
       }
+      if (memoryDiagnosticsJob?.isActive != true) {
+        memoryDiagnosticsJob = viewModelScope.launch {
+          while (isActive) {
+            delay(MEMORY_HEARTBEAT_INTERVAL_MS)
+            logMemoryDiagnosticsSnapshot(trigger = "30s")
+          }
+        }
+      }
     } else {
       autoRefreshJob?.cancel()
       autoRefreshJob = null
+      memoryDiagnosticsJob?.cancel()
+      memoryDiagnosticsJob = null
     }
   }
 
@@ -117,6 +152,7 @@ class SportsMatchesViewModel(
           isLoading = false,
           isRefreshing = false
         )
+        logMemoryDiagnosticsSnapshot(trigger = "post-fetch")
       } catch (ce: CancellationException) {
         throw ce
       } catch (_: Throwable) {
@@ -168,6 +204,8 @@ class SportsMatchesViewModel(
   }
 
   companion object {
+    const val MEMORY_HEARTBEAT_INTERVAL_MS = 30_000L
+
     fun factory(
       prefsRepository: TvPreferencesRepository,
       appContext: Context

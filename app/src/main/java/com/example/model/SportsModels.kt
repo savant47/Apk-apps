@@ -1,5 +1,8 @@
 package com.example.model
 
+import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.Stable
+
 /**
  * Separates general movies/series portals from sports match sources so sports sites
  * NEVER appear in movie/series search or portals, and vice-versa.
@@ -57,6 +60,8 @@ enum class SportsAdapterType(
   }
 }
 
+@Immutable
+@Stable
 data class SportsSourceConfig(
   val id: String,
   val name: String,
@@ -144,6 +149,8 @@ enum class MatchStatus {
  * A single match record parsed from one sports source adapter.
  * Every optional field stays blank if the source HTML does not provide it (never invented).
  */
+@Immutable
+@Stable
 data class SportsMatch(
   val id: String,
   val sourceId: String,
@@ -170,6 +177,8 @@ data class SportsMatch(
   val stadiumName: String = ""
 )
 
+@Immutable
+@Stable
 data class MatchSourceRef(
   val sourceId: String,
   val sourceName: String,
@@ -182,6 +191,8 @@ data class MatchSourceRef(
 /**
  * Deduplicated match merged across all enabled sports sources (STREAMS + SCORES).
  */
+@Immutable
+@Stable
 data class MergedSportsMatch(
   val mergedKey: String,
   val homeTeam: String,
@@ -203,19 +214,22 @@ data class MergedSportsMatch(
   val stadiumName: String = "",
   val sourceRefs: List<MatchSourceRef> = emptyList()
 ) {
-  val hasStreams: Boolean
-    get() = sourceRefs.any { it.sourceRole == SportsSourceRole.STREAMS }
+  val hasStreams: Boolean = sourceRefs.any { it.sourceRole == SportsSourceRole.STREAMS }
 
   val streamSourceRefs: List<MatchSourceRef>
     get() = sourceRefs.filter { it.sourceRole == SportsSourceRole.STREAMS }
 }
 
+@Immutable
+@Stable
 data class MatchGoalEvent(
   val minute: String,
   val scorer: String,
   val teamSide: String = "" // "home", "away", or ""
 )
 
+@Immutable
+@Stable
 data class MatchLineup(
   val teamName: String,
   val formation: String = "",
@@ -226,6 +240,8 @@ data class MatchLineup(
  * Optional rich match details fetched from source detail pages.
  * Empty fields are hidden automatically in the UI.
  */
+@Immutable
+@Stable
 data class SportsMatchDetails(
   val homeTeam: String,
   val awayTeam: String,
@@ -248,6 +264,8 @@ data class SportsMatchDetails(
   val lineups: List<MatchLineup> = emptyList()
 )
 
+@Immutable
+@Stable
 data class SportsStreamOption(
   val id: String,
   val sourceId: String,
@@ -263,6 +281,8 @@ data class SportsStreamOption(
   val qualityLabel: String = ""
 )
 
+@Immutable
+@Stable
 data class SourceFetchError(
   val sourceId: String,
   val sourceName: String,
@@ -271,6 +291,8 @@ data class SourceFetchError(
   val isStale: Boolean = false
 )
 
+@Immutable
+@Stable
 data class MatchesFeedSnapshot(
   val liveMatches: List<MergedSportsMatch> = emptyList(),
   val todayMatches: List<MergedSportsMatch> = emptyList(),
@@ -281,10 +303,16 @@ data class MatchesFeedSnapshot(
   val loadedSourcesCount: Int = 0,
   val totalSourcesCount: Int = 0
 ) {
-  val allMatches: List<MergedSportsMatch>
-    get() = liveMatches + todayMatches + finishedMatches
+  // Memoized once per snapshot instance instead of reallocating a concatenated list on every access
+  val allMatches: List<MergedSportsMatch> = buildList(liveMatches.size + todayMatches.size + finishedMatches.size) {
+    addAll(liveMatches)
+    addAll(todayMatches)
+    addAll(finishedMatches)
+  }
 }
 
+@Immutable
+@Stable
 data class MatchDetailsBundle(
   val details: SportsMatchDetails,
   val streams: List<SportsStreamOption>,
@@ -292,6 +320,8 @@ data class MatchDetailsBundle(
   val sourceErrors: List<SourceFetchError> = emptyList()
 )
 
+@Immutable
+@Stable
 data class ResolvedSportsStream(
   val playbackUrl: String,
   val refererUrl: String,
@@ -299,6 +329,8 @@ data class ResolvedSportsStream(
   val headers: Map<String, String> = emptyMap()
 )
 
+@Immutable
+@Stable
 data class ActiveSportsPlayback(
   val matchTitle: String,
   val streamOption: SportsStreamOption,

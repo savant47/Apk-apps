@@ -27,17 +27,20 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Coordinates parallel fetching across all enabled SPORTS-only sources (STREAMS + SCORES):
- * - Progressive emission via [onPartialUpdate]: fast sources (Goal, Prof Match, LiveHD, Yalla Shoot)
- *   render immediately in 1-2s without waiting for slow/failing sources (EgyLive timeout or Yacine WebView).
+ * - Progressive emission via [onPartialUpdate] debounced to at most once every 1.5 seconds so fast
+ *   sources (Yalla Shoot, LiveHD, Prof Match, Goal) render immediately in < 2s without triggering
+ *   an O(N^2) allocation loop on every source completion.
+ * - All merging and normalization runs on [Dispatchers.Default], never on the main thread.
  * - Concurrency cap: 3 on low-RAM devices (e.g., Android 7 / 1 GB RAM), 6 on normal devices.
  * - Fresh in-memory feed cache: 60 seconds.
  * - Per-source stale cache up to 10 minutes: if a source times out or fails, its last good matches
  *   stay visible with a compact `"اسم المصدر: بيانات قديمة"` warning instead of dropping matches.
- * - Backfills missing finished match scores from Goal `/ar/live-scores` and Prof Match `prof_day=-1`
- *   by normalized team name match when a finished match has no score from a SCORES source.
+ * - Always logs one line per fetch for Yacine (`[Yacine] cards=N duration=Xms`, `[Yacine] no cards`,
+ *   or `[Yacine] skipped (disabled)`).
  * - Always rethrows [CancellationException] so composition/lifecycle cancellation is NEVER logged
  *   or displayed as a source failure.
  * - Strictly enforces that SCORES sources NEVER produce streams or play buttons.
@@ -57,6 +60,7 @@ class SportsMatchesRepository(
   companion object {
     const val CACHE_TTL_MS = 60_000L
     const val STALE_CACHE_TTL_MS = 10L * 60L * 1000L // 10 minutes per-source stale retention
+    const val PARTIAL_UPDATE_DEBOUNCE_MS = 1_500L
     const val LOW_RAM_CONCURRENCY = 3
     const val NORMAL_CONCURRENCY = 6
   }
@@ -67,12 +71,26 @@ class SportsMatchesRepository(
   )
 
   private val perSourceCache = ConcurrentHashMap<String, CachedSourceEntry>()
+  private val totalFetchCounter = AtomicInteger(0)
 
   @Volatile
   private var cachedSnapshot: MatchesFeedSnapshot? = null
 
   @Volatile
   private var cachedSourcesSignature: String = ""
+
+  @Volatile
+  private var cachedBackfillEntry: CachedSourceEntry? = null
+
+  fun getFetchCount(): Int = totalFetchCounter.get()
+
+  fun getCachedCardsCount(): Int {
+    return cachedSnapshot?.allMatches?.size ?: 0
+  }
+
+  fun getRawCachedCardsCount(): Int {
+    return perSourceCache.values.sumOf { it.matches.size }
+  }
 
   /**
    * Invalidates the 60s fresh snapshot cache (for manual refresh or settings changes).
@@ -83,6 +101,7 @@ class SportsMatchesRepository(
     cachedSourcesSignature = ""
     if (clearStaleCache) {
       perSourceCache.clear()
+      cachedBackfillEntry = null
     }
   }
 
@@ -103,29 +122,30 @@ class SportsMatchesRepository(
 
   /**
    * Orders sources so fast HTTP sources run first under low-RAM concurrency limits,
-   * while slower WebView/flaky sources run after without blocking initial UI rendering.
+   * while slower/flaky sources (EgyLive 15s) run last without blocking Yacine or initial UI rendering.
    */
   private fun fetchPriorityRank(cfg: SportsSourceConfig): Int = when (cfg.adapterType) {
     SportsAdapterType.YALLA_SHOOT -> 0
     SportsAdapterType.LIVE_HD -> 1
     SportsAdapterType.PROF_MATCH -> 2
     SportsAdapterType.GOAL -> 3
-    SportsAdapterType.GENERIC -> 4
-    SportsAdapterType.EGY_LIVE -> 5
-    SportsAdapterType.YACINE -> 6
+    SportsAdapterType.YACINE -> 4
+    SportsAdapterType.GENERIC -> 5
+    SportsAdapterType.EGY_LIVE -> 6
   }
 
   /**
    * Fetches live, today, and finished matches across all enabled SPORTS sources in parallel
    * with a concurrency cap (3 on low-RAM, 6 on normal devices), emitting progressive partial
-   * snapshots via [onPartialUpdate] as each source finishes so the screen loads in 1-2 seconds.
+   * snapshots via [onPartialUpdate] debounced to at most once every 1.5s.
    */
   suspend fun getMatchesFeed(
     forceRefresh: Boolean = false,
     onPartialUpdate: ((MatchesFeedSnapshot) -> Unit)? = null
   ): MatchesFeedSnapshot = withContext(Dispatchers.IO) {
-    val enabledSources = sourcesProvider()
-      .filter { it.enabled && it.sourceType == SourceType.SPORTS && it.baseUrl.isNotBlank() }
+    val allSportsSources = sourcesProvider().filter { it.sourceType == SourceType.SPORTS }
+    val enabledSources = allSportsSources
+      .filter { it.enabled && it.baseUrl.isNotBlank() }
       .sortedBy { fetchPriorityRank(it) }
 
     val signature = enabledSources.joinToString("|") {
@@ -142,6 +162,18 @@ class SportsMatchesRepository(
       return@withContext existing
     }
 
+    totalFetchCounter.incrementAndGet()
+
+    // Always log one explicit line for Yacine if it is disabled so it is never skipped silently
+    val hasEnabledYacine = enabledSources.any { it.adapterType == SportsAdapterType.YACINE }
+    if (!hasEnabledYacine && allSportsSources.any { it.adapterType == SportsAdapterType.YACINE }) {
+      AppDiagnosticsLogger.log(
+        tag = "Matches",
+        message = "[Yacine] skipped (disabled)",
+        isError = false
+      )
+    }
+
     if (enabledSources.isEmpty()) {
       val emptySnap = MatchesFeedSnapshot(fetchedAtMs = now, isPartial = false, loadedSourcesCount = 0, totalSourcesCount = 0)
       cachedSnapshot = emptySnap
@@ -154,7 +186,9 @@ class SportsMatchesRepository(
     val lock = Any()
     val completedMatchesBySource = LinkedHashMap<String, List<SportsMatch>>()
     val completedErrors = mutableListOf<SourceFetchError>()
+    val loggedRejectedScoresForFetch = ConcurrentHashMap.newKeySet<String>()
     var completedCount = 0
+    var lastPartialEmitAtMs = 0L
 
     // Pre-populate any valid cached source matches so a refresh never blanks out existing matches
     for (src in enabledSources) {
@@ -165,25 +199,31 @@ class SportsMatchesRepository(
     }
 
     fun collectRawMatches(): MutableList<SportsMatch> {
-      val list = mutableListOf<SportsMatch>()
+      val list: ArrayList<SportsMatch>
       synchronized(lock) {
+        val totalSize = completedMatchesBySource.values.sumOf { it.size }
+        list = ArrayList(totalSize)
         completedMatchesBySource.values.forEach { list.addAll(it) }
       }
       return list
     }
 
-    fun buildSnapshotFromRaw(
+    suspend fun buildSnapshotFromRaw(
       rawMatches: List<SportsMatch>,
       isFinal: Boolean
-    ): MatchesFeedSnapshot {
+    ): MatchesFeedSnapshot = withContext(Dispatchers.Default) {
       val snapshotErrors: List<SourceFetchError>
       val done: Int
       synchronized(lock) {
         snapshotErrors = completedErrors.toList()
         done = completedCount
       }
-      val merged = SportsMatchMergerAndSelector.mergeAndSortMatches(rawMatches)
-      return MatchesFeedSnapshot(
+      val merged = SportsMatchMergerAndSelector.mergeAndSortMatches(
+        rawMatches = rawMatches,
+        loggedRejectedScores = loggedRejectedScoresForFetch,
+        emitLogs = isFinal
+      )
+      MatchesFeedSnapshot(
         liveMatches = merged.filter { it.status == MatchStatus.LIVE },
         todayMatches = merged.filter { it.status == MatchStatus.UPCOMING || it.status == MatchStatus.POSTPONED },
         finishedMatches = merged.filter { it.status == MatchStatus.FINISHED },
@@ -256,10 +296,24 @@ class SportsMatchesRepository(
               }
             }
 
-            // Emit progressive update immediately after each source finishes
+            // Debounce progressive UI emission to at most once every 1.5 seconds (and skip on the final source,
+            // since the final snapshot is built right after awaitAll())
             if (onPartialUpdate != null) {
-              val partial = buildSnapshotFromRaw(collectRawMatches(), isFinal = false)
-              onPartialUpdate(partial)
+              val nowAfterSource = clockMs()
+              val shouldEmitPartial = synchronized(lock) {
+                val notLast = completedCount < totalSources
+                val elapsedSinceLast = nowAfterSource - lastPartialEmitAtMs
+                if (notLast && (lastPartialEmitAtMs == 0L || elapsedSinceLast >= PARTIAL_UPDATE_DEBOUNCE_MS)) {
+                  lastPartialEmitAtMs = nowAfterSource
+                  true
+                } else {
+                  false
+                }
+              }
+              if (shouldEmitPartial) {
+                val partial = buildSnapshotFromRaw(collectRawMatches(), isFinal = false)
+                onPartialUpdate(partial)
+              }
             }
           }
         }
@@ -279,7 +333,9 @@ class SportsMatchesRepository(
 
     val finalSnapshot = if (missingFinished.isNotEmpty()) {
       val backfillMatches = fetchFinishedScoresBackfill(enabledSources)
-      val matchedAdditions = matchBackfillRecordsToMissingFinished(missingFinished, backfillMatches)
+      val matchedAdditions = withContext(Dispatchers.Default) {
+        matchBackfillRecordsToMissingFinished(missingFinished, backfillMatches)
+      }
       if (matchedAdditions.isNotEmpty()) {
         combinedRaw.addAll(matchedAdditions)
         buildSnapshotFromRaw(combinedRaw, isFinal = true)
@@ -313,26 +369,30 @@ class SportsMatchesRepository(
       }
     }
 
-    val goalCfg = enabledSources.firstOrNull { it.adapterType == SportsAdapterType.GOAL }
-      ?: SportsSourceConfig.DEFAULT_SPORTS_SOURCES.firstOrNull { it.adapterType == SportsAdapterType.GOAL }
+    val now = clockMs()
+    val cachedBackfill = cachedBackfillEntry
+    if (cachedBackfill != null && (now - cachedBackfill.fetchedAtMs) in 0 until STALE_CACHE_TTL_MS) {
+      return cachedBackfill.matches
+    }
+
+    // Note: if Goal was already enabled in enabledSources, GoalAdapter.getTodayMatches() already fetched
+    // both /ar and /ar/live-scores! Only fetch Goal live-scores here if Goal was disabled.
+    val goalAlreadyFetched = enabledSources.any {
+      it.adapterType == SportsAdapterType.GOAL && perSourceCache[it.id]?.matches?.isNotEmpty() == true
+    }
+    val goalCfg = if (!goalAlreadyFetched) {
+      enabledSources.firstOrNull { it.adapterType == SportsAdapterType.GOAL }
+        ?: SportsSourceConfig.DEFAULT_SPORTS_SOURCES.firstOrNull { it.adapterType == SportsAdapterType.GOAL }
+    } else null
+
     val profCfg = enabledSources.firstOrNull { it.adapterType == SportsAdapterType.PROF_MATCH }
       ?: SportsSourceConfig.DEFAULT_SPORTS_SOURCES.firstOrNull { it.adapterType == SportsAdapterType.PROF_MATCH }
 
-    return supervisorScope {
+    val fetched = supervisorScope {
       val goalDeferred = async {
         val adapter = goalCfg?.let { adapterFactory(it) } as? GoalAdapter ?: return@async emptyList()
         try {
           adapter.getLiveScoresPageMatches()
-        } catch (ce: CancellationException) {
-          throw ce
-        } catch (_: Throwable) {
-          emptyList()
-        }
-      }
-      val profDay0Deferred = async {
-        val adapter = profCfg?.let { adapterFactory(it) } as? ProfMatchAdapter ?: return@async emptyList()
-        try {
-          adapter.getDayMatches(0)
         } catch (ce: CancellationException) {
           throw ce
         } catch (_: Throwable) {
@@ -349,8 +409,13 @@ class SportsMatchesRepository(
           emptyList()
         }
       }
-      goalDeferred.await() + profDay0Deferred.await() + profDayMinus1Deferred.await()
+      goalDeferred.await() + profDayMinus1Deferred.await()
     }
+
+    if (fetched.isNotEmpty()) {
+      cachedBackfillEntry = CachedSourceEntry(matches = fetched, fetchedAtMs = now)
+    }
+    return fetched
   }
 
   private fun matchBackfillRecordsToMissingFinished(
@@ -374,7 +439,6 @@ class SportsMatchesRepository(
       val logoPair = SportsMatchMergerAndSelector.buildLogoPairKey(rec.homeLogoUrl, rec.awayLogoUrl)
       val target = missingByTeamPair[teamPair] ?: missingByLogoPair[logoPair] ?: continue
 
-      // Align kickoff metadata to the target card so day-based merge attaches this verified SCORES result
       matched.add(
         rec.copy(
           sourceRole = SportsSourceRole.SCORES,
@@ -442,22 +506,24 @@ class SportsMatchesRepository(
       allStreams.addAll(triple.third)
     }
 
-    val mergedDetails = mergeMatchDetails(mergedMatch, fetchedDetails)
-    val dedupedStreams = allStreams.distinctBy { "${it.sourceId}|${it.streamUrl}" }
-    val preferredLang = prefsRepository.getPreferredSportsCommentatorLang()
-    val preferredQuality = prefsRepository.getPreferredSportsQuality()
-    val recommended = SportsMatchMergerAndSelector.selectBestStream(
-      streams = dedupedStreams,
-      preferredLanguage = preferredLang,
-      preferredQualityHeight = preferredQuality
-    )
+    withContext(Dispatchers.Default) {
+      val mergedDetails = mergeMatchDetails(mergedMatch, fetchedDetails)
+      val dedupedStreams = allStreams.distinctBy { "${it.sourceId}|${it.streamUrl}" }
+      val preferredLang = prefsRepository.getPreferredSportsCommentatorLang()
+      val preferredQuality = prefsRepository.getPreferredSportsQuality()
+      val recommended = SportsMatchMergerAndSelector.selectBestStream(
+        streams = dedupedStreams,
+        preferredLanguage = preferredLang,
+        preferredQualityHeight = preferredQuality
+      )
 
-    MatchDetailsBundle(
-      details = mergedDetails,
-      streams = dedupedStreams,
-      recommendedStreamId = recommended?.id,
-      sourceErrors = errors
-    )
+      MatchDetailsBundle(
+        details = mergedDetails,
+        streams = dedupedStreams,
+        recommendedStreamId = recommended?.id,
+        sourceErrors = errors
+      )
+    }
   }
 
   /**
@@ -515,6 +581,7 @@ class SportsMatchesRepository(
     )
 
     val scoreCandidates = mutableListOf<DetailScoreCandidate>()
+    val loggedRejectedInDetails = mutableSetOf<String>()
     if (allowScore) {
       if (base.homeScore != null && base.awayScore != null) {
         val baseScoreRef = base.sourceRefs.firstOrNull {
@@ -547,11 +614,14 @@ class SportsMatchesRepository(
         val orientedA = if (reversed) dh else da
 
         if (resolvedStatus == MatchStatus.FINISHED && cfg.sourceRole == SportsSourceRole.STREAMS && orientedH == 0 && orientedA == 0) {
-          AppDiagnosticsLogger.log(
-            tag = "Matches",
-            message = "score rejected: ${base.homeTeam} vs ${base.awayTeam} ${cfg.name} 0-0",
-            isError = false
-          )
+          val rejectKey = "${base.mergedKey}|${cfg.name}"
+          if (loggedRejectedInDetails.add(rejectKey)) {
+            AppDiagnosticsLogger.log(
+              tag = "Matches",
+              message = "score rejected: ${base.homeTeam} vs ${base.awayTeam} ${cfg.name} 0-0",
+              isError = false
+            )
+          }
           continue
         }
         scoreCandidates.add(

@@ -23,6 +23,7 @@ import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 /**
@@ -45,8 +46,26 @@ data class SportsHttpFetchResult(
   val durationMs: Long
 )
 
+private val WHITESPACE_COLLAPSE_REGEX = Regex("\\s+")
+private val CLOCK_TIME_REGEX = Regex("(\\d{1,2})\\s*[:.]\\s*(\\d{2})\\s*(AM|PM|am|pm|ص|م|صباحا|مساء)?")
+private val UNIX_EPOCH_ATTR_REGEX = Regex("^\\d{10,13}$")
+private val ISO_DATE_PREFIX_REGEX = Regex("^\\d{4}-\\d{2}-\\d{2}.*")
+private val TZ_OFFSET_COLON_REGEX = Regex("([+-]\\d{2}):(\\d{2})$")
+private val PST_WORD_REGEX = Regex("\\bpst\\b")
+private val FINISHED_WORD_REGEX = Regex("\\b(?:ft|aet|pen|awd|abd)\\b")
+private val LIVE_MINUTE_REGEX = Regex("(\\d{1,3}\\s*\\+?\\s*\\d{0,2}\\s*['’]|دقيقة\\s*\\d{1,3}|\\b\\d{1,3}')")
+private val LIVE_PERIOD_WORD_REGEX = Regex("\\b(?:1h|2h|ht|et|int)\\b")
+private val EXPLICIT_QUALITY_REGEX = Regex("\\b(144|240|360|480|540|576|720|1080|1440|2160)\\s*p?\\b")
+private val ARABIC_LETTERS_3_REGEX = Regex("[\\u0621-\\u064A]{3,}")
+private val EN_LANG_WORD_REGEX = Regex("\\ben\\b")
+private val FR_LANG_WORD_REGEX = Regex("\\bfr\\b")
+private val ES_LANG_WORD_REGEX = Regex("\\bes\\b")
+private val DIRECT_M3U8_REGEX = Regex("""https?://[^\s"'<>\\`]+\.m3u8(?:\?[^\s"'<>\\`]*)?""", RegexOption.IGNORE_CASE)
+private val DIRECT_MP4_REGEX = Regex("""https?://[^\s"'<>\\`]+\.mp4(?:\?[^\s"'<>\\`]*)?""", RegexOption.IGNORE_CASE)
+private val RELATIVE_M3U8_REGEX = Regex("""(?:file|source|src)\s*[:=]\s*["']([^"']+\.m3u8[^"']*)["']""", RegexOption.IGNORE_CASE)
+
 /**
- * Lightweight, Android 7-safe HTTP (20s timeout + 2 retries), real TimeZone conversion,
+ * Lightweight, Android 7-safe HTTP with per-source timeouts, real TimeZone conversion,
  * diagnostic logging, and direct stream extraction helpers shared by all sports adapters.
  */
 object SportsHtmlToolkit {
@@ -61,27 +80,43 @@ object SportsHtmlToolkit {
   private val baseSportsHttpClient: OkHttpClient by lazy {
     SearchAndSubtitlesService.buildSslTolerantHttpClient()
       .newBuilder()
-      .connectTimeout(20, TimeUnit.SECONDS)
-      .readTimeout(20, TimeUnit.SECONDS)
-      .writeTimeout(20, TimeUnit.SECONDS)
-      .callTimeout(25, TimeUnit.SECONDS)
+      .connectTimeout(12, TimeUnit.SECONDS)
+      .readTimeout(12, TimeUnit.SECONDS)
+      .writeTimeout(12, TimeUnit.SECONDS)
+      .callTimeout(15, TimeUnit.SECONDS)
       .followRedirects(true)
       .followSslRedirects(true)
       .build()
   }
 
+  private val httpClientsByTimeoutSec = ConcurrentHashMap<Int, OkHttpClient>()
+
+  private fun clientForTimeout(timeoutSeconds: Int): OkHttpClient {
+    val safeSec = timeoutSeconds.coerceIn(5, 30)
+    return httpClientsByTimeoutSec.getOrPut(safeSec) {
+      baseSportsHttpClient.newBuilder()
+        .connectTimeout(safeSec.toLong(), TimeUnit.SECONDS)
+        .readTimeout(safeSec.toLong(), TimeUnit.SECONDS)
+        .writeTimeout(safeSec.toLong(), TimeUnit.SECONDS)
+        .callTimeout((safeSec + 3).toLong(), TimeUnit.SECONDS)
+        .build()
+    }
+  }
+
   /**
-   * Fetches an HTML page with 20s timeout + 2 retries (3 total attempts).
+   * Fetches an HTML page with configurable per-source [timeoutSeconds] and [retries].
    * Always rethrows [CancellationException] immediately so lifecycle cancellation is never logged as a failure.
    */
   suspend fun fetchHtmlDetailed(
     url: String,
     sourceName: String,
     referer: String = "",
-    retries: Int = 2
+    retries: Int = 1,
+    timeoutSeconds: Int = 12
   ): SportsHttpFetchResult = withContext(Dispatchers.IO) {
     val startedAt = System.currentTimeMillis()
     val totalAttempts = (retries + 1).coerceAtLeast(1)
+    val client = clientForTimeout(timeoutSeconds)
     var lastError: Throwable? = null
     var lastStatus = 0
 
@@ -96,7 +131,7 @@ object SportsHtmlToolkit {
         if (referer.isNotBlank()) {
           reqBuilder.header("Referer", referer)
         }
-        baseSportsHttpClient.newCall(reqBuilder.build()).execute().use { resp ->
+        client.newCall(reqBuilder.build()).execute().use { resp ->
           val code = resp.code
           lastStatus = code
           val bodyStr = resp.body?.string().orEmpty()
@@ -115,7 +150,7 @@ object SportsHtmlToolkit {
       } catch (t: Throwable) {
         lastError = t
         if (attempt < totalAttempts) {
-          delay(500L * attempt)
+          delay(400L * attempt)
         }
       }
     }
@@ -132,18 +167,56 @@ object SportsHtmlToolkit {
     url: String,
     sourceName: String,
     referer: String = "",
-    retries: Int = 2
-  ): String = fetchHtmlDetailed(url, sourceName, referer, retries).html
+    retries: Int = 1,
+    timeoutSeconds: Int = 12
+  ): String = fetchHtmlDetailed(
+    url = url,
+    sourceName = sourceName,
+    referer = referer,
+    retries = retries,
+    timeoutSeconds = timeoutSeconds
+  ).html
 
+  /**
+   * Fetches and parses a Jsoup [Document] on [Dispatchers.Default], immediately dropping the raw HTML string
+   * from [SportsHttpFetchResult] so multi-megabyte HTML strings are never retained in memory after parsing.
+   */
   suspend fun fetchDocumentDetailed(
     url: String,
     sourceName: String,
     referer: String = "",
-    retries: Int = 2
+    retries: Int = 1,
+    timeoutSeconds: Int = 12
   ): Pair<Document, SportsHttpFetchResult> {
-    val res = fetchHtmlDetailed(url = url, sourceName = sourceName, referer = referer, retries = retries)
-    val doc = Jsoup.parse(res.html, url)
-    return doc to res
+    val res = fetchHtmlDetailed(
+      url = url,
+      sourceName = sourceName,
+      referer = referer,
+      retries = retries,
+      timeoutSeconds = timeoutSeconds
+    )
+    val doc = withContext(Dispatchers.Default) {
+      Jsoup.parse(res.html, url)
+    }
+    // Release raw HTML string reference right after parsing into DOM
+    return doc to res.copy(html = "")
+  }
+
+  /**
+   * Returns true if [epochMs] is 0 (unspecified time on card) or falls on today or yesterday in Cairo time
+   * (or within a 36-hour window around [referenceDateMs]).
+   */
+  fun isCairoTodayOrYesterday(
+    epochMs: Long,
+    referenceDateMs: Long = System.currentTimeMillis()
+  ): Boolean {
+    if (epochMs <= 0L) return true
+    val matchDay = formatCairoDateKey(epochMs)
+    val todayKey = formatCairoDateKey(referenceDateMs)
+    if (matchDay == todayKey) return true
+    val yesterdayKey = formatCairoDateKey(referenceDateMs - 86_400_000L)
+    if (matchDay == yesterdayKey) return true
+    return kotlin.math.abs(referenceDateMs - epochMs) <= 36L * 3_600_000L
   }
 
   /**
@@ -165,9 +238,9 @@ object SportsHtmlToolkit {
       isError = false
     )
     if (cardsCount == 0) {
-      val title = (explicitTitle ?: doc?.title().orEmpty()).replace(Regex("\\s+"), " ").trim()
+      val title = (explicitTitle ?: doc?.title().orEmpty()).replace(WHITESPACE_COLLAPSE_REGEX, " ").trim()
       val body = (explicitBodyText ?: doc?.body()?.text().orEmpty())
-        .replace(Regex("\\s+"), " ")
+        .replace(WHITESPACE_COLLAPSE_REGEX, " ")
         .trim()
         .take(200)
       AppDiagnosticsLogger.log(
@@ -250,7 +323,7 @@ object SportsHtmlToolkit {
     referenceDateMs: Long = System.currentTimeMillis()
   ): Pair<Long, String> {
     val cleanText = toWesternDigits(visibleTimeText).trim()
-    val match = Regex("(\\d{1,2})\\s*[:.]\\s*(\\d{2})\\s*(AM|PM|am|pm|ص|م|صباحا|مساء)?").find(cleanText)
+    val match = CLOCK_TIME_REGEX.find(cleanText)
       ?: return 0L to ""
     var hour = match.groupValues[1].toIntOrNull() ?: return 0L to ""
     val minute = match.groupValues[2].toIntOrNull() ?: 0
@@ -287,7 +360,7 @@ object SportsHtmlToolkit {
     referenceDateMs: Long = System.currentTimeMillis()
   ): Pair<Long, String> {
     val cleanAttr = toWesternDigits(isoOrAttr).trim()
-    if (cleanAttr.matches(Regex("^\\d{10,13}$"))) {
+    if (UNIX_EPOCH_ATTR_REGEX.matches(cleanAttr)) {
       val raw = cleanAttr.toLongOrNull() ?: 0L
       val epoch = if (cleanAttr.length == 10) raw * 1000L else raw
       if (epoch > 1_500_000_000_000L) {
@@ -295,7 +368,7 @@ object SportsHtmlToolkit {
       }
     }
 
-    if (cleanAttr.contains("T") || cleanAttr.matches(Regex("^\\d{4}-\\d{2}-\\d{2}.*"))) {
+    if (cleanAttr.contains("T") || ISO_DATE_PREFIX_REGEX.matches(cleanAttr)) {
       val epoch = parseIsoTimestamp(cleanAttr, sourceTimeZone)
       if (epoch > 0L) {
         return epoch to formatCairoTime24(epoch)
@@ -305,17 +378,18 @@ object SportsHtmlToolkit {
     return parseClockInTimeZoneToCairo(visibleTimeText, sourceTimeZone, referenceDateMs)
   }
 
+  private val ISO_PATTERNS = listOf(
+    "yyyy-MM-dd'T'HH:mm:ssXXX",
+    "yyyy-MM-dd'T'HH:mmXXX",
+    "yyyy-MM-dd'T'HH:mm:ss'Z'",
+    "yyyy-MM-dd'T'HH:mm'Z'",
+    "yyyy-MM-dd'T'HH:mm:ss",
+    "yyyy-MM-dd'T'HH:mm"
+  )
+
   private fun parseIsoTimestamp(raw: String, fallbackTz: TimeZone): Long {
     val normalized = raw.trim().replace(" ", "T")
-    val patterns = listOf(
-      "yyyy-MM-dd'T'HH:mm:ssXXX",
-      "yyyy-MM-dd'T'HH:mmXXX",
-      "yyyy-MM-dd'T'HH:mm:ss'Z'",
-      "yyyy-MM-dd'T'HH:mm'Z'",
-      "yyyy-MM-dd'T'HH:mm:ss",
-      "yyyy-MM-dd'T'HH:mm"
-    )
-    for (pattern in patterns) {
+    for (pattern in ISO_PATTERNS) {
       try {
         val sdf = SimpleDateFormat(pattern, Locale.US).apply {
           isLenient = false
@@ -327,7 +401,7 @@ object SportsHtmlToolkit {
       }
     }
     try {
-      val noColon = normalized.replace(Regex("([+-]\\d{2}):(\\d{2})$"), "$1$2")
+      val noColon = normalized.replace(TZ_OFFSET_COLON_REGEX, "$1$2")
       val sdf = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssZ", Locale.US)
       val parsed = sdf.parse(noColon)
       if (parsed != null) return parsed.time
@@ -343,7 +417,7 @@ object SportsHtmlToolkit {
     val combined = "$westernText $cssClasses".lowercase()
 
     if (combined.contains("مؤجل") || combined.contains("تأجيل") || combined.contains("postponed") ||
-      Regex("\\bpst\\b").containsMatchIn(combined)
+      PST_WORD_REGEX.containsMatchIn(combined)
     ) {
       return MatchStatus.POSTPONED to ""
     }
@@ -355,13 +429,13 @@ object SportsHtmlToolkit {
       combined.contains("ended") ||
       combined.contains("result") ||
       combined.contains("full time") ||
-      Regex("\\b(?:ft|aet|pen|awd|abd)\\b").containsMatchIn(combined)
+      FINISHED_WORD_REGEX.containsMatchIn(combined)
 
     if (isFinished) {
       return MatchStatus.FINISHED to ""
     }
 
-    val minuteMatch = Regex("(\\d{1,3}\\s*\\+?\\s*\\d{0,2}\\s*['’]|دقيقة\\s*\\d{1,3}|\\b\\d{1,3}')").find(westernText)
+    val minuteMatch = LIVE_MINUTE_REGEX.find(westernText)
     val extractedMinute = minuteMatch?.value?.replace("’", "'")?.trim().orEmpty()
 
     val isLive = combined.contains("جارية") ||
@@ -375,7 +449,7 @@ object SportsHtmlToolkit {
       combined.contains("live") ||
       combined.contains("inplay") ||
       combined.contains("started") && !combined.contains("not-started") && !combined.contains("not_started") ||
-      Regex("\\b(?:1h|2h|ht|et|int)\\b").containsMatchIn(combined) ||
+      LIVE_PERIOD_WORD_REGEX.containsMatchIn(combined) ||
       extractedMinute.isNotBlank()
 
     if (isLive) {
@@ -390,7 +464,7 @@ object SportsHtmlToolkit {
    */
   fun parseQualityHeight(rawText: String): Pair<Int, String> {
     val text = toWesternDigits(rawText).lowercase()
-    val explicit = Regex("\\b(144|240|360|480|540|576|720|1080|1440|2160)\\s*p?\\b").find(text)
+    val explicit = EXPLICIT_QUALITY_REGEX.find(text)
     if (explicit != null) {
       val h = explicit.groupValues[1].toIntOrNull() ?: 0
       if (h > 0) return h to "${h}p"
@@ -415,15 +489,15 @@ object SportsHtmlToolkit {
       combined.contains("عربي") || combined.contains("عربية") || combined.contains("arabic") ||
         combined.contains("bein sports ar") || combined.contains("ssc") || combined.contains("on time") ||
         combined.contains("أون تايم") || combined.contains("اون تايم") || combined.contains("الكأس") ||
-        Regex("[\\u0621-\\u064A]{3,}").containsMatchIn(commentatorName) -> "ar" to "عربي"
+        ARABIC_LETTERS_3_REGEX.containsMatchIn(commentatorName) -> "ar" to "عربي"
       combined.contains("english") || combined.contains("انجليزي") || combined.contains("إنجليزي") ||
         combined.contains("sky sports") || combined.contains("tnt sports") || combined.contains("espn") ||
-        Regex("\\ben\\b").containsMatchIn(combined) -> "en" to "إنجليزي"
+        EN_LANG_WORD_REGEX.containsMatchIn(combined) -> "en" to "إنجليزي"
       combined.contains("french") || combined.contains("فرنسي") || combined.contains("canal+") ||
-        Regex("\\bfr\\b").containsMatchIn(combined) -> "fr" to "فرنسي"
+        FR_LANG_WORD_REGEX.containsMatchIn(combined) -> "fr" to "فرنسي"
       combined.contains("spanish") || combined.contains("اسباني") || combined.contains("إسباني") ||
         combined.contains("movistar") || combined.contains("dazn es") ||
-        Regex("\\bes\\b").containsMatchIn(combined) -> "es" to "إسباني"
+        ES_LANG_WORD_REGEX.containsMatchIn(combined) -> "es" to "إسباني"
       else -> "" to ""
     }
   }
@@ -468,7 +542,8 @@ object SportsHtmlToolkit {
         url = cleanUrl,
         sourceName = sourceName,
         referer = refererUrl,
-        retries = 1
+        retries = 1,
+        timeoutSeconds = 10
       )
       val direct = findDirectMediaUrlInHtml(html, cleanUrl)
       if (direct.isNotBlank()) {
@@ -492,7 +567,7 @@ object SportsHtmlToolkit {
       }
 
       if (depth < 2) {
-        val doc = Jsoup.parse(html, cleanUrl)
+        val doc = withContext(Dispatchers.Default) { Jsoup.parse(html, cleanUrl) }
         val nestedIframe = doc.select("iframe[src], iframe[data-src]")
           .mapNotNull { el ->
             val raw = el.attr("src").ifBlank { el.attr("data-src") }
@@ -538,20 +613,17 @@ object SportsHtmlToolkit {
       .replace("\\/", "/")
       .replace("&amp;", "&")
 
-    val m3u8Regex = Regex("""https?://[^\s"'<>\\`]+\.m3u8(?:\?[^\s"'<>\\`]*)?""", RegexOption.IGNORE_CASE)
-    m3u8Regex.findAll(unescaped)
+    DIRECT_M3U8_REGEX.findAll(unescaped)
       .map { it.value.trimEnd(',', ';', ')', ']') }
       .firstOrNull { !SportsAdBlockPolicy.isBlockedAdRequest(it, SportsAdBlockPolicy.DEFAULT_AD_BLOCK_DOMAINS, true) }
       ?.let { return it }
 
-    val mp4Regex = Regex("""https?://[^\s"'<>\\`]+\.mp4(?:\?[^\s"'<>\\`]*)?""", RegexOption.IGNORE_CASE)
-    mp4Regex.findAll(unescaped)
+    DIRECT_MP4_REGEX.findAll(unescaped)
       .map { it.value.trimEnd(',', ';', ')', ']') }
       .firstOrNull { !it.contains("preview", ignoreCase = true) && !SportsAdBlockPolicy.isBlockedAdRequest(it, SportsAdBlockPolicy.DEFAULT_AD_BLOCK_DOMAINS, true) }
       ?.let { return it }
 
-    val relM3u8 = Regex("""(?:file|source|src)\s*[:=]\s*["']([^"']+\.m3u8[^"']*)["']""", RegexOption.IGNORE_CASE)
-      .find(unescaped)?.groupValues?.getOrNull(1)
+    val relM3u8 = RELATIVE_M3U8_REGEX.find(unescaped)?.groupValues?.getOrNull(1)
     if (!relM3u8.isNullOrBlank()) {
       return resolveUrl(baseUrl, relM3u8)
     }

@@ -928,6 +928,97 @@ class SportsMatchesUnitTest {
     assertEquals("Goal", merged[0].scoreSource)
   }
 
+  @Test
+  fun performance_profMatchStopsAt300Cards_rejectedScoreLogsOncePerFetch_andYacineNeverSkipsSilently() = runBlocking {
+    // 1. ProfMatchAdapter stops after 300 cards while prioritizing CAF/major/finished cards (e.g. card #563)
+    val profCfg = SportsSourceConfig.DEFAULT_SPORTS_SOURCES.first { it.adapterType == SportsAdapterType.PROF_MATCH }
+    val profAdapter = ProfMatchAdapter(profCfg)
+    val sb = StringBuilder(120_000)
+    sb.append("<section class=\"prof-matches\">")
+    sb.append("<h3>Youth Reserve League</h3>")
+    for (i in 1..400) {
+      sb.append(
+        """
+        <div class="prof-match" data-prof-status="NS" data-prof-fixture="minor_$i">
+          <div class="prof-team"><span class="prof-team-name">Youth Home $i</span></div>
+          <div class="prof-score"><span dir="ltr">16:00</span><span>لم تبدأ</span></div>
+          <div class="prof-team"><span class="prof-team-name">Youth Away $i</span></div>
+        </div>
+        """.trimIndent()
+      )
+    }
+    sb.append("<h3>CAF Champions League</h3>")
+    sb.append(
+      """
+      <div class="prof-match" data-prof-status="FT" data-prof-fixture="caf_563">
+        <div class="prof-team"><span class="prof-team-name">Al Ahly</span></div>
+        <div class="prof-score"><b>4</b><b>–</b><b>0</b><span>انتهت</span></div>
+        <div class="prof-team"><span class="prof-team-name">1º de Agosto</span></div>
+      </div>
+      """.trimIndent()
+    )
+    sb.append("</section>")
+
+    val parsedProf = profAdapter.parseMatchesDocument(Jsoup.parse(sb.toString(), profCfg.baseUrl))
+    assertEquals(ProfMatchAdapter.MAX_PROF_MATCH_CARDS, parsedProf.size)
+    assertTrue(parsedProf.any { it.id == "caf_563" && it.homeScore == 4 && it.awayScore == 0 })
+
+    // 2. Rejected 0-0 score is logged at most once per match per fetch even across multiple merge passes
+    AppDiagnosticsLogger.clear()
+    val loggedSet = mutableSetOf<String>()
+    val rawZeroZero = listOf(
+      SportsMatch(
+        id = "lhd_00",
+        sourceId = "sports_livehd",
+        sourceName = "LiveHD",
+        sourceRole = SportsSourceRole.STREAMS,
+        adapterType = SportsAdapterType.LIVE_HD,
+        matchUrl = "https://livehdfutball.live/m/1",
+        homeTeam = "روما",
+        awayTeam = "مونزا",
+        status = MatchStatus.FINISHED,
+        homeScore = 0,
+        awayScore = 0,
+        scoreSource = "LiveHD"
+      )
+    )
+    SportsMatchMergerAndSelector.mergeAndSortMatches(rawZeroZero, loggedRejectedScores = loggedSet, emitLogs = true)
+    SportsMatchMergerAndSelector.mergeAndSortMatches(rawZeroZero, loggedRejectedScores = loggedSet, emitLogs = true)
+    val rejectedLogsCount = AppDiagnosticsLogger.logsFlow.value.count {
+      it.message.contains("score rejected:") && it.message.contains("LiveHD 0-0")
+    }
+    assertEquals(1, rejectedLogsCount)
+
+    // 3. Disabled Yacine source logs "[Yacine] skipped (disabled)" per fetch instead of skipping silently
+    AppDiagnosticsLogger.clear()
+    val yallaCfg = SportsSourceConfig.DEFAULT_SPORTS_SOURCES.first { it.adapterType == SportsAdapterType.YALLA_SHOOT }
+    val disabledYacineCfg = SportsSourceConfig.DEFAULT_SPORTS_SOURCES
+      .first { it.adapterType == SportsAdapterType.YACINE }
+      .copy(enabled = false)
+
+    val repo = SportsMatchesRepository(
+      prefsRepository = UnsafePrefsHolder.unusedPrefs(),
+      appContext = null,
+      adapterFactory = { cfg ->
+        object : SportsSourceAdapter {
+          override val sourceConfig: SportsSourceConfig = cfg
+          override suspend fun getLiveMatches(): List<SportsMatch> = emptyList()
+          override suspend fun getTodayMatches(): List<SportsMatch> = emptyList()
+          override suspend fun getMatchDetails(matchId: String): SportsMatchDetails? = null
+          override suspend fun getStreams(matchId: String): List<SportsStreamOption> = emptyList()
+        }
+      },
+      sourcesProvider = { listOf(yallaCfg, disabledYacineCfg) },
+      lowRamOverride = true
+    )
+    repo.getMatchesFeed(forceRefresh = true)
+    assertTrue(
+      AppDiagnosticsLogger.logsFlow.value.any {
+        it.message == "[Yacine] skipped (disabled)"
+      }
+    )
+  }
+
   private object UnsafePrefsHolder {
     fun unusedPrefs(): com.example.data.TvPreferencesRepository {
       val unsafeClass = Class.forName("sun.misc.Unsafe")

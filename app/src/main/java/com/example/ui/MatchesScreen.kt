@@ -31,6 +31,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -62,7 +63,11 @@ private enum class MatchesFilterMode(val label: String) {
   ALL("الكل"),
   LIVE("مباشر"),
   FINISHED("انتهت"),
-  BY_LEAGUE("حسب البطولة")
+  BY_LEAGUE("حسب البطولة");
+
+  companion object {
+    val ALL_MODES: List<MatchesFilterMode> = values().toList()
+  }
 }
 
 @Composable
@@ -79,7 +84,8 @@ fun MatchesScreen(
   var filterMode by remember { mutableStateOf(MatchesFilterMode.ALL) }
   var selectedLeague by remember { mutableStateOf<String?>(null) }
 
-  // Activate 60-second ViewModel auto-refresh while visible; leaving does NOT cancel in-flight fetches
+  // Activate 60-second ViewModel auto-refresh & 30-second memory diagnostics while visible;
+  // leaving does NOT cancel in-flight fetches.
   DisposableEffect(viewModel) {
     viewModel.setMatchesTabVisible(true)
     onDispose {
@@ -93,49 +99,63 @@ fun MatchesScreen(
   val allMatches = snapshot?.allMatches.orEmpty()
   val sourceErrors = snapshot?.sourceErrors.orEmpty()
 
-  val availableLeagues = remember(allMatches) {
-    allMatches.map { it.leagueName.ifBlank { "بطولات ومباريات أخرى" } }.distinct()
-  }
-
-  val displayedLive = remember(liveMatches, filterMode, selectedLeague) {
-    when (filterMode) {
-      MatchesFilterMode.FINISHED -> emptyList()
-      MatchesFilterMode.BY_LEAGUE -> {
-        val target = selectedLeague
-        if (target.isNullOrBlank()) liveMatches
-        else liveMatches.filter { it.leagueName.ifBlank { "بطولات ومباريات أخرى" } == target }
-      }
-      else -> liveMatches
+  val availableLeagues by remember(allMatches) {
+    derivedStateOf {
+      allMatches.map { it.leagueName.ifBlank { "بطولات ومباريات أخرى" } }.distinct()
     }
   }
 
-  val displayedToday = remember(todayMatches, filterMode, selectedLeague) {
-    when (filterMode) {
-      MatchesFilterMode.LIVE, MatchesFilterMode.FINISHED -> emptyList()
-      MatchesFilterMode.BY_LEAGUE -> {
-        val target = selectedLeague
-        if (target.isNullOrBlank()) todayMatches
-        else todayMatches.filter { it.leagueName.ifBlank { "بطولات ومباريات أخرى" } == target }
+  val displayedLive by remember(liveMatches, filterMode, selectedLeague) {
+    derivedStateOf {
+      when (filterMode) {
+        MatchesFilterMode.FINISHED -> emptyList()
+        MatchesFilterMode.BY_LEAGUE -> {
+          val target = selectedLeague
+          if (target.isNullOrBlank()) liveMatches
+          else liveMatches.filter { it.leagueName.ifBlank { "بطولات ومباريات أخرى" } == target }
+        }
+        else -> liveMatches
       }
-      MatchesFilterMode.ALL -> todayMatches
     }
   }
 
-  val displayedFinished = remember(finishedMatches, filterMode, selectedLeague) {
-    when (filterMode) {
-      MatchesFilterMode.LIVE -> emptyList()
-      MatchesFilterMode.BY_LEAGUE -> {
-        val target = selectedLeague
-        if (target.isNullOrBlank()) finishedMatches
-        else finishedMatches.filter { it.leagueName.ifBlank { "بطولات ومباريات أخرى" } == target }
+  val displayedToday by remember(todayMatches, filterMode, selectedLeague) {
+    derivedStateOf {
+      when (filterMode) {
+        MatchesFilterMode.LIVE, MatchesFilterMode.FINISHED -> emptyList()
+        MatchesFilterMode.BY_LEAGUE -> {
+          val target = selectedLeague
+          if (target.isNullOrBlank()) todayMatches
+          else todayMatches.filter { it.leagueName.ifBlank { "بطولات ومباريات أخرى" } == target }
+        }
+        MatchesFilterMode.ALL -> todayMatches
       }
-      MatchesFilterMode.ALL, MatchesFilterMode.FINISHED -> finishedMatches
     }
   }
 
-  val groupedLive = remember(displayedLive) { SportsMatchMergerAndSelector.groupByLeague(displayedLive) }
-  val groupedToday = remember(displayedToday) { SportsMatchMergerAndSelector.groupByLeague(displayedToday) }
-  val groupedFinished = remember(displayedFinished) { SportsMatchMergerAndSelector.groupByLeague(displayedFinished) }
+  val displayedFinished by remember(finishedMatches, filterMode, selectedLeague) {
+    derivedStateOf {
+      when (filterMode) {
+        MatchesFilterMode.LIVE -> emptyList()
+        MatchesFilterMode.BY_LEAGUE -> {
+          val target = selectedLeague
+          if (target.isNullOrBlank()) finishedMatches
+          else finishedMatches.filter { it.leagueName.ifBlank { "بطولات ومباريات أخرى" } == target }
+        }
+        MatchesFilterMode.ALL, MatchesFilterMode.FINISHED -> finishedMatches
+      }
+    }
+  }
+
+  val groupedLive by remember(displayedLive) {
+    derivedStateOf { SportsMatchMergerAndSelector.groupByLeague(displayedLive) }
+  }
+  val groupedToday by remember(displayedToday) {
+    derivedStateOf { SportsMatchMergerAndSelector.groupByLeague(displayedToday) }
+  }
+  val groupedFinished by remember(displayedFinished) {
+    derivedStateOf { SportsMatchMergerAndSelector.groupByLeague(displayedFinished) }
+  }
 
   Column(
     modifier = modifier
@@ -156,7 +176,10 @@ fun MatchesScreen(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically
       ) {
-        items(MatchesFilterMode.values()) { mode ->
+        items(
+          items = MatchesFilterMode.ALL_MODES,
+          key = { it.name }
+        ) { mode ->
           val countSuffix = when (mode) {
             MatchesFilterMode.ALL -> if (allMatches.isNotEmpty()) " (${allMatches.size})" else ""
             MatchesFilterMode.LIVE -> if (liveMatches.isNotEmpty()) " (${liveMatches.size})" else ""
@@ -227,7 +250,7 @@ fun MatchesScreen(
         contentPadding = PaddingValues(horizontal = 12.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp)
       ) {
-        item {
+        item(key = "filter_league_all") {
           MatchesFilterPill(
             text = "كل البطولات",
             selected = selectedLeague == null,
@@ -256,7 +279,7 @@ fun MatchesScreen(
     ) {
       // Progressive loading strip while slower sources finish in the background
       if (snapshot != null && snapshot.isPartial && snapshot.totalSourcesCount > 0) {
-        item(key = "progressive_loading_strip") {
+        item(key = "progressive_loading_strip", contentType = "loading_strip") {
           Surface(
             color = AppColors.SurfaceAlt,
             shape = AppRadius.ButtonShape,
@@ -288,13 +311,13 @@ fun MatchesScreen(
 
       // Compact Per-Source Error / Stale Warning Banner (never blocks working sources)
       if (sourceErrors.isNotEmpty()) {
-        item(key = "source_errors_strip") {
+        item(key = "source_errors_strip", contentType = "errors_strip") {
           SportsSourceErrorsStrip(errors = sourceErrors)
         }
       }
 
       if (isLoading && snapshot == null) {
-        item(key = "matches_loading") {
+        item(key = "matches_loading", contentType = "status_state") {
           AppStatusState(
             message = "جاري جلب جدول المباريات من المصادر الرياضية...",
             isLoading = true,
@@ -302,7 +325,7 @@ fun MatchesScreen(
           )
         }
       } else if (displayedLive.isEmpty() && displayedToday.isEmpty() && displayedFinished.isEmpty()) {
-        item(key = "matches_empty") {
+        item(key = "matches_empty", contentType = "status_state") {
           AppStatusState(
             message = "مفيش مباريات دلوقتي",
             icon = AppIcons.Football,
@@ -314,7 +337,7 @@ fun MatchesScreen(
       } else {
         // Section 1: Live Now (مباشر الآن)
         if (groupedLive.isNotEmpty()) {
-          item(key = "section_live_now") {
+          item(key = "section_live_now", contentType = "section_header") {
             MatchesSectionHeader(
               title = "مباشر الآن",
               count = displayedLive.size,
@@ -322,13 +345,17 @@ fun MatchesScreen(
             )
           }
           groupedLive.forEach { (leagueName, matchesInLeague) ->
-            item(key = "live_league_$leagueName") {
+            item(key = "live_league_$leagueName", contentType = "league_header") {
               LeagueGroupHeader(
                 leagueName = leagueName,
                 leagueLogoUrl = matchesInLeague.firstOrNull { it.leagueLogoUrl.isNotBlank() }?.leagueLogoUrl.orEmpty()
               )
             }
-            items(matchesInLeague, key = { "live_${it.mergedKey}" }) { match ->
+            items(
+              items = matchesInLeague,
+              key = { "live_${it.mergedKey}" },
+              contentType = { "match_card" }
+            ) { match ->
               MatchCardItem(
                 match = match,
                 onClick = { onSelectMatch(match) }
@@ -339,7 +366,7 @@ fun MatchesScreen(
 
         // Section 2: Today's Matches (مباريات اليوم)
         if (groupedToday.isNotEmpty()) {
-          item(key = "section_today_matches") {
+          item(key = "section_today_matches", contentType = "section_header") {
             Spacer(modifier = Modifier.height(4.dp))
             MatchesSectionHeader(
               title = "مباريات اليوم",
@@ -348,13 +375,17 @@ fun MatchesScreen(
             )
           }
           groupedToday.forEach { (leagueName, matchesInLeague) ->
-            item(key = "today_league_$leagueName") {
+            item(key = "today_league_$leagueName", contentType = "league_header") {
               LeagueGroupHeader(
                 leagueName = leagueName,
                 leagueLogoUrl = matchesInLeague.firstOrNull { it.leagueLogoUrl.isNotBlank() }?.leagueLogoUrl.orEmpty()
               )
             }
-            items(matchesInLeague, key = { "today_${it.mergedKey}" }) { match ->
+            items(
+              items = matchesInLeague,
+              key = { "today_${it.mergedKey}" },
+              contentType = { "match_card" }
+            ) { match ->
               MatchCardItem(
                 match = match,
                 onClick = { onSelectMatch(match) }
@@ -365,7 +396,7 @@ fun MatchesScreen(
 
         // Section 3: Finished Matches (انتهت)
         if (groupedFinished.isNotEmpty()) {
-          item(key = "section_finished_matches") {
+          item(key = "section_finished_matches", contentType = "section_header") {
             Spacer(modifier = Modifier.height(4.dp))
             MatchesSectionHeader(
               title = "انتهت",
@@ -374,13 +405,17 @@ fun MatchesScreen(
             )
           }
           groupedFinished.forEach { (leagueName, matchesInLeague) ->
-            item(key = "finished_league_$leagueName") {
+            item(key = "finished_league_$leagueName", contentType = "league_header") {
               LeagueGroupHeader(
                 leagueName = leagueName,
                 leagueLogoUrl = matchesInLeague.firstOrNull { it.leagueLogoUrl.isNotBlank() }?.leagueLogoUrl.orEmpty()
               )
             }
-            items(matchesInLeague, key = { "finished_${it.mergedKey}" }) { match ->
+            items(
+              items = matchesInLeague,
+              key = { "finished_${it.mergedKey}" },
+              contentType = { "match_card" }
+            ) { match ->
               MatchCardItem(
                 match = match,
                 onClick = { onSelectMatch(match) }
@@ -392,7 +427,7 @@ fun MatchesScreen(
         // Footer caption: Cairo time & last refresh
         val fetchedAt = snapshot?.fetchedAtMs ?: 0L
         if (fetchedAt > 0L) {
-          item(key = "matches_footer_meta") {
+          item(key = "matches_footer_meta", contentType = "footer") {
             Text(
               text = "توقيت القاهرة (24 ساعة) • آخر تحديث ${SportsHtmlToolkit.formatCairoTime24(fetchedAt)} • تحديث تلقائي كل 60 ثانية".toWesternDigits(),
               color = AppColors.TextSecondary,
@@ -420,7 +455,7 @@ internal fun SportsSourceErrorsStrip(
   errors: List<SourceFetchError>,
   modifier: Modifier = Modifier
 ) {
-  val hasHardError = errors.any { !it.isStale }
+  val hasHardError = remember(errors) { errors.any { !it.isStale } }
   Surface(
     color = AppColors.Surface,
     shape = AppRadius.CardShape,
@@ -575,6 +610,15 @@ private fun MatchCardItem(
   val isFinished = match.status == MatchStatus.FINISHED
   val isPostponed = match.status == MatchStatus.POSTPONED
   val hasRealScore = (isLive || isFinished) && match.homeScore != null && match.awayScore != null
+
+  val metaSummaryText = remember(match.mergedKey, match.channelName, match.commentatorName, match.sourceRefs.size) {
+    val parts = ArrayList<String>(3)
+    if (match.channelName.isNotBlank()) parts.add(match.channelName)
+    if (match.commentatorName.isNotBlank()) parts.add(match.commentatorName)
+    if (match.sourceRefs.size > 1) parts.add("${match.sourceRefs.size} مصادر")
+    else if (match.sourceRefs.size == 1) parts.add(match.sourceRefs.first().sourceName)
+    parts.joinToString(" • ").toWesternDigits()
+  }
 
   Box(
     modifier = Modifier
@@ -740,13 +784,7 @@ private fun MatchCardItem(
       }
 
       // Bottom meta row: channel / commentator / sources + "لا يوجد بث" chip for SCORES-only cards
-      val metaParts = buildList {
-        if (match.channelName.isNotBlank()) add(match.channelName)
-        if (match.commentatorName.isNotBlank()) add(match.commentatorName)
-        if (match.sourceRefs.size > 1) add("${match.sourceRefs.size} مصادر")
-        else if (match.sourceRefs.size == 1) add(match.sourceRefs.first().sourceName)
-      }
-      if (metaParts.isNotEmpty() || !match.hasStreams) {
+      if (metaSummaryText.isNotEmpty() || !match.hasStreams) {
         Row(
           modifier = Modifier.fillMaxWidth(),
           horizontalArrangement = Arrangement.Center,
@@ -768,13 +806,13 @@ private fun MatchCardItem(
                 modifier = Modifier.padding(horizontal = 7.dp, vertical = 1.dp)
               )
             }
-            if (metaParts.isNotEmpty()) {
+            if (metaSummaryText.isNotEmpty()) {
               Spacer(modifier = Modifier.width(8.dp))
             }
           }
-          if (metaParts.isNotEmpty()) {
+          if (metaSummaryText.isNotEmpty()) {
             Text(
-              text = metaParts.joinToString(" • ").toWesternDigits(),
+              text = metaSummaryText,
               color = AppColors.TextSecondary,
               fontSize = 11.5.sp,
               maxLines = 1,
