@@ -57,11 +57,14 @@ import com.example.sports.SportsMatchMergerAndSelector
 import com.example.sports.SportsMatchesViewModel
 import com.example.ui.theme.AppColors
 import com.example.ui.theme.AppRadius
+import androidx.compose.foundation.shape.CircleShape
 import com.example.ui.theme.toWesternDigits
 
 private enum class MatchesFilterMode(val label: String) {
   ALL("الكل"),
+  WITH_STREAMS("بث مباشر"),
   LIVE("مباشر"),
+  UPCOMING("القادمة"),
   FINISHED("انتهت"),
   BY_LEAGUE("حسب البطولة");
 
@@ -108,7 +111,8 @@ fun MatchesScreen(
   val displayedLive by remember(liveMatches, filterMode, selectedLeague) {
     derivedStateOf {
       when (filterMode) {
-        MatchesFilterMode.FINISHED -> emptyList()
+        MatchesFilterMode.FINISHED, MatchesFilterMode.UPCOMING -> emptyList()
+        MatchesFilterMode.WITH_STREAMS -> liveMatches.filter { it.hasStreams }
         MatchesFilterMode.BY_LEAGUE -> {
           val target = selectedLeague
           if (target.isNullOrBlank()) liveMatches
@@ -123,12 +127,13 @@ fun MatchesScreen(
     derivedStateOf {
       when (filterMode) {
         MatchesFilterMode.LIVE, MatchesFilterMode.FINISHED -> emptyList()
+        MatchesFilterMode.WITH_STREAMS -> todayMatches.filter { it.hasStreams }
         MatchesFilterMode.BY_LEAGUE -> {
           val target = selectedLeague
           if (target.isNullOrBlank()) todayMatches
           else todayMatches.filter { it.leagueName.ifBlank { "بطولات ومباريات أخرى" } == target }
         }
-        MatchesFilterMode.ALL -> todayMatches
+        MatchesFilterMode.ALL, MatchesFilterMode.UPCOMING -> todayMatches
       }
     }
   }
@@ -136,7 +141,8 @@ fun MatchesScreen(
   val displayedFinished by remember(finishedMatches, filterMode, selectedLeague) {
     derivedStateOf {
       when (filterMode) {
-        MatchesFilterMode.LIVE -> emptyList()
+        MatchesFilterMode.LIVE, MatchesFilterMode.UPCOMING -> emptyList()
+        MatchesFilterMode.WITH_STREAMS -> finishedMatches.filter { it.hasStreams }
         MatchesFilterMode.BY_LEAGUE -> {
           val target = selectedLeague
           if (target.isNullOrBlank()) finishedMatches
@@ -182,7 +188,12 @@ fun MatchesScreen(
         ) { mode ->
           val countSuffix = when (mode) {
             MatchesFilterMode.ALL -> if (allMatches.isNotEmpty()) " (${allMatches.size})" else ""
+            MatchesFilterMode.WITH_STREAMS -> {
+              val cnt = allMatches.count { it.hasStreams }
+              if (cnt > 0) " ($cnt)" else ""
+            }
             MatchesFilterMode.LIVE -> if (liveMatches.isNotEmpty()) " (${liveMatches.size})" else ""
+            MatchesFilterMode.UPCOMING -> if (todayMatches.isNotEmpty()) " (${todayMatches.size})" else ""
             MatchesFilterMode.FINISHED -> if (finishedMatches.isNotEmpty()) " (${finishedMatches.size})" else ""
             MatchesFilterMode.BY_LEAGUE -> ""
           }
@@ -783,33 +794,61 @@ private fun MatchCardItem(
         }
       }
 
-      // Bottom meta row: channel / commentator / sources + "لا يوجد بث" chip for SCORES-only cards
-      if (metaSummaryText.isNotEmpty() || !match.hasStreams) {
-        Row(
-          modifier = Modifier.fillMaxWidth(),
-          horizontalArrangement = Arrangement.Center,
-          verticalAlignment = Alignment.CenterVertically
-        ) {
-          if (!match.hasStreams) {
-            Surface(
-              color = AppColors.SurfaceAlt,
-              shape = AppRadius.ChipShape,
-              border = BorderStroke(1.dp, AppColors.Border),
-              modifier = Modifier.testTag("badge_no_stream_${match.mergedKey}")
+      // Bottom meta row: channel / commentator / sources + stream availability badge
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.Center,
+        verticalAlignment = Alignment.CenterVertically
+      ) {
+        if (!match.hasStreams) {
+          Surface(
+            color = AppColors.SurfaceAlt,
+            shape = AppRadius.ChipShape,
+            border = BorderStroke(1.dp, AppColors.Border),
+            modifier = Modifier.testTag("badge_no_stream_${match.mergedKey}")
+          ) {
+            Text(
+              text = "لا يوجد بث",
+              color = AppColors.TextSecondary,
+              fontSize = 10.5.sp,
+              fontWeight = FontWeight.SemiBold,
+              maxLines = 1,
+              modifier = Modifier.padding(horizontal = 7.dp, vertical = 1.dp)
+            )
+          }
+          if (metaSummaryText.isNotEmpty()) {
+            Spacer(modifier = Modifier.width(8.dp))
+          }
+        } else {
+          Surface(
+            color = AppColors.Success.copy(alpha = 0.15f),
+            shape = AppRadius.ChipShape,
+            border = BorderStroke(1.dp, AppColors.Success.copy(alpha = 0.4f)),
+            modifier = Modifier.testTag("badge_has_stream_${match.mergedKey}")
+          ) {
+            Row(
+              verticalAlignment = Alignment.CenterVertically,
+              modifier = Modifier.padding(horizontal = 7.dp, vertical = 1.dp)
             ) {
+              Box(
+                modifier = Modifier
+                  .size(6.dp)
+                  .background(AppColors.Success, CircleShape)
+              )
+              Spacer(modifier = Modifier.width(4.dp))
               Text(
-                text = "لا يوجد بث",
-                color = AppColors.TextSecondary,
+                text = "بث مباشر",
+                color = AppColors.Success,
                 fontSize = 10.5.sp,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 1,
-                modifier = Modifier.padding(horizontal = 7.dp, vertical = 1.dp)
+                fontWeight = FontWeight.Bold,
+                maxLines = 1
               )
             }
-            if (metaSummaryText.isNotEmpty()) {
-              Spacer(modifier = Modifier.width(8.dp))
-            }
           }
+          if (metaSummaryText.isNotEmpty()) {
+            Spacer(modifier = Modifier.width(8.dp))
+          }
+        }
           if (metaSummaryText.isNotEmpty()) {
             Text(
               text = metaSummaryText,
@@ -824,7 +863,6 @@ private fun MatchCardItem(
       }
     }
   }
-}
 
 @Composable
 internal fun TeamLogoBadge(

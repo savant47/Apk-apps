@@ -300,19 +300,19 @@ fun NativeTvExoPlayer(
   var userCancelledNextEpisode by remember(videoUrl, contentKey) { mutableStateOf(false) }
   var hasTriggeredAutoNext by remember(videoUrl, contentKey) { mutableStateOf(false) }
 
-  // Dedicated OkHttpClient tuned for Xiaomi TV Stick & TopCinema CDNs:
+  // Dedicated OkHttpClient tuned for TV boxes (BeoutQ/Xiaomi) & TopCinema CDNs:
   // - retryOnConnectionFailure(true)
   // - HTTP/1.1 protocol avoids abrupt HTTP/2 unexpected-end-of-stream EOF on CDN edge servers
-  // - Clean short-lived connection pool prevents stale keep-alive sockets
+  // - 3-minute connection pool keeps sockets alive and avoids repeated TLS/TCP handshakes
   val streamingOkHttpClient = remember {
     SearchAndSubtitlesService.buildSslTolerantHttpClient()
       .newBuilder()
       .retryOnConnectionFailure(true)
       .protocols(listOf(Protocol.HTTP_1_1))
-      .connectionPool(ConnectionPool(2, 15, TimeUnit.SECONDS))
-      .connectTimeout(15, TimeUnit.SECONDS)
-      .readTimeout(20, TimeUnit.SECONDS)
-      .writeTimeout(15, TimeUnit.SECONDS)
+      .connectionPool(ConnectionPool(6, 3, TimeUnit.MINUTES))
+      .connectTimeout(20, TimeUnit.SECONDS)
+      .readTimeout(30, TimeUnit.SECONDS)
+      .writeTimeout(20, TimeUnit.SECONDS)
       .build()
   }
 
@@ -341,18 +341,19 @@ fun NativeTvExoPlayer(
     }
   }
 
-  // Ultra-Lightweight 1GB RAM LoadControl (10-20s buffer + strict 12MB memory ceiling)
+  // Smooth, anti-stutter LoadControl: 25-50s buffer cushion + prioritize time over size
+  // Ensures video NEVER starves for chunks during minor CDN jitter on TV & mobile
   val balancedLowRamLoadControl = remember {
     DefaultLoadControl.Builder()
       .setBufferDurationsMs(
-        10_000, // minBufferMs (10s smooth cushion)
-        20_000, // maxBufferMs (20s ceiling for 1GB RAM Android TV)
-        2_000,  // bufferForPlaybackMs (fast start)
-        3_500   // bufferForPlaybackAfterRebufferMs (recovers cleanly without RAM spikes)
+        25_000, // minBufferMs (25s smooth cushion prevents micro-stutters)
+        50_000, // maxBufferMs (50s ceiling prevents buffer exhaustion on slow CDNs)
+        2_500,  // bufferForPlaybackMs (fast start)
+        5_000   // bufferForPlaybackAfterRebufferMs (solid rebuffer cushion before resuming)
       )
-      .setTargetBufferBytes(12 * 1024 * 1024)
-      .setPrioritizeTimeOverSizeThresholds(false)
-      .setBackBuffer(2_000, false)
+      .setTargetBufferBytes(32 * 1024 * 1024)
+      .setPrioritizeTimeOverSizeThresholds(true)
+      .setBackBuffer(10_000, false)
       .build()
   }
 

@@ -677,7 +677,11 @@ fun MatchDetailsScreen(
         } else if (streams.isEmpty()) {
           item(key = "no_streams", contentType = "status_state") {
             AppStatusState(
-              message = if (match.status == MatchStatus.FINISHED) "المباراة انتهت — البث المباشر غير متوفر" else "لا توجد سيرفرات بث متاحة حالياً لهذه المباراة",
+              message = when (match.status) {
+                MatchStatus.FINISHED -> "المباراة انتهت — لا يوجد بث متاح حالياً"
+                MatchStatus.UPCOMING -> "سيبدأ البث مع اقتراب موعد انطلاق المباراة"
+                else -> "لا توجد سيرفرات بث متاحة حالياً لهذه المباراة"
+              },
               icon = AppIcons.Server,
               actionLabel = if (match.status == MatchStatus.FINISHED) "" else "تحديث السيرفرات",
               onAction = { if (match.status != MatchStatus.FINISHED) viewModel.loadMatchDetails(match, forceRefresh = true) },

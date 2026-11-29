@@ -472,11 +472,7 @@ class SportsMatchesRepository(
             try {
               val details = adapter.getMatchDetails(ref.matchUrl)
               // Strict role enforcement: SCORES sources NEVER fetch or create streams
-              // Finished matches NEVER fetch or create streams (broadcasts have ended)
-              val streams = if (mergedMatch.status != MatchStatus.FINISHED &&
-                cfg.sourceRole == SportsSourceRole.STREAMS &&
-                ref.sourceRole == SportsSourceRole.STREAMS
-              ) {
+              val streams = if (cfg.sourceRole == SportsSourceRole.STREAMS && ref.sourceRole == SportsSourceRole.STREAMS) {
                 adapter.getStreams(ref.matchUrl)
               } else {
                 emptyList()
