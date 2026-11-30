@@ -197,12 +197,15 @@ class TvWebViewClient(
   private fun emptyBlockedResponse(): WebResourceResponse =
     WebResourceResponse("text/plain", "UTF-8", ByteArrayInputStream(ByteArray(0)))
 
+  @Volatile
+  private var isCurrentlyOnLoginPage: Boolean = false
+
   /**
    * In Extractor WebView mode (not General Browser mode), block images, stylesheets,
    * fonts, and analytics so only lightweight HTML/JS player scripts run (~80% less RAM/CPU).
    */
   private fun shouldBlockHeavyExtractorAsset(urlLower: String, host: String): Boolean {
-    if (isGeneralBrowserMode()) return false
+    if (isGeneralBrowserMode() || isCurrentlyOnLoginPage) return false
 
     // Never block media streams, subtitles, or verification challenges
     if (urlLower.contains(".m3u8") ||
@@ -394,6 +397,17 @@ class TvWebViewClient(
       clean.contains("flixbaba") ||
       clean.contains("moviepire") ||
       clean.contains("cinegram") ||
+      clean.contains("ok.ru") ||
+      clean.contains("odnoklassniki") ||
+      clean.contains("dailymotion") ||
+      clean.contains("dai.ly") ||
+      clean.contains("vidmoly") ||
+      clean.contains("mega.nz") ||
+      clean.contains("gofile") ||
+      clean.contains("4shared") ||
+      clean.contains("vk.com") ||
+      clean.contains("archive.org") ||
+      clean.contains("drive.google") ||
       clean.contains("themoviedb.org") ||
       clean.contains("tmdb.org") ||
       clean.contains("opensubtitles") ||
@@ -582,6 +596,9 @@ class TvWebViewClient(
   override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
     super.onPageStarted(view, url, favicon)
     val urlLower = (url ?: "").lowercase()
+    isCurrentlyOnLoginPage = urlLower.contains("/account/login") ||
+      urlLower.contains("wp-login.php") ||
+      urlLower.contains("/login/")
     // Do not tamper with window.open/alert/confirm on Google Search, reCAPTCHA, or Cloudflare verification pages
     if (urlLower.contains("google.") ||
         urlLower.contains("gstatic.") ||
@@ -935,6 +952,9 @@ class TvWebViewClient(
     } catch (_: Exception) {}
 
     val urlLower = url.lowercase()
+    isCurrentlyOnLoginPage = urlLower.contains("/account/login") ||
+      urlLower.contains("wp-login.php") ||
+      urlLower.contains("/login/")
     val isGoogleOrCaptchaOrGeneralWeb = urlLower.contains("google.") ||
       urlLower.contains("gstatic.") ||
       urlLower.contains("recaptcha") ||
@@ -943,6 +963,7 @@ class TvWebViewClient(
       urlLower.contains("/sorry/") ||
       urlLower.contains("youtube.com") ||
       urlLower.contains("wikipedia.org") ||
+      isCurrentlyOnLoginPage ||
       isGeneralBrowserMode()
 
     if (isGoogleOrCaptchaOrGeneralWeb) {

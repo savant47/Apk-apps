@@ -90,8 +90,8 @@ class SearchAndSubtitlesService {
   }
 
   // Pre-compiled patterns for fast zero-allocation scraping loops
-  private val episodeNumberRegex = Regex("(?:الحلق[ةه]|حلقة|\\bepisode|\\bep)[\\s\\-_]*([0-9]{1,3})\\b", RegexOption.IGNORE_CASE)
-  private val iframeSrcPattern = Pattern.compile("<iframe[^>]+(?:src|data-src)=[\"'](https?:[^\"']+|//[^\"']+)[\"']", Pattern.CASE_INSENSITIVE)
+  private val episodeNumberRegex = Regex("(?:الحلق[ةه]|حلقة|\\bepisode|\\bep)[\\s\\-_]*([0-9]{1,4})(?=$|[^0-9])", RegexOption.IGNORE_CASE)
+  private val iframeSrcPattern = Pattern.compile("<iframe[^>]+(?:src|data-src|data-lazy-src)=[\"'](https?:[^\"']+|//[^\"']+)[\"']", Pattern.CASE_INSENSITIVE)
   private val whitespaceRegex = Regex("\\s+")
 
   // Stores any real subtitle tracks (.vtt / .srt) discovered directly inside the active watch server embed
@@ -811,18 +811,23 @@ class SearchAndSubtitlesService {
 
         val elementsToScan = if (cardCandidates.isNotEmpty()) cardCandidates else doc.select("a[href]")
         for (el in elementsToScan) {
-          if (results.size >= 20) break
+          if (results.size >= 24) break
           val anchor = if (el.tagName().equals("a", ignoreCase = true)) el else el.selectFirst("a[href]") ?: continue
           val rawHref = anchor.attr("href").trim()
           if (rawHref.isBlank() || rawHref.startsWith("#") || rawHref.startsWith("javascript:")) continue
           val absLink = if (rawHref.startsWith("/")) "$baseOrigin$rawHref" else rawHref
-          if (!absLink.startsWith("http") ||
-            absLink.contains("/category/") ||
-            absLink.contains("/tag/") ||
-            absLink.contains("/genre/") ||
-            absLink.contains("/page/") ||
-            absLink.contains("?s=") ||
-            absLink.contains("/wp-login") ||
+          val lowerLink = absLink.lowercase()
+          if (!lowerLink.startsWith("http") ||
+            lowerLink.contains("/category/") ||
+            lowerLink.contains("/tag/") ||
+            lowerLink.contains("/genre/") ||
+            lowerLink.contains("/page/") ||
+            lowerLink.contains("?s=") ||
+            lowerLink.contains("/account/") ||
+            lowerLink.contains("/login") ||
+            lowerLink.contains("/register") ||
+            lowerLink.contains("wp-login") ||
+            lowerLink.contains("redirect_to=") ||
             absLink.trimEnd('/').equals(baseOrigin, ignoreCase = true)
           ) continue
 
@@ -841,6 +846,7 @@ class SearchAndSubtitlesService {
           val rawPoster = listOf(
             imgEl?.attr("data-src").orEmpty(),
             imgEl?.attr("data-lazy-src").orEmpty(),
+            imgEl?.attr("data-original").orEmpty(),
             imgEl?.attr("src").orEmpty()
           ).firstOrNull { it.isNotBlank() && !it.startsWith("data:image") }.orEmpty()
 
@@ -852,7 +858,8 @@ class SearchAndSubtitlesService {
           }
 
           if (seenUrls.add(absLink)) {
-            val isDubbed = rawTitle.contains("مدبلج") || absLink.contains("مدبلج")
+            val decodedLink = try { java.net.URLDecoder.decode(absLink, "UTF-8") } catch (_: Exception) { absLink }
+            val isDubbed = rawTitle.contains("مدبلج") || decodedLink.contains("مدبلج")
             val typeLabel = if (isDubbed) {
               "أنمي وكرتون مدبلج (سبيس باور فان)"
             } else {
@@ -867,7 +874,7 @@ class SearchAndSubtitlesService {
                 posterUrl = posterUrl,
                 type = typeLabel,
                 quality = "Full HD • مدبلج / مترجم",
-                year = "2025",
+                year = Regex("(19|20)[0-9]{2}").find(rawTitle)?.value ?: "2025",
                 rating = "8.8"
               )
             )
@@ -876,7 +883,16 @@ class SearchAndSubtitlesService {
       }
     } catch (_: Exception) {}
 
-    results
+    // Prefer /anime/ overview pages (full series & parts) ahead of individual /watch/ episode links
+    results.sortedByDescending { item ->
+      val isOverview = isSeasonOverviewUrl(item.url, StreamingPortal.FLIXER)
+      val isWatch = item.url.contains("/watch/", ignoreCase = true)
+      when {
+        isOverview -> 2
+        !isWatch -> 1
+        else -> 0
+      }
+    }
   }
 
   private fun fallbackTopCinemaResults(query: String): List<SearchResultItem> {
@@ -1190,13 +1206,30 @@ class SearchAndSubtitlesService {
       }
       if (!cleanUrl.startsWith("http") && !cleanUrl.startsWith("topcinema-ajax://")) return
       val lower = cleanUrl.lowercase()
+      val pathNoQuery = lower.substringBefore('?').substringBefore('#')
+      if (pathNoQuery.endsWith(".jpg") ||
+          pathNoQuery.endsWith(".jpeg") ||
+          pathNoQuery.endsWith(".png") ||
+          pathNoQuery.endsWith(".webp") ||
+          pathNoQuery.endsWith(".gif") ||
+          pathNoQuery.endsWith(".svg") ||
+          pathNoQuery.endsWith(".ico") ||
+          pathNoQuery.endsWith(".css") ||
+          pathNoQuery.endsWith(".woff2")
+      ) return
       if (lower.contains("facebook.com") ||
           lower.contains("twitter.com") ||
+          lower.contains("x.com/") ||
+          lower.contains("instagram.com") ||
+          lower.contains("t.me/") ||
+          lower.contains("telegram.me") ||
           lower.contains("google.com/recaptcha") ||
           lower.contains("googletagmanager") ||
           lower.contains("doubleclick") ||
           lower.contains("adsterra") ||
-          lower.contains("luugy")
+          lower.contains("luugy") ||
+          lower.contains("/account/login") ||
+          lower.contains("wp-login.php")
       ) return
       if (seenEmbedUrls.add(cleanUrl)) {
         watchServers.add(
@@ -1212,76 +1245,20 @@ class SearchAndSubtitlesService {
     }
 
     fun extractServersFromDocument(doc: org.jsoup.nodes.Document, pageOrigin: String) {
-      var srvIdx = watchServers.size + 1
-
-      // 1) Fast Jsoup pass: data-embed / data-link / data-url / data-frame / data-watch attributes
-      val dataEmbedEls = doc.select("[data-embed], [data-link], [data-url], [data-frame], [data-watch]")
-      for (el in dataEmbedEls) {
-        if (srvIdx > 14) break
-        val embed = listOf("data-embed", "data-link", "data-url", "data-frame", "data-watch")
-          .firstNotNullOfOrNull { attr -> el.attr(attr).trim().takeIf { it.startsWith("http") || it.startsWith("//") } }
-          ?: continue
-        val hostName = extractFriendlyServerName(embed, srvIdx)
-        addServerIfValid(
-          name = "سيرفر $srvIdx • $hostName",
-          rawEmbedUrl = embed,
-          qualityLabel = "1080p / 720p / 480p",
-          isDirect = true
-        )
-        srvIdx = watchServers.size + 1
-      }
-
-      // 2) Fast Jsoup pass: <iframe src / data-src> players directly in watch page HTML
-      val iframeEls = doc.select("iframe[src], iframe[data-src]")
-      for (el in iframeEls) {
-        if (srvIdx > 16) break
-        val iframeSrc = el.attr("src").trim().ifBlank { el.attr("data-src").trim() }
-        if (!iframeSrc.startsWith("http") && !iframeSrc.startsWith("//")) continue
-        val hostName = extractFriendlyServerName(iframeSrc, srvIdx)
-        addServerIfValid(
-          name = "مشغل مباشر $srvIdx • $hostName",
-          rawEmbedUrl = iframeSrc,
-          qualityLabel = "Multi-Quality HD",
-          isDirect = true
-        )
-        srvIdx = watchServers.size + 1
-      }
-
-      // 3) TopCinema server items: NEVER block on 8 sequential Server.php calls!
-      // If an iframe/data-embed is already present, register all extra servers lazily (0 extra HTTP calls).
-      // Only if NO direct server exists yet, resolve ONLY the 1st server immediately against the live origin.
-      if (portal == StreamingPortal.TOP_CINEMA) {
-        val serverItems = doc.select("li.server--item[data-id][data-server]")
-        var resolvedOneUpfront = watchServers.any { it.isDirectEmbed }
-        for (li in serverItems.take(8)) {
-          val postId = li.attr("data-id").trim()
-          val serverNum = li.attr("data-server").trim()
-          if (postId.isBlank() || serverNum.isBlank()) continue
-          val labelText = cleanHtmlEntities(li.text().replace(whitespaceRegex, " ").trim())
-          val friendlyLabel = labelText.ifBlank { "سيرفر $serverNum" }
-
-          if (!resolvedOneUpfront) {
-            val resolvedEmbed = resolveTopCinemaAjaxEmbed(pageOrigin, postId, serverNum, normalizedWatchUrl)
-            if (resolvedEmbed.isNotBlank()) {
-              resolvedOneUpfront = true
-              addServerIfValid(
-                name = "سيرفر توب سينما • $friendlyLabel",
-                rawEmbedUrl = resolvedEmbed,
-                qualityLabel = "مترجم HD",
-                isDirect = true
-              )
-              continue
-            }
-          }
-          // Register remaining servers lazily so switching servers resolves on-demand in < 1s
-          addServerIfValid(
-            name = "سيرفر توب سينما • $friendlyLabel",
-            rawEmbedUrl = "topcinema-ajax://$pageOrigin|$postId|$serverNum",
-            qualityLabel = "مترجم HD",
-            isDirect = true
-          )
-        }
-      }
+      collectServersFromDocument(
+        doc = doc,
+        pageOrigin = pageOrigin,
+        baseUrl = normalizedWatchUrl,
+        portal = portal,
+        addServer = ::addServerIfValid,
+        resolveTopCinemaAjax = { origin, postId, serverNum ->
+          resolveTopCinemaAjaxEmbed(origin, postId, serverNum, normalizedWatchUrl)
+        },
+        resolveSpacePowerDooAjax = { origin, postId, serverNum, serverType ->
+          resolveSpacePowerFanAjaxEmbed(origin, postId, serverNum, serverType, normalizedWatchUrl)
+        },
+        hasDirectServerAlready = { watchServers.any { it.isDirectEmbed } }
+      )
     }
 
     var okHttpBlockedByCloudflare = false
@@ -1315,6 +1292,65 @@ class SearchAndSubtitlesService {
       } catch (_: Exception) {
         "" to targetUrl
       }
+    }
+
+    fun tryRecoverSpacePowerFanServers(episodeWatchUrl: String, pageOrigin: String): String? {
+      if (portal != StreamingPortal.FLIXER || okHttpBlockedByCloudflare) return null
+      val fallbackUrls = buildSpacePowerFanFallbackUrls(episodeWatchUrl, pageOrigin)
+      for (candUrl in fallbackUrls) {
+        if (System.currentTimeMillis() - scrapeStartMs > 14_000L) break
+        val (candHtml, candFinalUrl) = fetchHtmlWithResolvedUrl(candUrl)
+        if (candHtml.isBlank()) continue
+        val candDoc = Jsoup.parse(candHtml, candFinalUrl)
+        if (isSpacePowerFanLoginGate(candFinalUrl, candDoc)) continue
+        extractServersFromDocument(candDoc, extractOrigin(candFinalUrl, pageOrigin))
+        if (watchServers.any { it.isDirectEmbed }) {
+          AppDiagnosticsLogger.log("Scraper", "SpacePowerFan recovered direct servers via $candFinalUrl")
+          return candFinalUrl
+        }
+      }
+      // Also probe WordPress REST API for the episode slug if HTML pages are login-gated
+      val slug = extractSpacePowerFanWatchSlug(episodeWatchUrl)
+      if (!slug.isNullOrBlank() && System.currentTimeMillis() - scrapeStartMs < 14_000L) {
+        val wpEndpoints = listOf(
+          "$pageOrigin/wp-json/wp/v2/posts?slug=$slug",
+          "$pageOrigin/wp-json/wp/v2/anime?slug=$slug",
+          "$pageOrigin/wp-json/wp/v2/episodes?slug=$slug",
+          "$pageOrigin/wp-json/wp/v2/watch?slug=$slug"
+        )
+        for (wpUrl in wpEndpoints) {
+          if (System.currentTimeMillis() - scrapeStartMs > 14_000L) break
+          try {
+            val req = Request.Builder()
+              .url(wpUrl)
+              .header("User-Agent", desktopUserAgent)
+              .header("Accept", "application/json")
+              .header("Referer", "$pageOrigin/")
+              .build()
+            val body = fastManifestClient.newCall(req).execute().use { resp ->
+              if (resp.isSuccessful) resp.body?.string().orEmpty() else ""
+            }
+            if (body.isBlank() || !body.trimStart().startsWith("[")) continue
+            val arr = JSONArray(body)
+            if (arr.length() == 0) continue
+            for (i in 0 until arr.length()) {
+              val obj = arr.optJSONObject(i) ?: continue
+              val rendered = obj.optJSONObject("content")?.optString("rendered").orEmpty()
+              val acf = obj.optJSONObject("acf")?.toString().orEmpty()
+              val meta = obj.optJSONObject("meta")?.toString().orEmpty()
+              val combinedHtml = "$rendered\n$acf\n$meta"
+              if (combinedHtml.isNotBlank()) {
+                extractServersFromDocument(Jsoup.parse(combinedHtml, episodeWatchUrl), pageOrigin)
+              }
+            }
+            if (watchServers.any { it.isDirectEmbed }) {
+              AppDiagnosticsLogger.log("Scraper", "SpacePowerFan recovered servers via WP REST: $wpUrl")
+              return episodeWatchUrl
+            }
+          } catch (_: Exception) {}
+        }
+      }
+      return null
     }
 
     var activeDocTitle = ""
@@ -1385,25 +1421,74 @@ class SearchAndSubtitlesService {
             }
           }
 
-          extractServersFromDocument(doc, watchOrigin)
+          var hitInitialLoginGate = portal == StreamingPortal.FLIXER && isSpacePowerFanLoginGate(resolvedHttpUrl, doc)
+          if (hitInitialLoginGate) {
+            AppDiagnosticsLogger.log("Scraper", "SpacePowerFan login gate hit on $normalizedWatchUrl -> $resolvedHttpUrl")
+            tryRecoverSpacePowerFanServers(normalizedWatchUrl, watchOrigin)
+          } else {
+            extractServersFromDocument(doc, watchOrigin)
+          }
 
           val seenEpNums = mutableSetOf<Int>()
           if (isArabicPortal) {
             // Harvest seasons & active-season episodes cleanly with strict show-token & season filtering
-            collectArabicPortalSeasonsFromDoc(doc, resolvedHttpUrl, portal, showTokens, portalSeasonMap)
-            collectArabicPortalEpisodesFromDoc(
-              doc = doc,
-              baseUrl = resolvedHttpUrl,
-              portal = portal,
-              activeSeasonNumber = effectiveSeasonNumber,
-              showTokens = showTokens,
-              episodes = episodes,
-              seenEpNums = seenEpNums
-            )
+            // NEVER scrape header/sidebar menu links from a login gate page!
+            if (!hitInitialLoginGate) {
+              collectArabicPortalSeasonsFromDoc(doc, resolvedHttpUrl, portal, showTokens, portalSeasonMap)
+              collectArabicPortalEpisodesFromDoc(
+                doc = doc,
+                baseUrl = resolvedHttpUrl,
+                portal = portal,
+                activeSeasonNumber = effectiveSeasonNumber,
+                showTokens = showTokens,
+                episodes = episodes,
+                seenEpNums = seenEpNums
+              )
+
+              // Follow pagination (/page/2/, ?paged=2) on SpacePowerFan anime overview pages so >60 episodes load cleanly
+              if (portal == StreamingPortal.FLIXER && (episodes.isNotEmpty() || isSeasonOverviewUrl(resolvedHttpUrl, portal))) {
+                val visitedPages = mutableSetOf(resolvedHttpUrl.trimEnd('/').lowercase())
+                val pageCandidates = doc.select("a.next.page-numbers[href], .pagination a[href], .nav-links a[href], a.page-numbers[href]")
+                  .mapNotNull { el ->
+                    val href = el.attr("href").trim()
+                    if (href.isBlank() || href.startsWith("#")) null else resolveRelativeUrl(resolvedHttpUrl, href)
+                  }
+                  .filter { pUrl ->
+                    val normP = pUrl.trimEnd('/').lowercase()
+                    normP !in visitedPages &&
+                      !normP.contains("/account/") &&
+                      !normP.contains("wp-login") &&
+                      (normP.contains("/page/") || normP.contains("paged="))
+                  }
+                  .distinct()
+                  .take(4)
+
+                for (pageUrl in pageCandidates) {
+                  if (System.currentTimeMillis() - scrapeStartMs > 12_000L) break
+                  visitedPages.add(pageUrl.trimEnd('/').lowercase())
+                  val (pgHtml, pgFinalUrl) = fetchHtmlWithResolvedUrl(pageUrl)
+                  if (pgHtml.isBlank()) continue
+                  val pgDoc = Jsoup.parse(pgHtml, pgFinalUrl)
+                  if (isSpacePowerFanLoginGate(pgFinalUrl, pgDoc)) continue
+                  val beforeSize = episodes.size
+                  collectArabicPortalSeasonsFromDoc(pgDoc, pgFinalUrl, portal, showTokens, portalSeasonMap)
+                  collectArabicPortalEpisodesFromDoc(
+                    doc = pgDoc,
+                    baseUrl = pgFinalUrl,
+                    portal = portal,
+                    activeSeasonNumber = effectiveSeasonNumber,
+                    showTokens = showTokens,
+                    episodes = episodes,
+                    seenEpNums = seenEpNums
+                  )
+                  if (episodes.size == beforeSize) break
+                }
+              }
+            }
 
             // Stage 1b: If we landed on a /watch/ page or single episode page and are missing other seasons or episodes,
-            // follow the parent /series/ (TopCinema) or /serie/ / /season/ (EgyDead) page ONCE to collect all seasons & episodes!
-            if (!okHttpBlockedByCloudflare && (portalSeasonMap.size <= 1 || episodes.isEmpty())) {
+            // follow the parent /series/ (TopCinema), /serie/ / /season/ (EgyDead), or /anime/ (SpacePowerFan) page ONCE!
+            if (!okHttpBlockedByCloudflare && !hitInitialLoginGate && (portalSeasonMap.size <= 1 || episodes.isEmpty())) {
               val parentCandidates = mutableListOf<String>()
               if (portal == StreamingPortal.TOP_CINEMA) {
                 findParentOverviewLink(doc, resolvedHttpUrl, listOf("/series/"), showTokens)?.let { parentCandidates.add(it) }
@@ -1415,6 +1500,10 @@ class SearchAndSubtitlesService {
               } else if (portal == StreamingPortal.EGY_DEAD) {
                 findParentOverviewLink(doc, resolvedHttpUrl, listOf("/serie/"), showTokens)?.let { parentCandidates.add(it) }
                 findParentOverviewLink(doc, resolvedHttpUrl, listOf("/season/"), showTokens)?.let { parentCandidates.add(it) }
+              } else if (portal == StreamingPortal.FLIXER) {
+                findParentOverviewLink(doc, resolvedHttpUrl, listOf("/anime/", "/series/", "/season/"), showTokens)?.let {
+                  parentCandidates.add(it)
+                }
               }
 
               val visitedParents = mutableSetOf(normalizedWatchUrl.trimEnd('/').lowercase())
@@ -1424,6 +1513,7 @@ class SearchAndSubtitlesService {
                 val (pHtml, pFinalUrl) = fetchHtmlWithResolvedUrl(parentUrl)
                 if (pHtml.isBlank()) continue
                 val pDoc = Jsoup.parse(pHtml, pFinalUrl)
+                if (portal == StreamingPortal.FLIXER && isSpacePowerFanLoginGate(pFinalUrl, pDoc)) continue
                 collectArabicPortalSeasonsFromDoc(pDoc, pFinalUrl, portal, showTokens, portalSeasonMap)
                 if (episodes.isEmpty()) {
                   collectArabicPortalEpisodesFromDoc(
@@ -1481,25 +1571,33 @@ class SearchAndSubtitlesService {
             }
 
             // Stage 2 (Multi-Season Live Origin Search Discovery):
-            // Many Arabic portals (TopCinema, EgyDead, LaRoza) index each season as a separate WordPress post
-            // without cross-linking all 13 seasons inside /watch/. Query the live portal search ONCE to aggregate ALL seasons!
+            // Many Arabic portals (TopCinema, EgyDead, LaRoza, SpacePowerFan) index each season/part as a separate WordPress post
+            // without cross-linking all parts inside /watch/. Query the live portal search ONCE to aggregate ALL parts!
             val looksLikeTvSeries = episodes.isNotEmpty() ||
               portalSeasonMap.isNotEmpty() ||
               effectiveSeasonNumber > 1 ||
+              portal == StreamingPortal.FLIXER ||
               titleHint.contains("مسلسل", ignoreCase = true) ||
               titleHint.contains("حلقة", ignoreCase = true) ||
               titleHint.contains("الموسم", ignoreCase = true) ||
+              titleHint.contains("الجزء", ignoreCase = true) ||
+              titleHint.contains("انمي", ignoreCase = true) ||
+              titleHint.contains("أنمي", ignoreCase = true) ||
               decodedCurrentUrl.contains("/series/", ignoreCase = true) ||
               decodedCurrentUrl.contains("/season/", ignoreCase = true) ||
               decodedCurrentUrl.contains("/serie/", ignoreCase = true) ||
               decodedCurrentUrl.contains("/episode/", ignoreCase = true) ||
+              decodedCurrentUrl.contains("/anime/", ignoreCase = true) ||
+              decodedCurrentUrl.contains("/watch/", ignoreCase = true) ||
               decodedCurrentUrl.contains("مسلسل") ||
               decodedCurrentUrl.contains("الحلقة") ||
               decodedCurrentUrl.contains("الموسم") ||
+              decodedCurrentUrl.contains("الجزء") ||
               activeDocTitle.contains("مسلسل") ||
-              activeDocTitle.contains("الموسم")
+              activeDocTitle.contains("الموسم") ||
+              activeDocTitle.contains("الجزء")
 
-            if (looksLikeTvSeries && !okHttpBlockedByCloudflare && portalSeasonMap.size <= 1 && showTokens.isNotEmpty()) {
+            if (looksLikeTvSeries && !okHttpBlockedByCloudflare && (portalSeasonMap.size <= 1 || episodes.isEmpty()) && showTokens.isNotEmpty()) {
               val showQuery = showTokens.joinToString(" ")
               val encodedQuery = try { URLEncoder.encode(showQuery, "UTF-8") } catch (_: Exception) { showQuery.replace(" ", "+") }
               val searchCandidates = when (portal) {
@@ -1541,20 +1639,45 @@ class SearchAndSubtitlesService {
                 }
                 if (portalSeasonMap.size > 1) break
               }
+
+              // On SpacePowerFan, if we opened a /watch/ episode directly (so episodes was empty),
+              // fetch the active part's public /anime/ overview page once to populate all episodes!
+              if (portal == StreamingPortal.FLIXER && episodes.isEmpty() && portalSeasonMap.isNotEmpty()) {
+                val overviewUrl = portalSeasonMap[effectiveSeasonNumber]
+                  ?: portalSeasonMap[portalSeasonMap.keys.min()]
+                if (!overviewUrl.isNullOrBlank() && isSeasonOverviewUrl(overviewUrl, portal)) {
+                  val (ovHtml, ovFinalUrl) = fetchHtmlWithResolvedUrl(overviewUrl)
+                  if (ovHtml.isNotBlank()) {
+                    val ovDoc = Jsoup.parse(ovHtml, ovFinalUrl)
+                    if (!isSpacePowerFanLoginGate(ovFinalUrl, ovDoc)) {
+                      collectArabicPortalEpisodesFromDoc(
+                        doc = ovDoc,
+                        baseUrl = ovFinalUrl,
+                        portal = portal,
+                        activeSeasonNumber = effectiveSeasonNumber,
+                        showTokens = showTokens,
+                        episodes = episodes,
+                        seenEpNums = seenEpNums
+                      )
+                    }
+                  }
+                }
+              }
             }
 
             // Convert discovered portalSeasonMap into sorted seasons list
+            val seasonLabelPrefix = if (portal == StreamingPortal.FLIXER) "الجزء" else "الموسم"
             for ((sNum, sUrl) in portalSeasonMap.entries.sortedBy { it.key }) {
               seasons.add(
                 ScrapedSeasonItem(
                   seasonNumber = sNum,
-                  title = "الموسم $sNum",
+                  title = "$seasonLabelPrefix $sNum",
                   url = sUrl
                 )
               )
             }
           } else {
-            // Non-Arabic portals (WatchSeries / Flixer): keep fast existing anchor pass
+            // Non-Arabic portals (WatchSeries): keep fast existing anchor pass
             val seenSeasonNums = mutableSetOf<Int>()
             for (anchor in doc.select("a[href]")) {
               val rawHref = anchor.attr("href").trim()
@@ -1584,7 +1707,7 @@ class SearchAndSubtitlesService {
               val epMatch = episodeNumberRegex.find(combined)
               if (epMatch != null && !rawHref.contains("/category/") && !rawHref.contains("/tag/") && !rawHref.contains("/series/")) {
                 val epNum = epMatch.groupValues[1].toIntOrNull()
-                if (epNum != null && epNum in 1..300 && !seenEpNums.contains(epNum)) {
+                if (epNum != null && epNum in 1..2000 && !seenEpNums.contains(epNum)) {
                   seenEpNums.add(epNum)
                   val resolvedEp = resolveRelativeUrl(normalizedWatchUrl, rawHref).replace("video.php?vid=", "play.php?vid=")
                   episodes.add(
@@ -1634,7 +1757,19 @@ class SearchAndSubtitlesService {
               )
               if (epHtml.isNotBlank()) {
                 val epOrigin = extractOrigin(epFinalUrl, watchOrigin)
-                extractServersFromDocument(Jsoup.parse(epHtml, epFinalUrl), epOrigin)
+                val epDoc = Jsoup.parse(epHtml, epFinalUrl)
+                val epLoginGate = portal == StreamingPortal.FLIXER && isSpacePowerFanLoginGate(epFinalUrl, epDoc)
+                if (epLoginGate) {
+                  AppDiagnosticsLogger.log("Scraper", "SpacePowerFan Stage 3 hit login gate for ${targetEp.url}")
+                  tryRecoverSpacePowerFanServers(targetEp.url, epOrigin)
+                } else {
+                  extractServersFromDocument(epDoc, epOrigin)
+                  if (portal == StreamingPortal.FLIXER && watchServers.none { it.isDirectEmbed }) {
+                    tryRecoverSpacePowerFanServers(targetEp.url, epOrigin)
+                  }
+                }
+              } else if (portal == StreamingPortal.FLIXER) {
+                tryRecoverSpacePowerFanServers(targetEp.url, watchOrigin)
               }
             }
           }
@@ -1662,11 +1797,13 @@ class SearchAndSubtitlesService {
         decodedInitialUrl.contains("الحلقة")
 
       val hasPortalDirectServer = watchServers.any { it.isDirectEmbed }
-      val shouldQueryTmdb = !okHttpBlockedByCloudflare && (
-        !hasPortalDirectServer ||
-          (isExpectedTv && episodes.isEmpty()) ||
-          portal == StreamingPortal.WATCH_SERIES
-      )
+      // Never hijack Arabic-dubbed SpacePowerFan anime/cartoons with foreign TMDB VidLink/VidSrc embeds!
+      val shouldQueryTmdb = !okHttpBlockedByCloudflare &&
+        portal != StreamingPortal.FLIXER && (
+          !hasPortalDirectServer ||
+            (isExpectedTv && episodes.isEmpty()) ||
+            portal == StreamingPortal.WATCH_SERIES
+        )
 
       if (shouldQueryTmdb) {
         val tmdbIdMatch = Regex("/(?:tv|movie)/[^/]*/?([0-9]{2,8})|/(?:tv|movie)/([0-9]{2,8})").find(normalizedWatchUrl)
@@ -1699,7 +1836,7 @@ class SearchAndSubtitlesService {
         }
 
         val decodedUrl = try { java.net.URLDecoder.decode(normalizedWatchUrl, "UTF-8") } catch (_: Exception) { normalizedWatchUrl }
-        val urlPathSeasonEpMatch = Regex("/tv/(?:[^/]+/)?[0-9]{2,8}/([0-9]{1,2})/([0-9]{1,3})").find(decodedUrl)
+        val urlPathSeasonEpMatch = Regex("/tv/(?:[^/]+/)?[0-9]{2,8}/([0-9]{1,2})/([0-9]{1,4})").find(decodedUrl)
         val pathSeasonNum = urlPathSeasonEpMatch?.groupValues?.get(1)?.toIntOrNull()
         val pathEpNum = urlPathSeasonEpMatch?.groupValues?.get(2)?.toIntOrNull()
 
@@ -1736,11 +1873,7 @@ class SearchAndSubtitlesService {
 
                   if (seasons.isEmpty()) {
                     for (sIdx in 1..maxOf(numSeasonsOnTmdb, resolvedSeasonNum)) {
-                      val sUrl = if (portal == StreamingPortal.FLIXER) {
-                        "https://flixer.gd/tv/$extractedTmdbId/$sIdx/1"
-                      } else {
-                        "https://watchseries.bar/tv/$slug/$extractedTmdbId/$sIdx/1"
-                      }
+                      val sUrl = "https://watchseries.bar/tv/$slug/$extractedTmdbId/$sIdx/1"
                       seasons.add(ScrapedSeasonItem(seasonNumber = sIdx, title = "الموسم $sIdx", url = sUrl))
                     }
                   }
@@ -1757,11 +1890,7 @@ class SearchAndSubtitlesService {
                           val epObj = epArray.getJSONObject(eIdx)
                           val epNum = epObj.optInt("episode_number", eIdx + 1)
                           val epName = epObj.optString("name", "Episode $epNum")
-                          val epUrl = if (portal == StreamingPortal.FLIXER) {
-                            "https://flixer.gd/tv/$extractedTmdbId/$targetSeason/$epNum"
-                          } else {
-                            "https://watchseries.bar/tv/$slug/$extractedTmdbId/$targetSeason/$epNum"
-                          }
+                          val epUrl = "https://watchseries.bar/tv/$slug/$extractedTmdbId/$targetSeason/$epNum"
                           episodes.add(
                             ScrapedEpisodeItem(
                               episodeNumber = epNum,
@@ -1803,7 +1932,7 @@ class SearchAndSubtitlesService {
     // Case C: URL Pattern Inference if page is an episode URL and episodes list is still empty
     if (episodes.isEmpty()) {
       val decodedUrl = try { java.net.URLDecoder.decode(normalizedWatchUrl, "UTF-8") } catch (_: Exception) { normalizedWatchUrl }
-      val urlEpMatch = Regex("(الحلق[ةه][\\s\\-_]+|(?:episode|ep)[\\s\\-_]+)([0-9]{1,3})", RegexOption.IGNORE_CASE).find(decodedUrl)
+      val urlEpMatch = Regex("(الحلق[ةه][\\s\\-_]+|(?:episode|ep)[\\s\\-_]+)([0-9]{1,4})(?=$|[^0-9])", RegexOption.IGNORE_CASE).find(decodedUrl)
       if (urlEpMatch != null) {
         val prefix = urlEpMatch.groupValues[1]
         for (ep in 1..12) {
@@ -1824,8 +1953,9 @@ class SearchAndSubtitlesService {
     }
 
     // Ensure the active season is always represented in the seasons list
+    val fallbackSeasonPrefix = if (portal == StreamingPortal.FLIXER) "الجزء" else "الموسم"
     if ((episodes.isNotEmpty() || seasons.isNotEmpty()) && seasons.none { it.seasonNumber == effectiveSeasonNumber }) {
-      seasons.add(ScrapedSeasonItem(seasonNumber = effectiveSeasonNumber, title = "الموسم $effectiveSeasonNumber", url = normalizedWatchUrl))
+      seasons.add(ScrapedSeasonItem(seasonNumber = effectiveSeasonNumber, title = "$fallbackSeasonPrefix $effectiveSeasonNumber", url = normalizedWatchUrl))
     }
 
     val directCandidateServers = watchServers.filter {
@@ -1959,9 +2089,11 @@ class SearchAndSubtitlesService {
       } else {
         decoded.substringAfter("://").substringAfter("/", "")
           .replace("/watch", " ")
+          .replace("/anime/", " ")
           .replace("/series/", " ")
           .replace("/season/", " ")
           .replace("/serie/", " ")
+          .replace("/episodes/", " ")
           .replace("/episode/", " ")
       }
     } else {
@@ -1975,12 +2107,13 @@ class SearchAndSubtitlesService {
       .trim()
 
     val stopWords = setOf(
-      "مسلسل", "فيلم", "فلم", "انمي", "أنمي", "برنامج", "مترجم", "مترجمة", "مترجمه",
-      "مدبلج", "مدبلجة", "مدبلجه", "اون", "لاين", "اونلاين", "كامل", "كاملة", "كامله",
+      "مسلسل", "فيلم", "فلم", "انمي", "أنمي", "كرتون", "انميشن", "أنميشن", "برنامج", "مترجم", "مترجمة", "مترجمه",
+      "مدبلج", "مدبلجة", "مدبلجه", "عربي", "بالعربية", "بالعربيه", "سبيستون", "سبيس", "باور", "فان",
+      "اون", "لاين", "اونلاين", "كامل", "كاملة", "كامله",
       "مشاهدة", "مشاهده", "تحميل", "جميع", "الحلقات", "حلقات", "الحلقة", "الحلقه", "حلقة", "حلقه",
-      "الموسم", "موسم", "والاخيرة", "الأخيرة", "الاخيرة", "توب", "سينما", "ايجي", "ديد", "لاروزا",
-      "topcinema", "egydead", "laroza", "watch", "series", "season", "episode", "hd", "web", "dl",
-      "all", "type", "query", "search", "com", "one", "live", "boats", "the", "of"
+      "الموسم", "موسم", "الجزء", "جزء", "والاخيرة", "الأخيرة", "الاخيرة", "توب", "سينما", "ايجي", "ديد", "لاروزا",
+      "topcinema", "egydead", "laroza", "spacepowerfan", "anime", "cartoon", "part", "watch", "series", "season", "episode",
+      "hd", "web", "dl", "all", "type", "query", "search", "com", "one", "live", "boats", "the", "of"
     )
 
     val tokens = base.split(Regex("\\s+"))
@@ -2018,9 +2151,17 @@ class SearchAndSubtitlesService {
 
   private fun isSeasonOverviewUrl(url: String, portal: StreamingPortal): Boolean {
     val l = url.lowercase()
+    val decodedLower = try { java.net.URLDecoder.decode(l, "UTF-8").lowercase() } catch (_: Exception) { l }
     return when (portal) {
       StreamingPortal.TOP_CINEMA -> l.contains("/series/")
       StreamingPortal.EGY_DEAD -> l.contains("/season/") || l.contains("/serie/")
+      StreamingPortal.FLIXER -> !l.contains("/watch/") &&
+        !l.contains("/account/") &&
+        !l.contains("wp-login") && (
+          (l.contains("/anime/") && !decodedLower.contains("الحلقة") && !decodedLower.contains("حلقة") && !l.contains("/episode")) ||
+            l.contains("/series/") ||
+            l.contains("/season/")
+        )
       else -> l.contains("/series/") || l.contains("/season/")
     }
   }
@@ -2040,24 +2181,32 @@ class SearchAndSubtitlesService {
     }
   }
 
-  private fun collectArabicPortalSeasonsFromDoc(
+  internal fun collectArabicPortalSeasonsFromDoc(
     doc: org.jsoup.nodes.Document,
     baseUrl: String,
     portal: StreamingPortal,
     showTokens: List<String>,
     seasonMap: MutableMap<Int, String>
   ) {
-    // 1. Dedicated season containers on TopCinema & EgyDead (scoped directly to the current show!)
+    // 1. Dedicated season containers on TopCinema, EgyDead, & SpacePowerFan (scoped directly to the current show!)
     val scopedSelectors = when (portal) {
       StreamingPortal.TOP_CINEMA -> "section.allSeasons a[href], .SeasonsList a[href], .seasons a[href], .Season--Box a[href]"
       StreamingPortal.EGY_DEAD -> ".seasons-list a[href], .SeasonsList a[href], .seasons a[href], ul.seasons a[href]"
+      StreamingPortal.FLIXER -> ".seasons-list a[href], .SeasonsList a[href], .seasons a[href], .parts a[href], .anime-parts a[href], .related-seasons a[href], .series-parts a[href]"
       else -> ".SeasonsList a[href], .seasons a[href]"
     }
     for (anchor in doc.select(scopedSelectors)) {
       val rawHref = anchor.attr("href").trim()
       if (rawHref.isBlank() || rawHref.startsWith("#") || rawHref.startsWith("javascript:")) continue
       val absUrl = resolveRelativeUrl(baseUrl, rawHref)
-      if (absUrl.contains("/category/") || absUrl.contains("/tag/") || absUrl.contains("/page/")) continue
+      val lowerAbs = absUrl.lowercase()
+      if (lowerAbs.contains("/category/") ||
+        lowerAbs.contains("/tag/") ||
+        lowerAbs.contains("/page/") ||
+        lowerAbs.contains("/account/") ||
+        lowerAbs.contains("wp-login") ||
+        lowerAbs.contains("redirect_to=")
+      ) continue
       val titleAttr = cleanHtmlEntities(anchor.attr("title").trim())
       val cleanText = cleanHtmlEntities(anchor.text().replace(whitespaceRegex, " ").trim())
       val decodedHref = try { java.net.URLDecoder.decode(absUrl, "UTF-8") } catch (_: Exception) { absUrl }
@@ -2069,7 +2218,10 @@ class SearchAndSubtitlesService {
           matchesShowTokens(combined, showTokens) ||
           cleanText.startsWith("الموسم") ||
           cleanText.startsWith("موسم") ||
-          cleanText.startsWith("Season", ignoreCase = true)
+          cleanText.startsWith("الجزء") ||
+          cleanText.startsWith("جزء") ||
+          cleanText.startsWith("Season", ignoreCase = true) ||
+          cleanText.startsWith("Part", ignoreCase = true)
         if (tokenOk) {
           registerArabicSeasonCandidate(sNum, absUrl, portal, seasonMap)
         }
@@ -2081,12 +2233,18 @@ class SearchAndSubtitlesService {
       val rawHref = anchor.attr("href").trim()
       if (rawHref.isBlank() || rawHref.startsWith("#") || rawHref.startsWith("javascript:")) continue
       val absUrl = resolveRelativeUrl(baseUrl, rawHref)
-      if (absUrl.contains("/category/") ||
-        absUrl.contains("/tag/") ||
-        absUrl.contains("/page/") ||
-        absUrl.contains("/recent/") ||
-        absUrl.contains("/genre/") ||
-        absUrl.contains("/actor") ||
+      val lowerAbs = absUrl.lowercase()
+      if (lowerAbs.contains("/category/") ||
+        lowerAbs.contains("/tag/") ||
+        lowerAbs.contains("/page/") ||
+        lowerAbs.contains("/recent/") ||
+        lowerAbs.contains("/genre/") ||
+        lowerAbs.contains("/actor") ||
+        lowerAbs.contains("/account/") ||
+        lowerAbs.contains("/login") ||
+        lowerAbs.contains("/register") ||
+        lowerAbs.contains("wp-login") ||
+        lowerAbs.contains("redirect_to=") ||
         isArabicPortalSearchUrl(absUrl)
       ) continue
 
@@ -2099,10 +2257,13 @@ class SearchAndSubtitlesService {
 
       val sNum = extractSeasonNumberFromText(combined)
       val isOverview = isSeasonOverviewUrl(absUrl, portal)
-      val isEpisodeLink = decodedHref.contains("الحلقة") || decodedHref.contains("حلقة") || decodedHref.contains("/episode/", ignoreCase = true)
+      val isEpisodeLink = decodedHref.contains("الحلقة") ||
+        decodedHref.contains("حلقة") ||
+        lowerAbs.contains("/episode/", ignoreCase = true) ||
+        (portal == StreamingPortal.FLIXER && lowerAbs.contains("/watch/"))
 
       if (sNum != null && sNum in 1..40) {
-        // Overview URLs (/series/, /season/) always win; episode URLs are kept as fallback so seasons without /series/ links still appear!
+        // Overview URLs (/series/, /season/, /anime/) always win; episode URLs are kept as fallback so seasons without overview links still appear!
         val normalizedCandidate = if (portal == StreamingPortal.TOP_CINEMA && isEpisodeLink && !absUrl.contains("/watch")) {
           "${absUrl.trimEnd('/')}/watch/"
         } else {
@@ -2110,7 +2271,7 @@ class SearchAndSubtitlesService {
         }
         registerArabicSeasonCandidate(sNum, normalizedCandidate, portal, seasonMap)
       } else if (isOverview && !isEpisodeLink && !seasonMap.containsKey(1)) {
-        // Unnumbered /series/ or /serie/ post matching the show (typically Season 1)
+        // Unnumbered /series/ or /anime/ post matching the show (typically Season/Part 1)
         if (!decodedHref.contains("/serie/", ignoreCase = true) || portal != StreamingPortal.EGY_DEAD) {
           registerArabicSeasonCandidate(1, absUrl, portal, seasonMap)
         }
@@ -2118,7 +2279,7 @@ class SearchAndSubtitlesService {
     }
   }
 
-  private fun collectArabicPortalEpisodesFromDoc(
+  internal fun collectArabicPortalEpisodesFromDoc(
     doc: org.jsoup.nodes.Document,
     baseUrl: String,
     portal: StreamingPortal,
@@ -2130,6 +2291,7 @@ class SearchAndSubtitlesService {
     val scopedSelectors = when (portal) {
       StreamingPortal.TOP_CINEMA -> "div.allepcont a[href], .EpisodesList a[href], ul.Episodes--List a[href], .episodes a[href], .Row a[href]"
       StreamingPortal.EGY_DEAD -> ".episodes-list a[href], .EpsList a[href], ul.episodes a[href], .EpisodeItem a[href]"
+      StreamingPortal.FLIXER -> ".episodes-list a[href], .eps-list a[href], .anime-episodes a[href], .eplister a[href], .episode-list a[href], .list-episodes a[href], .episodes a[href], .EpisodesList a[href], ul.episodes a[href]"
       else -> ".episodes a[href], .EpisodesList a[href]"
     }
 
@@ -2138,12 +2300,18 @@ class SearchAndSubtitlesService {
         val rawHref = anchor.attr("href").trim()
         if (rawHref.isBlank() || rawHref.startsWith("#") || rawHref.startsWith("javascript:")) continue
         val absUrl = resolveRelativeUrl(baseUrl, rawHref)
-        if (absUrl.contains("/category/") ||
-          absUrl.contains("/tag/") ||
-          absUrl.contains("/page/") ||
-          absUrl.contains("/series/") ||
-          absUrl.contains("/season/") ||
-          absUrl.contains("/serie/") ||
+        val lowerAbs = absUrl.lowercase()
+        if (lowerAbs.contains("/category/") ||
+          lowerAbs.contains("/tag/") ||
+          lowerAbs.contains("/page/") ||
+          lowerAbs.contains("/series/") ||
+          lowerAbs.contains("/season/") ||
+          lowerAbs.contains("/serie/") ||
+          lowerAbs.contains("/account/") ||
+          lowerAbs.contains("/login") ||
+          lowerAbs.contains("/register") ||
+          lowerAbs.contains("wp-login") ||
+          lowerAbs.contains("redirect_to=") ||
           isArabicPortalSearchUrl(absUrl)
         ) continue
 
@@ -2154,13 +2322,13 @@ class SearchAndSubtitlesService {
 
         if (!isScopedContainer && showTokens.isNotEmpty() && !matchesShowTokens(combined, showTokens)) continue
 
-        // Skip episodes explicitly belonging to a DIFFERENT season!
+        // Skip episodes explicitly belonging to a DIFFERENT season/part!
         val explicitSeason = extractSeasonNumberFromText(decodedHref) ?: extractSeasonNumberFromText("$titleAttr $cleanText")
         if (explicitSeason != null && explicitSeason != activeSeasonNumber) continue
 
         val epNum = extractEpisodeNumberFromText(combined)
           ?: episodeNumberRegex.find(combined)?.groupValues?.get(1)?.toIntOrNull()
-        if (epNum != null && epNum in 1..300 && seenEpNums.add(epNum)) {
+        if (epNum != null && epNum in 1..2000 && seenEpNums.add(epNum)) {
           var resolvedEp = absUrl.replace("video.php?vid=", "play.php?vid=")
           if (portal == StreamingPortal.TOP_CINEMA && !resolvedEp.contains("/watch")) {
             resolvedEp = "${resolvedEp.trimEnd('/')}/watch/"
@@ -2197,10 +2365,13 @@ class SearchAndSubtitlesService {
       val rawHref = anchor.attr("href").trim()
       if (rawHref.isBlank() || rawHref.startsWith("#")) continue
       val absUrl = resolveRelativeUrl(baseUrl, rawHref)
-      if (pathMarkers.none { absUrl.contains(it, ignoreCase = true) }) continue
+      val lowerAbs = absUrl.lowercase()
+      if (lowerAbs.contains("/account/") || lowerAbs.contains("wp-login") || lowerAbs.contains("/watch/")) continue
+      if (pathMarkers.none { lowerAbs.contains(it, ignoreCase = true) }) continue
       val titleAttr = cleanHtmlEntities(anchor.attr("title").trim())
       val cleanText = cleanHtmlEntities(anchor.text().replace(whitespaceRegex, " ").trim())
       val decodedHref = try { java.net.URLDecoder.decode(absUrl, "UTF-8") } catch (_: Exception) { absUrl }
+      if (decodedHref.contains("الحلقة") || decodedHref.contains("حلقة")) continue
       val combined = "$titleAttr $cleanText $decodedHref"
       if (showTokens.isEmpty() || matchesShowTokens(combined, showTokens)) {
         return absUrl
@@ -2761,42 +2932,42 @@ class SearchAndSubtitlesService {
     return result
   }
 
-  private fun extractSeasonNumberFromText(text: String): Int? {
+  internal fun extractSeasonNumberFromText(text: String): Int? {
     val decoded = try { java.net.URLDecoder.decode(text, "UTF-8") } catch (_: Exception) { text }
-    val urlPathMatch = Regex("/(?:tv|series)/(?:[^/]+/)?[0-9]{2,8}/([0-9]{1,2})/[0-9]{1,3}", RegexOption.IGNORE_CASE).find(decoded)
+    val urlPathMatch = Regex("/(?:tv|series)/(?:[^/]+/)?[0-9]{2,8}/([0-9]{1,2})/[0-9]{1,4}", RegexOption.IGNORE_CASE).find(decoded)
     if (urlPathMatch != null) {
       return urlPathMatch.groupValues[1].toIntOrNull()
     }
-    val sMatch = Regex("\\bS0*([0-9]{1,2})\\s*E0*[0-9]{1,3}\\b", RegexOption.IGNORE_CASE).findAll(decoded).lastOrNull()
+    val sMatch = Regex("\\bS0*([0-9]{1,2})\\s*E0*[0-9]{1,4}\\b", RegexOption.IGNORE_CASE).findAll(decoded).lastOrNull()
     if (sMatch != null) {
       return sMatch.groupValues[1].toIntOrNull()
     }
-    val xMatch = Regex("\\b0*([0-9]{1,2})x0*[0-9]{1,3}\\b", RegexOption.IGNORE_CASE).findAll(decoded).lastOrNull()
+    val xMatch = Regex("\\b0*([0-9]{1,2})x0*[0-9]{1,4}\\b", RegexOption.IGNORE_CASE).findAll(decoded).lastOrNull()
     if (xMatch != null) {
       return xMatch.groupValues[1].toIntOrNull()
     }
-    val digitMatch = Regex("(?:الموسم|موسم|\\bseason)\\s*[-:_]?\\s*([0-9]{1,2})(?:\\b|[^0-9])", RegexOption.IGNORE_CASE).findAll(decoded).lastOrNull()
+    val digitMatch = Regex("(?:الموسم|موسم|الجزء|جزء|\\bseason|\\bpart)\\s*[-:_]?\\s*([0-9]{1,2})(?=$|[^0-9])", RegexOption.IGNORE_CASE).findAll(decoded).lastOrNull()
     if (digitMatch != null) {
       return digitMatch.groupValues[1].toIntOrNull()
     }
     return parseArabicOrdinalSeason(decoded)
   }
 
-  private fun extractEpisodeNumberFromText(text: String): Int? {
+  internal fun extractEpisodeNumberFromText(text: String): Int? {
     val decoded = try { java.net.URLDecoder.decode(text, "UTF-8") } catch (_: Exception) { text }
-    val urlPathMatch = Regex("/(?:tv|series)/(?:[^/]+/)?[0-9]{2,8}/[0-9]{1,2}/([0-9]{1,3})", RegexOption.IGNORE_CASE).find(decoded)
+    val urlPathMatch = Regex("/(?:tv|series)/(?:[^/]+/)?[0-9]{2,8}/[0-9]{1,2}/([0-9]{1,4})", RegexOption.IGNORE_CASE).find(decoded)
     if (urlPathMatch != null) {
       return urlPathMatch.groupValues[1].toIntOrNull()
     }
-    val seMatch = Regex("\\bS0*[0-9]{1,2}\\s*E0*([0-9]{1,3})\\b", RegexOption.IGNORE_CASE).findAll(decoded).lastOrNull()
+    val seMatch = Regex("\\bS0*[0-9]{1,2}\\s*E0*([0-9]{1,4})\\b", RegexOption.IGNORE_CASE).findAll(decoded).lastOrNull()
     if (seMatch != null) {
       return seMatch.groupValues[1].toIntOrNull()
     }
-    val xMatch = Regex("\\b0*[0-9]{1,2}x0*([0-9]{1,3})\\b", RegexOption.IGNORE_CASE).findAll(decoded).lastOrNull()
+    val xMatch = Regex("\\b0*[0-9]{1,2}x0*([0-9]{1,4})\\b", RegexOption.IGNORE_CASE).findAll(decoded).lastOrNull()
     if (xMatch != null) {
       return xMatch.groupValues[1].toIntOrNull()
     }
-    val epMatch = Regex("(?:الحلقة|الحلقه|حلقة|حلقه|\\bepisode|\\bep)\\s*[-:_]?\\s*([0-9]{1,3})(?:\\b|[^0-9])", RegexOption.IGNORE_CASE)
+    val epMatch = Regex("(?:الحلقة|الحلقه|حلقة|حلقه|\\bepisode|\\bep)\\s*[-:_]?\\s*([0-9]{1,4})(?=$|[^0-9])", RegexOption.IGNORE_CASE)
       .findAll(decoded)
       .lastOrNull()
     if (epMatch != null) {
@@ -2813,20 +2984,332 @@ class SearchAndSubtitlesService {
       host.contains("vidshare") -> "VidShare HD"
       host.contains("ok.ru") || host.contains("odnoklassniki") -> "OK.ru Fast"
       host.contains("uqload") -> "UQLoad"
-      host.contains("dood") -> "DoodStream"
+      host.contains("dood") || host.contains("d000d") || host.contains("ds2play") -> "DoodStream"
       host.contains("streamwish") || host.contains("embedwish") -> "StreamWish"
       host.contains("voe") -> "VoeSX HD"
       host.contains("vidtube") -> "VidTube"
-      host.contains("dailymotion") -> "Dailymotion"
+      host.contains("dailymotion") || host.contains("dai.ly") -> "Dailymotion"
       host.contains("megamax") -> "MegaMax Multi-Quality"
+      host.contains("mega.nz") -> "Mega.nz"
+      host.contains("drive.google") -> "Google Drive"
+      host.contains("gofile") -> "GoFile"
+      host.contains("4shared") -> "4Shared"
+      host.contains("vidmoly") -> "VidMoly"
       host.contains("filemoon") -> "FileMoon"
       host.contains("filelions") -> "FileLions"
       host.contains("streamtape") -> "StreamTape"
       host.contains("mp4upload") -> "Mp4Upload"
       host.contains("vidsrc") -> "VidSrc Pro"
       host.contains("vidlink") -> "VidLink Pro"
+      url.lowercase().contains(".m3u8") -> "HLS Stream"
+      url.lowercase().contains(".mp4") -> "Direct MP4"
       host.isNotBlank() -> host.substringBeforeLast(".").substringAfterLast(".").replaceFirstChar { it.uppercase() }
       else -> "Server #$index"
+    }
+  }
+
+  private fun isDirectVideoOrMirrorHostUrl(url: String): Boolean {
+    val lower = url.lowercase()
+    if (lower.contains(".m3u8") || lower.contains(".mp4")) return true
+    val host = try {
+      java.net.URI(if (url.startsWith("//")) "https:$url" else url).host?.lowercase() ?: ""
+    } catch (_: Exception) { "" }
+    if (host.isBlank()) return false
+    return host.contains("ok.ru") ||
+      host.contains("odnoklassniki") ||
+      host.contains("dailymotion") ||
+      host.contains("dai.ly") ||
+      host.contains("mega.nz") ||
+      host.contains("drive.google") ||
+      host.contains("gofile") ||
+      host.contains("mp4upload") ||
+      host.contains("vidmoly") ||
+      host.contains("uqload") ||
+      host.contains("streamwish") ||
+      host.contains("embedwish") ||
+      host.contains("filemoon") ||
+      host.contains("filelions") ||
+      host.contains("dood") ||
+      host.contains("d000d") ||
+      host.contains("ds2play") ||
+      host.contains("streamtape") ||
+      host.contains("mixdrop") ||
+      host.contains("voe.") ||
+      host.contains("4shared") ||
+      host.contains("archive.org") ||
+      host.contains("vk.com/video") ||
+      host.contains("megamax") ||
+      host.contains("vidshare") ||
+      host.contains("vidtube")
+  }
+
+  internal fun isSpacePowerFanLoginGate(url: String, doc: org.jsoup.nodes.Document? = null): Boolean {
+    val lower = url.lowercase()
+    if (lower.contains("/account/login") ||
+      lower.contains("wp-login.php") ||
+      lower.contains("redirect_to=") ||
+      lower.contains("/login/")
+    ) {
+      return true
+    }
+    if (doc != null) {
+      val hasLoginForm = doc.selectFirst("form#loginform, form[name=loginform], input[name=log], input[name=user_login], button[name=wp-submit]") != null
+      val hasPlayerOrStream = doc.selectFirst("video source[src], video[src], iframe[src*='embed'], iframe[src*='ok.ru'], iframe[src*='dailymotion'], [data-embed], [data-video]") != null
+      if (hasLoginForm && !hasPlayerOrStream) return true
+    }
+    return false
+  }
+
+  internal fun extractSpacePowerFanWatchSlug(watchUrl: String): String? {
+    val clean = watchUrl.trim()
+    if (clean.isBlank()) return null
+    val target = if (clean.contains("redirect_to=", ignoreCase = true)) {
+      val redir = Regex("[?&]redirect_to=([^&]+)", RegexOption.IGNORE_CASE).find(clean)?.groupValues?.get(1)
+      if (!redir.isNullOrBlank()) {
+        try { java.net.URLDecoder.decode(redir, "UTF-8") } catch (_: Exception) { redir }
+      } else clean
+    } else {
+      clean
+    }
+    val match = Regex("/(?:watch|anime|episode|episodes)/([^/?#]+)", RegexOption.IGNORE_CASE).find(target)
+    return match?.groupValues?.get(1)?.trim('/')?.takeIf { it.isNotBlank() }
+  }
+
+  internal fun buildSpacePowerFanFallbackUrls(watchUrl: String, pageOrigin: String = "https://spacepowerfan.com"): List<String> {
+    val slug = extractSpacePowerFanWatchSlug(watchUrl) ?: return emptyList()
+    val cleanOrigin = pageOrigin.trimEnd('/').ifBlank { "https://spacepowerfan.com" }
+    val normalizedWatch = watchUrl.trimEnd('/')
+    return listOf(
+      "$cleanOrigin/anime/$slug/",
+      "$cleanOrigin/episode/$slug/",
+      "$cleanOrigin/episodes/$slug/"
+    ).filter { it.trimEnd('/') != normalizedWatch }
+  }
+
+  private fun decodeBase64PayloadSafely(encoded: String): String {
+    return try {
+      val bytes = try {
+        Base64.decode(encoded, Base64.DEFAULT)
+      } catch (_: Throwable) {
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+          java.util.Base64.getDecoder().decode(encoded)
+        } else {
+          ByteArray(0)
+        }
+      }
+      if (bytes.isEmpty()) "" else String(bytes, Charsets.UTF_8)
+    } catch (_: Throwable) {
+      ""
+    }
+  }
+
+  private fun resolveSpacePowerFanAjaxEmbed(
+    origin: String,
+    postId: String,
+    serverNum: String,
+    serverType: String,
+    refererUrl: String
+  ): String {
+    return try {
+      val cleanOrigin = origin.trimEnd('/')
+      val ajaxUrl = "$cleanOrigin/wp-admin/admin-ajax.php"
+      val cookieHeader = safeGetWebViewCookie(cleanOrigin)
+      val reqBuilder = Request.Builder()
+        .url(ajaxUrl)
+        .post(
+          FormBody.Builder()
+            .add("action", "doo_player_ajax")
+            .add("post", postId)
+            .add("nume", serverNum)
+            .add("type", serverType.ifBlank { "tv" })
+            .build()
+        )
+        .header("User-Agent", desktopUserAgent)
+        .header("X-Requested-With", "XMLHttpRequest")
+        .header("Origin", cleanOrigin)
+        .header("Referer", refererUrl.ifBlank { "$cleanOrigin/" })
+      if (cookieHeader.isNotBlank()) reqBuilder.header("Cookie", cookieHeader)
+
+      fastManifestClient.newCall(reqBuilder.build()).execute().use { resp ->
+        if (!resp.isSuccessful) return ""
+        val body = resp.body?.string().orEmpty()
+        val embedCandidate = try {
+          if (body.trimStart().startsWith("{")) {
+            JSONObject(body).optString("embed_url").ifBlank { body }
+          } else {
+            body
+          }
+        } catch (_: Exception) { body }
+        val matcher = iframeSrcPattern.matcher(embedCandidate)
+        if (matcher.find()) {
+          val raw = matcher.group(1)?.trim().orEmpty()
+          if (raw.startsWith("//")) "https:$raw" else raw
+        } else if (embedCandidate.trim().startsWith("http")) {
+          embedCandidate.trim()
+        } else {
+          ""
+        }
+      }
+    } catch (_: Exception) {
+      ""
+    }
+  }
+
+  internal fun collectServersFromDocument(
+    doc: org.jsoup.nodes.Document,
+    pageOrigin: String,
+    baseUrl: String,
+    portal: StreamingPortal,
+    addServer: (name: String, rawEmbedUrl: String, qualityLabel: String, isDirect: Boolean) -> Unit,
+    resolveTopCinemaAjax: ((origin: String, postId: String, serverNum: String) -> String)? = null,
+    resolveSpacePowerDooAjax: ((origin: String, postId: String, serverNum: String, serverType: String) -> String)? = null,
+    hasDirectServerAlready: () -> Boolean = { false }
+  ) {
+    var srvIdx = 1
+
+    // 0) Direct HTML5 <video> and <source> streams (e.g. SpacePowerFan direct MP4/HLS players)
+    val videoSourceEls = doc.select("video[src], video[data-src], video source[src], video source[data-src]")
+    for (el in videoSourceEls) {
+      if (srvIdx > 12) break
+      val src = el.attr("src").trim().ifBlank { el.attr("data-src").trim() }
+      if (!src.startsWith("http") && !src.startsWith("//") && !src.startsWith("/")) continue
+      val qualityAttr = el.attr("size").ifBlank { el.attr("label") }.ifBlank { el.attr("res") }
+      val qLabel = if (qualityAttr.isNotBlank()) qualityAttr else "Direct Stream HD"
+      addServer("بث مباشر $srvIdx • ${extractFriendlyServerName(src, srvIdx)}", src, qLabel, true)
+      srvIdx++
+    }
+
+    // 1) Fast Jsoup pass: data-embed / data-link / data-url / data-frame / data-watch / data-video / data-iframe / non-img data-src
+    val dataEmbedEls = doc.select(
+      "[data-embed], [data-link], [data-url], [data-frame], [data-watch], [data-video], [data-iframe], [data-player], *:not(img):not(picture)[data-src]"
+    )
+    for (el in dataEmbedEls) {
+      if (srvIdx > 16) break
+      val embed = listOf("data-embed", "data-link", "data-url", "data-frame", "data-watch", "data-video", "data-iframe", "data-player", "data-src")
+        .firstNotNullOfOrNull { attr ->
+          el.attr(attr).trim().takeIf { it.startsWith("http") || it.startsWith("//") }
+        }
+        ?: continue
+      val hostName = extractFriendlyServerName(embed, srvIdx)
+      addServer("سيرفر $srvIdx • $hostName", embed, "1080p / 720p / 480p", true)
+      srvIdx++
+    }
+
+    // 2) Fast Jsoup pass: <iframe src / data-src / data-lazy-src> players directly in watch page HTML
+    val iframeEls = doc.select("iframe[src], iframe[data-src], iframe[data-lazy-src]")
+    for (el in iframeEls) {
+      if (srvIdx > 18) break
+      val iframeSrc = el.attr("src").trim()
+        .ifBlank { el.attr("data-src").trim() }
+        .ifBlank { el.attr("data-lazy-src").trim() }
+      if (!iframeSrc.startsWith("http") && !iframeSrc.startsWith("//")) continue
+      val hostName = extractFriendlyServerName(iframeSrc, srvIdx)
+      addServer("مشغل مباشر $srvIdx • $hostName", iframeSrc, "Multi-Quality HD", true)
+      srvIdx++
+    }
+
+    // 3) SpacePowerFan mirror/external player anchors & inline script/atob streams
+    if (portal == StreamingPortal.FLIXER) {
+      val mirrorAnchors = doc.select(
+        ".servers a[href], .watch-servers a[href], .server-list a[href], .player-nav a[href], " +
+          ".downloads a[href], .download-links a[href], article a[href], .entry-content a[href], main a[href], a[href]"
+      )
+      for (anchor in mirrorAnchors) {
+        if (srvIdx > 22) break
+        val rawHref = anchor.attr("href").trim()
+        if (rawHref.isBlank() || rawHref.startsWith("#") || rawHref.startsWith("javascript:")) continue
+        val absUrl = resolveRelativeUrl(baseUrl, rawHref)
+        if (!isDirectVideoOrMirrorHostUrl(absUrl)) continue
+        val label = cleanHtmlEntities(anchor.text().replace(whitespaceRegex, " ").trim())
+        val hostName = extractFriendlyServerName(absUrl, srvIdx)
+        val serverTitle = if (label.length in 2..28) "$label • $hostName" else "سيرفر $srvIdx • $hostName"
+        addServer(serverTitle, absUrl, "HD", true)
+        srvIdx++
+      }
+
+      // Scan inline <script> blocks for direct .m3u8 / .mp4 streams or atob() encoded iframes/streams
+      for (script in doc.select("script")) {
+        if (srvIdx > 24) break
+        val scriptText = script.data()
+        if (scriptText.isBlank() || scriptText.length > 100_000) continue
+
+        val mediaMatches = Regex("(https?://[^\"'\\s<>\\\\]+\\.(?:m3u8|mp4)[^\"'\\s<>\\\\]*)", RegexOption.IGNORE_CASE)
+          .findAll(scriptText.replace("\\/", "/"))
+        for (m in mediaMatches) {
+          val mediaUrl = m.groupValues[1].trim()
+          if (!mediaUrl.contains("trailer", ignoreCase = true) && !mediaUrl.contains("blank", ignoreCase = true)) {
+            addServer("بث مباشر $srvIdx • ${extractFriendlyServerName(mediaUrl, srvIdx)}", mediaUrl, "Direct HD", true)
+            srvIdx++
+          }
+        }
+
+        val atobMatches = Regex("atob\\s*\\(\\s*[\"']([A-Za-z0-9+/=]{16,})[\"']\\s*\\)").findAll(scriptText)
+        for (am in atobMatches) {
+          val decoded = decodeBase64PayloadSafely(am.groupValues[1]).replace("\\/", "/")
+          if (decoded.isBlank()) continue
+          val ifrMatcher = iframeSrcPattern.matcher(decoded)
+          if (ifrMatcher.find()) {
+            val ifrUrl = ifrMatcher.group(1)?.trim().orEmpty()
+            if (ifrUrl.isNotBlank()) {
+              addServer("سيرفر $srvIdx • ${extractFriendlyServerName(ifrUrl, srvIdx)}", ifrUrl, "HD", true)
+              srvIdx++
+            }
+          } else if (decoded.startsWith("http") && (decoded.contains(".m3u8") || decoded.contains(".mp4") || isDirectVideoOrMirrorHostUrl(decoded))) {
+            addServer("سيرفر $srvIdx • ${extractFriendlyServerName(decoded.trim(), srvIdx)}", decoded.trim(), "HD", true)
+            srvIdx++
+          }
+        }
+      }
+
+      // WordPress DooPlay / Anime player AJAX options if no direct server was found yet
+      if (!hasDirectServerAlready() && resolveSpacePowerDooAjax != null) {
+        val dooOptions = doc.select("li[data-post][data-nume], [data-post][data-type][data-nume]")
+        for (opt in dooOptions.take(3)) {
+          val postId = opt.attr("data-post").trim()
+          val nume = opt.attr("data-nume").trim()
+          val type = opt.attr("data-type").trim().ifBlank { "tv" }
+          if (postId.isBlank() || nume.isBlank() || nume.equals("trailer", ignoreCase = true)) continue
+          val resolved = resolveSpacePowerDooAjax(pageOrigin, postId, nume, type)
+          if (resolved.isNotBlank()) {
+            addServer("سيرفر $srvIdx • ${extractFriendlyServerName(resolved, srvIdx)}", resolved, "HD", true)
+            srvIdx++
+          }
+        }
+      }
+    }
+
+    // 4) TopCinema server items: NEVER block on 8 sequential Server.php calls!
+    if (portal == StreamingPortal.TOP_CINEMA && resolveTopCinemaAjax != null) {
+      val serverItems = doc.select("li.server--item[data-id][data-server]")
+      var resolvedOneUpfront = hasDirectServerAlready()
+      for (li in serverItems.take(8)) {
+        val postId = li.attr("data-id").trim()
+        val serverNum = li.attr("data-server").trim()
+        if (postId.isBlank() || serverNum.isBlank()) continue
+        val labelText = cleanHtmlEntities(li.text().replace(whitespaceRegex, " ").trim())
+        val friendlyLabel = labelText.ifBlank { "سيرفر $serverNum" }
+
+        if (!resolvedOneUpfront) {
+          val resolvedEmbed = resolveTopCinemaAjax(pageOrigin, postId, serverNum)
+          if (resolvedEmbed.isNotBlank()) {
+            resolvedOneUpfront = true
+            addServer(
+              "سيرفر توب سينما • $friendlyLabel",
+              resolvedEmbed,
+              "مترجم HD",
+              true
+            )
+            continue
+          }
+        }
+        // Register remaining servers lazily so switching servers resolves on-demand in < 1s
+        addServer(
+          "سيرفر توب سينما • $friendlyLabel",
+          "topcinema-ajax://$pageOrigin|$postId|$serverNum",
+          "مترجم HD",
+          true
+        )
+      }
     }
   }
 
@@ -3478,9 +3961,9 @@ class SearchAndSubtitlesService {
      */
     fun stripEpisodeAndSeasonSuffix(raw: String): String {
       if (raw.isBlank()) return ""
-      // First cut off anything after a separator followed by an episode/season marker
+      // First cut off anything after a separator followed by an episode/season/part marker
       val cutMatch = Regex(
-        "\\s*[-•|:]\\s*(?:الحلقة|الحلقه|حلقة|حلقه|الموسم|موسم|S0*[0-9]{1,2}\\s*E0*[0-9]{1,3}|[0-9]{1,2}x[0-9]{1,3}|Episode\\s*[0-9]|Ep\\s*[0-9]|Season\\s*[0-9]).*$",
+        "\\s*[-•|:]\\s*(?:الحلقة|الحلقه|حلقة|حلقه|الموسم|موسم|الجزء|جزء|S0*[0-9]{1,2}\\s*E0*[0-9]{1,4}|[0-9]{1,2}x[0-9]{1,4}|Episode\\s*[0-9]|Ep\\s*[0-9]|Season\\s*[0-9]|Part\\s*[0-9]).*$",
         RegexOption.IGNORE_CASE
       ).find(raw)
       val basePart = if (cutMatch != null && cutMatch.range.first >= 2) {
@@ -3489,17 +3972,17 @@ class SearchAndSubtitlesService {
         raw
       }
       return basePart
-        .replace(Regex("\\bS0*[0-9]{1,2}\\s*E0*[0-9]{1,3}\\b.*$", RegexOption.IGNORE_CASE), "")
-        .replace(Regex("\\b0*[0-9]{1,2}x0*[0-9]{1,3}\\b.*$", RegexOption.IGNORE_CASE), "")
-        .replace(Regex("(?:الموسم|موسم)\\s*(?:الحادي|الحادى|الاحدى|الاحدي|الاول|الأول|الثاني|الثانى|الثالث|الرابع|الخامس|السادس|السابع|الثامن|التاسع|العاشر|العشرون|العشرين|[0-9]{1,2}).*$"), "")
-        .replace(Regex("(?:الحلقة|الحلقه|حلقة|حلقه)\\s*[0-9]{1,3}.*$"), "")
+        .replace(Regex("\\bS0*[0-9]{1,2}\\s*E0*[0-9]{1,4}\\b.*$", RegexOption.IGNORE_CASE), "")
+        .replace(Regex("\\b0*[0-9]{1,2}x0*[0-9]{1,4}\\b.*$", RegexOption.IGNORE_CASE), "")
+        .replace(Regex("(?:الموسم|موسم|الجزء|جزء)\\s*(?:الحادي|الحادى|الاحدى|الاحدي|الاول|الأول|الثاني|الثانى|الثالث|الرابع|الخامس|السادس|السابع|الثامن|التاسع|العاشر|العشرون|العشرين|[0-9]{1,2}).*$"), "")
+        .replace(Regex("(?:الحلقة|الحلقه|حلقة|حلقه)\\s*[0-9]{1,4}.*$"), "")
         .replace(Regex("\\s+"), " ")
         .trim(' ', '-', ':', '|', '•')
     }
 
     /**
-     * Parses Arabic ordinal season labels from 1 up to 20 (e.g. "الموسم الأول" .. "الموسم الثالث عشر" .. "الموسم العشرون"),
-     * normalizing hyphens/underscores to spaces and checking compound ordinals (11..19) before single ordinals (1..10).
+     * Parses Arabic ordinal season/part labels from 1 up to 25 (e.g. "الموسم الأول", "الجزء الحادي عشر", "الجزء الخامس والعشرون"),
+     * normalizing hyphens/underscores to spaces and checking compound ordinals (21..25, 11..19) before single ordinals (1..10, 20).
      */
     fun parseArabicOrdinalSeason(raw: String): Int? {
       if (raw.isBlank()) return null
@@ -3512,28 +3995,37 @@ class SearchAndSubtitlesService {
         .replace('آ', 'ا')
         .replace('ى', 'ي')
         .replace(Regex("\\s+"), " ")
-      if (!norm.contains("موسم")) return null
+      val marker = when {
+        norm.contains("موسم") -> "موسم"
+        norm.contains("جزء") -> "جزء"
+        else -> return null
+      }
       return when {
-        norm.contains("موسم الحادي عشر") || norm.contains("موسم الاحدي عشر") -> 11
-        norm.contains("موسم الثاني عشر") -> 12
-        norm.contains("موسم الثالث عشر") -> 13
-        norm.contains("موسم الرابع عشر") -> 14
-        norm.contains("موسم الخامس عشر") -> 15
-        norm.contains("موسم السادس عشر") -> 16
-        norm.contains("موسم السابع عشر") -> 17
-        norm.contains("موسم الثامن عشر") -> 18
-        norm.contains("موسم التاسع عشر") -> 19
-        norm.contains("موسم العشرون") || norm.contains("موسم العشرين") -> 20
-        norm.contains("موسم الاول") -> 1
-        norm.contains("موسم الثاني") -> 2
-        norm.contains("موسم الثالث") -> 3
-        norm.contains("موسم الرابع") -> 4
-        norm.contains("موسم الخامس") -> 5
-        norm.contains("موسم السادس") -> 6
-        norm.contains("موسم السابع") -> 7
-        norm.contains("موسم الثامن") -> 8
-        norm.contains("موسم التاسع") -> 9
-        norm.contains("موسم العاشر") -> 10
+        norm.contains("$marker الحادي والعشرون") || norm.contains("$marker الحادي والعشرين") -> 21
+        norm.contains("$marker الثاني والعشرون") || norm.contains("$marker الثاني والعشرين") -> 22
+        norm.contains("$marker الثالث والعشرون") || norm.contains("$marker الثالث والعشرين") -> 23
+        norm.contains("$marker الرابع والعشرون") || norm.contains("$marker الرابع والعشرين") -> 24
+        norm.contains("$marker الخامس والعشرون") || norm.contains("$marker الخامس والعشرين") -> 25
+        norm.contains("$marker الحادي عشر") || norm.contains("$marker الاحدي عشر") -> 11
+        norm.contains("$marker الثاني عشر") -> 12
+        norm.contains("$marker الثالث عشر") -> 13
+        norm.contains("$marker الرابع عشر") -> 14
+        norm.contains("$marker الخامس عشر") -> 15
+        norm.contains("$marker السادس عشر") -> 16
+        norm.contains("$marker السابع عشر") -> 17
+        norm.contains("$marker الثامن عشر") -> 18
+        norm.contains("$marker التاسع عشر") -> 19
+        norm.contains("$marker العشرون") || norm.contains("$marker العشرين") -> 20
+        norm.contains("$marker الاول") -> 1
+        norm.contains("$marker الثاني") -> 2
+        norm.contains("$marker الثالث") -> 3
+        norm.contains("$marker الرابع") -> 4
+        norm.contains("$marker الخامس") -> 5
+        norm.contains("$marker السادس") -> 6
+        norm.contains("$marker السابع") -> 7
+        norm.contains("$marker الثامن") -> 8
+        norm.contains("$marker التاسع") -> 9
+        norm.contains("$marker العاشر") -> 10
         else -> null
       }
     }
@@ -3559,26 +4051,26 @@ class SearchAndSubtitlesService {
 
       fun extractSeasonFromSource(src: String): Int? {
         if (src.isBlank()) return null
-        Regex("/(?:tv|series)/(?:[^/]+/)?[0-9]{2,8}/([0-9]{1,2})/[0-9]{1,3}", RegexOption.IGNORE_CASE)
+        Regex("/(?:tv|series)/(?:[^/]+/)?[0-9]{2,8}/([0-9]{1,2})/[0-9]{1,4}", RegexOption.IGNORE_CASE)
           .find(src)?.groupValues?.get(1)?.toIntOrNull()?.let { return it }
-        Regex("\\bS0*([0-9]{1,2})\\s*E0*[0-9]{1,3}\\b", RegexOption.IGNORE_CASE)
+        Regex("\\bS0*([0-9]{1,2})\\s*E0*[0-9]{1,4}\\b", RegexOption.IGNORE_CASE)
           .findAll(src).lastOrNull()?.groupValues?.get(1)?.toIntOrNull()?.let { return it }
-        Regex("\\b0*([0-9]{1,2})x0*[0-9]{1,3}\\b", RegexOption.IGNORE_CASE)
+        Regex("\\b0*([0-9]{1,2})x0*[0-9]{1,4}\\b", RegexOption.IGNORE_CASE)
           .findAll(src).lastOrNull()?.groupValues?.get(1)?.toIntOrNull()?.let { return it }
-        Regex("(?:الموسم|موسم|\\bseason)\\s*[-:_]?\\s*([0-9]{1,2})(?:\\b|[^0-9])", RegexOption.IGNORE_CASE)
+        Regex("(?:الموسم|موسم|الجزء|جزء|\\bseason|\\bpart)\\s*[-:_]?\\s*([0-9]{1,2})(?=$|[^0-9])", RegexOption.IGNORE_CASE)
           .findAll(src).lastOrNull()?.groupValues?.get(1)?.toIntOrNull()?.let { return it }
         return parseArabicOrdinalSeason(src)
       }
 
       fun extractEpisodeFromSource(src: String): Int? {
         if (src.isBlank()) return null
-        Regex("/(?:tv|series)/(?:[^/]+/)?[0-9]{2,8}/[0-9]{1,2}/([0-9]{1,3})", RegexOption.IGNORE_CASE)
+        Regex("/(?:tv|series)/(?:[^/]+/)?[0-9]{2,8}/[0-9]{1,2}/([0-9]{1,4})", RegexOption.IGNORE_CASE)
           .find(src)?.groupValues?.get(1)?.toIntOrNull()?.let { return it }
-        Regex("\\bS0*[0-9]{1,2}\\s*E0*([0-9]{1,3})\\b", RegexOption.IGNORE_CASE)
+        Regex("\\bS0*[0-9]{1,2}\\s*E0*([0-9]{1,4})\\b", RegexOption.IGNORE_CASE)
           .findAll(src).lastOrNull()?.groupValues?.get(1)?.toIntOrNull()?.let { return it }
-        Regex("\\b0*[0-9]{1,2}x0*([0-9]{1,3})\\b", RegexOption.IGNORE_CASE)
+        Regex("\\b0*[0-9]{1,2}x0*([0-9]{1,4})\\b", RegexOption.IGNORE_CASE)
           .findAll(src).lastOrNull()?.groupValues?.get(1)?.toIntOrNull()?.let { return it }
-        Regex("(?:الحلقة|الحلقه|حلقة|حلقه|\\bepisode|\\bep)\\s*[-:_]?\\s*([0-9]{1,3})(?:\\b|[^0-9])", RegexOption.IGNORE_CASE)
+        Regex("(?:الحلقة|الحلقه|حلقة|حلقه|\\bepisode|\\bep)\\s*[-:_]?\\s*([0-9]{1,4})(?=$|[^0-9])", RegexOption.IGNORE_CASE)
           .findAll(src).lastOrNull()?.groupValues?.get(1)?.toIntOrNull()?.let { return it }
         return null
       }
@@ -3603,6 +4095,7 @@ class SearchAndSubtitlesService {
         parsedEpisode != null ||
         lowerUrls.contains("/tv/") ||
         lowerUrls.contains("/series/") ||
+        lowerUrls.contains("/anime/") ||
         decodedWatchUrl.contains("مسلسل") ||
         pageTitle.contains("مسلسل")
 
@@ -3615,7 +4108,7 @@ class SearchAndSubtitlesService {
       } else null
 
       // 2. Pick pure base show title (strip all episode suffixes & episode subtitles first!)
-      val urlSlugFallback = Regex("/(?:tv|movie|series)/([a-z0-9\\-]+)(?:/|$)", RegexOption.IGNORE_CASE)
+      val urlSlugFallback = Regex("/(?:tv|movie|series|anime)/([a-z0-9\\-]+)(?:/|$)", RegexOption.IGNORE_CASE)
         .find(decodedWatchUrl)?.groupValues?.get(1)
         ?.replace("-", " ")
         ?.split(" ")
@@ -3634,19 +4127,19 @@ class SearchAndSubtitlesService {
       fun sanitizeTitleCandidate(raw: String): String {
         val baseOnly = stripEpisodeAndSeasonSuffix(raw).ifBlank { raw }
         val withoutTags = baseOnly
-          .replace(Regex("\\bS0*[0-9]{1,2}\\s*E0*[0-9]{1,3}\\b", RegexOption.IGNORE_CASE), " ")
-          .replace(Regex("\\b0*[0-9]{1,2}x0*[0-9]{1,3}\\b", RegexOption.IGNORE_CASE), " ")
+          .replace(Regex("\\bS0*[0-9]{1,2}\\s*E0*[0-9]{1,4}\\b", RegexOption.IGNORE_CASE), " ")
+          .replace(Regex("\\b0*[0-9]{1,2}x0*[0-9]{1,4}\\b", RegexOption.IGNORE_CASE), " ")
           .replace(Regex("\\((?:19|20)\\d{2}\\)"), " ")
           .replace(Regex("\\[(?:19|20)\\d{2}\\]"), " ")
           .replace(Regex("\\b(?:19|20)\\d{2}\\b"), " ")
-          .replace(Regex("\\b(?:season|episode|ep)\\s*[-:]?\\s*[0-9]{1,3}\\b", RegexOption.IGNORE_CASE), " ")
-          .replace(Regex("(?:الموسم|موسم)\\s*(?:الاول|الأول|الثاني|الثانى|الثالث|الرابع|الخامس|السادس|السابع|الثامن|التاسع|العاشر|[0-9]{1,2})"), " ")
-          .replace(Regex("(?:الحلقة|الحلقه|حلقة|حلقه)\\s*[0-9]{1,3}"), " ")
+          .replace(Regex("\\b(?:season|part|episode|ep)\\s*[-:]?\\s*[0-9]{1,4}\\b", RegexOption.IGNORE_CASE), " ")
+          .replace(Regex("(?:الموسم|موسم|الجزء|جزء)\\s*(?:الاول|الأول|الثاني|الثانى|الثالث|الرابع|الخامس|السادس|السابع|الثامن|التاسع|العاشر|[0-9]{1,2})"), " ")
+          .replace(Regex("(?:الحلقة|الحلقه|حلقة|حلقه)\\s*[0-9]{1,4}"), " ")
           .replace(
-            Regex("(?:مشاهدة|مشاهده|تحميل|فيلم|مسلسل|مترجم|مترجمة|مترجمه|مدبلج|مدبلجة|مدبلجه|كامل|كاملة|كامله|اون لاين|أونلاين|اونلاين|والاخيرة|والأخيرة|الأخيرة|الاخيرة|بجودة|عالية|توب سينما|ووتش سيريز|لاروزا|ايجي ديد)"),
+            Regex("(?:مشاهدة|مشاهده|تحميل|فيلم|مسلسل|مترجم|مترجمة|مترجمه|مدبلج|مدبلجة|مدبلجه|كامل|كاملة|كامله|اون لاين|أونلاين|اونلاين|والاخيرة|والأخيرة|الأخيرة|الاخيرة|بجودة|عالية|توب سينما|ووتش سيريز|لاروزا|ايجي ديد|سبيس باور فان)"),
             " "
           )
-          .replace(Regex("\\b(?:HD|FHD|UHD|4K|1080p|720p|480p|360p|WEB-DL|WEBRip|BluRay|HDRip|TopCinema|WatchSeries|EgyDead|LaRoza)\\b", RegexOption.IGNORE_CASE), " ")
+          .replace(Regex("\\b(?:HD|FHD|UHD|4K|1080p|720p|480p|360p|WEB-DL|WEBRip|BluRay|HDRip|TopCinema|WatchSeries|EgyDead|LaRoza|SpacePowerFan)\\b", RegexOption.IGNORE_CASE), " ")
           .replace(Regex("[()\\[\\]]"), " ")
 
         // Prefer clean English/Latin show title when available (e.g., "Silo", "The Gentlemen", "Lost")

@@ -1762,11 +1762,13 @@ fun MainScreen(
           val existing = byNum[freshSeason.seasonNumber]
           val freshIsOverview = freshSeason.url.contains("/series/", ignoreCase = true) ||
             freshSeason.url.contains("/season/", ignoreCase = true) ||
-            freshSeason.url.contains("/serie/", ignoreCase = true)
+            freshSeason.url.contains("/serie/", ignoreCase = true) ||
+            (freshSeason.url.contains("/anime/", ignoreCase = true) && !freshSeason.url.contains("/watch/", ignoreCase = true))
           val existingIsOverview = existing?.url?.let {
             it.contains("/series/", ignoreCase = true) ||
               it.contains("/season/", ignoreCase = true) ||
-              it.contains("/serie/", ignoreCase = true)
+              it.contains("/serie/", ignoreCase = true) ||
+              (it.contains("/anime/", ignoreCase = true) && !it.contains("/watch/", ignoreCase = true))
           } ?: false
           if (existing == null || freshIsOverview || !existingIsOverview) {
             byNum[freshSeason.seasonNumber] = freshSeason

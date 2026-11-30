@@ -28,6 +28,15 @@ enum class StreamingPortal(
     searchBaseUrl = "https://watchseries.bar/search",
     description = "أحدث المسلسلات التلفزيونية العالمية والحلقات كاملة بجميع المواسم"
   ),
+  FLIXER(
+    id = "flixer",
+    displayNameArabic = "سبيس باور فان",
+    displayNameEnglish = "SpacePowerFan",
+    homeUrl = "https://spacepowerfan.com/",
+    searchBaseUrl = "https://spacepowerfan.com/?s=",
+    description = "مكتبة سبيس باور فان الشاملة للأنمي والكرتون المدبلج والمترجم بجودة عالية",
+    isEnabled = true
+  ),
   LAROZA(
     id = "laroza",
     displayNameArabic = "لاروزا",
@@ -43,15 +52,6 @@ enum class StreamingPortal(
     homeUrl = "https://tv10.egydead.live/",
     searchBaseUrl = "https://tv10.egydead.live/?s=",
     description = "سيرفر إيجي ديد السريع للأفلام والمسلسلات العربية والأجنبية المترجمة",
-    isEnabled = true
-  ),
-  FLIXER(
-    id = "flixer",
-    displayNameArabic = "سبيس باور فان",
-    displayNameEnglish = "SpacePowerFan",
-    homeUrl = "https://spacepowerfan.com/",
-    searchBaseUrl = "https://spacepowerfan.com/?s=",
-    description = "مكتبة سبيس باور فان الشاملة للأنمي والكرتون المدبلج والمترجم بجودة عالية",
     isEnabled = true
   ),
   PORTAL_5(
@@ -142,7 +142,9 @@ enum class StreamingPortal(
       "videasy.", "vidrock.", "vidup.", "vidcore.", "vidzee.", "rabbitstream.",
       "sbplay.", "embedsito.", "embedwish.", "streamhg.", "streamhide.",
       "megamax.", "firestream.", "updown.", "byse.", "cdn-video.", "hakunaymatata.",
-      "flooderrr.", "smashystream.", "apiplayer.", "yapgrid.", "peachify.", "xpass."
+      "flooderrr.", "smashystream.", "apiplayer.", "yapgrid.", "peachify.", "xpass.",
+      "ok.ru", "odnoklassniki.", "dailymotion.", "dai.ly", "vidmoly.",
+      "mega.nz", "gofile.io", "4shared.", "vk.com"
     )
 
     /**

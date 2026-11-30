@@ -262,3 +262,153 @@ class TraktPlaybackParsingAndroid7Test {
     assertEquals(61, parsed[1].runtimeMinutes)
   }
 }
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [33])
+class SpacePowerFanEnhancementsUnitTest {
+
+  @Test
+  fun streamingPortal_placesSpacePowerFanDirectlyBelowWatchSeries() {
+    val portals = StreamingPortal.values().toList()
+    val watchSeriesIdx = portals.indexOf(StreamingPortal.WATCH_SERIES)
+    val spacePowerIdx = portals.indexOf(StreamingPortal.FLIXER)
+    assertTrue("WatchSeries must exist", watchSeriesIdx >= 0)
+    assertEquals("SpacePowerFan (FLIXER) must appear immediately after WatchSeries", watchSeriesIdx + 1, spacePowerIdx)
+    assertEquals("flixer", StreamingPortal.FLIXER.id)
+    assertEquals("سبيس باور فان", StreamingPortal.FLIXER.displayNameArabic)
+    assertEquals("https://spacepowerfan.com/", StreamingPortal.FLIXER.homeUrl)
+  }
+
+  @Test
+  fun arabicPartAndHighEpisodeParsing_handlesJuzOrdinalsAndEpisodesOver300() {
+    val svc = com.example.data.SearchAndSubtitlesService()
+
+    assertEquals(1, com.example.data.SearchAndSubtitlesService.parseArabicOrdinalSeason("المحقق كونان الجزء الأول"))
+    assertEquals(11, com.example.data.SearchAndSubtitlesService.parseArabicOrdinalSeason("المحقق-كونان-الجزء-الحادي-عشر"))
+    assertEquals(25, com.example.data.SearchAndSubtitlesService.parseArabicOrdinalSeason("المحقق كونان الجزء الخامس والعشرون"))
+    assertEquals(4, svc.extractSeasonNumberFromText("https://spacepowerfan.com/anime/المحقق-كونان-الجزء-4/"))
+
+    assertEquals(1024, svc.extractEpisodeNumberFromText("https://spacepowerfan.com/watch/المحقق-كونان-مدبلج-الحلقة-1024/"))
+    assertEquals(450, svc.extractEpisodeNumberFromText("المحقق كونان الجزء العاشر الحلقة 450 مدبلج"))
+
+    assertEquals(
+      "المحقق كونان",
+      com.example.data.SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix("المحقق كونان - الجزء الخامس الحلقة 215")
+    )
+  }
+
+  @Test
+  fun spacePowerFan_collectsSeasonsEpisodesAndIgnoresLoginLinks() {
+    val svc = com.example.data.SearchAndSubtitlesService()
+    val html = """
+      <html>
+        <head><title>المحقق كونان الجزء الثاني - سبيس باور فان</title></head>
+        <body>
+          <nav>
+            <a href="https://spacepowerfan.com/account/login/?redirect_to=https://spacepowerfan.com/watch/ep-1/">تسجيل الدخول الحلقة 99</a>
+          </nav>
+          <div class="anime-parts">
+            <a href="https://spacepowerfan.com/anime/conan-part-1/" title="المحقق كونان الجزء الأول">الجزء الأول</a>
+            <a href="https://spacepowerfan.com/anime/conan-part-2/" title="المحقق كونان الجزء الثاني">الجزء الثاني</a>
+            <a href="https://spacepowerfan.com/anime/conan-part-11/" title="المحقق كونان الجزء الحادي عشر">الجزء الحادي عشر</a>
+          </div>
+          <div class="episodes-list">
+            <a href="https://spacepowerfan.com/watch/conan-ep-301/">الحلقة 301</a>
+            <a href="https://spacepowerfan.com/watch/conan-ep-302/">الحلقة 302</a>
+            <a href="https://spacepowerfan.com/watch/conan-part-3-ep-350/" title="الجزء الثالث الحلقة 350">الحلقة 350</a>
+          </div>
+        </body>
+      </html>
+    """.trimIndent()
+
+    val baseUrl = "https://spacepowerfan.com/anime/conan-part-2/"
+    val doc = org.jsoup.Jsoup.parse(html, baseUrl)
+    val seasonMap = linkedMapOf<Int, String>()
+    svc.collectArabicPortalSeasonsFromDoc(
+      doc = doc,
+      baseUrl = baseUrl,
+      portal = StreamingPortal.FLIXER,
+      showTokens = listOf("كونان"),
+      seasonMap = seasonMap
+    )
+    assertEquals("Should collect parts 1, 2, 11", setOf(1, 2, 11), seasonMap.keys)
+
+    val episodes = mutableListOf<com.example.model.ScrapedEpisodeItem>()
+    val seen = mutableSetOf<Int>()
+    svc.collectArabicPortalEpisodesFromDoc(
+      doc = doc,
+      baseUrl = baseUrl,
+      portal = StreamingPortal.FLIXER,
+      activeSeasonNumber = 2,
+      showTokens = listOf("كونان"),
+      episodes = episodes,
+      seenEpNums = seen
+    )
+    assertEquals("Should collect episodes 301 & 302, skip part-3 ep-350 and login link", listOf(301, 302), episodes.map { it.episodeNumber })
+    assertTrue("No episode URL may contain /account/login", episodes.none { it.url.contains("/account/login") })
+  }
+
+  @Test
+  fun spacePowerFan_detectsLoginGateBuildsFallbacksAndExtractsVideoServers() {
+    val svc = com.example.data.SearchAndSubtitlesService()
+
+    val loginUrl = "https://spacepowerfan.com/account/login/?redirect_to=https%3A%2F%2Fspacepowerfan.com%2Fwatch%2Fconan-ep-1%2F"
+    val loginDoc = org.jsoup.Jsoup.parse("<form id='loginform'><input name='log'/><button name='wp-submit'>Login</button></form>", loginUrl)
+    assertTrue("Login redirect URL & form must be flagged", svc.isSpacePowerFanLoginGate(loginUrl, loginDoc))
+
+    val fallbacks = svc.buildSpacePowerFanFallbackUrls("https://spacepowerfan.com/watch/conan-ep-1/")
+    assertEquals(
+      listOf(
+        "https://spacepowerfan.com/anime/conan-ep-1/",
+        "https://spacepowerfan.com/episode/conan-ep-1/",
+        "https://spacepowerfan.com/episodes/conan-ep-1/"
+      ),
+      fallbacks
+    )
+
+    val encodedIframe = android.util.Base64.encodeToString(
+      "<iframe src=\"https://vidmoly.to/embed-abc123.html\"></iframe>".toByteArray(Charsets.UTF_8),
+      android.util.Base64.NO_WRAP
+    )
+    val watchHtml = """
+      <html>
+        <body>
+          <img data-src="https://spacepowerfan.com/wp-content/uploads/poster.jpg" />
+          <video controls>
+            <source src="https://cdn.spacepowerfan.com/videos/conan-01.mp4" size="720" />
+          </video>
+          <div class="servers">
+            <a data-embed="https://ok.ru/videoembed/123456">سيرفر OK</a>
+            <a href="https://www.dailymotion.com/video/x8abcde">Dailymotion</a>
+            <a href="https://spacepowerfan.com/account/login/">تسجيل الدخول</a>
+          </div>
+          <script>
+            var playerHtml = atob("$encodedIframe");
+          </script>
+        </body>
+      </html>
+    """.trimIndent()
+    val watchDoc = org.jsoup.Jsoup.parse(watchHtml, "https://spacepowerfan.com/anime/conan-ep-1/")
+    val servers = mutableListOf<ScrapedWatchServer>()
+    val seen = mutableSetOf<String>()
+    svc.collectServersFromDocument(
+      doc = watchDoc,
+      pageOrigin = "https://spacepowerfan.com",
+      baseUrl = "https://spacepowerfan.com/anime/conan-ep-1/",
+      portal = StreamingPortal.FLIXER,
+      addServer = { name, rawUrl, q, isDirect ->
+        if (seen.add(rawUrl) && !rawUrl.endsWith(".jpg") && !rawUrl.contains("/account/login")) {
+          servers.add(ScrapedWatchServer("s_${servers.size + 1}", name, rawUrl, q, isDirect))
+        }
+      }
+    )
+
+    val urls = servers.map { it.embedUrl }
+    assertTrue("Should extract direct MP4 from <video><source>", urls.contains("https://cdn.spacepowerfan.com/videos/conan-01.mp4"))
+    assertTrue("Should extract data-embed ok.ru", urls.contains("https://ok.ru/videoembed/123456"))
+    assertTrue("Should extract mirror dailymotion link", urls.contains("https://www.dailymotion.com/video/x8abcde"))
+    assertTrue("Should decode atob() iframe embed", urls.contains("https://vidmoly.to/embed-abc123.html"))
+    assertFalse("Must ignore <img data-src=...jpg>", urls.any { it.endsWith(".jpg") })
+  }
+}
+
