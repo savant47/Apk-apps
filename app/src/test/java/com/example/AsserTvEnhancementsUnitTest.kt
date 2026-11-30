@@ -410,5 +410,121 @@ class SpacePowerFanEnhancementsUnitTest {
     assertTrue("Should decode atob() iframe embed", urls.contains("https://vidmoly.to/embed-abc123.html"))
     assertFalse("Must ignore <img data-src=...jpg>", urls.any { it.endsWith(".jpg") })
   }
+
+  @Test
+  fun spacePowerFan_unwrapsVideoEmbedPageWrapperInsteadOfPassingHtmlToExoPlayer() {
+    val svc = com.example.data.SearchAndSubtitlesService()
+    val wrapperUrl =
+      "https://spacepowerfan.com/video-embed-page/?video_url=https%3A%2F%2Fccdko90.com%2Fvideos%2Fcnani%2FEP24.mp4"
+
+    assertFalse(
+      "Embed wrapper page with .mp4 in query param must NOT be mistaken for direct .mp4 file",
+      svc.hasDirectMediaPathExtension(wrapperUrl)
+    )
+    assertTrue(
+      "Embed wrapper URL must still be treated as an embed iframe URL",
+      StreamingPortal.isEmbedIframeUrl(wrapperUrl)
+    )
+
+    val (unwrappedUrl, headers) = svc.unwrapProxyStreamUrl(wrapperUrl)
+    assertEquals("https://ccdko90.com/videos/cnani/EP24.mp4", unwrappedUrl)
+    assertEquals(wrapperUrl, headers["Referer"])
+
+    // Even if embed page HTML echoes its own wrapper URL or uses JS-only rendering, resolution must yield the real .mp4
+    val jsOnlyEmbedHtml = """
+      <html>
+        <head><link rel="canonical" href="$wrapperUrl" /></head>
+        <body><video id="player"></video><script>const q = new URLSearchParams(location.search).get('video_url');</script></body>
+      </html>
+    """.trimIndent()
+    val resolvedFromHtml = svc.resolveDirectStreamFromEmbedHtml(wrapperUrl, jsOnlyEmbedHtml)
+    assertEquals("https://ccdko90.com/videos/cnani/EP24.mp4", resolvedFromHtml.primaryStreamUrl)
+    assertEquals(wrapperUrl, resolvedFromHtml.refererUrl)
+
+    // Watch page with Server1/4shared/Mega onclick buttons & wrapper iframe
+    val watchHtml = """
+      <html>
+        <body>
+          <iframe src="$wrapperUrl"></iframe>
+          <div class="servers">
+            <button onclick="loadServer('https://www.4shared.com/video/abc123/ep1.htm')">4shared</button>
+            <button onclick="loadServer('$wrapperUrl')">Server1</button>
+            <button onclick="loadServer('https://mega.nz/embed/xyz987')">Mega</button>
+          </div>
+        </body>
+      </html>
+    """.trimIndent()
+    val watchDoc = org.jsoup.Jsoup.parse(watchHtml, "https://spacepowerfan.com/watch/conan-ep-24/")
+    val servers = mutableListOf<ScrapedWatchServer>()
+    val seen = mutableSetOf<String>()
+    svc.collectServersFromDocument(
+      doc = watchDoc,
+      pageOrigin = "https://spacepowerfan.com",
+      baseUrl = "https://spacepowerfan.com/watch/conan-ep-24/",
+      portal = StreamingPortal.FLIXER,
+      addServer = { name, rawUrl, q, isDirect ->
+        if (seen.add(rawUrl)) {
+          servers.add(ScrapedWatchServer("s_${servers.size + 1}", name, rawUrl, q, isDirect))
+        }
+      }
+    )
+    val serverUrls = servers.map { it.embedUrl }
+    assertTrue("Should collect video-embed-page server", serverUrls.contains(wrapperUrl))
+    assertTrue("Should collect 4shared onclick server", serverUrls.contains("https://www.4shared.com/video/abc123/ep1.htm"))
+    assertTrue("Should collect Mega onclick server", serverUrls.contains("https://mega.nz/embed/xyz987"))
+  }
+
+  @Test
+  fun spacePowerFan_emptySearchPageReturnsEmptyListInsteadOfMenuLinks() {
+    val svc = com.example.data.SearchAndSubtitlesService()
+    val emptySearchHtml = """
+      <html>
+        <body>
+          <header>
+            <nav class="main-menu">
+              <a href="https://spacepowerfan.com/">الرئيسية</a>
+              <a href="https://spacepowerfan.com/anime/">الأنمي</a>
+              <a href="https://spacepowerfan.com/series/">المسلسلات</a>
+              <a href="https://spacepowerfan.com/cartoon/">الكرتون</a>
+              <a href="https://spacepowerfan.com/anime/featured-banner/">أنمي مقترح في القائمة</a>
+            </nav>
+          </header>
+          <main id="main">
+            <section class="no-results not-found">
+              <h1>لا توجد نتائج</h1>
+              <p>لم يتم العثور على ما تبحث عنه.</p>
+            </section>
+          </main>
+          <footer>
+            <a href="https://spacepowerfan.com/anime/footer-item/">رابط الفوتر</a>
+          </footer>
+        </body>
+      </html>
+    """.trimIndent()
+    val emptyDoc = org.jsoup.Jsoup.parse(emptySearchHtml, "https://spacepowerfan.com/?s=sabeq")
+    val emptyResults = svc.parseSpacePowerFanSearchDoc(emptyDoc)
+    assertTrue("Empty search page must return emptyList and never scrape nav/footer links", emptyResults.isEmpty())
+
+    val realSearchHtml = """
+      <html>
+        <body>
+          <header><nav><a href="https://spacepowerfan.com/anime/">الأنمي</a></nav></header>
+          <main id="main">
+            <article class="post-item">
+              <a href="https://spacepowerfan.com/anime/المحقق-كونان-مدبلج/" title="المحقق كونان مدبلج">
+                <img src="https://spacepowerfan.com/wp-content/uploads/conan.jpg" alt="المحقق كونان مدبلج" />
+                <h3>المحقق كونان مدبلج</h3>
+              </a>
+            </article>
+          </main>
+        </body>
+      </html>
+    """.trimIndent()
+    val realDoc = org.jsoup.Jsoup.parse(realSearchHtml, "https://spacepowerfan.com/?s=conan")
+    val realResults = svc.parseSpacePowerFanSearchDoc(realDoc)
+    assertEquals(1, realResults.size)
+    assertEquals("المحقق كونان مدبلج", realResults.first().title)
+    assertEquals("https://spacepowerfan.com/anime/المحقق-كونان-مدبلج/", realResults.first().url)
+  }
 }
 

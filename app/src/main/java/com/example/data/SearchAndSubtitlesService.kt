@@ -444,38 +444,21 @@ class SearchAndSubtitlesService {
       async(Dispatchers.IO) {
         when (portal) {
           StreamingPortal.TOP_CINEMA -> {
-            val res = try { searchTopCinema(cleanQuery) } catch (_: Exception) { emptyList() }
-            if (res.isNotEmpty()) res else fallbackTopCinemaResults(cleanQuery)
+            try { searchTopCinema(cleanQuery) } catch (_: Exception) { emptyList() }
           }
           StreamingPortal.LAROZA -> {
-            val res = try { searchLaRoza(cleanQuery) } catch (_: Exception) { emptyList() }
-            if (res.isNotEmpty()) res else fallbackLaRozaResults(cleanQuery)
+            try { searchLaRoza(cleanQuery) } catch (_: Exception) { emptyList() }
           }
           StreamingPortal.WATCH_SERIES -> {
-            val res = try { searchWatchSeries(cleanQuery) } catch (_: Exception) { emptyList() }
-            if (res.isNotEmpty()) res else fallbackWatchSeriesResults(cleanQuery)
+            try { searchWatchSeries(cleanQuery) } catch (_: Exception) { emptyList() }
           }
           StreamingPortal.EGY_DEAD -> {
-            val res = try { searchEgyDead(cleanQuery) } catch (_: Exception) { emptyList() }
-            if (res.isNotEmpty()) res else fallbackEgyDeadResults(cleanQuery)
+            try { searchEgyDead(cleanQuery) } catch (_: Exception) { emptyList() }
           }
           StreamingPortal.FLIXER -> {
-            val res = try { searchFlixer(cleanQuery) } catch (_: Exception) { emptyList() }
-            if (res.isNotEmpty()) res else fallbackFlixerResults(cleanQuery)
+            try { searchFlixer(cleanQuery) } catch (_: Exception) { emptyList() }
           }
-          else -> {
-            listOf(
-              SearchResultItem(
-                id = "${portal.id}_custom_direct",
-                title = "$cleanQuery - مشاهدة على ${portal.displayNameArabic}",
-                url = portal.buildSearchUrl(cleanQuery),
-                portal = portal,
-                posterUrl = "https://images.unsplash.com/photo-1594909122845-11baa439b7bf?w=400&q=80",
-                type = portal.displayNameArabic,
-                quality = "مشاهدة مباشرة"
-              )
-            )
-          }
+          else -> emptyList()
         }
       }
     }
@@ -484,14 +467,7 @@ class SearchAndSubtitlesService {
       try {
         entry.value.await()
       } catch (_: Exception) {
-        when (entry.key) {
-          StreamingPortal.TOP_CINEMA -> fallbackTopCinemaResults(cleanQuery)
-          StreamingPortal.WATCH_SERIES -> fallbackWatchSeriesResults(cleanQuery)
-          StreamingPortal.LAROZA -> fallbackLaRozaResults(cleanQuery)
-          StreamingPortal.EGY_DEAD -> fallbackEgyDeadResults(cleanQuery)
-          StreamingPortal.FLIXER -> fallbackFlixerResults(cleanQuery)
-          else -> emptyList()
-        }
+        emptyList()
       }
     }
   }
@@ -786,7 +762,6 @@ class SearchAndSubtitlesService {
   }
 
   private suspend fun searchFlixer(query: String): List<SearchResultItem> = withContext(Dispatchers.IO) {
-    val results = mutableListOf<SearchResultItem>()
     val url = StreamingPortal.FLIXER.buildSearchUrl(query)
     val baseOrigin = StreamingPortal.FLIXER.homeUrl.trimEnd('/')
 
@@ -802,89 +777,158 @@ class SearchAndSubtitlesService {
         if (response.code != 200) return@withContext emptyList()
         val html = response.body?.string().orEmpty()
         if (html.isBlank()) return@withContext emptyList()
-
         val doc = Jsoup.parse(html, url)
-        val seenUrls = mutableSetOf<String>()
-        val cardCandidates = doc.select(
-          "article, div.bs, div.anime-card, div.post-item, div.movie-item, li.movieItem, div.Small--Box, div.result-item, div.item"
-        )
-
-        val elementsToScan = if (cardCandidates.isNotEmpty()) cardCandidates else doc.select("a[href]")
-        for (el in elementsToScan) {
-          if (results.size >= 24) break
-          val anchor = if (el.tagName().equals("a", ignoreCase = true)) el else el.selectFirst("a[href]") ?: continue
-          val rawHref = anchor.attr("href").trim()
-          if (rawHref.isBlank() || rawHref.startsWith("#") || rawHref.startsWith("javascript:")) continue
-          val absLink = if (rawHref.startsWith("/")) "$baseOrigin$rawHref" else rawHref
-          val lowerLink = absLink.lowercase()
-          if (!lowerLink.startsWith("http") ||
-            lowerLink.contains("/category/") ||
-            lowerLink.contains("/tag/") ||
-            lowerLink.contains("/genre/") ||
-            lowerLink.contains("/page/") ||
-            lowerLink.contains("?s=") ||
-            lowerLink.contains("/account/") ||
-            lowerLink.contains("/login") ||
-            lowerLink.contains("/register") ||
-            lowerLink.contains("wp-login") ||
-            lowerLink.contains("redirect_to=") ||
-            absLink.trimEnd('/').equals(baseOrigin, ignoreCase = true)
-          ) continue
-
-          val rawTitle = listOf(
-            el.selectFirst("h1, h2, h3, h4, .title, .tt, .entry-title, .post-title")?.text().orEmpty(),
-            anchor.attr("title"),
-            el.selectFirst("img")?.attr("alt").orEmpty(),
-            anchor.text()
-          ).map { cleanHtmlEntities(it.replace(whitespaceRegex, " ").trim()) }
-            .firstOrNull { it.length > 2 }
-            .orEmpty()
-
-          if (rawTitle.isBlank()) continue
-
-          val imgEl = el.selectFirst("img")
-          val rawPoster = listOf(
-            imgEl?.attr("data-src").orEmpty(),
-            imgEl?.attr("data-lazy-src").orEmpty(),
-            imgEl?.attr("data-original").orEmpty(),
-            imgEl?.attr("src").orEmpty()
-          ).firstOrNull { it.isNotBlank() && !it.startsWith("data:image") }.orEmpty()
-
-          val posterUrl = when {
-            rawPoster.startsWith("//") -> "https:$rawPoster"
-            rawPoster.startsWith("/") -> "$baseOrigin$rawPoster"
-            rawPoster.startsWith("http") -> rawPoster
-            else -> "https://images.unsplash.com/photo-1578632767115-351597cf2477?w=400&q=80"
-          }
-
-          if (seenUrls.add(absLink)) {
-            val decodedLink = try { java.net.URLDecoder.decode(absLink, "UTF-8") } catch (_: Exception) { absLink }
-            val isDubbed = rawTitle.contains("مدبلج") || decodedLink.contains("مدبلج")
-            val typeLabel = if (isDubbed) {
-              "أنمي وكرتون مدبلج (سبيس باور فان)"
-            } else {
-              "أنمي وكرتون (سبيس باور فان)"
-            }
-            results.add(
-              SearchResultItem(
-                id = "spf_${results.size + 1}_${absLink.hashCode()}",
-                title = rawTitle,
-                url = absLink,
-                portal = StreamingPortal.FLIXER,
-                posterUrl = posterUrl,
-                type = typeLabel,
-                quality = "Full HD • مدبلج / مترجم",
-                year = Regex("(19|20)[0-9]{2}").find(rawTitle)?.value ?: "2025",
-                rating = "8.8"
-              )
-            )
-          }
-        }
+        return@withContext parseSpacePowerFanSearchDoc(doc, baseOrigin)
       }
-    } catch (_: Exception) {}
+    } catch (_: Exception) {
+      emptyList()
+    }
+  }
+
+  internal fun parseSpacePowerFanSearchDoc(
+    doc: org.jsoup.nodes.Document,
+    baseOrigin: String = "https://spacepowerfan.com"
+  ): List<SearchResultItem> {
+    val cleanBaseOrigin = baseOrigin.trimEnd('/')
+    val results = mutableListOf<SearchResultItem>()
+    val seenUrls = mutableSetOf<String>()
+
+    fun isInsideChromeOrNav(el: org.jsoup.nodes.Element): Boolean {
+      return el.parents().any { parent ->
+        val tag = parent.tagName().lowercase()
+        val cls = parent.className().lowercase()
+        val id = parent.id().lowercase()
+        tag == "header" ||
+          tag == "nav" ||
+          tag == "footer" ||
+          tag == "aside" ||
+          cls.contains("sidebar") ||
+          cls.contains("widget") ||
+          cls.contains("navbar") ||
+          cls.contains("sub-menu") ||
+          Regex("(^|\\s)(menu|main-menu|nav-menu|site-header|site-footer)(\\s|$)").containsMatchIn(cls) ||
+          id == "menu" ||
+          id.contains("sidebar") ||
+          id.contains("header") ||
+          id.contains("footer")
+      }
+    }
+
+    val rawCardCandidates = doc.select(
+      "article, div.bs, div.anime-card, div.post-item, div.movie-item, li.movieItem, div.Small--Box, div.result-item, div.item, div.post"
+    ).filterNot { isInsideChromeOrNav(it) }
+
+    val elementsToScan: List<org.jsoup.nodes.Element> = if (rawCardCandidates.isNotEmpty()) {
+      rawCardCandidates
+    } else {
+      // Only check main content item links (never header/nav/footer/sidebar links)
+      val hasExplicitNoResults = doc.select("section.no-results, .no-results, .not-found").isNotEmpty()
+      if (hasExplicitNoResults) {
+        return emptyList()
+      }
+      doc.select("main a[href], #main a[href], .site-main a[href], .search-results a[href], .listupd a[href]")
+        .filter { anchor ->
+          if (isInsideChromeOrNav(anchor)) return@filter false
+          val href = anchor.attr("href").trim().lowercase()
+          Regex("/(?:anime|watch|episode|episodes|movie|series)/[^/?#]+").containsMatchIn(href)
+        }
+    }
+
+    val bareSectionPaths = setOf(
+      "/anime", "/series", "/cartoon", "/movies", "/movie", "/episodes", "/episode", "/watch",
+      "/animes", "/cartoons", "/dubbed", "/subbed"
+    )
+    val genericMenuLabels = setOf(
+      "الرئيسية", "الأنمي", "الانمي", "المسلسلات", "الكرتون", "الأفلام", "الافلام",
+      "تسجيل الدخول", "إنشاء حساب", "حسابي", "المزيد", "تواصل معنا", "سياسة الخصوصية"
+    )
+
+    for (el in elementsToScan) {
+      if (results.size >= 24) break
+      val anchor = if (el.tagName().equals("a", ignoreCase = true)) el else el.selectFirst("a[href]") ?: continue
+      if (isInsideChromeOrNav(anchor)) continue
+      val rawHref = anchor.attr("href").trim()
+      if (rawHref.isBlank() || rawHref.startsWith("#") || rawHref.startsWith("javascript:")) continue
+      val absLink = when {
+        rawHref.startsWith("http", ignoreCase = true) -> rawHref
+        rawHref.startsWith("//") -> "https:$rawHref"
+        rawHref.startsWith("/") -> "$cleanBaseOrigin$rawHref"
+        else -> resolveRelativeUrl(cleanBaseOrigin, rawHref)
+      }
+      val lowerLink = absLink.lowercase()
+      val pathOnly = try {
+        (java.net.URI(absLink).path ?: "").trimEnd('/').lowercase()
+      } catch (_: Exception) {
+        lowerLink.substringAfter("://").substringAfter("/", "").substringBefore('?').trimEnd('/')
+      }
+      if (!lowerLink.startsWith("http") ||
+        pathOnly.isBlank() ||
+        pathOnly in bareSectionPaths ||
+        lowerLink.contains("/category/") ||
+        lowerLink.contains("/tag/") ||
+        lowerLink.contains("/genre/") ||
+        lowerLink.contains("/page/") ||
+        lowerLink.contains("?s=") ||
+        lowerLink.contains("/account/") ||
+        lowerLink.contains("/login") ||
+        lowerLink.contains("/register") ||
+        lowerLink.contains("wp-login") ||
+        lowerLink.contains("redirect_to=") ||
+        absLink.trimEnd('/').equals(cleanBaseOrigin, ignoreCase = true)
+      ) continue
+
+      val rawTitle = listOf(
+        el.selectFirst("h1, h2, h3, h4, .title, .tt, .entry-title, .post-title")?.text().orEmpty(),
+        anchor.attr("title"),
+        el.selectFirst("img")?.attr("alt").orEmpty(),
+        anchor.text()
+      ).map { cleanHtmlEntities(it.replace(whitespaceRegex, " ").trim()) }
+        .firstOrNull { it.length > 2 }
+        .orEmpty()
+
+      if (rawTitle.isBlank() || rawTitle in genericMenuLabels) continue
+
+      val imgEl = el.selectFirst("img")
+      val rawPoster = listOf(
+        imgEl?.attr("data-src").orEmpty(),
+        imgEl?.attr("data-lazy-src").orEmpty(),
+        imgEl?.attr("data-original").orEmpty(),
+        imgEl?.attr("src").orEmpty()
+      ).firstOrNull { it.isNotBlank() && !it.startsWith("data:image") }.orEmpty()
+
+      val posterUrl = when {
+        rawPoster.startsWith("//") -> "https:$rawPoster"
+        rawPoster.startsWith("/") -> "$cleanBaseOrigin$rawPoster"
+        rawPoster.startsWith("http") -> rawPoster
+        else -> "https://images.unsplash.com/photo-1578632767115-351597cf2477?w=400&q=80"
+      }
+
+      if (seenUrls.add(absLink)) {
+        val decodedLink = try { java.net.URLDecoder.decode(absLink, "UTF-8") } catch (_: Exception) { absLink }
+        val isDubbed = rawTitle.contains("مدبلج") || decodedLink.contains("مدبلج")
+        val typeLabel = if (isDubbed) {
+          "أنمي وكرتون مدبلج (سبيس باور فان)"
+        } else {
+          "أنمي وكرتون (سبيس باور فان)"
+        }
+        results.add(
+          SearchResultItem(
+            id = "spf_${results.size + 1}_${absLink.hashCode()}",
+            title = rawTitle,
+            url = absLink,
+            portal = StreamingPortal.FLIXER,
+            posterUrl = posterUrl,
+            type = typeLabel,
+            quality = "Full HD • مدبلج / مترجم",
+            year = Regex("(19|20)[0-9]{2}").find(rawTitle)?.value ?: "2025",
+            rating = "8.8"
+          )
+        )
+      }
+    }
 
     // Prefer /anime/ overview pages (full series & parts) ahead of individual /watch/ episode links
-    results.sortedByDescending { item ->
+    return results.sortedByDescending { item ->
       val isOverview = isSeasonOverviewUrl(item.url, StreamingPortal.FLIXER)
       val isWatch = item.url.contains("/watch/", ignoreCase = true)
       when {
@@ -2412,10 +2456,19 @@ class SearchAndSubtitlesService {
         l.contains("autoembed.")
   }
 
+  internal fun hasDirectMediaPathExtension(url: String): Boolean {
+    val pathLower = url.trim().lowercase().substringBefore('?').substringBefore('#')
+    return pathLower.endsWith(".m3u8") ||
+      pathLower.endsWith(".mp4") ||
+      pathLower.endsWith(".mpd") ||
+      pathLower.endsWith(".mkv") ||
+      pathLower.endsWith(".webm")
+  }
+
   /**
-   * Unwraps proxy stream URLs (such as `surge.flooderrr.store/mp/...&headers={...}&host=https://bcdnxw.hakunaymatata.com`
-   * or `?url=https...&headers={...}`) into the real direct CDN stream URL and extracts the required
-   * `Referer` and `Origin` headers so `ExoPlayer` can stream directly without HTTP 427/403 proxy blocks!
+   * Unwraps proxy stream URLs (such as `surge.flooderrr.store/mp/...&headers={...}&host=https://bcdnxw.hakunaymatata.com`,
+   * `?url=https...&headers={...}`, or `/video-embed-page/?video_url=https%3A%2F%2F...mp4`) into the real
+   * direct CDN stream URL and extracts the required `Referer` and `Origin` headers so `ExoPlayer` can stream directly!
    */
   fun unwrapProxyStreamUrl(
     rawUrl: String,
@@ -2467,6 +2520,28 @@ class SearchAndSubtitlesService {
         )
         return innerUrl to mergedHeaders
       }
+
+      // Case 3: Embed wrapper pages (e.g. SpacePowerFan `/video-embed-page/?video_url=https%3A%2F%2Fccdko90.com%2F...mp4`)
+      if (!hasDirectMediaPathExtension(rawUrl)) {
+        val videoParamKeys = listOf("video_url", "video", "file", "stream", "src")
+        for (paramKey in videoParamKeys) {
+          val rawParam = uri.getQueryParameter(paramKey)?.trim() ?: continue
+          val candidate = if (rawParam.startsWith("//")) "https:$rawParam" else rawParam
+          if (candidate.startsWith("http://") || candidate.startsWith("https://")) {
+            if (mergedHeaders["Referer"].isNullOrBlank() && mergedHeaders["referer"].isNullOrBlank()) {
+              mergedHeaders["Referer"] = rawUrl
+            }
+            if (mergedHeaders["Origin"].isNullOrBlank() && mergedHeaders["origin"].isNullOrBlank()) {
+              mergedHeaders["Origin"] = extractOrigin(rawUrl, rawUrl)
+            }
+            AppDiagnosticsLogger.log(
+              "ProxyUnwrap",
+              "Unwrapped $paramKey param -> $candidate | Referer=${mergedHeaders["Referer"] ?: "none"}"
+            )
+            return candidate to mergedHeaders
+          }
+        }
+      }
     } catch (_: Exception) {
     }
 
@@ -2516,15 +2591,15 @@ class SearchAndSubtitlesService {
     fetchHlsMasterQualities(m3u8Url, refererUrl, userAgentOverride)
   }
 
-  private fun resolveDirectStreamFromEmbed(
+  internal fun resolveDirectStreamFromEmbed(
     embedUrl: String,
     refererUrl: String,
     userAgentOverride: String = desktopUserAgent
   ): DirectStreamResolution {
     if (!embedUrl.startsWith("http")) return DirectStreamResolution()
-    val lowerUrl = embedUrl.lowercase()
-    if (lowerUrl.contains(".m3u8") || lowerUrl.contains(".mp4")) {
-      val hlsQuals = if (lowerUrl.contains(".m3u8")) {
+    if (hasDirectMediaPathExtension(embedUrl)) {
+      val isHls = embedUrl.lowercase().substringBefore('?').substringBefore('#').endsWith(".m3u8")
+      val hlsQuals = if (isHls) {
         fetchHlsMasterQualities(embedUrl, refererUrl, userAgentOverride)
       } else emptyList()
       return DirectStreamResolution(
@@ -2533,6 +2608,26 @@ class SearchAndSubtitlesService {
         detectedQualities = hlsQuals
       )
     }
+
+    fun unwrapEmbedQueryFallback(): DirectStreamResolution? {
+      val (unwrapped, unwrappedHeaders) = unwrapProxyStreamUrl(embedUrl)
+      if (unwrapped != embedUrl && unwrapped.startsWith("http") &&
+        (hasDirectMediaPathExtension(unwrapped) || !unwrapped.contains("/video-embed-page", ignoreCase = true))
+      ) {
+        val effectiveRef = unwrappedHeaders["Referer"] ?: unwrappedHeaders["referer"] ?: embedUrl
+        val isHls = unwrapped.lowercase().substringBefore('?').substringBefore('#').endsWith(".m3u8")
+        val hlsQuals = if (isHls) {
+          fetchHlsMasterQualities(unwrapped, effectiveRef, userAgentOverride)
+        } else emptyList()
+        return DirectStreamResolution(
+          primaryStreamUrl = unwrapped,
+          refererUrl = effectiveRef,
+          detectedQualities = hlsQuals
+        )
+      }
+      return null
+    }
+
     return try {
       val origin = extractOrigin(refererUrl, "https://topcinemaa.one")
       val cookieHeader = safeGetWebViewCookie(embedUrl)
@@ -2554,113 +2649,15 @@ class SearchAndSubtitlesService {
       }
       if (html.isBlank() || html.contains("Embeds disabled", ignoreCase = true) || isCloudflareOrBlockedHtml(httpCode, html)) {
         AppDiagnosticsLogger.log("StreamExtractor", "Empty/disabled/blocked embed response from $embedUrl (HTTP $httpCode)")
-        return DirectStreamResolution(refererUrl = embedUrl)
+        return unwrapEmbedQueryFallback() ?: DirectStreamResolution(refererUrl = embedUrl)
       }
 
-      val unpacked = unpackDeanEdwards(html)
-      val combinedSource = "$unpacked\n$html".replace("\\/", "/")
-
-      // Extract any embedded subtitle tracks (.vtt / .srt) from the embed page
-      extractEmbedSubtitleTracks(combinedSource, embedUrl)
-
-      val extractedQualities = mutableListOf<VideoQualityOption>()
-      val seenHeights = mutableSetOf<Int>()
-
-      // 1) Look for explicit multi-quality source objects: {file:"https://...", label:"720p"} or <source src="https://..." size="720">
-      val sourceObjMatcher = Pattern.compile(
-        "\\{[^{}]*(?:file|src)\\s*:\\s*[\"'](https?://[^\"'\\s<>\\\\]+)[\"'][^{}]*label\\s*:\\s*[\"']([^\"']+)[\"'][^{}]*\\}",
-        Pattern.CASE_INSENSITIVE
-      ).matcher(combinedSource)
-      while (sourceObjMatcher.find()) {
-        val fUrl = sourceObjMatcher.group(1)?.trim() ?: continue
-        val lbl = sourceObjMatcher.group(2)?.trim() ?: ""
-        val height = Regex("([0-9]{3,4})").find(lbl)?.groupValues?.get(1)?.toIntOrNull() ?: 0
-        if (height in listOf(144, 240, 360, 480, 720, 1080, 1440, 2160) && seenHeights.add(height)) {
-          extractedQualities.add(
-            VideoQualityOption(
-              id = height.toString(),
-              label = formatQualityBadge(height),
-              height = height,
-              streamUrl = fUrl
-            )
-          )
-        }
+      val parsedRes = resolveDirectStreamFromEmbedHtml(embedUrl, html, userAgentOverride, fetchManifest = true)
+      if (parsedRes.primaryStreamUrl.isNotBlank()) {
+        return parsedRes
       }
 
-      val htmlSourceTagMatcher = Pattern.compile(
-        "<source[^>]+src=[\"'](https?://[^\"'\\s<>\\\\]+)[\"'][^>]*>",
-        Pattern.CASE_INSENSITIVE
-      ).matcher(combinedSource)
-      while (htmlSourceTagMatcher.find()) {
-        val tag = htmlSourceTagMatcher.group(0) ?: continue
-        val fUrl = htmlSourceTagMatcher.group(1)?.trim() ?: continue
-        val sizeAttr = Regex("(?:size|label|res)=[\"']?([0-9]{3,4})", RegexOption.IGNORE_CASE).find(tag)?.groupValues?.get(1)?.toIntOrNull() ?: 0
-        if (sizeAttr in listOf(144, 240, 360, 480, 720, 1080, 1440, 2160) && seenHeights.add(sizeAttr)) {
-          extractedQualities.add(
-            VideoQualityOption(
-              id = sizeAttr.toString(),
-              label = formatQualityBadge(sizeAttr),
-              height = sizeAttr,
-              streamUrl = fUrl
-            )
-          )
-        }
-      }
-
-      // 2) Find primary .m3u8 stream
-      val m3u8Matcher = Pattern.compile(
-        "(https?://[^\"'\\s<>\\\\]+\\.m3u8[^\"'\\s<>\\\\]*)",
-        Pattern.CASE_INSENSITIVE
-      ).matcher(combinedSource)
-      if (m3u8Matcher.find()) {
-        val m3u8Url = m3u8Matcher.group(1)?.trim() ?: ""
-        if (m3u8Url.isNotBlank()) {
-          val hlsQuals = fetchHlsMasterQualities(m3u8Url, embedUrl, userAgentOverride)
-          val allQuals = if (hlsQuals.isNotEmpty()) hlsQuals else buildQualityListWithAuto(extractedQualities)
-          return DirectStreamResolution(
-            primaryStreamUrl = m3u8Url,
-            refererUrl = embedUrl,
-            detectedQualities = allQuals
-          )
-        }
-      }
-
-      // 3) Find primary .mp4 stream
-      val mp4Matcher = Pattern.compile(
-        "(https?://[^\"'\\s<>\\\\]+\\.mp4[^\"'\\s<>\\\\]*)",
-        Pattern.CASE_INSENSITIVE
-      ).matcher(combinedSource)
-      while (mp4Matcher.find()) {
-        val candidate = mp4Matcher.group(1)?.trim() ?: ""
-        if (!candidate.contains("trailer", ignoreCase = true) && !candidate.contains("blank", ignoreCase = true)) {
-          return DirectStreamResolution(
-            primaryStreamUrl = candidate,
-            refererUrl = embedUrl,
-            detectedQualities = buildQualityListWithAuto(extractedQualities)
-          )
-        }
-      }
-
-      // 4) Fallback file/src property
-      val filePropMatcher = Pattern.compile(
-        "(?:file|src)\\s*:\\s*[\"'](https?://[^\"'\\s<>\\\\]+(?:/master|/index|\\.m3u8|\\.mp4|/v/|/stream/)[^\"'\\s<>\\\\]*)[\"']",
-        Pattern.CASE_INSENSITIVE
-      ).matcher(combinedSource)
-      if (filePropMatcher.find()) {
-        val foundUrl = filePropMatcher.group(1)?.trim() ?: ""
-        if (foundUrl.isNotBlank()) {
-          val hlsQuals = if (foundUrl.contains(".m3u8", ignoreCase = true)) {
-            fetchHlsMasterQualities(foundUrl, embedUrl, userAgentOverride)
-          } else emptyList()
-          return DirectStreamResolution(
-            primaryStreamUrl = foundUrl,
-            refererUrl = embedUrl,
-            detectedQualities = if (hlsQuals.isNotEmpty()) hlsQuals else buildQualityListWithAuto(extractedQualities)
-          )
-        }
-      }
-
-      DirectStreamResolution()
+      unwrapEmbedQueryFallback() ?: DirectStreamResolution(refererUrl = embedUrl)
     } catch (e: Exception) {
       val isTimeoutOrCancel = e is java.io.InterruptedIOException ||
         e is java.net.SocketTimeoutException ||
@@ -2672,8 +2669,151 @@ class SearchAndSubtitlesService {
         "Skipped slow/aborted embed $embedUrl (${e.message ?: "timeout"})",
         isError = !isTimeoutOrCancel
       )
-      DirectStreamResolution()
+      unwrapEmbedQueryFallback() ?: DirectStreamResolution()
     }
+  }
+
+  internal fun resolveDirectStreamFromEmbedHtml(
+    embedUrl: String,
+    html: String,
+    userAgentOverride: String = desktopUserAgent,
+    fetchManifest: Boolean = false
+  ): DirectStreamResolution {
+    fun normalizeExtractedMediaUrl(rawCandidate: String): String {
+      val trimmed = rawCandidate.trim()
+      if (!trimmed.startsWith("http")) return ""
+      if (hasDirectMediaPathExtension(trimmed)) return trimmed
+      val (unwrapped, _) = unwrapProxyStreamUrl(trimmed)
+      if (unwrapped != trimmed && unwrapped.startsWith("http") && hasDirectMediaPathExtension(unwrapped)) {
+        return unwrapped
+      }
+      return if (trimmed.contains("/video-embed-page", ignoreCase = true)) "" else trimmed
+    }
+
+    val unpacked = unpackDeanEdwards(html)
+    val combinedSource = "$unpacked\n$html".replace("\\/", "/")
+
+    // Extract any embedded subtitle tracks (.vtt / .srt) from the embed page
+    extractEmbedSubtitleTracks(combinedSource, embedUrl)
+
+    val extractedQualities = mutableListOf<VideoQualityOption>()
+    val seenHeights = mutableSetOf<Int>()
+
+    // 1) Look for explicit multi-quality source objects: {file:"https://...", label:"720p"} or <source src="https://..." size="720">
+    val sourceObjMatcher = Pattern.compile(
+      "\\{[^{}]*(?:file|src)\\s*:\\s*[\"'](https?://[^\"'\\s<>\\\\]+)[\"'][^{}]*label\\s*:\\s*[\"']([^\"']+)[\"'][^{}]*\\}",
+      Pattern.CASE_INSENSITIVE
+    ).matcher(combinedSource)
+    while (sourceObjMatcher.find()) {
+      val fUrl = normalizeExtractedMediaUrl(sourceObjMatcher.group(1)?.trim() ?: continue)
+      if (fUrl.isBlank()) continue
+      val lbl = sourceObjMatcher.group(2)?.trim() ?: ""
+      val height = Regex("([0-9]{3,4})").find(lbl)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+      if (height in listOf(144, 240, 360, 480, 720, 1080, 1440, 2160) && seenHeights.add(height)) {
+        extractedQualities.add(
+          VideoQualityOption(
+            id = height.toString(),
+            label = formatQualityBadge(height),
+            height = height,
+            streamUrl = fUrl
+          )
+        )
+      }
+    }
+
+    val htmlSourceTagMatcher = Pattern.compile(
+      "<source[^>]+src=[\"'](https?://[^\"'\\s<>\\\\]+)[\"'][^>]*>",
+      Pattern.CASE_INSENSITIVE
+    ).matcher(combinedSource)
+    while (htmlSourceTagMatcher.find()) {
+      val tag = htmlSourceTagMatcher.group(0) ?: continue
+      val fUrl = normalizeExtractedMediaUrl(htmlSourceTagMatcher.group(1)?.trim() ?: continue)
+      if (fUrl.isBlank()) continue
+      val sizeAttr = Regex("(?:size|label|res)=[\"']?([0-9]{3,4})", RegexOption.IGNORE_CASE).find(tag)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+      if (sizeAttr in listOf(144, 240, 360, 480, 720, 1080, 1440, 2160) && seenHeights.add(sizeAttr)) {
+        extractedQualities.add(
+          VideoQualityOption(
+            id = sizeAttr.toString(),
+            label = formatQualityBadge(sizeAttr),
+            height = sizeAttr,
+            streamUrl = fUrl
+          )
+        )
+      }
+    }
+
+    // 2) Find primary .m3u8 stream
+    val m3u8Matcher = Pattern.compile(
+      "(https?://[^\"'\\s<>\\\\]+\\.m3u8[^\"'\\s<>\\\\]*)",
+      Pattern.CASE_INSENSITIVE
+    ).matcher(combinedSource)
+    while (m3u8Matcher.find()) {
+      val m3u8Url = normalizeExtractedMediaUrl(m3u8Matcher.group(1)?.trim() ?: "")
+      if (m3u8Url.isNotBlank() && hasDirectMediaPathExtension(m3u8Url)) {
+        val hlsQuals = if (fetchManifest) fetchHlsMasterQualities(m3u8Url, embedUrl, userAgentOverride) else emptyList()
+        val allQuals = if (hlsQuals.isNotEmpty()) hlsQuals else buildQualityListWithAuto(extractedQualities)
+        return DirectStreamResolution(
+          primaryStreamUrl = m3u8Url,
+          refererUrl = embedUrl,
+          detectedQualities = allQuals
+        )
+      }
+    }
+
+    // 3) Find primary .mp4 stream
+    val mp4Matcher = Pattern.compile(
+      "(https?://[^\"'\\s<>\\\\]+\\.mp4[^\"'\\s<>\\\\]*)",
+      Pattern.CASE_INSENSITIVE
+    ).matcher(combinedSource)
+    while (mp4Matcher.find()) {
+      val candidate = normalizeExtractedMediaUrl(mp4Matcher.group(1)?.trim() ?: "")
+      if (candidate.isNotBlank() &&
+        hasDirectMediaPathExtension(candidate) &&
+        !candidate.contains("trailer", ignoreCase = true) &&
+        !candidate.contains("blank", ignoreCase = true)
+      ) {
+        return DirectStreamResolution(
+          primaryStreamUrl = candidate,
+          refererUrl = embedUrl,
+          detectedQualities = buildQualityListWithAuto(extractedQualities)
+        )
+      }
+    }
+
+    // 4) Fallback file/src property
+    val filePropMatcher = Pattern.compile(
+      "(?:file|src)\\s*:\\s*[\"'](https?://[^\"'\\s<>\\\\]+(?:/master|/index|\\.m3u8|\\.mp4|/v/|/stream/)[^\"'\\s<>\\\\]*)[\"']",
+      Pattern.CASE_INSENSITIVE
+    ).matcher(combinedSource)
+    if (filePropMatcher.find()) {
+      val foundUrl = normalizeExtractedMediaUrl(filePropMatcher.group(1)?.trim() ?: "")
+      if (foundUrl.isNotBlank()) {
+        val hlsQuals = if (fetchManifest && foundUrl.lowercase().substringBefore('?').endsWith(".m3u8")) {
+          fetchHlsMasterQualities(foundUrl, embedUrl, userAgentOverride)
+        } else emptyList()
+        return DirectStreamResolution(
+          primaryStreamUrl = foundUrl,
+          refererUrl = embedUrl,
+          detectedQualities = if (hlsQuals.isNotEmpty()) hlsQuals else buildQualityListWithAuto(extractedQualities)
+        )
+      }
+    }
+
+    // 5) Final fallback: unwrap embed query param (e.g. /video-embed-page/?video_url=https://...mp4)
+    val (unwrapped, unwrappedHeaders) = unwrapProxyStreamUrl(embedUrl)
+    if (unwrapped != embedUrl && unwrapped.startsWith("http") && hasDirectMediaPathExtension(unwrapped)) {
+      val effectiveRef = unwrappedHeaders["Referer"] ?: unwrappedHeaders["referer"] ?: embedUrl
+      val hlsQuals = if (fetchManifest && unwrapped.lowercase().substringBefore('?').endsWith(".m3u8")) {
+        fetchHlsMasterQualities(unwrapped, effectiveRef, userAgentOverride)
+      } else emptyList()
+      return DirectStreamResolution(
+        primaryStreamUrl = unwrapped,
+        refererUrl = effectiveRef,
+        detectedQualities = if (hlsQuals.isNotEmpty()) hlsQuals else buildQualityListWithAuto(extractedQualities)
+      )
+    }
+
+    return DirectStreamResolution()
   }
 
   private fun extractEmbedSubtitleTracks(combinedSource: String, embedUrl: String) {
@@ -2980,6 +3120,8 @@ class SearchAndSubtitlesService {
     val host = try {
       java.net.URI(if (url.startsWith("//")) "https:$url" else url).host?.lowercase() ?: ""
     } catch (_: Exception) { "" }
+    val lower = url.lowercase()
+    val pathOnly = lower.substringBefore('?').substringBefore('#')
     return when {
       host.contains("vidshare") -> "VidShare HD"
       host.contains("ok.ru") || host.contains("odnoklassniki") -> "OK.ru Fast"
@@ -3001,8 +3143,9 @@ class SearchAndSubtitlesService {
       host.contains("mp4upload") -> "Mp4Upload"
       host.contains("vidsrc") -> "VidSrc Pro"
       host.contains("vidlink") -> "VidLink Pro"
-      url.lowercase().contains(".m3u8") -> "HLS Stream"
-      url.lowercase().contains(".mp4") -> "Direct MP4"
+      pathOnly.contains("/video-embed-page") -> "SpacePower Player"
+      pathOnly.endsWith(".m3u8") -> "HLS Stream"
+      pathOnly.endsWith(".mp4") -> "Direct MP4"
       host.isNotBlank() -> host.substringBeforeLast(".").substringAfterLast(".").replaceFirstChar { it.uppercase() }
       else -> "Server #$index"
     }
@@ -3179,19 +3322,21 @@ class SearchAndSubtitlesService {
       srvIdx++
     }
 
-    // 1) Fast Jsoup pass: data-embed / data-link / data-url / data-frame / data-watch / data-video / data-iframe / non-img data-src
+    // 1) Fast Jsoup pass: data-embed / data-link / data-url / data-frame / data-watch / data-video / data-iframe / data-href / data-server / non-img data-src
     val dataEmbedEls = doc.select(
-      "[data-embed], [data-link], [data-url], [data-frame], [data-watch], [data-video], [data-iframe], [data-player], *:not(img):not(picture)[data-src]"
+      "[data-embed], [data-link], [data-url], [data-frame], [data-watch], [data-video], [data-iframe], [data-player], [data-href], [data-server], [data-stream], *:not(img):not(picture)[data-src]"
     )
     for (el in dataEmbedEls) {
       if (srvIdx > 16) break
-      val embed = listOf("data-embed", "data-link", "data-url", "data-frame", "data-watch", "data-video", "data-iframe", "data-player", "data-src")
-        .firstNotNullOfOrNull { attr ->
-          el.attr(attr).trim().takeIf { it.startsWith("http") || it.startsWith("//") }
-        }
-        ?: continue
-      val hostName = extractFriendlyServerName(embed, srvIdx)
-      addServer("سيرفر $srvIdx • $hostName", embed, "1080p / 720p / 480p", true)
+      val embed = listOf(
+        "data-embed", "data-link", "data-url", "data-frame", "data-watch",
+        "data-video", "data-iframe", "data-player", "data-href", "data-server", "data-stream", "data-src"
+      ).firstNotNullOfOrNull { attr ->
+        el.attr(attr).trim().takeIf { it.startsWith("http") || it.startsWith("//") || it.startsWith("/video-embed-page") }
+      } ?: continue
+      val resolved = if (embed.startsWith("/")) resolveRelativeUrl(baseUrl, embed) else embed
+      val hostName = extractFriendlyServerName(resolved, srvIdx)
+      addServer("سيرفر $srvIdx • $hostName", resolved, "1080p / 720p / 480p", true)
       srvIdx++
     }
 
@@ -3202,24 +3347,53 @@ class SearchAndSubtitlesService {
       val iframeSrc = el.attr("src").trim()
         .ifBlank { el.attr("data-src").trim() }
         .ifBlank { el.attr("data-lazy-src").trim() }
-      if (!iframeSrc.startsWith("http") && !iframeSrc.startsWith("//")) continue
-      val hostName = extractFriendlyServerName(iframeSrc, srvIdx)
-      addServer("مشغل مباشر $srvIdx • $hostName", iframeSrc, "Multi-Quality HD", true)
+      if (!iframeSrc.startsWith("http") && !iframeSrc.startsWith("//") && !iframeSrc.startsWith("/video-embed-page")) continue
+      val resolved = if (iframeSrc.startsWith("/")) resolveRelativeUrl(baseUrl, iframeSrc) else iframeSrc
+      val hostName = extractFriendlyServerName(resolved, srvIdx)
+      addServer("مشغل مباشر $srvIdx • $hostName", resolved, "Multi-Quality HD", true)
       srvIdx++
     }
 
-    // 3) SpacePowerFan mirror/external player anchors & inline script/atob streams
+    // 3) SpacePowerFan mirror/external player anchors, onclick server buttons & inline script/atob streams
     if (portal == StreamingPortal.FLIXER) {
+      val onclickEls = doc.select("button[onclick], a[onclick], li[onclick], .servers [onclick], .server-list [onclick], .watch-servers [onclick]")
+      for (btn in onclickEls) {
+        if (srvIdx > 22) break
+        val onclick = btn.attr("onclick").trim()
+        if (onclick.isBlank()) continue
+        val urlMatches = Regex("['\"]((?:https?:)?//[^'\"\\s<>\\\\]+|/video-embed-page[^'\"\\s<>\\\\]*)['\"]")
+          .findAll(onclick)
+        for (um in urlMatches) {
+          val rawCandidate = um.groupValues[1].trim()
+          val absCandidate = resolveRelativeUrl(baseUrl, rawCandidate)
+          val lowerCand = absCandidate.lowercase()
+          val pathOnly = lowerCand.substringBefore('?').substringBefore('#')
+          if (pathOnly.endsWith(".js") || pathOnly.endsWith(".css") || pathOnly.endsWith(".png") ||
+            pathOnly.endsWith(".jpg") || pathOnly.endsWith(".svg") ||
+            lowerCand.contains("/account/") || lowerCand.contains("wp-login")
+          ) continue
+          val label = cleanHtmlEntities(btn.text().replace(whitespaceRegex, " ").trim())
+          val hostName = extractFriendlyServerName(absCandidate, srvIdx)
+          val serverTitle = if (label.length in 2..28 && !label.equals(hostName, ignoreCase = true)) {
+            "$label • $hostName"
+          } else {
+            "سيرفر $srvIdx • $hostName"
+          }
+          addServer(serverTitle, absCandidate, "HD", true)
+          srvIdx++
+        }
+      }
+
       val mirrorAnchors = doc.select(
         ".servers a[href], .watch-servers a[href], .server-list a[href], .player-nav a[href], " +
           ".downloads a[href], .download-links a[href], article a[href], .entry-content a[href], main a[href], a[href]"
       )
       for (anchor in mirrorAnchors) {
-        if (srvIdx > 22) break
+        if (srvIdx > 24) break
         val rawHref = anchor.attr("href").trim()
         if (rawHref.isBlank() || rawHref.startsWith("#") || rawHref.startsWith("javascript:")) continue
         val absUrl = resolveRelativeUrl(baseUrl, rawHref)
-        if (!isDirectVideoOrMirrorHostUrl(absUrl)) continue
+        if (!isDirectVideoOrMirrorHostUrl(absUrl) && !absUrl.contains("/video-embed-page", ignoreCase = true)) continue
         val label = cleanHtmlEntities(anchor.text().replace(whitespaceRegex, " ").trim())
         val hostName = extractFriendlyServerName(absUrl, srvIdx)
         val serverTitle = if (label.length in 2..28) "$label • $hostName" else "سيرفر $srvIdx • $hostName"
@@ -3227,9 +3401,9 @@ class SearchAndSubtitlesService {
         srvIdx++
       }
 
-      // Scan inline <script> blocks for direct .m3u8 / .mp4 streams or atob() encoded iframes/streams
+      // Scan inline <script> blocks for direct .m3u8 / .mp4 streams, /video-embed-page/, or atob() encoded iframes/streams
       for (script in doc.select("script")) {
-        if (srvIdx > 24) break
+        if (srvIdx > 26) break
         val scriptText = script.data()
         if (scriptText.isBlank() || scriptText.length > 100_000) continue
 
@@ -3238,7 +3412,8 @@ class SearchAndSubtitlesService {
         for (m in mediaMatches) {
           val mediaUrl = m.groupValues[1].trim()
           if (!mediaUrl.contains("trailer", ignoreCase = true) && !mediaUrl.contains("blank", ignoreCase = true)) {
-            addServer("بث مباشر $srvIdx • ${extractFriendlyServerName(mediaUrl, srvIdx)}", mediaUrl, "Direct HD", true)
+            val prefix = if (hasDirectMediaPathExtension(mediaUrl)) "بث مباشر" else "سيرفر"
+            addServer("$prefix $srvIdx • ${extractFriendlyServerName(mediaUrl, srvIdx)}", mediaUrl, "Direct HD", true)
             srvIdx++
           }
         }

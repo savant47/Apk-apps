@@ -156,7 +156,8 @@ enum class StreamingPortal(
       if (trimmed.isBlank()) return false
       val lower = trimmed.lowercase()
       if (lower.startsWith("topcinema-ajax://")) return true
-      if (lower.contains(".m3u8") || lower.contains(".mp4") || lower.contains(".mpd")) return true
+      val pathOnly = lower.substringBefore('?').substringBefore('#')
+      if (pathOnly.endsWith(".m3u8") || pathOnly.endsWith(".mp4") || pathOnly.endsWith(".mpd") || lower.contains("/video-embed-page")) return true
       val host = try {
         java.net.URI(trimmed).host?.lowercase() ?: ""
       } catch (_: Exception) {

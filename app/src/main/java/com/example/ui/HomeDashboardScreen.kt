@@ -1196,18 +1196,15 @@ fun PortalResultsSection(
     if (results.isEmpty()) {
       AppCardContainer {
         AppStatusState(
-          message = "لا توجد نتائج في ${portal.displayNameArabic}",
+          message = "لا توجد نتائج",
           icon = AppIcons.Search,
-          actionLabel = when {
-            spellingSuggestion != null && onSearchSuggestion != null -> "بحث عن: $spellingSuggestion"
-            onLaunchManualUrl != null -> "فتح ${portal.displayNameArabic}"
-            else -> null
-          },
-          onAction = when {
-            spellingSuggestion != null && onSearchSuggestion != null -> ({ onSearchSuggestion(spellingSuggestion) })
-            onLaunchManualUrl != null -> ({ onLaunchManualUrl(portal.buildSearchUrl(query)) })
-            else -> null
-          }
+          actionLabel = if (spellingSuggestion != null && onSearchSuggestion != null) {
+            "بحث عن: $spellingSuggestion"
+          } else null,
+          onAction = if (spellingSuggestion != null && onSearchSuggestion != null) {
+            ({ onSearchSuggestion(spellingSuggestion) })
+          } else null,
+          testTag = "portal_empty_${portal.id}"
         )
       }
     } else {

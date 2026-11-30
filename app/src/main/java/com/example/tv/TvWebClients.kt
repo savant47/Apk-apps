@@ -492,7 +492,9 @@ class TvWebViewClient(
     if (url.isNullOrBlank()) return null
     val urlLower = url.lowercase()
     val host = try { Uri.parse(url).host?.lowercase() ?: "" } catch (_: Exception) { "" }
-    if ((urlLower.contains(".m3u8") || urlLower.contains(".mp4") || urlLower.contains("videoplayback") || urlLower.contains("/m3u8")) && !urlLower.contains(".ts")) {
+    val pathOnly = urlLower.substringBefore('?').substringBefore('#')
+    val isWrapperHtmlPage = pathOnly.contains("/video-embed-page") || pathOnly.endsWith(".html") || pathOnly.endsWith(".php")
+    if (!isWrapperHtmlPage && (pathOnly.endsWith(".m3u8") || pathOnly.endsWith(".mp4") || urlLower.contains("videoplayback") || pathOnly.contains("/m3u8")) && !pathOnly.endsWith(".ts")) {
       var isBlockedAd = false
       for (ad in adHostKeywords) {
         if (host.contains(ad)) { isBlockedAd = true; break }
@@ -531,7 +533,9 @@ class TvWebViewClient(
     val host = uri.host?.lowercase() ?: ""
 
     val urlLower = urlStr.lowercase()
-    if ((urlLower.contains(".m3u8") || urlLower.contains(".mp4") || urlLower.contains(".mpd") || urlLower.contains("videoplayback") || urlLower.contains("/m3u8")) && !urlLower.contains(".ts")) {
+    val pathOnly = urlLower.substringBefore('?').substringBefore('#')
+    val isWrapperHtmlPage = pathOnly.contains("/video-embed-page") || pathOnly.endsWith(".html") || pathOnly.endsWith(".php")
+    if (!isWrapperHtmlPage && (pathOnly.endsWith(".m3u8") || pathOnly.endsWith(".mp4") || pathOnly.endsWith(".mpd") || urlLower.contains("videoplayback") || pathOnly.contains("/m3u8")) && !pathOnly.endsWith(".ts")) {
       var isBlockedAd = false
       for (ad in adHostKeywords) {
         if (host.contains(ad)) { isBlockedAd = true; break }
