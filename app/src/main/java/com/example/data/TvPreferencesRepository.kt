@@ -181,6 +181,18 @@ class TvPreferencesRepository(context: Context) {
   fun loadPortals() {
     for (portal in StreamingPortal.values()) {
       val prefix = "portal_${portal.id}"
+      if (portal == StreamingPortal.FLIXER) {
+        val savedHome = prefs.getString("${prefix}_home_url", "") ?: ""
+        val savedAr = prefs.getString("${prefix}_name_ar", "") ?: ""
+        if (savedHome.contains("flixer", ignoreCase = true) || savedAr.contains("فليكسر")) {
+          prefs.edit()
+            .remove("${prefix}_name_ar")
+            .remove("${prefix}_name_en")
+            .remove("${prefix}_home_url")
+            .remove("${prefix}_search_url")
+            .apply()
+        }
+      }
       portal.displayNameArabic = prefs.getString("${prefix}_name_ar", portal.displayNameArabic) ?: portal.displayNameArabic
       portal.displayNameEnglish = prefs.getString("${prefix}_name_en", portal.displayNameEnglish) ?: portal.displayNameEnglish
       portal.homeUrl = prefs.getString("${prefix}_home_url", portal.homeUrl) ?: portal.homeUrl

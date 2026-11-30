@@ -146,10 +146,10 @@ object ContinueWatchingHelper {
     if (lower.contains("/search") || lower.contains("?s=") || lower.contains("?query=")) {
       return false
     }
-    // On Android 7.1.2 and older (SDK <= 25), WatchSeries/Flixer SPA embeds fail on legacy Chromium,
-    // so prefer live multi-portal resolution across direct-stream portals (TopCinema/EgyDead/LaRoza).
+    // On Android 7.1.2 and older (SDK <= 25), WatchSeries SPA embeds fail on legacy Chromium,
+    // so prefer live multi-portal resolution across direct-stream portals (TopCinema/EgyDead/LaRoza/SpacePowerFan).
     if (isSeries && androidSdkInt <= Build.VERSION_CODES.N_MR1 &&
-        (portal == StreamingPortal.WATCH_SERIES || portal == StreamingPortal.FLIXER)) {
+        portal == StreamingPortal.WATCH_SERIES) {
       return false
     }
     return true

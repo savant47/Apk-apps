@@ -787,63 +787,88 @@ class SearchAndSubtitlesService {
 
   private suspend fun searchFlixer(query: String): List<SearchResultItem> = withContext(Dispatchers.IO) {
     val results = mutableListOf<SearchResultItem>()
+    val url = StreamingPortal.FLIXER.buildSearchUrl(query)
+    val baseOrigin = StreamingPortal.FLIXER.homeUrl.trimEnd('/')
+
     try {
-      val encoded = URLEncoder.encode(query, "UTF-8")
-      val apiUrl = "https://api.themoviedb.org/3/search/multi?api_key=$tmdbKey&query=$encoded&include_adult=false&language=en-US"
       val request = Request.Builder()
-        .url(apiUrl)
+        .url(url)
         .header("User-Agent", desktopUserAgent)
-        .header("Accept", "application/json")
+        .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+        .header("Accept-Language", "ar,en-US;q=0.9,en;q=0.8")
         .build()
 
-      val response = httpClient.newCall(request).execute()
-      val jsonStr = response.body?.string() ?: ""
-      if (jsonStr.isNotBlank()) {
-        val jsonObj = JSONObject(jsonStr)
-        val itemsArray = jsonObj.optJSONArray("results")
-        if (itemsArray != null) {
-          for (i in 0 until minOf(itemsArray.length(), 12)) {
-            val item = itemsArray.getJSONObject(i)
-            val mediaType = item.optString("media_type")
-            if (mediaType != "movie" && mediaType != "tv") continue
-            val id = item.optInt("id", 0)
-            if (id <= 0) continue
+      httpClient.newCall(request).execute().use { response ->
+        if (response.code != 200) return@withContext emptyList()
+        val html = response.body?.string().orEmpty()
+        if (html.isBlank()) return@withContext emptyList()
 
-            val rawTitle = if (mediaType == "movie") {
-              item.optString("title", item.optString("original_title", "Movie"))
+        val doc = Jsoup.parse(html, url)
+        val seenUrls = mutableSetOf<String>()
+        val cardCandidates = doc.select(
+          "article, div.bs, div.anime-card, div.post-item, div.movie-item, li.movieItem, div.Small--Box, div.result-item, div.item"
+        )
+
+        val elementsToScan = if (cardCandidates.isNotEmpty()) cardCandidates else doc.select("a[href]")
+        for (el in elementsToScan) {
+          if (results.size >= 20) break
+          val anchor = if (el.tagName().equals("a", ignoreCase = true)) el else el.selectFirst("a[href]") ?: continue
+          val rawHref = anchor.attr("href").trim()
+          if (rawHref.isBlank() || rawHref.startsWith("#") || rawHref.startsWith("javascript:")) continue
+          val absLink = if (rawHref.startsWith("/")) "$baseOrigin$rawHref" else rawHref
+          if (!absLink.startsWith("http") ||
+            absLink.contains("/category/") ||
+            absLink.contains("/tag/") ||
+            absLink.contains("/genre/") ||
+            absLink.contains("/page/") ||
+            absLink.contains("?s=") ||
+            absLink.contains("/wp-login") ||
+            absLink.trimEnd('/').equals(baseOrigin, ignoreCase = true)
+          ) continue
+
+          val rawTitle = listOf(
+            el.selectFirst("h1, h2, h3, h4, .title, .tt, .entry-title, .post-title")?.text().orEmpty(),
+            anchor.attr("title"),
+            el.selectFirst("img")?.attr("alt").orEmpty(),
+            anchor.text()
+          ).map { cleanHtmlEntities(it.replace(whitespaceRegex, " ").trim()) }
+            .firstOrNull { it.length > 2 }
+            .orEmpty()
+
+          if (rawTitle.isBlank()) continue
+
+          val imgEl = el.selectFirst("img")
+          val rawPoster = listOf(
+            imgEl?.attr("data-src").orEmpty(),
+            imgEl?.attr("data-lazy-src").orEmpty(),
+            imgEl?.attr("src").orEmpty()
+          ).firstOrNull { it.isNotBlank() && !it.startsWith("data:image") }.orEmpty()
+
+          val posterUrl = when {
+            rawPoster.startsWith("//") -> "https:$rawPoster"
+            rawPoster.startsWith("/") -> "$baseOrigin$rawPoster"
+            rawPoster.startsWith("http") -> rawPoster
+            else -> "https://images.unsplash.com/photo-1578632767115-351597cf2477?w=400&q=80"
+          }
+
+          if (seenUrls.add(absLink)) {
+            val isDubbed = rawTitle.contains("مدبلج") || absLink.contains("مدبلج")
+            val typeLabel = if (isDubbed) {
+              "أنمي وكرتون مدبلج (سبيس باور فان)"
             } else {
-              item.optString("name", item.optString("original_name", "TV Series"))
+              "أنمي وكرتون (سبيس باور فان)"
             }
-            if (rawTitle.isBlank()) continue
-
-            val posterPath = item.optString("poster_path")
-            val posterUrl = if (posterPath.isNotBlank() && posterPath != "null") {
-              "https://image.tmdb.org/t/p/w500$posterPath"
-            } else {
-              "https://images.unsplash.com/photo-1522869635100-9f4c5e86aa37?w=400&q=80"
-            }
-            val releaseDate = item.optString("release_date", item.optString("first_air_date", ""))
-            val year = if (releaseDate.length >= 4) releaseDate.substring(0, 4) else "2024"
-            val vote = item.optDouble("vote_average", 8.0)
-            val ratingStr = if (vote > 0) String.format(java.util.Locale.US, "%.1f", vote) else "8.0"
-
-            val targetUrl = if (mediaType == "movie") {
-              "https://flixer.gd/movie/$id"
-            } else {
-              "https://flixer.gd/tv/$id"
-            }
-
             results.add(
               SearchResultItem(
-                id = "flx_$id",
-                title = if (year.isNotBlank()) "$rawTitle ($year)" else rawTitle,
-                url = targetUrl,
+                id = "spf_${results.size + 1}_${absLink.hashCode()}",
+                title = rawTitle,
+                url = absLink,
                 portal = StreamingPortal.FLIXER,
                 posterUrl = posterUrl,
-                type = if (mediaType == "tv") "مسلسل (Flixer)" else "فيلم (Flixer)",
-                quality = "⭐ $ratingStr | Full HD",
-                year = year,
-                rating = ratingStr
+                type = typeLabel,
+                quality = "Full HD • مدبلج / مترجم",
+                year = "2025",
+                rating = "8.8"
               )
             )
           }
@@ -904,14 +929,14 @@ class SearchAndSubtitlesService {
     return listOf(
       SearchResultItem(
         id = "flx_direct_1",
-        title = "$query - البث المباشر على فليكسر (Flixer)",
+        title = "$query - أنمي وكرتون مدبلج على سبيس باور فان",
         url = searchUrl,
         portal = StreamingPortal.FLIXER,
-        posterUrl = "https://images.unsplash.com/photo-1522869635100-9f4c5e86aa37?w=400&q=80",
-        type = "فليكسر (Flixer)",
-        quality = "Full HD",
+        posterUrl = "https://images.unsplash.com/photo-1578632767115-351597cf2477?w=400&q=80",
+        type = "سبيس باور فان (SpacePowerFan)",
+        quality = "Full HD • مدبلج",
         year = "2025",
-        rating = "8.3"
+        rating = "8.8"
       )
     )
   }
@@ -1150,6 +1175,7 @@ class SearchAndSubtitlesService {
     val isArabicPortal = portal == StreamingPortal.TOP_CINEMA ||
       portal == StreamingPortal.EGY_DEAD ||
       portal == StreamingPortal.LAROZA ||
+      portal == StreamingPortal.FLIXER ||
       portal == StreamingPortal.PORTAL_5
     val portalSeasonMap = linkedMapOf<Int, String>()
     var showTokens = extractNormalizedShowTokens(cleanSeriesTitleHint.ifBlank { decodedInitialUrl })
@@ -1482,6 +1508,7 @@ class SearchAndSubtitlesService {
                   "$watchOrigin/?s=$encodedQuery"
                 )
                 StreamingPortal.EGY_DEAD -> listOf("$watchOrigin/?s=$encodedQuery")
+                StreamingPortal.FLIXER -> listOf("$watchOrigin/?s=$encodedQuery")
                 StreamingPortal.LAROZA -> listOf("$watchOrigin/search.php?keywords=$encodedQuery")
                 else -> emptyList()
               }
@@ -1638,8 +1665,7 @@ class SearchAndSubtitlesService {
       val shouldQueryTmdb = !okHttpBlockedByCloudflare && (
         !hasPortalDirectServer ||
           (isExpectedTv && episodes.isEmpty()) ||
-          portal == StreamingPortal.WATCH_SERIES ||
-          portal == StreamingPortal.FLIXER
+          portal == StreamingPortal.WATCH_SERIES
       )
 
       if (shouldQueryTmdb) {
