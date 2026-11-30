@@ -125,13 +125,19 @@ class SportsMatchesRepository(
    * while slower/flaky sources (EgyLive 15s) run last without blocking Yacine or initial UI rendering.
    */
   private fun fetchPriorityRank(cfg: SportsSourceConfig): Int = when (cfg.adapterType) {
-    SportsAdapterType.YALLA_SHOOT -> 0
-    SportsAdapterType.LIVE_HD -> 1
-    SportsAdapterType.PROF_MATCH -> 2
-    SportsAdapterType.GOAL -> 3
-    SportsAdapterType.YACINE -> 4
-    SportsAdapterType.GENERIC -> 5
-    SportsAdapterType.EGY_LIVE -> 6
+    SportsAdapterType.YALLAKORA -> 0
+    SportsAdapterType.FILGOAL -> 1
+    SportsAdapterType.LIVESTV_HD -> 2
+    SportsAdapterType.KOORA_LIVE -> 3
+    SportsAdapterType.YACINE_TV_PRO -> 4
+    SportsAdapterType.YALLA_SHOOT -> 5
+    SportsAdapterType.LIVE_HD -> 6
+    SportsAdapterType.ESPN -> 7
+    SportsAdapterType.GOAL -> 8
+    SportsAdapterType.YACINE -> 9
+    SportsAdapterType.PROF_MATCH -> 10
+    SportsAdapterType.GENERIC -> 11
+    SportsAdapterType.EGY_LIVE -> 12
   }
 
   /**
@@ -385,10 +391,22 @@ class SportsMatchesRepository(
         ?: SportsSourceConfig.DEFAULT_SPORTS_SOURCES.firstOrNull { it.adapterType == SportsAdapterType.GOAL }
     } else null
 
+    val yallakoraCfg = enabledSources.firstOrNull { it.adapterType == SportsAdapterType.YALLAKORA }
+      ?: SportsSourceConfig.DEFAULT_SPORTS_SOURCES.firstOrNull { it.adapterType == SportsAdapterType.YALLAKORA }
+
     val profCfg = enabledSources.firstOrNull { it.adapterType == SportsAdapterType.PROF_MATCH }
-      ?: SportsSourceConfig.DEFAULT_SPORTS_SOURCES.firstOrNull { it.adapterType == SportsAdapterType.PROF_MATCH }
 
     val fetched = supervisorScope {
+      val yallakoraDayMinus1Deferred = async {
+        val adapter = yallakoraCfg?.let { adapterFactory(it) } as? YallakoraAdapter ?: return@async emptyList()
+        try {
+          adapter.getDayMatches(-1)
+        } catch (ce: CancellationException) {
+          throw ce
+        } catch (_: Throwable) {
+          emptyList()
+        }
+      }
       val goalDeferred = async {
         val adapter = goalCfg?.let { adapterFactory(it) } as? GoalAdapter ?: return@async emptyList()
         try {
@@ -409,7 +427,7 @@ class SportsMatchesRepository(
           emptyList()
         }
       }
-      goalDeferred.await() + profDayMinus1Deferred.await()
+      yallakoraDayMinus1Deferred.await() + goalDeferred.await() + profDayMinus1Deferred.await()
     }
 
     if (fetched.isNotEmpty()) {
@@ -547,7 +565,10 @@ class SportsMatchesRepository(
   }
 
   private fun detailsPriorityRank(cfg: SportsSourceConfig): Int = when {
+    cfg.adapterType == SportsAdapterType.YALLAKORA -> 0
+    cfg.adapterType == SportsAdapterType.FILGOAL -> 0
     cfg.adapterType == SportsAdapterType.GOAL -> 0
+    cfg.adapterType == SportsAdapterType.ESPN -> 1
     cfg.adapterType == SportsAdapterType.PROF_MATCH -> 1
     cfg.sourceRole == SportsSourceRole.SCORES -> 2
     else -> 3

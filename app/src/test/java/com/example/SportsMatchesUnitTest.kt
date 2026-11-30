@@ -12,8 +12,12 @@ import com.example.model.SportsSourceConfig
 import com.example.model.SportsSourceRole
 import com.example.model.SportsStreamOption
 import com.example.model.StreamingPortal
+import com.example.sports.EspnScoresAdapter
+import com.example.sports.FilGoalAdapter
 import com.example.sports.GoalAdapter
+import com.example.sports.KooraLiveAdapter
 import com.example.sports.LiveHdAdapter
+import com.example.sports.LivesTvHdAdapter
 import com.example.sports.ProfMatchAdapter
 import com.example.sports.SportsAdBlockPolicy
 import com.example.sports.SportsHtmlToolkit
@@ -21,7 +25,9 @@ import com.example.sports.SportsMatchMergerAndSelector
 import com.example.sports.SportsMatchesRepository
 import com.example.sports.SportsSourceAdapter
 import com.example.sports.YacineAdapter
+import com.example.sports.YacineTvProAdapter
 import com.example.sports.YallaShootAdapter
+import com.example.sports.YallakoraAdapter
 import com.example.data.AppDiagnosticsLogger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
@@ -44,31 +50,41 @@ class SportsMatchesUnitTest {
     }
 
     val defaults = SportsSourceConfig.DEFAULT_SPORTS_SOURCES
-    assertEquals(6, defaults.size)
+    assertEquals(12, defaults.size)
     assertTrue(defaults.all { it.sourceType == SourceType.SPORTS })
 
     val streamsSources = defaults.filter { it.sourceRole == SportsSourceRole.STREAMS }
     val scoresSources = defaults.filter { it.sourceRole == SportsSourceRole.SCORES }
-    assertEquals(4, streamsSources.size)
-    assertEquals(2, scoresSources.size)
+    assertEquals(7, streamsSources.size)
+    assertEquals(5, scoresSources.size)
 
     assertEquals(
       listOf(
+        "https://livestvhd.com/",
+        "https://yacinews.com/",
+        "https://yacinetvpro.site/",
+        "https://kooralive.la/",
         "https://yalla-shoot.direct/",
-        "https://egylive.tv/",
         "https://livehdfutball.live/",
-        "https://yacinews.com/"
+        "https://egylive.tv/"
       ),
       streamsSources.map { it.baseUrl }
     )
     assertEquals(
       listOf(
-        "https://prof-match.com/",
-        "https://www.goal.com/ar"
+        "https://www.yallakora.com/match-center",
+        "https://www.filgoal.com/matches",
+        "https://site.api.espn.com/apis/site/v2/sports/soccer/all/scoreboard",
+        "https://www.goal.com/ar",
+        "https://prof-match.com/"
       ),
       scoresSources.map { it.baseUrl }
     )
-    assertTrue(defaults.first { it.adapterType == SportsAdapterType.YACINE }.isExperimental)
+    assertTrue(defaults.first { it.adapterType == SportsAdapterType.YALLAKORA }.enabled)
+    assertTrue(defaults.first { it.adapterType == SportsAdapterType.FILGOAL }.enabled)
+    assertTrue(defaults.first { it.adapterType == SportsAdapterType.ESPN }.enabled)
+    assertTrue(defaults.first { it.adapterType == SportsAdapterType.GOAL }.enabled)
+    assertFalse(defaults.first { it.adapterType == SportsAdapterType.PROF_MATCH }.enabled)
     assertFalse(defaults.first { it.adapterType == SportsAdapterType.LIVE_HD }.isExperimental)
   }
 
@@ -1167,6 +1183,157 @@ class SportsMatchesUnitTest {
     val bundle = repo.fetchMatchDetailsBundle(finishedMerged)
     assertFalse(getStreamsCalled)
     assertTrue(bundle.streams.isEmpty())
+  }
+
+  @Test
+  fun yallakoraFilGoalEspnAndNewStreamAdapters_parseAndMergeU17WorldCupScoresAccurately() = runBlocking {
+    val ykCfg = SportsSourceConfig.DEFAULT_SPORTS_SOURCES.first { it.adapterType == SportsAdapterType.YALLAKORA }
+    val ykAdapter = YallakoraAdapter(ykCfg)
+    assertTrue(ykAdapter.getStreams("https://www.yallakora.com/match/1").isEmpty())
+
+    val ykHtml = """
+      <div class="matchCard matchesList">
+        <div class="title"><h2>كأس العالم تحت 17 عاما</h2></div>
+        <div class="ul">
+          <div class="item finish liItem" livescorematchid="9001">
+            <a href="/fifa-u17-world-cup/2990/match/9001">
+              <div class="allData">
+                <div class="channel icon-channel">الكأس 3</div>
+                <div class="topData">
+                  <div class="date">دور الـ 32</div>
+                  <div class="matchStatus"><span>انتهت</span></div>
+                </div>
+                <div class="teamCntnr">
+                  <div class="teamsData">
+                    <div class="teams teamA"><img src="https://media.gemini.media/img/yallakora/IOSTeams/120/italy.png"/><p>إيطاليا</p></div>
+                    <div class="MResult"><span class="score">3</span><span>-</span><span class="score">0</span><span class="time">14:30</span></div>
+                    <div class="teams teamB"><img src="https://media.gemini.media/img/yallakora/IOSTeams/120/tajik.png"/><p>طاجيكستان</p></div>
+                  </div>
+                </div>
+              </div>
+            </a>
+          </div>
+          <div class="item now liItem" livescorematchid="9002">
+            <a href="/fifa-u17-world-cup/2990/match/9002">
+              <div class="allData">
+                <div class="channel icon-channel">الكأس 8</div>
+                <div class="topData">
+                  <div class="date">دور الـ 32</div>
+                  <div class="matchStatus"><span>مباشر</span></div>
+                </div>
+                <div class="teamCntnr">
+                  <div class="teamsData">
+                    <div class="teams teamA"><img src="https://media.gemini.media/img/yallakora/IOSTeams/120/brazil.png"/><p>البرازيل</p></div>
+                    <div class="MResult"><span class="score">4</span><span>-</span><span class="score">0</span><span class="time">15:00</span></div>
+                    <div class="teams teamB"><img src="https://media.gemini.media/img/yallakora/IOSTeams/120/moz.png"/><p>موزمبيق</p></div>
+                  </div>
+                </div>
+              </div>
+            </a>
+          </div>
+        </div>
+      </div>
+    """.trimIndent()
+
+    val ykMatches = ykAdapter.parseMatchesDocument(Jsoup.parse(ykHtml, ykCfg.baseUrl))
+    assertEquals(2, ykMatches.size)
+    assertEquals(MatchStatus.FINISHED, ykMatches[0].status)
+    assertEquals(3, ykMatches[0].homeScore)
+    assertEquals(0, ykMatches[0].awayScore)
+    assertEquals(MatchStatus.LIVE, ykMatches[1].status)
+    assertEquals(4, ykMatches[1].homeScore)
+    assertEquals(0, ykMatches[1].awayScore)
+
+    // FilGoal parsing check
+    val fgCfg = SportsSourceConfig.DEFAULT_SPORTS_SOURCES.first { it.adapterType == SportsAdapterType.FILGOAL }
+    val fgAdapter = FilGoalAdapter(fgCfg)
+    val fgHtml = """
+      <div id="match-list-viewer">
+        <div class="mc-block">
+          <h6><a>كأس العالم للناشئين</a></h6>
+          <div class="cin_cntnr">
+            <div class="c-i-next" data-match-id="8001">
+              <div class="f"><img data-src="//media.filgoal.com/croatia.png"/><strong>كرواتيا</strong><b class="a">2</b></div>
+              <div class="m"><span class="status">انتهت</span></div>
+              <div class="s"><img data-src="//media.filgoal.com/uruguay.png"/><strong>أوروجواي</strong><b class="a">2</b></div>
+              <div class="clear"></div>
+              <div class="match-aux"><span>30-11-2026 - 14:30</span></div>
+              <a href="/matches/8001">تفاصيل</a>
+            </div>
+          </div>
+        </div>
+      </div>
+    """.trimIndent()
+    val fgMatches = fgAdapter.parseMatchesDocument(Jsoup.parse(fgHtml, fgCfg.baseUrl))
+    assertEquals(1, fgMatches.size)
+    assertEquals(2, fgMatches[0].homeScore)
+    assertEquals(2, fgMatches[0].awayScore)
+
+    //LivesTV HD XOR-Hex decoding check ("AlbaSport2025!@#")
+    val livesCfg = SportsSourceConfig.DEFAULT_SPORTS_SOURCES.first { it.adapterType == SportsAdapterType.LIVESTV_HD }
+    val livesAdapter = LivesTvHdAdapter(livesCfg)
+    val targetUrl = "https://livestvhd.com/matches/brazil-vs-mozambique/"
+    val keyBytes = "AlbaSport2025!@#".toByteArray(Charsets.UTF_8)
+    val encHex = targetUrl.toByteArray(Charsets.UTF_8).mapIndexed { i, b ->
+      "%02x".format((b.toInt() and 0xFF) xor (keyBytes[i % keyBytes.size].toInt() and 0xFF))
+    }.joinToString("")
+    assertEquals(targetUrl, LivesTvHdAdapter.decodeAlbaXorHex(encHex))
+
+    val livesHtml = """
+      <div class="AY_Match">
+        <div class="AY_Inn">
+          <div class="MT_Team TM1"><div class="TM_Logo"><img data-src="https://livestvhd.com/br.png"/></div><div class="TM_Name">البرازيل تحت 17</div></div>
+          <div class="MT_Data"><span class="MT_Time">3:00 pm</span><div class="MT_Result"><span class="RS-goals">0</span><span>-</span><span class="RS-goals">0</span></div><div class="MT_Stat live">مباشر</div></div>
+          <div class="MT_Team TM2"><div class="TM_Logo"><img data-src="https://livestvhd.com/mz.png"/></div><div class="TM_Name">موزمبيق تحت 17</div></div>
+        </div>
+        <div class="MT_Mask" data-enc="$encHex"></div>
+      </div>
+      <div class="AY_Match">
+        <div class="AY_Inn">
+          <div class="MT_Team TM1"><div class="TM_Name">إيطاليا تحت 17</div></div>
+          <div class="MT_Data"><span class="MT_Time">2:30 pm</span><div class="MT_Result"><span class="RS-goals">0</span><span>-</span><span class="RS-goals">0</span></div><div class="MT_Stat finished">انتهت</div></div>
+          <div class="MT_Team TM2"><div class="TM_Name">طاجيكستان تحت 17</div></div>
+        </div>
+        <div class="MT_Mask" data-enc="$encHex"></div>
+      </div>
+      <div class="AY_Match">
+        <div class="AY_Inn">
+          <div class="MT_Team TM1"><div class="TM_Name">كرواتيا تحت 17</div></div>
+          <div class="MT_Data"><span class="MT_Time">2:30 pm</span><div class="MT_Result"><span class="RS-goals">0</span><span>-</span><span class="RS-goals">0</span></div><div class="MT_Stat finished">انتهت</div></div>
+          <div class="MT_Team TM2"><div class="TM_Name">أوروغواي تحت 17</div></div>
+        </div>
+        <div class="MT_Mask" data-enc="$encHex"></div>
+      </div>
+    """.trimIndent()
+    val livesMatches = livesAdapter.parseMatchesDocument(Jsoup.parse(livesHtml, livesCfg.baseUrl))
+    assertEquals(3, livesMatches.size)
+    assertEquals(targetUrl, livesMatches[0].matchUrl)
+
+    // Merge Yallakora + FilGoal (without "تحت 17" in team names) with LivesTV HD (with "تحت 17" and 0-0 scores)
+    val merged = SportsMatchMergerAndSelector.mergeAndSortMatches(ykMatches + fgMatches + livesMatches)
+    assertEquals(3, merged.size)
+
+    val brazilMerged = merged.first { it.status == MatchStatus.LIVE }
+    assertEquals(4, brazilMerged.homeScore)
+    assertEquals(0, brazilMerged.awayScore)
+    assertEquals("Yallakora", brazilMerged.scoreSource)
+    assertTrue(brazilMerged.hasStreams)
+
+    val italyMerged = merged.first {
+      SportsMatchMergerAndSelector.normalizeTeamName(it.homeTeam) == "italy" ||
+        SportsMatchMergerAndSelector.normalizeTeamName(it.awayTeam) == "italy"
+    }
+    assertEquals(3, italyMerged.homeScore)
+    assertEquals(0, italyMerged.awayScore)
+    assertEquals("Yallakora", italyMerged.scoreSource)
+
+    val croatiaMerged = merged.first {
+      SportsMatchMergerAndSelector.normalizeTeamName(it.homeTeam) == "croatia" ||
+        SportsMatchMergerAndSelector.normalizeTeamName(it.awayTeam) == "croatia"
+    }
+    assertEquals(2, croatiaMerged.homeScore)
+    assertEquals(2, croatiaMerged.awayScore)
+    assertEquals("FilGoal", croatiaMerged.scoreSource)
   }
 
   private object UnsafePrefsHolder {

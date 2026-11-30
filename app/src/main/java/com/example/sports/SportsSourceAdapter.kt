@@ -384,11 +384,15 @@ object SportsHtmlToolkit {
     "yyyy-MM-dd'T'HH:mm:ss'Z'",
     "yyyy-MM-dd'T'HH:mm'Z'",
     "yyyy-MM-dd'T'HH:mm:ss",
-    "yyyy-MM-dd'T'HH:mm"
+    "yyyy-MM-dd'T'HH:mm",
+    "dd-MM-yyyy'T'HH:mm",
+    "dd/MM/yyyy'T'HH:mm"
   )
 
   private fun parseIsoTimestamp(raw: String, fallbackTz: TimeZone): Long {
-    val normalized = raw.trim().replace(" ", "T")
+    val normalized = raw.trim()
+      .replace(Regex("\\s+-\\s+"), "T")
+      .replace(" ", "T")
     for (pattern in ISO_PATTERNS) {
       try {
         val sdf = SimpleDateFormat(pattern, Locale.US).apply {
@@ -446,6 +450,7 @@ object SportsHtmlToolkit {
       combined.contains("الشوط") ||
       combined.contains("استراحة") ||
       combined.contains("استراحه") ||
+      combined.contains("بعد قليل") && cssClasses.lowercase().contains("live") ||
       combined.contains("live") ||
       combined.contains("inplay") ||
       combined.contains("started") && !combined.contains("not-started") && !combined.contains("not_started") ||
@@ -504,8 +509,9 @@ object SportsHtmlToolkit {
 
   /**
    * Attempts to extract a direct `.m3u8` / `.mp4` stream URL from an embed or server page
-   * (following up to 2 nested player iframes) so playback runs inside NativeTvExoPlayer
-   * whenever possible, falling back to the hardened Sports WebView only if no direct stream exists.
+   * (following up to 3 nested player iframes: e.g. Match Page -> albaplayer/yallaplayer -> splayer/Live2.php)
+   * so playback runs inside NativeTvExoPlayer whenever possible, falling back to the hardened Sports WebView
+   * only if no direct stream exists.
    */
   suspend fun extractDirectStreamFromEmbed(
     embedUrl: String,
@@ -528,7 +534,7 @@ object SportsHtmlToolkit {
       )
     }
 
-    if (depth > 2) {
+    if (depth > 3) {
       return@withContext ResolvedSportsStream(
         playbackUrl = cleanUrl,
         refererUrl = refererUrl.ifBlank { cleanUrl },
@@ -558,6 +564,11 @@ object SportsHtmlToolkit {
           put("Referer", cleanUrl)
           if (origin.isNotBlank()) put("Origin", origin)
         }
+        AppDiagnosticsLogger.log(
+          tag = "Matches",
+          message = "Extracted direct sports stream [$sourceName] depth=$depth stream=$direct referer=$cleanUrl",
+          isError = false
+        )
         return@withContext ResolvedSportsStream(
           playbackUrl = direct,
           refererUrl = cleanUrl,
@@ -566,20 +577,30 @@ object SportsHtmlToolkit {
         )
       }
 
-      if (depth < 2) {
+      if (depth < 3) {
         val doc = withContext(Dispatchers.Default) { Jsoup.parse(html, cleanUrl) }
-        val nestedIframe = doc.select("iframe[src], iframe[data-src]")
+        val nestedIframes = doc.select("iframe[src], iframe[data-src]")
           .mapNotNull { el ->
             val raw = el.attr("src").ifBlank { el.attr("data-src") }
             val resolved = resolveUrl(cleanUrl, raw)
             resolved.takeIf {
               it.startsWith("http", ignoreCase = true) &&
+                !it.equals(cleanUrl, ignoreCase = true) &&
                 !SportsAdBlockPolicy.isBlockedAdRequest(it, SportsAdBlockPolicy.DEFAULT_AD_BLOCK_DOMAINS, true)
             }
           }
-          .firstOrNull { !it.equals(cleanUrl, ignoreCase = true) }
+          .distinct()
+          .sortedBy { url ->
+            val lower = url.lowercase()
+            when {
+              lower.contains("splayer") || lower.contains("live") || lower.contains("player") ||
+                lower.contains("albaplayer") || lower.contains("yallaplayer") || lower.contains("embed") -> 0
+              else -> 1
+            }
+          }
+          .take(3)
 
-        if (!nestedIframe.isNullOrBlank()) {
+        for (nestedIframe in nestedIframes) {
           val nestedResult = extractDirectStreamFromEmbed(
             embedUrl = nestedIframe,
             refererUrl = cleanUrl,
@@ -607,6 +628,11 @@ object SportsHtmlToolkit {
     )
   }
 
+  private val PROTO_RELATIVE_M3U8_REGEX =
+    Regex("""["'](//[^\s"'<>\\`]+\.m3u8(?:\?[^\s"'<>\\`]*)?)["']""", RegexOption.IGNORE_CASE)
+  private val ATOB_B64_REGEX =
+    Regex("""atob\(\s*["']([A-Za-z0-9+/=]{16,})["']\s*\)""", RegexOption.IGNORE_CASE)
+
   fun findDirectMediaUrlInHtml(html: String, baseUrl: String): String {
     if (html.isBlank()) return ""
     val unescaped = html
@@ -618,6 +644,11 @@ object SportsHtmlToolkit {
       .firstOrNull { !SportsAdBlockPolicy.isBlockedAdRequest(it, SportsAdBlockPolicy.DEFAULT_AD_BLOCK_DOMAINS, true) }
       ?.let { return it }
 
+    PROTO_RELATIVE_M3U8_REGEX.findAll(unescaped)
+      .map { "https:${it.groupValues[1].trimEnd(',', ';', ')', ']')}" }
+      .firstOrNull { !SportsAdBlockPolicy.isBlockedAdRequest(it, SportsAdBlockPolicy.DEFAULT_AD_BLOCK_DOMAINS, true) }
+      ?.let { return it }
+
     DIRECT_MP4_REGEX.findAll(unescaped)
       .map { it.value.trimEnd(',', ';', ')', ']') }
       .firstOrNull { !it.contains("preview", ignoreCase = true) && !SportsAdBlockPolicy.isBlockedAdRequest(it, SportsAdBlockPolicy.DEFAULT_AD_BLOCK_DOMAINS, true) }
@@ -626,6 +657,22 @@ object SportsHtmlToolkit {
     val relM3u8 = RELATIVE_M3U8_REGEX.find(unescaped)?.groupValues?.getOrNull(1)
     if (!relM3u8.isNullOrBlank()) {
       return resolveUrl(baseUrl, relM3u8)
+    }
+
+    for (m in ATOB_B64_REGEX.findAll(unescaped)) {
+      val b64 = m.groupValues[1]
+      try {
+        val decoded = String(java.util.Base64.getDecoder().decode(b64), Charsets.UTF_8)
+        if (decoded.contains(".m3u8", ignoreCase = true) || decoded.contains(".mp4", ignoreCase = true)) {
+          val inner = DIRECT_M3U8_REGEX.find(decoded)?.value
+            ?: DIRECT_MP4_REGEX.find(decoded)?.value
+            ?: if (decoded.startsWith("http", ignoreCase = true) || decoded.startsWith("//")) resolveUrl(baseUrl, decoded.trim()) else ""
+          if (inner.isNotBlank() && !SportsAdBlockPolicy.isBlockedAdRequest(inner, SportsAdBlockPolicy.DEFAULT_AD_BLOCK_DOMAINS, true)) {
+            return inner
+          }
+        }
+      } catch (_: Throwable) {
+      }
     }
 
     return ""

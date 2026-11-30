@@ -36,8 +36,14 @@ enum class SportsAdapterType(
   EGY_LIVE("egy_live", "EgyLive", SportsSourceRole.STREAMS),
   LIVE_HD("live_hd", "LiveHD", SportsSourceRole.STREAMS),
   YACINE("yacine", "Yacine", SportsSourceRole.STREAMS),
-  PROF_MATCH("prof_match", "Prof Match", SportsSourceRole.SCORES),
+  LIVESTV_HD("livestv_hd", "LivesTV HD", SportsSourceRole.STREAMS),
+  YACINE_TV_PRO("yacine_tv_pro", "Yacine TV Pro", SportsSourceRole.STREAMS),
+  KOORA_LIVE("koora_live", "KooraLive", SportsSourceRole.STREAMS),
+  YALLAKORA("yallakora", "Yallakora", SportsSourceRole.SCORES),
+  FILGOAL("filgoal", "FilGoal", SportsSourceRole.SCORES),
+  ESPN("espn", "ESPN", SportsSourceRole.SCORES),
   GOAL("goal", "Goal", SportsSourceRole.SCORES),
+  PROF_MATCH("prof_match", "Prof Match", SportsSourceRole.SCORES),
   GENERIC("generic", "مصدر رياضي مخصص", SportsSourceRole.STREAMS);
 
   companion object {
@@ -48,6 +54,12 @@ enum class SportsAdapterType(
     fun inferFromUrl(url: String): SportsAdapterType {
       val lower = url.lowercase()
       return when {
+        lower.contains("yallakora") -> YALLAKORA
+        lower.contains("filgoal") -> FILGOAL
+        lower.contains("espn.com") -> ESPN
+        lower.contains("livestvhd") -> LIVESTV_HD
+        lower.contains("yacinetvpro") || lower.contains("yacinefootball") -> YACINE_TV_PRO
+        lower.contains("kooralive") -> KOORA_LIVE
         lower.contains("yalla-shoot") || lower.contains("yallashoot") -> YALLA_SHOOT
         lower.contains("egylive") || lower.contains("egy-live") -> EGY_LIVE
         lower.contains("livehdfutball") || lower.contains("livehd") -> LIVE_HD
@@ -74,32 +86,13 @@ data class SportsSourceConfig(
 ) {
   companion object {
     val DEFAULT_SPORTS_SOURCES: List<SportsSourceConfig> = listOf(
+      // STREAMS Sources
       SportsSourceConfig(
-        id = "sports_yalla_shoot",
-        name = "Yalla Shoot",
-        baseUrl = "https://yalla-shoot.direct/",
+        id = "sports_livestvhd",
+        name = "LivesTV HD",
+        baseUrl = "https://livestvhd.com/",
         enabled = true,
-        adapterType = SportsAdapterType.YALLA_SHOOT,
-        sourceRole = SportsSourceRole.STREAMS,
-        isExperimental = false,
-        sourceType = SourceType.SPORTS
-      ),
-      SportsSourceConfig(
-        id = "sports_egylive",
-        name = "EgyLive",
-        baseUrl = "https://egylive.tv/",
-        enabled = true,
-        adapterType = SportsAdapterType.EGY_LIVE,
-        sourceRole = SportsSourceRole.STREAMS,
-        isExperimental = false,
-        sourceType = SourceType.SPORTS
-      ),
-      SportsSourceConfig(
-        id = "sports_livehd",
-        name = "LiveHD",
-        baseUrl = "https://livehdfutball.live/",
-        enabled = true,
-        adapterType = SportsAdapterType.LIVE_HD,
+        adapterType = SportsAdapterType.LIVESTV_HD,
         sourceRole = SportsSourceRole.STREAMS,
         isExperimental = false,
         sourceType = SourceType.SPORTS
@@ -115,11 +108,82 @@ data class SportsSourceConfig(
         sourceType = SourceType.SPORTS
       ),
       SportsSourceConfig(
-        id = "sports_prof_match",
-        name = "Prof Match",
-        baseUrl = "https://prof-match.com/",
+        id = "sports_yacine_tv_pro",
+        name = "Yacine TV Pro",
+        baseUrl = "https://yacinetvpro.site/",
         enabled = true,
-        adapterType = SportsAdapterType.PROF_MATCH,
+        adapterType = SportsAdapterType.YACINE_TV_PRO,
+        sourceRole = SportsSourceRole.STREAMS,
+        isExperimental = false,
+        sourceType = SourceType.SPORTS
+      ),
+      SportsSourceConfig(
+        id = "sports_kooralive",
+        name = "KooraLive",
+        baseUrl = "https://kooralive.la/",
+        enabled = true,
+        adapterType = SportsAdapterType.KOORA_LIVE,
+        sourceRole = SportsSourceRole.STREAMS,
+        isExperimental = false,
+        sourceType = SourceType.SPORTS
+      ),
+      SportsSourceConfig(
+        id = "sports_yalla_shoot",
+        name = "Yalla Shoot",
+        baseUrl = "https://yalla-shoot.direct/",
+        enabled = true,
+        adapterType = SportsAdapterType.YALLA_SHOOT,
+        sourceRole = SportsSourceRole.STREAMS,
+        isExperimental = false,
+        sourceType = SourceType.SPORTS
+      ),
+      SportsSourceConfig(
+        id = "sports_livehd",
+        name = "LiveHD",
+        baseUrl = "https://livehdfutball.live/",
+        enabled = true,
+        adapterType = SportsAdapterType.LIVE_HD,
+        sourceRole = SportsSourceRole.STREAMS,
+        isExperimental = false,
+        sourceType = SourceType.SPORTS
+      ),
+      SportsSourceConfig(
+        id = "sports_egylive",
+        name = "EgyLive",
+        baseUrl = "https://egylive.tv/",
+        enabled = true,
+        adapterType = SportsAdapterType.EGY_LIVE,
+        sourceRole = SportsSourceRole.STREAMS,
+        isExperimental = false,
+        sourceType = SourceType.SPORTS
+      ),
+      // Official SCORES Sources (Yallakora + FilGoal + ESPN + Goal)
+      SportsSourceConfig(
+        id = "sports_yallakora",
+        name = "Yallakora",
+        baseUrl = "https://www.yallakora.com/match-center",
+        enabled = true,
+        adapterType = SportsAdapterType.YALLAKORA,
+        sourceRole = SportsSourceRole.SCORES,
+        isExperimental = false,
+        sourceType = SourceType.SPORTS
+      ),
+      SportsSourceConfig(
+        id = "sports_filgoal",
+        name = "FilGoal",
+        baseUrl = "https://www.filgoal.com/matches",
+        enabled = true,
+        adapterType = SportsAdapterType.FILGOAL,
+        sourceRole = SportsSourceRole.SCORES,
+        isExperimental = false,
+        sourceType = SourceType.SPORTS
+      ),
+      SportsSourceConfig(
+        id = "sports_espn",
+        name = "ESPN",
+        baseUrl = "https://site.api.espn.com/apis/site/v2/sports/soccer/all/scoreboard",
+        enabled = true,
+        adapterType = SportsAdapterType.ESPN,
         sourceRole = SportsSourceRole.SCORES,
         isExperimental = false,
         sourceType = SourceType.SPORTS
@@ -130,6 +194,16 @@ data class SportsSourceConfig(
         baseUrl = "https://www.goal.com/ar",
         enabled = true,
         adapterType = SportsAdapterType.GOAL,
+        sourceRole = SportsSourceRole.SCORES,
+        isExperimental = false,
+        sourceType = SourceType.SPORTS
+      ),
+      SportsSourceConfig(
+        id = "sports_prof_match",
+        name = "Prof Match",
+        baseUrl = "https://prof-match.com/",
+        enabled = false,
+        adapterType = SportsAdapterType.PROF_MATCH,
         sourceRole = SportsSourceRole.SCORES,
         isExperimental = false,
         sourceType = SourceType.SPORTS

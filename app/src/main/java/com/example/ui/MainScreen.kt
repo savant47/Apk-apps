@@ -3319,14 +3319,50 @@ fun MainScreen(
                     isLaunchingSportsStream = true
                     scope.launch {
                       try {
-                        val resolved = sportsViewModel.resolvePlayableStream(chosenStream)
+                        val candidateQueue = listOf(chosenStream) + allStreams.filter { it.id != chosenStream.id }
+                        var selectedCandidate: SportsStreamOption? = null
+                        var selectedResolved: com.example.model.ResolvedSportsStream? = null
+                        var firstFallbackCandidate: SportsStreamOption? = null
+                        var firstFallbackResolved: com.example.model.ResolvedSportsStream? = null
+
+                        for (candidate in candidateQueue) {
+                          try {
+                            val resolved = sportsViewModel.resolvePlayableStream(candidate)
+                            if (resolved.isDirectMedia && resolved.playbackUrl.isNotBlank()) {
+                              selectedCandidate = candidate
+                              selectedResolved = resolved
+                              break
+                            } else if (firstFallbackCandidate == null && resolved.playbackUrl.isNotBlank()) {
+                              firstFallbackCandidate = candidate
+                              firstFallbackResolved = resolved
+                            }
+                          } catch (e: Throwable) {
+                            AppDiagnosticsLogger.log(
+                              tag = "Matches",
+                              message = "Server resolution failed for [${candidate.sourceName} • ${candidate.serverName}]: ${e.message}",
+                              isError = true
+                            )
+                          }
+                        }
+
+                        val finalStream = selectedCandidate ?: firstFallbackCandidate ?: chosenStream
+                        val finalResolved = selectedResolved ?: firstFallbackResolved ?: sportsViewModel.resolvePlayableStream(chosenStream)
+
+                        if (finalStream.id != chosenStream.id) {
+                          Toast.makeText(
+                            context,
+                            "تم التبديل تلقائياً إلى ${finalStream.sourceName} • ${finalStream.serverName}",
+                            Toast.LENGTH_SHORT
+                          ).show()
+                        }
+
                         activeSportsPlayback = ActiveSportsPlayback(
                           matchTitle = "${activeMatch.homeTeam} × ${activeMatch.awayTeam}",
-                          streamOption = chosenStream,
-                          playbackUrl = resolved.playbackUrl,
-                          refererUrl = resolved.refererUrl,
-                          isDirectMedia = resolved.isDirectMedia,
-                          headers = resolved.headers,
+                          streamOption = finalStream,
+                          playbackUrl = finalResolved.playbackUrl,
+                          refererUrl = finalResolved.refererUrl,
+                          isDirectMedia = finalResolved.isDirectMedia,
+                          headers = finalResolved.headers,
                           allStreams = allStreams
                         )
                       } catch (t: Throwable) {
@@ -3871,16 +3907,62 @@ fun MainScreen(
           audioBoostPercent = audioBoostPercent,
           onAudioBoostChanged = { pct -> repository.setAudioBoostPercent(pct) },
           onFallbackToWebPlayer = {
-            // Seamlessly fall back to hardened SportsEmbedWebViewPlayer using original embed URL
-            val embedFallback = sportsPlayback.streamOption.streamUrl
-            if (embedFallback.isNotBlank() && !embedFallback.equals(sportsPlayback.playbackUrl, ignoreCase = true)) {
-              activeSportsPlayback = sportsPlayback.copy(
-                playbackUrl = embedFallback,
-                isDirectMedia = false
-              )
+            val currentIdx = sportsPlayback.allStreams.indexOfFirst { it.id == sportsPlayback.streamOption.id }
+            val remainingServers = if (currentIdx >= 0 && currentIdx + 1 < sportsPlayback.allStreams.size) {
+              sportsPlayback.allStreams.subList(currentIdx + 1, sportsPlayback.allStreams.size)
             } else {
-              Toast.makeText(context, "المصدر مش شغال، جرب سيرفر آخر", Toast.LENGTH_SHORT).show()
-              closeSportsPlayback()
+              emptyList()
+            }
+            if (remainingServers.isNotEmpty()) {
+              scope.launch {
+                var switched = false
+                for (nextOption in remainingServers) {
+                  try {
+                    val nextResolved = sportsViewModel.resolvePlayableStream(nextOption)
+                    if (nextResolved.playbackUrl.isNotBlank()) {
+                      Toast.makeText(
+                        context,
+                        "جاري التبديل تلقائياً إلى ${nextOption.sourceName} • ${nextOption.serverName}...",
+                        Toast.LENGTH_SHORT
+                      ).show()
+                      activeSportsPlayback = sportsPlayback.copy(
+                        streamOption = nextOption,
+                        playbackUrl = nextResolved.playbackUrl,
+                        refererUrl = nextResolved.refererUrl,
+                        isDirectMedia = nextResolved.isDirectMedia,
+                        headers = nextResolved.headers
+                      )
+                      switched = true
+                      break
+                    }
+                  } catch (_: Throwable) {
+                  }
+                }
+                if (!switched) {
+                  val embedFallback = sportsPlayback.streamOption.streamUrl
+                  if (embedFallback.isNotBlank() && !embedFallback.equals(sportsPlayback.playbackUrl, ignoreCase = true)) {
+                    activeSportsPlayback = sportsPlayback.copy(
+                      playbackUrl = embedFallback,
+                      isDirectMedia = false
+                    )
+                  } else {
+                    Toast.makeText(context, "المصدر مش شغال، جرب سيرفر آخر", Toast.LENGTH_SHORT).show()
+                    closeSportsPlayback()
+                  }
+                }
+              }
+            } else {
+              // Seamlessly fall back to hardened SportsEmbedWebViewPlayer using original embed URL
+              val embedFallback = sportsPlayback.streamOption.streamUrl
+              if (embedFallback.isNotBlank() && !embedFallback.equals(sportsPlayback.playbackUrl, ignoreCase = true)) {
+                activeSportsPlayback = sportsPlayback.copy(
+                  playbackUrl = embedFallback,
+                  isDirectMedia = false
+                )
+              } else {
+                Toast.makeText(context, "المصدر مش شغال، جرب سيرفر آخر", Toast.LENGTH_SHORT).show()
+                closeSportsPlayback()
+              }
             }
           },
           modifier = Modifier.fillMaxSize()

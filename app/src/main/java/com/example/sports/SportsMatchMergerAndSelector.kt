@@ -19,6 +19,8 @@ private val DIACRITICS_REGEX = Regex("[\u064B-\u065F\u0670\u0640]")
 private val NON_ALNUM_ARABIC_REGEX = Regex("[^a-z0-9\\u0621-\\u064A]+")
 private val CLUB_AFFIX_REGEX =
   Regex("(?:^|\\s)(?:نادي|فريق|منتخب|fc|cf|sc|ac|afc|ssc|rcd|vfb|vfl|ogc|sl|ss|as|tsg|rb|sv|fsv|bsc|club)(?=\\s|$)")
+private val AGE_GROUP_AFFIX_REGEX =
+  Regex("(?:^|\\s)(?:تحت\\s*\\d{1,2}|u\\s*-?\\s*\\d{1,2}|under\\s*\\d{1,2}|للناشئين|الناشئين|للشباب|الشباب\\s+تحت|عاما|سنه|سنة)(?=\\s|$)")
 private val DEFINITE_AL_REGEX = Regex("(?:^|\\s)ال(?=[\\u0621-\\u064A]{2,})")
 private val WHITESPACE_REGEX = Regex("\\s+")
 private val LOGO_SUFFIX_REGEX = Regex("[-_](?:logo|crest|badge|icon|\\d+x\\d+)$")
@@ -43,11 +45,13 @@ private fun precompileBaseNormalizeRaw(raw: String): String {
     .replace('ؤ', 'و')
     .replace('ئ', 'ي')
     .replace(NON_ALNUM_ARABIC_REGEX, " ")
+    .replace(AGE_GROUP_AFFIX_REGEX, " ")
     .replace(CLUB_AFFIX_REGEX, " ")
     .replace(WHITESPACE_REGEX, " ")
     .trim()
 
   s = s.replace(DEFINITE_AL_REGEX, " ")
+    .replace(AGE_GROUP_AFFIX_REGEX, " ")
     .replace(WHITESPACE_REGEX, " ")
     .trim()
 
@@ -223,13 +227,22 @@ private val PRECOMPILED_TEAM_ALIASES: Map<String, String> = buildMap {
   register("ajax", "أياكس", "اياكس", "أياكس أمستردام", "ajax", "ajax amsterdam")
   register("psv", "آيندهوفن", "ايندهوفن", "psv", "psv eindhoven")
   register("feyenoord", "فينورد", "feyenoord")
-  register("galatasaray", "جالطة سراي", "غلطة سراي", "galatasaray")
+  register("galatasaray", "جالطة سراي", "جلطة سراي", "غلطة سراي", "galatasaray")
   register("fenerbahce", "فنربخشة", "فنربخشه", "fenerbahce")
-  register("besiktas", "بشكتاش", "besiktas")
+  register("besiktas", "بشكتاش", "بيشكتاش", "besiktas")
+  register("trabzonspor", "طرابزون سبور", "طرابزون", "trabzonspor")
+  register("goztepe", "غوز تبة", "جوزتيبي", "غوزتيبي", "goztepe")
+  register("lecce", "ليتشي", "ليتشى", "lecce", "us lecce")
+  register("cagliari", "كالياري", "كاليارى", "cagliari")
+  register("espanyol", "إسبانيول", "اسبانيول", "espanyol", "rcd espanyol")
+  register("ir tanger", "اتحاد طنجة", "إتحاد طنجة", "ir tanger", "ittihad tanger")
+  register("hassania agadir", "حسنية أكادير", "حسنية اكادير", "حسنية أغادير", "hassania agadir", "husa")
+  register("union touarga", "اتحاد تواركة", "إتحاد تواركة", "union touarga", "uts rabat")
+  register("kawkab marrakech", "الكوكب المراكشي", "كوكب مراكش", "kawkab marrakech", "kacm")
   register("celtic", "سلتيك", "سيلتيك", "celtic")
   register("rangers", "رينجرز", "rangers")
 
-  // National teams
+  // National teams (World Cup, U17/U20/U23 World Cup, Arab, African, European, Asian, Americas)
   register("egypt", "مصر", "منتخب مصر", "egypt")
   register("saudi arabia", "السعودية", "السعوديه", "منتخب السعودية", "saudi arabia", "ksa")
   register("morocco", "المغرب", "منتخب المغرب", "morocco")
@@ -244,6 +257,11 @@ private val PRECOMPILED_TEAM_ALIASES: Map<String, String> = buildMap {
   register("oman", "عمان", "عُمان", "oman")
   register("bahrain", "البحرين", "bahrain")
   register("kuwait", "الكويت", "kuwait")
+  register("lebanon", "لبنان", "lebanon")
+  register("libya", "ليبيا", "libya")
+  register("sudan", "السودان", "sudan")
+  register("mauritania", "موريتانيا", "mauritania")
+  register("yemen", "اليمن", "yemen")
   register("argentina", "الأرجنتين", "الارجنتين", "argentina")
   register("brazil", "البرازيل", "brazil")
   register("france", "فرنسا", "france")
@@ -255,17 +273,61 @@ private val PRECOMPILED_TEAM_ALIASES: Map<String, String> = buildMap {
   register("netherlands", "هولندا", "netherlands", "holland")
   register("belgium", "بلجيكا", "belgium")
   register("croatia", "كرواتيا", "croatia")
-  register("uruguay", "أوروجواي", "اوروجواي", "أوروغواي", "uruguay")
+  register("uruguay", "أوروجواي", "اوروجواي", "أوروغواي", "اوروغواي", "uruguay")
   register("colombia", "كولومبيا", "colombia")
-  register("usa", "أمريكا", "الولايات المتحدة", "usa", "united states")
+  register("chile", "تشيلي", "تشيلى", "شيلي", "chile")
+  register("paraguay", "باراجواي", "باراغواي", "باراجواى", "paraguay")
+  register("venezuela", "فنزويلا", "venezuela")
+  register("ecuador", "الإكوادور", "الاكوادور", "ecuador")
+  register("peru", "بيرو", "peru")
+  register("bolivia", "بوليفيا", "bolivia")
+  register("usa", "أمريكا", "امريكا", "الولايات المتحدة", "usa", "united states")
   register("mexico", "المكسيك", "mexico")
+  register("canada", "كندا", "canada")
+  register("panama", "بنما", "panama")
+  register("costa rica", "كوستاريكا", "costa rica")
+  register("honduras", "هندوراس", "honduras")
+  register("el salvador", "السلفادور", "el salvador")
+  register("haiti", "هايتي", "هايتى", "haiti")
   register("japan", "اليابان", "japan")
   register("south korea", "كوريا الجنوبية", "south korea", "korea republic")
+  register("north korea", "كوريا الشمالية", "north korea", "korea dpr")
+  register("uzbekistan", "أوزبكستان", "اوزبكستان", "أوزباكستان", "اوزباكستان", "uzbekistan")
+  register("tajikistan", "طاجيكستان", "طاجكستان", "tajikistan")
+  register("indonesia", "إندونيسيا", "اندونيسيا", "indonesia")
+  register("australia", "أستراليا", "استراليا", "australia")
+  register("new zealand", "نيوزيلندا", "نيوزلندا", "new zealand")
+  register("iran", "إيران", "ايران", "iran")
+  register("new caledonia", "كاليدونيا الجديدة", "new caledonia")
+  register("fiji", "فيجي", "فيجى", "fiji")
   register("senegal", "السنغال", "senegal")
   register("nigeria", "نيجيريا", "nigeria")
   register("ivory coast", "كوت ديفوار", "ساحل العاج", "ivory coast", "cote d ivoire")
   register("cameroon", "الكاميرون", "cameroon")
   register("ghana", "غانا", "ghana")
+  register("mozambique", "موزمبيق", "موزامبيق", "mozambique")
+  register("burkina faso", "بوركينا فاسو", "burkina faso")
+  register("mali", "مالي", "مالى", "mali")
+  register("zambia", "زامبيا", "zambia")
+  register("uganda", "أوغندا", "اوغندا", "uganda")
+  register("south africa", "جنوب أفريقيا", "جنوب افريقيا", "south africa")
+  register("angola", "أنجولا", "انجولا", "أنغولا", "angola")
+  register("dr congo", "الكونغو", "الكونغو الديمقراطية", "dr congo", "congo dr")
+  register("guinea", "غينيا", "guinea")
+  register("tanzania", "تنزانيا", "tanzania")
+  register("ireland", "أيرلندا", "ايرلندا", "جمهورية أيرلندا", "ireland", "republic of ireland")
+  register("austria", "النمسا", "austria")
+  register("switzerland", "سويسرا", "switzerland")
+  register("czechia", "التشيك", "جمهورية التشيك", "czechia", "czech republic")
+  register("poland", "بولندا", "poland")
+  register("denmark", "الدنمارك", "الدنمرك", "denmark")
+  register("sweden", "السويد", "sweden")
+  register("norway", "النرويج", "norway")
+  register("serbia", "صربيا", "serbia")
+  register("turkey", "تركيا", "turkey", "turkiye")
+  register("ukraine", "أوكرانيا", "اوكرانيا", "ukraine")
+  register("scotland", "اسكتلندا", "إسكتلندا", "scotland")
+  register("wales", "ويلز", "wales")
 }
 
 /**
@@ -355,17 +417,20 @@ object SportsMatchMergerAndSelector {
 
   /**
    * Score & status source priority:
-   * 0 = Goal (SCORES)
-   * 1 = Prof Match (SCORES)
+   * 0 = Official Arabic/Global Authorities: Yallakora, FilGoal, Goal (SCORES)
+   * 1 = ESPN, Prof Match (SCORES)
    * 2 = Any other SCORES source
-   * 3 = STREAMS sources (Yalla Shoot, EgyLive, LiveHD, Yacine, Generic)
+   * 3 = STREAMS sources (LivesTV HD, Yacine, Yacine TV Pro, KooraLive, Yalla Shoot, EgyLive, LiveHD, Generic)
    */
   fun scorePriorityRank(match: SportsMatch): Int =
     priorityRankFor(match.adapterType, match.sourceRole)
 
   fun priorityRankFor(adapterType: SportsAdapterType, sourceRole: SportsSourceRole): Int = when {
-    adapterType == SportsAdapterType.GOAL -> 0
-    adapterType == SportsAdapterType.PROF_MATCH -> 1
+    adapterType == SportsAdapterType.YALLAKORA ||
+      adapterType == SportsAdapterType.FILGOAL ||
+      adapterType == SportsAdapterType.GOAL -> 0
+    adapterType == SportsAdapterType.ESPN ||
+      adapterType == SportsAdapterType.PROF_MATCH -> 1
     sourceRole == SportsSourceRole.SCORES -> 2
     else -> 3
   }
@@ -449,6 +514,7 @@ object SportsMatchMergerAndSelector {
     return secondPass.sortedWith(
       compareBy<MergedSportsMatch>(
         { statusSortRank(it.status) },
+        { if (it.status != MatchStatus.FINISHED && it.hasStreams) 0 else 1 },
         { if (it.kickoffEpochMs > 0L) it.kickoffEpochMs else Long.MAX_VALUE },
         { it.kickoffTimeCairo24.ifBlank { "99:99" } },
         { it.homeTeam }
@@ -524,6 +590,10 @@ object SportsMatchMergerAndSelector {
       return Triple(null, null, "")
     }
 
+    val hasAuthoritativeScore = candidates.any { (pair, role, _) ->
+      role == SportsSourceRole.SCORES && pair.first != null && pair.second != null
+    }
+
     val valid = mutableListOf<VerifiedScoreCandidate>()
     for ((scorePair, role, sourceMeta) in candidates) {
       val h = scorePair.first
@@ -532,7 +602,9 @@ object SportsMatchMergerAndSelector {
       val sourceName = sourceMeta.first
       val rank = sourceMeta.second
 
-      if (status == MatchStatus.FINISHED && role == SportsSourceRole.STREAMS && h == 0 && a == 0) {
+      if (role == SportsSourceRole.STREAMS && h == 0 && a == 0 &&
+        (status == MatchStatus.FINISHED || hasAuthoritativeScore)
+      ) {
         if (emitLogs && loggedRejectedScores.add("$matchPairKey|$sourceName")) {
           AppDiagnosticsLogger.log(
             tag = "Matches",
@@ -553,7 +625,11 @@ object SportsMatchMergerAndSelector {
       )
     }
 
-    val best = valid.sortedWith(
+    // Prefer official SCORES sources over STREAMS sources whenever an official score is present
+    val officialCandidates = valid.filter { it.priorityRank <= 2 }
+    val pool = officialCandidates.ifEmpty { valid }
+
+    val best = pool.sortedWith(
       compareByDescending<VerifiedScoreCandidate> { it.homeScore + it.awayScore }
         .thenBy { it.priorityRank }
     ).firstOrNull() ?: return Triple(null, null, "")

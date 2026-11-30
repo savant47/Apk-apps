@@ -560,14 +560,31 @@ class TvPreferencesRepository(context: Context) {
         _sportsSourcesFlow.value = SportsSourceConfig.DEFAULT_SPORTS_SOURCES
         return
       }
-      // One-time v1 -> v2 migration: enforce Prof Match = SCORES and append missing new defaults (LiveHD, Yacine, Goal)
+      // Migration to schema v3: enable official SCORES sources (Yallakora, FilGoal, ESPN, Goal),
+      // disable noisy legacy Prof Match, and append all new default STREAMS sources (LivesTV HD, Yacinews, Yacine TV Pro, KooraLive)
       if (savedSchema < SPORTS_SOURCES_SCHEMA_VERSION) {
         val migrated = loaded.map { src ->
           val inferred = SportsAdapterType.inferFromUrl(src.baseUrl)
-          if (inferred == SportsAdapterType.PROF_MATCH || inferred == SportsAdapterType.GOAL) {
-            src.copy(adapterType = inferred, sourceRole = SportsSourceRole.SCORES)
-          } else {
-            src
+          when (inferred) {
+            SportsAdapterType.PROF_MATCH -> src.copy(
+              adapterType = inferred,
+              sourceRole = SportsSourceRole.SCORES,
+              enabled = false
+            )
+            SportsAdapterType.GOAL,
+            SportsAdapterType.YALLAKORA,
+            SportsAdapterType.FILGOAL,
+            SportsAdapterType.ESPN -> src.copy(
+              adapterType = inferred,
+              sourceRole = SportsSourceRole.SCORES,
+              enabled = true
+            )
+            SportsAdapterType.YACINE -> src.copy(
+              adapterType = inferred,
+              sourceRole = SportsSourceRole.STREAMS,
+              enabled = true
+            )
+            else -> src.copy(adapterType = inferred)
           }
         }.toMutableList()
         for (def in SportsSourceConfig.DEFAULT_SPORTS_SOURCES) {
@@ -1869,7 +1886,7 @@ class TvPreferencesRepository(context: Context) {
     private const val KEY_AD_BLOCK_DOMAINS_JSON = "ad_block_domains_json_v1"
     private const val KEY_SPORTS_SOURCES_JSON = "sports_sources_json_v1"
     private const val KEY_SPORTS_SOURCES_SCHEMA_VERSION = "sports_sources_schema_version"
-    private const val SPORTS_SOURCES_SCHEMA_VERSION = 2
+    private const val SPORTS_SOURCES_SCHEMA_VERSION = 3
     private const val KEY_SPORTS_PREFERRED_QUALITY = "sports_preferred_quality_v1"
     private const val KEY_SPORTS_PREFERRED_LANG = "sports_preferred_lang_v1"
     const val QUALITY_LOWEST = "lowest"
