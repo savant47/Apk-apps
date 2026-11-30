@@ -141,8 +141,7 @@ fun MatchesScreen(
   val displayedFinished by remember(finishedMatches, filterMode, selectedLeague) {
     derivedStateOf {
       when (filterMode) {
-        MatchesFilterMode.LIVE, MatchesFilterMode.UPCOMING -> emptyList()
-        MatchesFilterMode.WITH_STREAMS -> finishedMatches.filter { it.hasStreams }
+        MatchesFilterMode.LIVE, MatchesFilterMode.UPCOMING, MatchesFilterMode.WITH_STREAMS -> emptyList()
         MatchesFilterMode.BY_LEAGUE -> {
           val target = selectedLeague
           if (target.isNullOrBlank()) finishedMatches
@@ -189,7 +188,7 @@ fun MatchesScreen(
           val countSuffix = when (mode) {
             MatchesFilterMode.ALL -> if (allMatches.isNotEmpty()) " (${allMatches.size})" else ""
             MatchesFilterMode.WITH_STREAMS -> {
-              val cnt = allMatches.count { it.hasStreams }
+              val cnt = liveMatches.count { it.hasStreams } + todayMatches.count { it.hasStreams }
               if (cnt > 0) " ($cnt)" else ""
             }
             MatchesFilterMode.LIVE -> if (liveMatches.isNotEmpty()) " (${liveMatches.size})" else ""
@@ -692,12 +691,16 @@ private fun MatchCardItem(
         ) {
           when (match.status) {
             MatchStatus.LIVE -> {
+              val cleanLiveMinute = match.liveMinute
+                .trim()
+                .replace(Regex("^مباشر\\s*[-•:]?\\s*"), "")
+                .trim()
               Surface(
                 color = AppColors.Danger,
                 shape = AppRadius.ChipShape
               ) {
                 Text(
-                  text = if (match.liveMinute.isNotBlank()) "مباشر ${match.liveMinute}".toWesternDigits() else "مباشر",
+                  text = if (cleanLiveMinute.isNotBlank()) "مباشر $cleanLiveMinute".toWesternDigits() else "مباشر",
                   color = AppColors.TextPrimary,
                   fontSize = 11.sp,
                   fontWeight = FontWeight.Bold,
@@ -800,69 +803,71 @@ private fun MatchCardItem(
         horizontalArrangement = Arrangement.Center,
         verticalAlignment = Alignment.CenterVertically
       ) {
-        if (!match.hasStreams) {
-          Surface(
-            color = AppColors.SurfaceAlt,
-            shape = AppRadius.ChipShape,
-            border = BorderStroke(1.dp, AppColors.Border),
-            modifier = Modifier.testTag("badge_no_stream_${match.mergedKey}")
-          ) {
-            Text(
-              text = "لا يوجد بث",
-              color = AppColors.TextSecondary,
-              fontSize = 10.5.sp,
-              fontWeight = FontWeight.SemiBold,
-              maxLines = 1,
-              modifier = Modifier.padding(horizontal = 7.dp, vertical = 1.dp)
-            )
-          }
-          if (metaSummaryText.isNotEmpty()) {
-            Spacer(modifier = Modifier.width(8.dp))
-          }
-        } else {
-          Surface(
-            color = AppColors.Success.copy(alpha = 0.15f),
-            shape = AppRadius.ChipShape,
-            border = BorderStroke(1.dp, AppColors.Success.copy(alpha = 0.4f)),
-            modifier = Modifier.testTag("badge_has_stream_${match.mergedKey}")
-          ) {
-            Row(
-              verticalAlignment = Alignment.CenterVertically,
-              modifier = Modifier.padding(horizontal = 7.dp, vertical = 1.dp)
+        if (!isFinished) {
+          if (!match.hasStreams) {
+            Surface(
+              color = AppColors.SurfaceAlt,
+              shape = AppRadius.ChipShape,
+              border = BorderStroke(1.dp, AppColors.Border),
+              modifier = Modifier.testTag("badge_no_stream_${match.mergedKey}")
             ) {
-              Box(
-                modifier = Modifier
-                  .size(6.dp)
-                  .background(AppColors.Success, CircleShape)
-              )
-              Spacer(modifier = Modifier.width(4.dp))
               Text(
-                text = "بث مباشر",
-                color = AppColors.Success,
+                text = "لا يوجد بث",
+                color = AppColors.TextSecondary,
                 fontSize = 10.5.sp,
-                fontWeight = FontWeight.Bold,
-                maxLines = 1
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                modifier = Modifier.padding(horizontal = 7.dp, vertical = 1.dp)
               )
             }
-          }
-          if (metaSummaryText.isNotEmpty()) {
-            Spacer(modifier = Modifier.width(8.dp))
+            if (metaSummaryText.isNotEmpty()) {
+              Spacer(modifier = Modifier.width(8.dp))
+            }
+          } else {
+            Surface(
+              color = AppColors.Success.copy(alpha = 0.15f),
+              shape = AppRadius.ChipShape,
+              border = BorderStroke(1.dp, AppColors.Success.copy(alpha = 0.4f)),
+              modifier = Modifier.testTag("badge_has_stream_${match.mergedKey}")
+            ) {
+              Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.padding(horizontal = 7.dp, vertical = 1.dp)
+              ) {
+                Box(
+                  modifier = Modifier
+                    .size(6.dp)
+                    .background(AppColors.Success, CircleShape)
+                )
+                Spacer(modifier = Modifier.width(4.dp))
+                Text(
+                  text = "بث مباشر",
+                  color = AppColors.Success,
+                  fontSize = 10.5.sp,
+                  fontWeight = FontWeight.Bold,
+                  maxLines = 1
+                )
+              }
+            }
+            if (metaSummaryText.isNotEmpty()) {
+              Spacer(modifier = Modifier.width(8.dp))
+            }
           }
         }
-          if (metaSummaryText.isNotEmpty()) {
-            Text(
-              text = metaSummaryText,
-              color = AppColors.TextSecondary,
-              fontSize = 11.5.sp,
-              maxLines = 1,
-              overflow = TextOverflow.Ellipsis,
-              textAlign = TextAlign.Center
-            )
-          }
+        if (metaSummaryText.isNotEmpty()) {
+          Text(
+            text = metaSummaryText,
+            color = AppColors.TextSecondary,
+            fontSize = 11.5.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            textAlign = TextAlign.Center
+          )
         }
       }
     }
   }
+}
 
 @Composable
 internal fun TeamLogoBadge(

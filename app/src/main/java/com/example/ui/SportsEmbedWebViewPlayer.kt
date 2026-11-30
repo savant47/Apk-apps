@@ -220,26 +220,38 @@ fun SportsEmbedWebViewPlayer(
             webViewClient = object : WebViewClient() {
               override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                 val target = request?.url?.toString().orEmpty()
-                return handleNavigationDecision(target)
+                val isMainFrame = request?.isForMainFrame ?: true
+                return handleNavigationDecision(target, isMainFrame)
               }
 
               @Deprecated("Deprecated in Java")
               override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean {
-                return handleNavigationDecision(url.orEmpty())
+                return handleNavigationDecision(url.orEmpty(), isForMainFrame = true)
               }
 
-              private fun handleNavigationDecision(targetUrl: String): Boolean {
-                val allowed = SportsAdBlockPolicy.isAllowedNavigationUrl(
-                  targetUrl = targetUrl,
-                  embedPageUrl = embedUrl,
-                  allowedHosts = allowedHosts,
-                  blocklistDomains = adBlockDomains,
-                  adBlockEnabled = adBlockEnabled
-                )
+              private fun handleNavigationDecision(targetUrl: String, isForMainFrame: Boolean): Boolean {
+                val allowed = if (isForMainFrame) {
+                  SportsAdBlockPolicy.isAllowedNavigationUrl(
+                    targetUrl = targetUrl,
+                    embedPageUrl = embedUrl,
+                    allowedHosts = allowedHosts,
+                    blocklistDomains = adBlockDomains,
+                    adBlockEnabled = adBlockEnabled
+                  )
+                } else {
+                  SportsAdBlockPolicy.isAllowedSubframeUrl(
+                    targetUrl = targetUrl,
+                    blocklistDomains = adBlockDomains,
+                    adBlockEnabled = adBlockEnabled
+                  )
+                }
                 if (!allowed) {
                   blockedOnThisStream++
                   repository.incrementBlockedAdsCount(1)
-                  AppDiagnosticsLogger.log("Matches", "Blocked external/ad redirect: $targetUrl")
+                  AppDiagnosticsLogger.log(
+                    "Matches",
+                    "Blocked ${if (isForMainFrame) "external/ad redirect" else "ad subframe"}: $targetUrl"
+                  )
                   return true // Swallow navigation completely
                 }
                 return false

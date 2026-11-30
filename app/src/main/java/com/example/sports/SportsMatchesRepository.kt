@@ -471,8 +471,12 @@ class SportsMatchesRepository(
             val adapter = adapterFactory(cfg)
             try {
               val details = adapter.getMatchDetails(ref.matchUrl)
-              // Strict role enforcement: SCORES sources NEVER fetch or create streams
-              val streams = if (cfg.sourceRole == SportsSourceRole.STREAMS && ref.sourceRole == SportsSourceRole.STREAMS) {
+              // Strict role & lifecycle enforcement: SCORES sources and FINISHED matches NEVER fetch streams
+              val streams = if (
+                cfg.sourceRole == SportsSourceRole.STREAMS &&
+                ref.sourceRole == SportsSourceRole.STREAMS &&
+                mergedMatch.status != MatchStatus.FINISHED
+              ) {
                 adapter.getStreams(ref.matchUrl)
               } else {
                 emptyList()
@@ -509,13 +513,17 @@ class SportsMatchesRepository(
     withContext(Dispatchers.Default) {
       val mergedDetails = mergeMatchDetails(mergedMatch, fetchedDetails)
       val dedupedStreams = allStreams.distinctBy { "${it.sourceId}|${it.streamUrl}" }
-      val preferredLang = prefsRepository.getPreferredSportsCommentatorLang()
-      val preferredQuality = prefsRepository.getPreferredSportsQuality()
-      val recommended = SportsMatchMergerAndSelector.selectBestStream(
-        streams = dedupedStreams,
-        preferredLanguage = preferredLang,
-        preferredQualityHeight = preferredQuality
-      )
+      val recommended = if (dedupedStreams.isEmpty()) {
+        null
+      } else {
+        val preferredLang = prefsRepository.getPreferredSportsCommentatorLang()
+        val preferredQuality = prefsRepository.getPreferredSportsQuality()
+        SportsMatchMergerAndSelector.selectBestStream(
+          streams = dedupedStreams,
+          preferredLanguage = preferredLang,
+          preferredQualityHeight = preferredQuality
+        )
+      }
 
       MatchDetailsBundle(
         details = mergedDetails,

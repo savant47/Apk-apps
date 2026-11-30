@@ -2,10 +2,12 @@ package com.example
 
 import com.example.model.MatchStatus
 import com.example.model.MatchesFeedSnapshot
+import com.example.model.MergedSportsMatch
 import com.example.model.SourceType
 import com.example.model.SportsAdapterType
 import com.example.model.SportsMatch
 import com.example.model.SportsMatchDetails
+import com.example.model.MatchSourceRef
 import com.example.model.SportsSourceConfig
 import com.example.model.SportsSourceRole
 import com.example.model.SportsStreamOption
@@ -1060,6 +1062,111 @@ class SportsMatchesUnitTest {
     assertTrue(streams.any { it.streamUrl.contains("albaplayer/ch1") })
     assertTrue(streams.any { it.streamUrl.contains("albaplayer/ch2") })
     assertTrue(streams.any { it.streamUrl.contains("albaplayer/main") })
+  }
+
+  @Test
+  fun adBlockPolicy_allowsCrossOriginPlayerSubframe_andPreservesBpStreamAndAdblockBait() {
+    val domains = SportsAdBlockPolicy.DEFAULT_AD_BLOCK_DOMAINS
+    val embedPage = "https://8.tvkoraa.com/albaplayer/bein-sports-hd-4/"
+
+    // Main-frame navigation to unrelated host stays strictly blocked
+    assertFalse(SportsAdBlockPolicy.isAllowedNavigationUrl("https://cdn-player.example.com/embed/ch4", embedPage, blocklistDomains = domains))
+    // Subframe (nested video iframe) to non-ad streaming host IS allowed
+    assertTrue(SportsAdBlockPolicy.isAllowedSubframeUrl("https://cdn-player.example.com/embed/ch4", blocklistDomains = domains))
+    // Ad domains, intents, and APK downloads remain strictly blocked in subframes too
+    assertFalse(SportsAdBlockPolicy.isAllowedSubframeUrl("https://cdn.popads.net/frame.html", blocklistDomains = domains))
+    assertFalse(SportsAdBlockPolicy.isAllowedSubframeUrl("https://1xbet.com/banner", blocklistDomains = domains))
+    assertFalse(SportsAdBlockPolicy.isAllowedSubframeUrl("intent://open#Intent;end", blocklistDomains = domains))
+    assertFalse(SportsAdBlockPolicy.isAllowedSubframeUrl("https://cdn-player.example.com/app.apk", blocklistDomains = domains))
+
+    // Injected anti-ad JS must NOT hide #ad-banner/.adsbox bait or delete empty-src .bp-stream iframes
+    val js = SportsAdBlockPolicy.buildAntiAdShieldJs(adBlockEnabled = true)
+    assertFalse(js.contains("[id*=\"ad-\"]"))
+    assertFalse(js.contains("[class*=\"adsbox\"]"))
+    assertFalse(js.contains("if (!src ||"))
+    assertTrue(js.contains("window.bpAdblocked"))
+    assertTrue(js.contains("isPlayerIframe"))
+
+    // Native play/pause helper supports clicking #bp-gate
+    val playJs = SportsAdBlockPolicy.buildToggleVideoPlayPauseJs()
+    assertTrue(playJs.contains("bp-gate"))
+  }
+
+  @Test
+  fun profMatchAdapter_stripsCardCountBadgesAndDoesNotDuplicateMubashirInLiveMinute() {
+    val profCfg = SportsSourceConfig.DEFAULT_SPORTS_SOURCES.first { it.adapterType == SportsAdapterType.PROF_MATCH }
+    val adapter = ProfMatchAdapter(profCfg)
+    val html = """
+      <section class="prof-matches">
+        <h3>Serie A — Brazil</h3>
+        <div class="prof-match" data-prof-status="2H" data-prof-fixture="br_1">
+          <div class="prof-team">
+            <span class="prof-team-name">Corinthians<div class="prof-cards"><span class="prof-card-count"><i class="prof-card prof-card-yellow"></i>3</span></div></span>
+          </div>
+          <div class="prof-score"><b>3</b><b>-</b><b>1</b><span>مباشر 93:29</span></div>
+          <div class="prof-team">
+            <span class="prof-team-name">Gremio<div class="prof-cards"><span class="prof-card-count">2</span><span class="prof-card-count">1</span></div></span>
+          </div>
+        </div>
+      </section>
+    """.trimIndent()
+
+    val matches = adapter.parseMatchesDocument(Jsoup.parse(html, profCfg.baseUrl))
+    assertEquals(1, matches.size)
+    assertEquals("Corinthians", matches[0].homeTeam)
+    assertEquals("Gremio", matches[0].awayTeam)
+    assertEquals(MatchStatus.LIVE, matches[0].status)
+    assertEquals("93:29", matches[0].liveMinute)
+    assertFalse(matches[0].liveMinute.contains("مباشر"))
+  }
+
+  @Test
+  fun repository_finishedMatchNeverFetchesStreams() = runBlocking {
+    var getStreamsCalled = false
+    val ysCfg = SportsSourceConfig.DEFAULT_SPORTS_SOURCES.first { it.adapterType == SportsAdapterType.YALLA_SHOOT }
+    val repo = SportsMatchesRepository(
+      prefsRepository = UnsafePrefsHolder.unusedPrefs(),
+      appContext = null,
+      adapterFactory = { cfg ->
+        object : SportsSourceAdapter {
+          override val sourceConfig: SportsSourceConfig = cfg
+          override suspend fun getLiveMatches(): List<SportsMatch> = emptyList()
+          override suspend fun getTodayMatches(): List<SportsMatch> = emptyList()
+          override suspend fun getMatchDetails(matchId: String): SportsMatchDetails? = null
+          override suspend fun getStreams(matchId: String): List<SportsStreamOption> {
+            getStreamsCalled = true
+            return listOf(
+              SportsStreamOption("s1", cfg.id, cfg.name, "Server 1", "https://example.com/embed/1")
+            )
+          }
+        }
+      },
+      sourcesProvider = { listOf(ysCfg) },
+      lowRamOverride = true
+    )
+
+    val finishedMerged = MergedSportsMatch(
+      mergedKey = "fin_1",
+      homeTeam = "الأهلي",
+      awayTeam = "الزمالك",
+      status = MatchStatus.FINISHED,
+      homeScore = 2,
+      awayScore = 0,
+      sourceRefs = listOf(
+        MatchSourceRef(
+          sourceId = ysCfg.id,
+          sourceName = ysCfg.name,
+          sourceRole = SportsSourceRole.STREAMS,
+          adapterType = ysCfg.adapterType,
+          matchId = "ys_1",
+          matchUrl = "https://yalla-shoot.direct/m/1"
+        )
+      )
+    )
+
+    val bundle = repo.fetchMatchDetailsBundle(finishedMerged)
+    assertFalse(getStreamsCalled)
+    assertTrue(bundle.streams.isEmpty())
   }
 
   private object UnsafePrefsHolder {

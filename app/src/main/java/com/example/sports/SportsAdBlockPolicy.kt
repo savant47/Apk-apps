@@ -219,6 +219,34 @@ object SportsAdBlockPolicy {
     return false
   }
 
+  /**
+   * Subframe (nested iframe) navigation policy for `shouldOverrideUrlLoading` when
+   * `request.isForMainFrame == false`.
+   * Sports embed pages (e.g. albaplayer / yallashot.team) legitimately load nested video player
+   * iframes from separate streaming CDN hosts; this blocks ads, trackers, intents, and downloads
+   * while allowing genuine cross-origin video iframes to load.
+   */
+  fun isAllowedSubframeUrl(
+    targetUrl: String,
+    blocklistDomains: List<String> = DEFAULT_AD_BLOCK_DOMAINS,
+    adBlockEnabled: Boolean = true
+  ): Boolean {
+    val trimmed = targetUrl.trim()
+    if (trimmed.isBlank()) return false
+    if (trimmed.equals("about:blank", ignoreCase = true)) return true
+
+    val lower = trimmed.lowercase()
+    val scheme = lower.substringBefore(":", "")
+    if (scheme in blockedSchemes) return false
+    if (scheme != "http" && scheme != "https") return false
+
+    val pathNoQuery = lower.substringBefore("?").substringBefore("#")
+    if (blockedDownloadExtensions.any { pathNoQuery.endsWith(it) }) return false
+
+    if (isBlockedAdRequest(lower, blocklistDomains, adBlockEnabled)) return false
+    return true
+  }
+
   private fun isSameOrSubdomain(host: String, base: String): Boolean {
     if (host == base) return true
     if (host.endsWith(".$base")) return true
@@ -247,11 +275,26 @@ object SportsAdBlockPolicy {
           style = document.createElement('style');
           style.id = 'asser-sports-ad-shield';
           style.textContent = [
-            'ins.adsbygoogle, [id*="ad-"], [class*="ad-banner"], [class*="adsbox"], [class*="popunder"], [id*="pop"], .overlay-ad, .ad-overlay, .ads, .advertisement, [class*="e3lan-"], .albayalla-e3lan { display: none !important; visibility: hidden !important; pointer-events: none !important; width: 0 !important; height: 0 !important; }',
+            'ins.adsbygoogle, [class*="popunder"], .overlay-ad, .ad-overlay, .advertisement, [class*="e3lan-"], .albayalla-e3lan { display: none !important; visibility: hidden !important; pointer-events: none !important; width: 0 !important; height: 0 !important; }',
             'a[href*="1xbet"], a[href*="bet365"], a[href*="melbet"], a[href*="mostbet"] { pointer-events: none !important; display: none !important; }',
             'html, body { background: #000 !important; margin: 0 !important; padding: 0 !important; overflow: hidden !important; }'
           ].join('\n');
           (document.head || document.documentElement).appendChild(style);
+        }
+        if (typeof window.bpAdblocked === 'function') {
+          window.bpAdblocked = function(cb) { if (typeof cb === 'function') { cb(false); } };
+        }
+        function isPlayerIframe(el) {
+          var cls = (el.className ? String(el.className) : '').toLowerCase();
+          var id = (el.id ? String(el.id) : '').toLowerCase();
+          var name = (el.getAttribute('name') || '').toLowerCase();
+          var allow = (el.getAttribute('allow') || '').toLowerCase();
+          return el.hasAttribute('allowfullscreen') ||
+            cls.indexOf('bp-') >= 0 || cls.indexOf('stream') >= 0 || cls.indexOf('media') >= 0 ||
+            cls.indexOf('player') >= 0 || cls.indexOf('video') >= 0 || cls.indexOf('embed') >= 0 ||
+            id.indexOf('player') >= 0 || id.indexOf('video') >= 0 || id.indexOf('stream') >= 0 ||
+            name.indexOf('player') >= 0 || name.indexOf('search_iframe') >= 0 ||
+            allow.indexOf('fullscreen') >= 0 || allow.indexOf('autoplay') >= 0;
         }
         function purgeOverlays() {
           try {
@@ -271,11 +314,21 @@ object SportsAdBlockPolicy {
                 }
               }
               if (el.tagName === 'IFRAME') {
+                if (isPlayerIframe(el)) continue;
                 var src = (el.getAttribute('src') || '').toLowerCase();
-                if (!src || src === 'about:blank' || src.indexOf('ads') >= 0 || src.indexOf('pop') >= 0 || src.indexOf('banner') >= 0 || src.indexOf('doubleclick') >= 0 || src.indexOf('bet') >= 0) {
+                var isExplicitAdIframe = src.length > 0 && (
+                  src.indexOf('doubleclick') >= 0 || src.indexOf('googlesyndication') >= 0 ||
+                  src.indexOf('popads') >= 0 || src.indexOf('propeller') >= 0 ||
+                  src.indexOf('adsterra') >= 0 || src.indexOf('mgid') >= 0 ||
+                  src.indexOf('taboola') >= 0 || src.indexOf('1xbet') >= 0 ||
+                  src.indexOf('bet365') >= 0 || src.indexOf('melbet') >= 0 ||
+                  src.indexOf('/ads/') >= 0 || src.indexOf('/banner') >= 0
+                );
+                if (isExplicitAdIframe) {
                   el.remove();
                   continue;
                 }
+                continue;
               }
               var cs = window.getComputedStyle(el);
               if (cs && (cs.position === 'fixed' || cs.position === 'absolute')) {
@@ -286,7 +339,11 @@ object SportsAdBlockPolicy {
                 if ((z >= 999 || (isTransparentCover && z >= 10)) && el.offsetWidth > 120 && el.offsetHeight > 120) {
                   var cls = (el.className ? String(el.className) : '').toLowerCase();
                   var id = (el.id ? String(el.id) : '').toLowerCase();
-                  var hasControls = cls.indexOf('vjs') >= 0 || cls.indexOf('jw-') >= 0 || cls.indexOf('plyr') >= 0 || cls.indexOf('clappr') >= 0 || cls.indexOf('aplr') >= 0 || cls.indexOf('player') >= 0 || cls.indexOf('video') >= 0 || id.indexOf('player') >= 0 || id.indexOf('video') >= 0;
+                  var hasControls = cls.indexOf('vjs') >= 0 || cls.indexOf('jw-') >= 0 || cls.indexOf('plyr') >= 0 ||
+                    cls.indexOf('clappr') >= 0 || cls.indexOf('aplr') >= 0 || cls.indexOf('bp-') >= 0 ||
+                    cls.indexOf('art-') >= 0 || cls.indexOf('dplayer') >= 0 || cls.indexOf('fluid_') >= 0 ||
+                    cls.indexOf('player') >= 0 || cls.indexOf('video') >= 0 || cls.indexOf('play') >= 0 ||
+                    id.indexOf('bp-') >= 0 || id.indexOf('player') >= 0 || id.indexOf('video') >= 0 || id.indexOf('play') >= 0;
                   if (!hasControls) {
                     el.style.display = 'none';
                     el.style.pointerEvents = 'none';
@@ -334,10 +391,28 @@ object SportsAdBlockPolicy {
   fun buildToggleVideoPlayPauseJs(): String = """
     (function(){
       try {
-        var v = document.querySelector('video');
+        function findVideo(doc) {
+          if (!doc) return null;
+          var v = doc.querySelector('video');
+          if (v) return v;
+          var frames = doc.querySelectorAll('iframe');
+          for (var i = 0; i < frames.length; i++) {
+            try {
+              var inner = findVideo(frames[i].contentDocument);
+              if (inner) return inner;
+            } catch(e) {}
+          }
+          return null;
+        }
+        var v = findVideo(document);
         if (v) {
           if (v.paused) { v.muted = false; var p = v.play(); if(p && p.catch) p.catch(function(){}); return 'playing'; }
           else { v.pause(); return 'paused'; }
+        }
+        var bpGate = document.getElementById('bp-gate');
+        if (bpGate && bpGate.offsetParent !== null) {
+          bpGate.click();
+          return 'clicked_bp_gate';
         }
         var btn = document.querySelector('.vjs-big-play-button, .jw-icon-playback, .plyr__control--overlaid, button[aria-label*="Play"], button[title*="Play"], .play-btn, .btn-play, #play, #play-button, .play-button, .aplr-player-btn, [class*="play"], [id*="play"]');
         if (btn) { btn.click(); return 'clicked_play'; }

@@ -1,5 +1,7 @@
 package com.example.ui
 
+import android.app.ActivityManager
+import android.content.Context
 import android.graphics.Typeface
 import android.net.Uri
 import android.os.Build
@@ -341,19 +343,25 @@ fun NativeTvExoPlayer(
     }
   }
 
-  // Smooth, anti-stutter LoadControl: 25-50s buffer cushion + prioritize time over size
-  // Ensures video NEVER starves for chunks during minor CDN jitter on TV & mobile
-  val balancedLowRamLoadControl = remember {
+  // RAM-aware anti-stutter LoadControl:
+  // - Low-RAM TV boxes (<= 256MB heap / isLowRamDevice, e.g. 1GB BeoutQ): cap buffer at 16 MB with
+  //   prioritizeTimeOverSizeThresholds = false so 240p-480p STILL gets the full 35s smooth cushion
+  //   (only ~2-4 MB) while 1080p never exceeds 16 MB and never triggers Android LMK SIGKILL.
+  // - Higher-RAM devices: 25-50s cushion capped at 28 MB.
+  val balancedLowRamLoadControl = remember(context) {
+    val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+    val isLowRamDevice = (am?.isLowRamDevice == true) ||
+      (Runtime.getRuntime().maxMemory() <= 256L * 1024L * 1024L)
     DefaultLoadControl.Builder()
       .setBufferDurationsMs(
-        25_000, // minBufferMs (25s smooth cushion prevents micro-stutters)
-        50_000, // maxBufferMs (50s ceiling prevents buffer exhaustion on slow CDNs)
-        2_500,  // bufferForPlaybackMs (fast start)
-        5_000   // bufferForPlaybackAfterRebufferMs (solid rebuffer cushion before resuming)
+        if (isLowRamDevice) 20_000 else 25_000, // minBufferMs
+        if (isLowRamDevice) 35_000 else 50_000, // maxBufferMs
+        2_500,                                   // bufferForPlaybackMs (fast start)
+        5_000                                    // bufferForPlaybackAfterRebufferMs (solid anti-stutter cushion)
       )
-      .setTargetBufferBytes(32 * 1024 * 1024)
-      .setPrioritizeTimeOverSizeThresholds(true)
-      .setBackBuffer(10_000, false)
+      .setTargetBufferBytes(if (isLowRamDevice) 16 * 1024 * 1024 else 28 * 1024 * 1024)
+      .setPrioritizeTimeOverSizeThresholds(false)
+      .setBackBuffer(if (isLowRamDevice) 4_000 else 8_000, false)
       .build()
   }
 
@@ -967,6 +975,9 @@ fun NativeTvExoPlayer(
         }
       }
 
+      private var lastScrobbleAction: String = ""
+      private var lastScrobbleAtMs: Long = 0L
+
       override fun onIsPlayingChanged(isPlaying: Boolean) {
         isPlayerActivelyPlaying = isPlaying
         isPlayerPaused = !isPlaying && player.playbackState == Player.STATE_READY
@@ -977,11 +988,20 @@ fun NativeTvExoPlayer(
           val dur = try { player.duration.coerceAtLeast(0L) } catch (_: Throwable) { 0L }
           val pos = try { player.currentPosition.coerceAtLeast(0L) } catch (_: Throwable) { 0L }
           val pct = if (dur > 0L) ((pos.toDouble() / dur.toDouble()) * 100.0).toFloat().coerceIn(1f, 99f) else 1f
+          val nowMs = System.currentTimeMillis()
           if (isPlaying) {
-            latestOnScrobbleEvent("start", pct)
-          } else {
+            if (lastScrobbleAction != "start" || (nowMs - lastScrobbleAtMs) >= 5_000L) {
+              lastScrobbleAction = "start"
+              lastScrobbleAtMs = nowMs
+              latestOnScrobbleEvent("start", pct)
+            }
+          } else if (!player.playWhenReady) {
             persistPlaybackProgressNow()
-            latestOnScrobbleEvent("pause", pct)
+            if (lastScrobbleAction != "pause" || (nowMs - lastScrobbleAtMs) >= 3_000L) {
+              lastScrobbleAction = "pause"
+              lastScrobbleAtMs = nowMs
+              latestOnScrobbleEvent("pause", pct)
+            }
           }
         } else if (!isPlaying && !showResumePrompt) {
           persistPlaybackProgressNow()

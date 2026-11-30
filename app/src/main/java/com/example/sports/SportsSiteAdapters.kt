@@ -548,10 +548,12 @@ abstract class BaseSportsHtmlAdapter(
       if (el.parents().any { parent ->
           val cls = parent.className().lowercase()
           val pid = parent.id().lowercase()
-          cls.contains("lineup") || cls.contains("aspi_lineup") || cls.contains("team") ||
-            cls.contains("flag") || cls.contains("logo") || cls.contains("comment") ||
-            cls.contains("sidebar") || cls.contains("footer") || cls.contains("header") ||
-            pid.contains("lineup") || pid.contains("logo") || pid.contains("comment")
+          cls.contains("lineup") || cls.contains("aspi_lineup") || cls.contains("mt_team") ||
+            cls.contains("tm_logo") || cls.contains("team-logo") || cls.contains("prof-team") ||
+            cls.contains("pulse-team") || cls.contains("flag") || cls.contains("logo") ||
+            cls.contains("comment") || cls.contains("sidebar") || cls.contains("footer") ||
+            cls.contains("header") || pid.contains("lineup") || pid.contains("logo") ||
+            pid.contains("comment")
         }) {
         continue
       }
@@ -1240,8 +1242,8 @@ class ProfMatchAdapter(config: SportsSourceConfig) : BaseSportsHtmlAdapter(confi
 
       val homeEl = teams[0]
       val awayEl = teams[1]
-      val homeTeam = cleanTeamLabel(homeEl.selectFirst("span.prof-team-name")?.text().orEmpty())
-      val awayTeam = cleanTeamLabel(awayEl.selectFirst("span.prof-team-name")?.text().orEmpty())
+      val homeTeam = extractCleanProfTeamName(homeEl.selectFirst("span.prof-team-name"))
+      val awayTeam = extractCleanProfTeamName(awayEl.selectFirst("span.prof-team-name"))
       if (homeTeam.isBlank() || awayTeam.isBlank()) continue
 
       val scoreBox = card.selectFirst("div.prof-score")
@@ -1282,11 +1284,16 @@ class ProfMatchAdapter(config: SportsSourceConfig) : BaseSportsHtmlAdapter(confi
 
       val status = mapProfStatus(rawStatusCode, arabicStatusText)
       val liveMinute = if (status == MatchStatus.LIVE) {
-        val m = GOAL_MINUTE_REGEX.find(SportsHtmlToolkit.toWesternDigits(arabicStatusText))?.value
+        val westernStatus = SportsHtmlToolkit.toWesternDigits(arabicStatusText)
+          .replace(Regex("^مباشر\\s*[-•:]?\\s*"), "")
+          .trim()
+        val clockMatch = Regex("""\b(\d{1,3}:\d{2})\b""").find(westernStatus)?.groupValues?.getOrNull(1)
+        val minuteMatch = GOAL_MINUTE_REGEX.find(westernStatus)?.value
         when {
-          !m.isNullOrBlank() -> m
+          !clockMatch.isNullOrBlank() -> clockMatch
+          !minuteMatch.isNullOrBlank() -> minuteMatch
           rawStatusCode == "HT" -> "استراحة"
-          arabicStatusText.isNotBlank() -> arabicStatusText
+          westernStatus.isNotBlank() -> westernStatus
           else -> ""
         }
       } else ""
@@ -1343,6 +1350,15 @@ class ProfMatchAdapter(config: SportsSourceConfig) : BaseSportsHtmlAdapter(confi
       )
     }
     return results
+  }
+
+  private fun extractCleanProfTeamName(nameEl: Element?): String {
+    if (nameEl == null) return ""
+    val own = cleanTeamLabel(nameEl.ownText())
+    if (own.isNotBlank()) return own
+    val cloned = nameEl.clone()
+    cloned.select(".prof-cards, .prof-card-count, .prof-card, .prof-card-yellow, .prof-card-red, sup, small").remove()
+    return cleanTeamLabel(cloned.text())
   }
 
   private fun mapProfStatus(code: String, arabicText: String): MatchStatus {
