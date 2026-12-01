@@ -477,69 +477,161 @@ class SearchAndSubtitlesService {
 
   private suspend fun searchFMovies(query: String): List<SearchResultItem> = withContext(Dispatchers.IO) {
     val results = mutableListOf<SearchResultItem>()
-    val encoded = URLEncoder.encode(query, "UTF-8")
-    val url = "https://ww.fmoviess.org/search/?q=$encoded"
+    val encodedQuery = URLEncoder.encode(query, "UTF-8")
+    val url = "https://ww.fmoviess.org/search/?q=$encodedQuery"
+    val chromeAndroidUa = "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Mobile Safari/537.36"
+    var statusStr = "ERR"
 
     try {
       val request = Request.Builder()
         .url(url)
-        .header("User-Agent", desktopUserAgent)
-        .header("Referer", "https://ww.fmoviess.org/")
+        .header("User-Agent", chromeAndroidUa)
         .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+        .header("Accept-Language", "en-US,en;q=0.9")
+        .header("Referer", "https://ww.fmoviess.org/home/")
         .build()
 
-      val response = httpClient.newCall(request).execute()
-      if (response.code != 200) return@withContext emptyList()
-      val html = response.body?.string() ?: ""
-      if (html.isBlank()) return@withContext emptyList()
+      httpClient.newCall(request).execute().use { response ->
+        statusStr = response.code.toString()
+        val html = response.body?.string() ?: ""
+        if (response.code == 200 && html.isNotBlank()) {
+          val doc = Jsoup.parse(html, url)
+          val anchors = doc.select("a[href*='/film/']")
+          val seenUrls = mutableSetOf<String>()
+          val cardMap = linkedMapOf<String, Pair<String, String>>()
 
-      val doc = Jsoup.parse(html, url)
-      val cards = doc.select("a[href*='/film/'], article, div.item, div.movie-item, div.film-item, div.card")
-      val seenUrls = mutableSetOf<String>()
-      var count = 0
+          for (aTag in anchors) {
+            val rawHref = aTag.attr("href").trim()
+            if (rawHref.isBlank() || rawHref.contains("/home") || rawHref.contains("/search") || rawHref.contains("/genre") || rawHref.contains("/country") || rawHref.contains("/filter")) continue
+            val lowerHref = rawHref.lowercase()
+            if (!lowerHref.contains("/film/")) continue
 
-      for (card in cards) {
-        if (count >= 20) break
-        val aTag = if (card.tagName().lowercase() == "a") card else card.selectFirst("a[href*='/film/']") ?: card.selectFirst("a[href]")
-        val link = aTag?.attr("abs:href")?.trim().orEmpty().ifBlank { aTag?.attr("href")?.trim().orEmpty() }
-        if (link.isBlank() || !link.contains("/film/")) continue
+            val absoluteLink = if (rawHref.startsWith("/")) "https://ww.fmoviess.org$rawHref" else rawHref
+            val normKey = absoluteLink.trimEnd('/')
 
-        val absoluteLink = if (link.startsWith("/")) "https://ww.fmoviess.org$link" else link
-        if (seenUrls.contains(absoluteLink)) continue
-        seenUrls.add(absoluteLink)
+            val imgTag = aTag.selectFirst("img") ?: aTag.parent()?.selectFirst("img") ?: aTag.parent()?.parent()?.selectFirst("img")
+            val posterUrl = imgTag?.attr("data-src")?.trim().orEmpty()
+              .ifBlank { imgTag?.attr("data-original")?.trim().orEmpty() }
+              .ifBlank { imgTag?.attr("abs:src")?.trim().orEmpty() }
+              .ifBlank { imgTag?.attr("src")?.trim().orEmpty() }
+            val absolutePoster = when {
+              posterUrl.startsWith("http") -> posterUrl
+              posterUrl.startsWith("//") -> "https:$posterUrl"
+              posterUrl.startsWith("/") -> "https://ww.fmoviess.org$posterUrl"
+              else -> ""
+            }
 
-        val imgTag = card.selectFirst("img")
-        val posterUrl = imgTag?.attr("abs:src")?.trim().orEmpty()
-          .ifBlank { imgTag?.attr("src")?.trim().orEmpty() }
-          .ifBlank { imgTag?.attr("data-src")?.trim().orEmpty() }
-        val absolutePoster = if (posterUrl.startsWith("/")) "https://ww.fmoviess.org$posterUrl" else posterUrl.ifBlank { "https://images.unsplash.com/photo-1574375927938-d5a98e8ffe85?w=400&q=80" }
-
-        val title = cleanHtmlEntities(
-          card.selectFirst(".title, h2, h3, h1")?.text()?.trim().orEmpty()
-            .ifBlank { imgTag?.attr("alt")?.trim().orEmpty() }
-            .ifBlank { aTag?.attr("title")?.trim().orEmpty() }
-            .ifBlank { aTag?.text()?.trim().orEmpty() }
-        )
-
-        if (title.isNotBlank() && title.length > 1) {
-          val isSeries = title.contains("series", ignoreCase = true) || title.contains("tv", ignoreCase = true) || title.contains("season", ignoreCase = true) || link.contains("series", ignoreCase = true)
-          results.add(
-            SearchResultItem(
-              id = UUID.randomUUID().toString(),
-              title = title,
-              url = absoluteLink,
-              portal = StreamingPortal.F_MOVIES,
-              posterUrl = absolutePoster,
-              type = if (isSeries) "مسلسل (FMovies)" else "فيلم (FMovies)",
-              quality = "HD 1080p",
-              year = "2024",
-              rating = "8.5"
+            val candidateTitle = cleanHtmlEntities(
+              aTag.attr("title").trim().orEmpty()
+                .ifBlank { imgTag?.attr("alt")?.trim().orEmpty() }
+                .ifBlank { aTag.selectFirst("h2, h3, h1, span, .title, .film-name")?.text()?.trim().orEmpty() }
+                .ifBlank { aTag.parent()?.selectFirst("h2, h3, h1, span, .title, .film-name")?.text()?.trim().orEmpty() }
+                .ifBlank { aTag.text().trim().orEmpty() }
             )
-          )
-          count++
+
+            val existing = cardMap[normKey]
+            val bestTitle = if (!existing?.first.isNullOrBlank()) existing!!.first else candidateTitle
+            val bestPoster = if (!existing?.second.isNullOrBlank()) existing!!.second else absolutePoster
+            cardMap[normKey] = bestTitle to bestPoster
+          }
+
+          var count = 0
+          for ((normLink, pair) in cardMap) {
+            if (count >= 25) break
+            var (title, poster) = pair
+            if (title.isBlank() || title.equals("watch", ignoreCase = true) || title.equals("play", ignoreCase = true)) {
+              val slug = normLink.substringAfter("/film/").substringBefore("/").replace(Regex("-[0-9]{5,}$"), "")
+              title = slug.split("-").filter { it.isNotBlank() }.joinToString(" ") { part ->
+                part.replaceFirstChar { if (it.isLowerCase()) it.titlecase(java.util.Locale.ENGLISH) else it.toString() }
+              }
+            }
+            if (title.isBlank() || title.length <= 1) continue
+            if (!seenUrls.add(normLink)) continue
+
+            val finalPoster = poster.ifBlank { "https://images.unsplash.com/photo-1574375927938-d5a98e8ffe85?w=400&q=80" }
+            val lowerHref = normLink.lowercase()
+            val isSeries = title.contains("season", ignoreCase = true) || lowerHref.contains("season") || title.contains("series", ignoreCase = true) || title.contains("tv", ignoreCase = true)
+            results.add(
+              SearchResultItem(
+                id = UUID.randomUUID().toString(),
+                title = title,
+                url = "$normLink/",
+                portal = StreamingPortal.F_MOVIES,
+                posterUrl = finalPoster,
+                type = if (isSeries) "مسلسل (FMovies)" else "فيلم (FMovies)",
+                quality = "HD 1080p",
+                year = Regex("(19|20)[0-9]{2}").find(title)?.value ?: "2024",
+                rating = "8.5"
+              )
+            )
+            count++
+          }
         }
       }
-    } catch (_: Exception) {}
+    } catch (e: Exception) {
+      statusStr = "EX:${e.javaClass.simpleName}"
+    }
+
+    AppDiagnosticsLogger.log("FMoviesSearch", "[FMoviesSearch] status=$statusStr cards=${results.size}", isError = results.isEmpty())
+
+    if (results.isEmpty()) {
+      try {
+        val apiUrl = "https://api.themoviedb.org/3/search/multi?api_key=$tmdbKey&query=$encodedQuery&include_adult=false&language=en-US"
+        val req = Request.Builder().url(apiUrl).header("User-Agent", desktopUserAgent).header("Accept", "application/json").build()
+        httpClient.newCall(req).execute().use { resp ->
+          val jsonStr = resp.body?.string().orEmpty()
+          if (jsonStr.isNotBlank()) {
+            val itemsArray = JSONObject(jsonStr).optJSONArray("results")
+            val seenIds = mutableSetOf<String>()
+            if (itemsArray != null) {
+              for (i in 0 until itemsArray.length()) {
+                val item = itemsArray.getJSONObject(i)
+                val mediaType = item.optString("media_type")
+                if (mediaType != "movie" && mediaType != "tv") continue
+                val id = item.optInt("id", 0)
+                if (id <= 0 || !seenIds.add("$mediaType-$id")) continue
+
+                val rawTitle = if (mediaType == "movie") {
+                  item.optString("title", item.optString("original_title", ""))
+                } else {
+                  item.optString("name", item.optString("original_name", ""))
+                }
+                if (rawTitle.isBlank()) continue
+
+                val posterPath = item.optString("poster_path")
+                val posterUrl = if (posterPath.isNotBlank() && posterPath != "null") {
+                  "https://image.tmdb.org/t/p/w500$posterPath"
+                } else {
+                  "https://images.unsplash.com/photo-1574375927938-d5a98e8ffe85?w=400&q=80"
+                }
+                val releaseDate = item.optString("release_date", item.optString("first_air_date", ""))
+                val year = if (releaseDate.length >= 4) releaseDate.substring(0, 4) else "2024"
+                val vote = item.optDouble("vote_average", 0.0)
+                val ratingStr = if (vote > 0) String.format(java.util.Locale.US, "%.1f", vote) else "8.4"
+                val encodedTitle = URLEncoder.encode(rawTitle, "UTF-8")
+                val targetUrl = "https://ww.fmoviess.org/search/?q=$encodedTitle"
+                val isSeries = mediaType == "tv"
+
+                results.add(
+                  SearchResultItem(
+                    id = "fmovies_$id",
+                    title = if (year.isNotBlank()) "$rawTitle ($year)" else rawTitle,
+                    url = targetUrl,
+                    portal = StreamingPortal.F_MOVIES,
+                    posterUrl = posterUrl,
+                    type = if (isSeries) "مسلسل (FMovies)" else "فيلم (FMovies)",
+                    quality = "HD 1080p",
+                    year = year,
+                    rating = ratingStr
+                  )
+                )
+                if (results.size >= 16) break
+              }
+            }
+          }
+        }
+      } catch (_: Exception) {}
+    }
     results
   }
 
@@ -833,63 +925,73 @@ class SearchAndSubtitlesService {
   }
 
   private suspend fun searchFlixer(query: String): List<SearchResultItem> = withContext(Dispatchers.IO) {
-    val url = StreamingPortal.FLIXER.buildSearchUrl(query)
-    val baseOrigin = StreamingPortal.FLIXER.homeUrl.trimEnd('/')
-    var httpStatusStr = "ERR"
-    var contentType = "none"
-    var pageTitle = ""
-    var body200 = ""
-    var parsedResults: List<SearchResultItem> = emptyList()
-    var isErr = false
-
+    val results = mutableListOf<SearchResultItem>()
     try {
-      val reqBuilder = Request.Builder()
-        .url(url)
+      val encoded = URLEncoder.encode(query, "UTF-8")
+      val apiUrl = "https://api.themoviedb.org/3/search/multi?api_key=$tmdbKey&query=$encoded&include_adult=false&language=en-US"
+      val request = Request.Builder()
+        .url(apiUrl)
         .header("User-Agent", desktopUserAgent)
-        .header("Referer", "$baseOrigin/")
-        .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
-        .header("Accept-Language", "ar,en-US;q=0.9,en;q=0.8")
-      val cookieHeader = safeGetWebViewCookie(url)
-      if (cookieHeader.isNotBlank()) {
-        reqBuilder.header("Cookie", cookieHeader)
-      }
+        .header("Accept", "application/json")
+        .build()
 
-      httpClient.newCall(reqBuilder.build()).execute().use { response ->
-        httpStatusStr = response.code.toString()
-        contentType = response.header("Content-Type")?.trim().orEmpty()
-          .ifBlank { response.body?.contentType()?.toString().orEmpty() }
-          .ifBlank { "unknown" }
-        val html = response.body?.string().orEmpty()
-        body200 = html.replace(whitespaceRegex, " ").trim().take(200)
-        if (html.isNotBlank()) {
-          val doc = Jsoup.parse(html, url)
-          pageTitle = doc.title().replace(whitespaceRegex, " ").trim()
-          if (response.code == 200) {
-            parsedResults = parseSpacePowerFanSearchDoc(doc, baseOrigin)
-            if (parsedResults.isEmpty()) {
-              val containerHtml500 = findFirstSpacePowerFanContainerHtml(doc)
-              AppDiagnosticsLogger.log(
-                "SpacePowerSearch",
-                "status=200 cards=0 | containerHtml500=$containerHtml500",
-                isError = true
-              )
-            }
-          }
+      val response = httpClient.newCall(request).execute()
+      val jsonStr = response.body?.string() ?: return@withContext emptyList()
+      val jsonObj = JSONObject(jsonStr)
+      val itemsArray = jsonObj.optJSONArray("results") ?: return@withContext emptyList()
+      val seenIds = mutableSetOf<String>()
+
+      for (i in 0 until itemsArray.length()) {
+        val item = itemsArray.getJSONObject(i)
+        val mediaType = item.optString("media_type")
+        if (mediaType != "movie" && mediaType != "tv") continue
+
+        val id = item.optInt("id", 0)
+        if (id <= 0 || !seenIds.add("$mediaType-$id")) continue
+
+        val rawTitle = if (mediaType == "movie") {
+          item.optString("title", item.optString("original_title", "Movie"))
+        } else {
+          item.optString("name", item.optString("original_name", "TV Series"))
         }
-        isErr = response.code != 200
-      }
-    } catch (e: Exception) {
-      httpStatusStr = "EX:${e.javaClass.simpleName}"
-      body200 = (e.message ?: "").replace(whitespaceRegex, " ").trim().take(200)
-      isErr = true
-    }
+        if (rawTitle.isBlank()) continue
 
-    AppDiagnosticsLogger.log(
-      "SpacePowerSearch",
-      "url=$url | status=$httpStatusStr | contentType=$contentType | title=${pageTitle.ifBlank { "NONE" }} | body200=$body200 | cards=${parsedResults.size}",
-      isError = isErr
-    )
-    parsedResults
+        val posterPath = item.optString("poster_path")
+        val posterUrl = if (posterPath.isNotBlank() && posterPath != "null") {
+          "https://image.tmdb.org/t/p/w500$posterPath"
+        } else {
+          "https://images.unsplash.com/photo-1574375927938-d5a98e8ffe85?w=400&q=80"
+        }
+
+        val releaseDate = item.optString("release_date", item.optString("first_air_date", ""))
+        val year = if (releaseDate.length >= 4) releaseDate.substring(0, 4) else "2024"
+        val vote = item.optDouble("vote_average", 0.0)
+        val ratingStr = if (vote > 0) String.format(java.util.Locale.US, "%.1f", vote) else "8.3"
+
+        val targetUrl = if (mediaType == "movie") {
+          "https://flixer.gd/movie/$id"
+        } else {
+          "https://flixer.gd/tv/$id"
+        }
+
+        val isSeries = mediaType == "tv"
+        results.add(
+          SearchResultItem(
+            id = "flixer_$id",
+            title = if (year.isNotBlank()) "$rawTitle ($year)" else rawTitle,
+            url = targetUrl,
+            portal = StreamingPortal.FLIXER,
+            posterUrl = posterUrl,
+            type = if (isSeries) "مسلسل (Flixer)" else "فيلم (Flixer)",
+            quality = "HD 1080p",
+            year = year,
+            rating = ratingStr
+          )
+        )
+        if (results.size >= 16) break
+      }
+    } catch (_: Exception) {}
+    results
   }
 
   private fun findFirstSpacePowerFanContainerHtml(doc: org.jsoup.nodes.Document): String {
@@ -1225,70 +1327,152 @@ class SearchAndSubtitlesService {
 
   private suspend fun searchEgyDead(query: String): List<SearchResultItem> = withContext(Dispatchers.IO) {
     val results = mutableListOf<SearchResultItem>()
-    val encoded = URLEncoder.encode(query, "UTF-8")
-    val url = "https://egweg1.sbs/?s=$encoded"
+    val seenUrls = mutableSetOf<String>()
+    val encodedQuery = URLEncoder.encode(query, "UTF-8")
+    val baseOrigin = "https://egweg1.sbs"
+    val getUrl = "$baseOrigin/?s=$encodedQuery"
+    var statusStr = "ERR"
 
-    try {
-      val request = Request.Builder()
-        .url(url)
-        .header("User-Agent", desktopUserAgent)
-        .header("Referer", "https://egweg1.sbs/")
-        .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
-        .build()
-
-      val response = httpClient.newCall(request).execute()
-      if (response.code != 200) return@withContext emptyList()
-      val html = response.body?.string() ?: ""
-      if (html.isBlank()) return@withContext emptyList()
-
-      val doc = Jsoup.parse(html, url)
-      val cards = doc.select("article, div.movieItem, div.item, div.post-item, div.block-item, div.result-item, div.PostItem, div.film-item, a[href*='/movie/'], a[href*='/serie/'], a[href*='/series/'], a[href*='/season/']")
-      val seenUrls = mutableSetOf<String>()
-      var count = 0
+    fun parseEgyDeadHtml(html: String, baseUri: String) {
+      if (html.isBlank()) return
+      val doc = Jsoup.parse(html, baseUri)
+      val cards = doc.select(
+        ".movieItem a, .MovieItem a, .BlockItem a, article a, a[href*='/film/'], a[href*='/serie/'], a[href*='/season/'], a[href*='/episode/'], a[href*='/movie/'], a[href*='/series/']"
+      )
 
       for (card in cards) {
-        if (count >= 20) break
-        val aTag = if (card.tagName().lowercase() == "a") card else card.selectFirst("a[href]") ?: continue
-        val link = aTag.attr("abs:href").trim().orEmpty().ifBlank { aTag.attr("href").trim().orEmpty() }
-        if (link.isBlank() || link.contains("/category/") || link.contains("/genre/") || link.contains("/tags/")) continue
+        if (results.size >= 25) break
+        val aTag = if (card.tagName().equals("a", ignoreCase = true)) card else card.selectFirst("a[href]") ?: continue
+        val rawHref = aTag.attr("href").trim().ifBlank { aTag.attr("abs:href").trim() }
+        if (rawHref.isBlank() || rawHref.startsWith("#") || rawHref.startsWith("javascript:")) continue
+        val absoluteLink = when {
+          rawHref.startsWith("http", ignoreCase = true) -> rawHref
+          rawHref.startsWith("//") -> "https:$rawHref"
+          rawHref.startsWith("/") -> "$baseOrigin$rawHref"
+          else -> "$baseOrigin/$rawHref"
+        }
+        val lowerLink = absoluteLink.lowercase()
+        val decodedLower = try { java.net.URLDecoder.decode(lowerLink, "UTF-8") } catch (_: Exception) { lowerLink }
+        val isContentLink = lowerLink.contains("/film/") ||
+          lowerLink.contains("/serie/") ||
+          lowerLink.contains("/series/") ||
+          lowerLink.contains("/season/") ||
+          lowerLink.contains("/movie/") ||
+          lowerLink.contains("/episode/") ||
+          decodedLower.contains("فيلم") ||
+          decodedLower.contains("مسلسل") ||
+          decodedLower.contains("حلقة") ||
+          decodedLower.contains("موسم")
+        if (!isContentLink) continue
+        if (lowerLink.contains("/category/") || lowerLink.contains("/genre/") || lowerLink.contains("/tag/") || lowerLink.contains("/tags/") || lowerLink.contains("/page/")) continue
 
-        val absoluteLink = if (link.startsWith("/")) "https://egweg1.sbs$link" else link
-        if (seenUrls.contains(absoluteLink)) continue
-        seenUrls.add(absoluteLink)
+        val normKey = absoluteLink.trimEnd('/')
+        if (seenUrls.contains(normKey)) continue
 
-        val imgTag = card.selectFirst("img")
-        val posterUrl = imgTag?.attr("abs:src")?.trim().orEmpty()
-          .ifBlank { imgTag?.attr("src")?.trim().orEmpty() }
-          .ifBlank { imgTag?.attr("data-src")?.trim().orEmpty() }
+        val container = aTag.closest(".movieItem, .MovieItem, .BlockItem, article, li, div") ?: aTag
+        val imgTag = aTag.selectFirst("img") ?: container.selectFirst("img")
+        val rawPoster = imgTag?.attr("data-src")?.trim().orEmpty()
           .ifBlank { imgTag?.attr("data-lazy-src")?.trim().orEmpty() }
-        val absolutePoster = if (posterUrl.startsWith("/")) "https://egweg1.sbs$posterUrl" else posterUrl.ifBlank { "https://images.unsplash.com/photo-1594909122845-11baa439b7bf?w=400&q=80" }
+          .ifBlank { imgTag?.attr("data-original")?.trim().orEmpty() }
+          .ifBlank { imgTag?.attr("abs:src")?.trim().orEmpty() }
+          .ifBlank { imgTag?.attr("src")?.trim().orEmpty() }
+        val absolutePoster = when {
+          rawPoster.startsWith("http", ignoreCase = true) -> rawPoster
+          rawPoster.startsWith("//") -> "https:$rawPoster"
+          rawPoster.startsWith("/") -> "$baseOrigin$rawPoster"
+          rawPoster.isNotBlank() -> "$baseOrigin/$rawPoster"
+          else -> "https://images.unsplash.com/photo-1594909122845-11baa439b7bf?w=400&q=80"
+        }
 
         val title = cleanHtmlEntities(
-          card.selectFirst("h1, h2, h3, .title, .BottomTitle, .name")?.text()?.trim().orEmpty()
+          aTag.selectFirst("h1, h2, h3, .title, .BottomTitle, .name")?.text()?.trim().orEmpty()
+            .ifBlank { container.selectFirst("h1, h2, h3, .title, .BottomTitle, .name")?.text()?.trim().orEmpty() }
+            .ifBlank { aTag.attr("title").trim() }
             .ifBlank { imgTag?.attr("alt")?.trim().orEmpty() }
-            .ifBlank { aTag.attr("title").trim().orEmpty() }
-            .ifBlank { aTag.text().trim().orEmpty() }
+            .ifBlank { aTag.text().replace(whitespaceRegex, " ").trim() }
         )
 
         if (title.isNotBlank() && title.length > 1) {
-          val isSeries = title.contains("مسلسل", ignoreCase = true) || title.contains("series", ignoreCase = true) || title.contains("season", ignoreCase = true) || link.contains("serie", ignoreCase = true)
+          seenUrls.add(normKey)
+          val isSeries = title.contains("مسلسل", ignoreCase = true) ||
+            title.contains("حلقة", ignoreCase = true) ||
+            title.contains("موسم", ignoreCase = true) ||
+            title.contains("series", ignoreCase = true) ||
+            title.contains("season", ignoreCase = true) ||
+            lowerLink.contains("/serie") ||
+            lowerLink.contains("/season") ||
+            lowerLink.contains("/episode")
           results.add(
             SearchResultItem(
               id = UUID.randomUUID().toString(),
               title = title,
-              url = absoluteLink,
+              url = "$normKey/",
               portal = StreamingPortal.EGY_DEAD,
               posterUrl = absolutePoster,
               type = if (isSeries) "مسلسل (إيجي ديد)" else "فيلم (إيجي ديد)",
               quality = "HD 1080p",
-              year = "2024",
+              year = Regex("(19|20)[0-9]{2}").find(title)?.value ?: "2024",
               rating = "8.4"
             )
           )
-          count++
         }
       }
-    } catch (_: Exception) {}
+    }
+
+    // 1. Try POST form body (search=$query) to https://egweg1.sbs/
+    try {
+      val postBody = FormBody.Builder()
+        .add("search", query)
+        .add("s", query)
+        .build()
+      val postRequest = Request.Builder()
+        .url("$baseOrigin/")
+        .post(postBody)
+        .header("User-Agent", desktopUserAgent)
+        .header("Referer", "$baseOrigin/")
+        .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+        .header("Accept-Language", "ar,en-US;q=0.9")
+        .build()
+
+      httpClient.newCall(postRequest).execute().use { response ->
+        statusStr = "POST:${response.code}"
+        val html = response.body?.string().orEmpty()
+        if (response.isSuccessful && html.isNotBlank()) {
+          parseEgyDeadHtml(html, response.request.url.toString())
+        }
+      }
+    } catch (e: Exception) {
+      statusStr = "POST_EX:${e.javaClass.simpleName}"
+    }
+
+    // 2. Also query GET https://egweg1.sbs/?s=$encodedQuery if POST yielded fewer than 5 results
+    if (results.size < 5) {
+      try {
+        val getRequest = Request.Builder()
+          .url(getUrl)
+          .header("User-Agent", desktopUserAgent)
+          .header("Referer", "$baseOrigin/")
+          .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+          .header("Accept-Language", "ar,en-US;q=0.9")
+          .build()
+
+        httpClient.newCall(getRequest).execute().use { response ->
+          statusStr = "$statusStr|GET:${response.code}"
+          val html = response.body?.string().orEmpty()
+          if (response.isSuccessful && html.isNotBlank()) {
+            parseEgyDeadHtml(html, response.request.url.toString())
+          }
+        }
+      } catch (e: Exception) {
+        statusStr = "$statusStr|GET_EX:${e.javaClass.simpleName}"
+      }
+    }
+
+    AppDiagnosticsLogger.log(
+      "EgyDeadSearch",
+      "[EgyDeadSearch] status=$statusStr cards=${results.size}",
+      isError = results.isEmpty()
+    )
 
     results
   }
@@ -1442,7 +1626,6 @@ class SearchAndSubtitlesService {
       portal == StreamingPortal.F_MOVIES ||
       portal == StreamingPortal.EGY_DEAD ||
       portal == StreamingPortal.LAROZA ||
-      portal == StreamingPortal.FLIXER ||
       portal == StreamingPortal.PORTAL_5
     val portalSeasonMap = linkedMapOf<Int, String>()
     var showTokens = extractNormalizedShowTokens(cleanSeriesTitleHint.ifBlank { decodedInitialUrl })
@@ -2053,16 +2236,25 @@ class SearchAndSubtitlesService {
       val hasPortalDirectServer = watchServers.any { it.isDirectEmbed }
       // Never hijack Arabic-dubbed SpacePowerFan anime/cartoons with foreign TMDB VidLink/VidSrc embeds!
       val shouldQueryTmdb = !okHttpBlockedByCloudflare &&
-        portal != StreamingPortal.FLIXER && (
+        (portal == StreamingPortal.FLIXER ||
           !hasPortalDirectServer ||
-            (isExpectedTv && episodes.isEmpty()) ||
-            portal == StreamingPortal.WATCH_SERIES
+          (isExpectedTv && episodes.isEmpty()) ||
+          portal == StreamingPortal.WATCH_SERIES
         )
 
       if (shouldQueryTmdb) {
+        val flixerTmdbId = Regex("flixer\\.gd/(?:watch/)?(?:tv|movie)/(\\d+)", RegexOption.IGNORE_CASE)
+          .find(normalizedWatchUrl)?.groupValues?.get(1)?.toIntOrNull()
         val tmdbIdMatch = Regex("/(?:tv|movie)/[^/]*/?([0-9]{2,8})|/(?:tv|movie)/([0-9]{2,8})").find(normalizedWatchUrl)
-        var extractedTmdbId = tmdbIdMatch?.groupValues?.drop(1)?.firstOrNull { it.isNotBlank() }?.toIntOrNull()
-        var resolvedMediaType = if (isExpectedTv) "tv" else "movie"
+        var extractedTmdbId = flixerTmdbId
+          ?: tmdbIdMatch?.groupValues?.drop(1)?.firstOrNull { it.isNotBlank() }?.toIntOrNull()
+        var resolvedMediaType = if (normalizedWatchUrl.contains("/movie/", ignoreCase = true)) {
+          "movie"
+        } else if (normalizedWatchUrl.contains("/tv/", ignoreCase = true) || isExpectedTv) {
+          "tv"
+        } else {
+          "movie"
+        }
 
         if (extractedTmdbId == null && titleHint.isNotBlank()) {
           val cleanedQuery = cleanMediaTitleForLookup(titleHint)
@@ -2106,7 +2298,63 @@ class SearchAndSubtitlesService {
           ?: episodeNumberRegex.find(titleHint)?.groupValues?.get(1)?.toIntOrNull()
           ?: 1
 
-        if (extractedTmdbId != null) {
+        val finalFlixerId = flixerTmdbId ?: extractedTmdbId
+        if (portal == StreamingPortal.FLIXER && finalFlixerId != null) {
+          if (resolvedMediaType == "movie") {
+            addServerIfValid("Flixer HD Direct Player", "https://flixer.gd/watch/movie/$finalFlixerId", "HD 1080p", true)
+          } else {
+            var numSeasonsOnTmdb = resolvedSeasonNum.coerceAtLeast(1)
+            if (seasons.isEmpty() || episodes.isEmpty()) {
+              try {
+                val tvUrl = "https://api.themoviedb.org/3/tv/$finalFlixerId?api_key=$tmdbKey&language=en-US"
+                val tvJsonStr = fastScraperClient.newCall(Request.Builder().url(tvUrl).header("User-Agent", desktopUserAgent).build())
+                  .execute().use { it.body?.string().orEmpty() }
+                if (tvJsonStr.isNotBlank()) {
+                  val tvJson = JSONObject(tvJsonStr)
+                  numSeasonsOnTmdb = tvJson.optInt("number_of_seasons", 1).coerceAtLeast(1)
+
+                  if (seasons.isEmpty()) {
+                    for (sIdx in 1..maxOf(numSeasonsOnTmdb, resolvedSeasonNum)) {
+                      val sUrl = "https://flixer.gd/watch/tv/$finalFlixerId/$sIdx/1"
+                      seasons.add(ScrapedSeasonItem(seasonNumber = sIdx, title = "الموسم $sIdx", url = sUrl))
+                    }
+                  }
+
+                  if (episodes.isEmpty()) {
+                    val targetSeason = resolvedSeasonNum.coerceIn(1, numSeasonsOnTmdb)
+                    val seasonApiUrl = "https://api.themoviedb.org/3/tv/$finalFlixerId/season/$targetSeason?api_key=$tmdbKey&language=en-US"
+                    val sJsonStr = fastScraperClient.newCall(Request.Builder().url(seasonApiUrl).header("User-Agent", desktopUserAgent).build())
+                      .execute().use { it.body?.string().orEmpty() }
+                    if (sJsonStr.isNotBlank()) {
+                      val epArray = JSONObject(sJsonStr).optJSONArray("episodes")
+                      if (epArray != null) {
+                        for (eIdx in 0 until epArray.length()) {
+                          val epObj = epArray.getJSONObject(eIdx)
+                          val epNum = epObj.optInt("episode_number", eIdx + 1)
+                          val epName = epObj.optString("name", "Episode $epNum")
+                          val epUrl = "https://flixer.gd/watch/tv/$finalFlixerId/$targetSeason/$epNum"
+                          episodes.add(
+                            ScrapedEpisodeItem(
+                              episodeNumber = epNum,
+                              title = "الحلقة $epNum: $epName",
+                              url = epUrl,
+                              seasonNumber = targetSeason
+                            )
+                          )
+                        }
+                      }
+                    }
+                  }
+                }
+              } catch (_: Exception) {}
+            }
+
+            val s = resolvedSeasonNum.coerceIn(1, maxOf(1, numSeasonsOnTmdb))
+            val maxAvailableEp = if (episodes.isNotEmpty()) episodes.maxOf { it.episodeNumber }.coerceAtLeast(1) else 100
+            val e = rawEpNum.coerceIn(1, maxAvailableEp)
+            addServerIfValid("Flixer HD Direct Player (S${s}E${e})", "https://flixer.gd/watch/tv/$finalFlixerId/$s/$e", "HD 1080p", true)
+          }
+        } else if (extractedTmdbId != null) {
           if (resolvedMediaType == "movie") {
             addServerIfValid("مشغل VidLink الذكي (تعدد الجودات + ترجمة)", "https://vidlink.pro/movie/$extractedTmdbId?primaryColor=E50914&autoplay=true", "1080p / 720p / 360p")
             addServerIfValid("مشغل VidSrc Pro النظيف", "https://vidsrc.cc/v2/embed/movie/$extractedTmdbId", "Auto / 1080p / 480p")
@@ -2175,12 +2423,20 @@ class SearchAndSubtitlesService {
       AppDiagnosticsLogger.log("Scraper", "Fast scrape exception on $normalizedWatchUrl: ${e.message}")
     }
 
-    // Always add the normalized portal watch page itself as a server option
+    // Always add the normalized portal watch page itself as a server option (for FMovies, mark isDirect = true so it opens directly as a WebView player server)
+    if (portal == StreamingPortal.F_MOVIES) {
+      addServerIfValid(
+        name = "FMovies Direct WebView Player",
+        rawEmbedUrl = normalizedWatchUrl,
+        qualityLabel = "HD 1080p",
+        isDirect = true
+      )
+    }
     addServerIfValid(
       name = "سيرفر موقع ${portal.displayNameArabic} الأصلي",
       rawEmbedUrl = normalizedWatchUrl,
       qualityLabel = "المشغل الأصلي",
-      isDirect = false
+      isDirect = (portal == StreamingPortal.F_MOVIES)
     )
 
     // Case C: URL Pattern Inference if page is an episode URL and episodes list is still empty
@@ -2545,6 +2801,7 @@ class SearchAndSubtitlesService {
   ) {
     val scopedSelectors = when (portal) {
       StreamingPortal.TOP_CINEMA -> "div.allepcont a[href], .EpisodesList a[href], ul.Episodes--List a[href], .episodes a[href], .Row a[href]"
+      StreamingPortal.F_MOVIES -> ".les-content a, .episodes a, a[data-ep], a[href*='ep='], a[href*='episode']"
       StreamingPortal.EGY_DEAD -> ".episodes-list a[href], .EpsList a[href], ul.episodes a[href], .EpisodeItem a[href]"
       StreamingPortal.FLIXER -> ".episodes-list a[href], .eps-list a[href], .anime-episodes a[href], .eplister a[href], .episode-list a[href], .list-episodes a[href], .episodes a[href], .EpisodesList a[href], ul.episodes a[href]"
       else -> ".episodes a[href], .EpisodesList a[href]"
@@ -2553,8 +2810,15 @@ class SearchAndSubtitlesService {
     fun processAnchors(anchors: org.jsoup.select.Elements, isScopedContainer: Boolean) {
       for (anchor in anchors) {
         val rawHref = anchor.attr("href").trim()
-        if (rawHref.isBlank() || rawHref.startsWith("#") || rawHref.startsWith("javascript:")) continue
-        val absUrl = resolveRelativeUrl(baseUrl, rawHref)
+        val dataEp = anchor.attr("data-ep").trim()
+        if ((rawHref.isBlank() || rawHref.startsWith("#") || rawHref.startsWith("javascript:")) && dataEp.isBlank()) continue
+        val effectiveHref = if (rawHref.isBlank() || rawHref.startsWith("#") || rawHref.startsWith("javascript:")) {
+          val cleanBase = baseUrl.substringBefore("?").trimEnd('/')
+          "$cleanBase/?ep=$dataEp"
+        } else {
+          rawHref
+        }
+        val absUrl = resolveRelativeUrl(baseUrl, effectiveHref)
         val lowerAbs = absUrl.lowercase()
         if (lowerAbs.contains("/category/") ||
           lowerAbs.contains("/tag/") ||
@@ -2581,8 +2845,11 @@ class SearchAndSubtitlesService {
         val explicitSeason = extractSeasonNumberFromText(decodedHref) ?: extractSeasonNumberFromText("$titleAttr $cleanText")
         if (explicitSeason != null && explicitSeason != activeSeasonNumber) continue
 
-        val epNum = extractEpisodeNumberFromText(combined)
+        val epNum = dataEp.toIntOrNull()
+          ?: Regex("[?&]ep=([0-9]{1,4})", RegexOption.IGNORE_CASE).find(decodedHref)?.groupValues?.get(1)?.toIntOrNull()
+          ?: extractEpisodeNumberFromText(combined)
           ?: episodeNumberRegex.find(combined)?.groupValues?.get(1)?.toIntOrNull()
+          ?: (if (isScopedContainer) Regex("\\b([0-9]{1,3})\\b").find(cleanText)?.groupValues?.get(1)?.toIntOrNull() else null)
         if (epNum != null && epNum in 1..2000 && seenEpNums.add(epNum)) {
           var resolvedEp = absUrl.replace("video.php?vid=", "play.php?vid=")
           if (portal == StreamingPortal.TOP_CINEMA && !resolvedEp.contains("/watch")) {

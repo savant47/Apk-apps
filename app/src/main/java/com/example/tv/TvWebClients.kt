@@ -544,7 +544,16 @@ class TvWebViewClient(
       }
       if (!isBlockedAd) {
         val capturedHeaders = try {
-          request.requestHeaders?.toMap() ?: emptyMap()
+          val map = request.requestHeaders?.toMutableMap() ?: mutableMapOf()
+          val currentViewUrl = view?.url ?: ""
+          if (!map.containsKey("Referer") && !map.containsKey("referer")) {
+            if (urlStr.contains("flixer") || currentViewUrl.contains("flixer")) {
+              map["Referer"] = "https://flixer.gd/"
+            } else if (urlStr.contains("fmovie") || currentViewUrl.contains("fmovie")) {
+              map["Referer"] = "https://ww.fmoviess.org/"
+            }
+          }
+          map.toMap()
         } catch (_: Exception) {
           emptyMap()
         }
@@ -1139,7 +1148,8 @@ class TvWebViewClient(
               }
               var bigPlay = document.querySelector(
                 '.jw-display-icon-container .jw-icon-display, .vjs-big-play-button, .plyr__control--overlaid, ' +
-                '.art-state, .btn-play, #play-button, .play-button, button[aria-label*="Play" i], [class*="play-btn" i]'
+                '.art-state, .btn-play, #play-button, .play-button, .mplay, #player-overlay, .watching_player-area .play, ' +
+                'button[aria-label*="Play" i], [class*="play-btn" i]'
               );
               if (bigPlay && !window.__asserAutoStartedEmbed) {
                 window.__asserAutoStartedEmbed = true;

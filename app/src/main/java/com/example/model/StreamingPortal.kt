@@ -142,7 +142,7 @@ enum class StreamingPortal(
         "watchseries" -> WATCH_SERIES
         "fmovies" -> F_MOVIES
         "laroza" -> LAROZA
-        "egydead" -> EGY_DEAD
+        "egydead", "egweg" -> EGY_DEAD
         "flixer", "spacepowerfan" -> FLIXER
         "portal5" -> PORTAL_5
         else -> TOP_CINEMA
