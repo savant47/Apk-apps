@@ -595,18 +595,32 @@ fun TraktPortalScreen(
               }
             }
 
-            // Subtle disconnect icon button (sync icon lives in Top Bar on Trakt tab)
-            AppIconButton(
-              icon = AppIcons.LogOut,
-              contentDescription = if (traktUsername.isNotBlank()) "فصل حساب @$traktUsername" else "فصل حساب Trakt",
-              tint = AppColors.TextSecondary,
-              onClick = {
-                repository.disconnectTrakt(clearAppKeys = false)
-                onTraktDisconnected()
-                Toast.makeText(context, "تم فصل حساب Trakt", Toast.LENGTH_SHORT).show()
-              },
-              testTag = "btn_trakt_disconnect"
-            )
+            // Manual Sync Now button and disconnect button in Trakt tab header
+            Row(
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+              AppOutlineButton(
+                text = if (isSyncingNow) "جاري المزامنة..." else "مزامنة الآن",
+                icon = AppIcons.Refresh,
+                onClick = onTraktSyncNow,
+                enabled = !isSyncingNow,
+                borderColor = AppColors.Accent,
+                contentColor = AppColors.Accent,
+                testTag = "btn_trakt_header_sync_now"
+              )
+              AppIconButton(
+                icon = AppIcons.LogOut,
+                contentDescription = if (traktUsername.isNotBlank()) "فصل حساب @$traktUsername" else "فصل حساب Trakt",
+                tint = AppColors.TextSecondary,
+                onClick = {
+                  repository.disconnectTrakt(clearAppKeys = false)
+                  onTraktDisconnected()
+                  Toast.makeText(context, "تم فصل حساب Trakt", Toast.LENGTH_SHORT).show()
+                },
+                testTag = "btn_trakt_disconnect"
+              )
+            }
           }
 
           HorizontalDivider(color = AppColors.Border, thickness = 1.dp)

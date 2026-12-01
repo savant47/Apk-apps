@@ -54,10 +54,10 @@ class ExampleRobolectricTest {
     val arabicSearch = StreamingPortal.TOP_CINEMA.buildSearchUrl("سايلو")
     assertTrue("Arabic query should be encoded", arabicSearch.startsWith("https://topcinema.io/search/?query="))
 
-    // Space Power Fan search URL for dubbed anime/cartoons
+    // Flixer search URL
     val spacePowerSearchUrl = StreamingPortal.FLIXER.buildSearchUrl("كونان")
-    assertEquals("سبيس باور فان", StreamingPortal.FLIXER.displayNameArabic)
-    assertTrue("Space Power Fan search URL should point to spacepowerfan.com/?s=", spacePowerSearchUrl.startsWith("https://spacepowerfan.com/?s="))
+    assertEquals("فليكسر", StreamingPortal.FLIXER.displayNameArabic)
+    assertTrue("Flixer search URL should point to flixer.gd/search?q=", spacePowerSearchUrl.startsWith("https://flixer.gd/search?q="))
   }
 
   @Test

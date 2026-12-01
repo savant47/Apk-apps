@@ -341,12 +341,19 @@ fun SportsEmbedWebViewPlayer(
       )
     }
 
+    // Permanent top-right OSD clock overlay
+    PlayerOsClockOverlay(
+      modifier = Modifier
+        .align(Alignment.TopEnd)
+        .testTag("sports_embed_os_clock_overlay")
+    )
+
     if (!controlsVisible) {
       Box(
         modifier = Modifier
           .align(Alignment.TopEnd)
           .then(if (!isFullscreen) Modifier.statusBarsPadding() else Modifier)
-          .padding(12.dp)
+          .padding(top = 12.dp, end = 130.dp, start = 12.dp, bottom = 12.dp)
       ) {
         Surface(
           color = AppColors.Background.copy(alpha = 0.85f),

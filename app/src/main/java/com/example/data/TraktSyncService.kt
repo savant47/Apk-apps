@@ -1192,8 +1192,9 @@ class TraktSyncService {
         }
         isAcceptableScrobbleResponse(cleanAction, resp.code)
       }
-      if (!scrobbleOk && cleanAction == "stop" && clampedProgress >= 80f) {
-        return@withContext markEpisodeWatched(clientId, accessToken, item)
+      if (cleanAction == "stop" && clampedProgress >= 80f) {
+        markEpisodeWatched(clientId, accessToken, item)
+        return@withContext true
       }
       scrobbleOk
     } catch (e: Exception) {

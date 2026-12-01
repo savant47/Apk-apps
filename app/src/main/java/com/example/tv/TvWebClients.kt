@@ -305,7 +305,8 @@ class TvWebViewClient(
         currentPageUrl.contains("laroza") ||
         currentPageUrl.contains("egydead") ||
         currentPageUrl.contains("spacepowerfan") ||
-        currentPageUrl.contains("flixer")
+        currentPageUrl.contains("flixer") ||
+        currentPageUrl.contains("fmovie")
 
       if (isCurrentlyOnStreamingPortal) {
         val host = try {
@@ -345,6 +346,7 @@ class TvWebViewClient(
     val clean = host.lowercase()
     return clean.contains("watchseries") ||
       clean.contains("topcinema") ||
+      clean.contains("fmovie") ||
       clean.contains("spacepowerfan") ||
       clean.contains("flixer") ||
       clean.contains("laroza") ||
@@ -882,7 +884,8 @@ class TvWebViewClient(
                         parsedHost.indexOf('laroza') === -1 &&
                         parsedHost.indexOf('egydead') === -1 &&
                         parsedHost.indexOf('spacepowerfan') === -1 &&
-                        parsedHost.indexOf('flixer') === -1) {
+                        parsedHost.indexOf('flixer') === -1 &&
+                        parsedHost.indexOf('fmovie') === -1) {
                       ev.preventDefault();
                       ev.stopPropagation();
                       ev.stopImmediatePropagation();

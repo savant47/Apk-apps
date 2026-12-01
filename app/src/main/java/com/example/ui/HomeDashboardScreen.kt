@@ -137,9 +137,12 @@ fun HomeDashboardScreen(
   onDeleteHistoryEntry: ((HistoryEntry) -> Unit)? = null,
   onClearHistoryAll: (() -> Unit)? = null,
   modifier: Modifier = Modifier,
-  searchService: SearchAndSubtitlesService = remember { SearchAndSubtitlesService() }
+  searchService: SearchAndSubtitlesService? = null
 ) {
   val context = LocalContext.current
+  val effectiveSearchService = searchService ?: remember {
+    SearchAndSubtitlesService()
+  }
   val scope = rememberCoroutineScope()
   val keyboardController = LocalSoftwareKeyboardController.current
   val focusManager = LocalFocusManager.current
@@ -181,7 +184,7 @@ fun HomeDashboardScreen(
     if (catalogRefreshTrigger == 0) {
       kotlinx.coroutines.delay(180L)
     }
-    val bundle = searchService.fetchHomeCatalogBundle(forceRefresh = catalogRefreshTrigger > 0)
+    val bundle = effectiveSearchService.fetchHomeCatalogBundle(forceRefresh = catalogRefreshTrigger > 0)
     trendingItems = bundle.trending
     top10Movies = bundle.top10Movies
     top10TvSeries = bundle.top10TvSeries
@@ -214,7 +217,7 @@ fun HomeDashboardScreen(
     spellingSuggestion = getSpellingSuggestion(q)
 
     scope.launch {
-      val results = searchService.searchAllPortals(q)
+      val results = effectiveSearchService.searchAllPortals(q)
       portalResultsMap = results
       isSearching = false
     }

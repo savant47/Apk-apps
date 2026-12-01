@@ -204,7 +204,7 @@ object PasswordSecurity {
     val chars = password.toCharArray()
     val spec = PBEKeySpec(chars, saltBytes, iterations, keyLengthBits)
     return try {
-      if (!forceSha1) {
+      if (!forceSha1 && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
         try {
           val skf = SecretKeyFactory.getInstance(JCE_ALG_SHA256)
           return HASH_PREFIX_SHA256 to skf.generateSecret(spec).encoded
@@ -239,9 +239,13 @@ object PasswordSecurity {
           SecretKeyFactory.getInstance(JCE_ALG_SHA1).generateSecret(spec).encoded
         }
         else -> {
-          try {
-            SecretKeyFactory.getInstance(JCE_ALG_SHA256).generateSecret(spec).encoded
-          } catch (_: GeneralSecurityException) {
+          if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+            try {
+              SecretKeyFactory.getInstance(JCE_ALG_SHA256).generateSecret(spec).encoded
+            } catch (_: GeneralSecurityException) {
+              pbkdf2HmacSha256Fallback(chars, saltBytes, iterations, keyLengthBits / 8)
+            }
+          } else {
             pbkdf2HmacSha256Fallback(chars, saltBytes, iterations, keyLengthBits / 8)
           }
         }

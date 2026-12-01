@@ -268,15 +268,19 @@ class TraktPlaybackParsingAndroid7Test {
 class SpacePowerFanEnhancementsUnitTest {
 
   @Test
-  fun streamingPortal_placesSpacePowerFanDirectlyBelowWatchSeries() {
+  fun streamingPortal_placesFMoviesDirectlyBelowTopCinema() {
     val portals = StreamingPortal.values().toList()
-    val watchSeriesIdx = portals.indexOf(StreamingPortal.WATCH_SERIES)
-    val spacePowerIdx = portals.indexOf(StreamingPortal.FLIXER)
-    assertTrue("WatchSeries must exist", watchSeriesIdx >= 0)
-    assertEquals("SpacePowerFan (FLIXER) must appear immediately after WatchSeries", watchSeriesIdx + 1, spacePowerIdx)
+    val topCinemaIdx = portals.indexOf(StreamingPortal.TOP_CINEMA)
+    val fMoviesIdx = portals.indexOf(StreamingPortal.F_MOVIES)
+    assertTrue("TopCinema must exist", topCinemaIdx >= 0)
+    assertEquals("FMovies must appear immediately after TopCinema", topCinemaIdx + 1, fMoviesIdx)
+    assertEquals("fmovies", StreamingPortal.F_MOVIES.id)
+    assertEquals("إف موفيس", StreamingPortal.F_MOVIES.displayNameArabic)
+    assertEquals("https://ww.fmoviess.org/home/", StreamingPortal.F_MOVIES.homeUrl)
+
     assertEquals("flixer", StreamingPortal.FLIXER.id)
-    assertEquals("سبيس باور فان", StreamingPortal.FLIXER.displayNameArabic)
-    assertEquals("https://spacepowerfan.com/", StreamingPortal.FLIXER.homeUrl)
+    assertEquals("فليكسر", StreamingPortal.FLIXER.displayNameArabic)
+    assertEquals("https://flixer.gd/", StreamingPortal.FLIXER.homeUrl)
   }
 
   @Test

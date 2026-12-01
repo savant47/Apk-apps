@@ -1516,6 +1516,7 @@ fun MainScreen(
       val portalOrder = if (isLegacyAndroidWebView) {
         listOf(
           StreamingPortal.TOP_CINEMA,
+          StreamingPortal.F_MOVIES,
           StreamingPortal.EGY_DEAD,
           StreamingPortal.LAROZA,
           preferredPortal,
@@ -1525,6 +1526,7 @@ fun MainScreen(
       } else {
         listOf(
           preferredPortal,
+          StreamingPortal.F_MOVIES,
           StreamingPortal.WATCH_SERIES,
           StreamingPortal.TOP_CINEMA,
           StreamingPortal.LAROZA,
@@ -2620,6 +2622,15 @@ fun MainScreen(
           isScrapingSeries &&
           !isWebViewMounted
 
+      // Permanent top-right OSD clock overlay when playing in WebView player
+      if (!isGeneralBrowserSession && !showPrimaryNativePlayer) {
+        PlayerOsClockOverlay(
+          modifier = Modifier
+            .align(Alignment.TopEnd)
+            .testTag("webview_player_os_clock_overlay")
+        )
+      }
+
       // Floating top-end single button to open Episodes & Advanced bottom sheet when using WebView player
       if (!isGeneralBrowserSession && !showPrimaryNativePlayer) {
         Surface(
@@ -2629,7 +2640,7 @@ fun MainScreen(
           border = BorderStroke(1.dp, AppColors.Border),
           modifier = Modifier
             .align(Alignment.TopEnd)
-            .padding(10.dp)
+            .padding(top = 10.dp, end = 130.dp, start = 10.dp, bottom = 10.dp)
             .heightIn(min = 48.dp)
             .testTag("btn_open_watch_side_panel")
         ) {

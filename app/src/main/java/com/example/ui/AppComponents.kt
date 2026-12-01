@@ -859,3 +859,63 @@ fun AppCardContainer(
     Column(modifier = Modifier.fillMaxWidth(), content = content)
   }
 }
+
+/**
+ * Permanent, non-clickable translucent white OSD overlay in the top-right corner of the player.
+ * Displays English 12-hour time on line 1 and English short date on line 2 (alpha = 0.55f) with subtle drop shadow.
+ */
+@Composable
+fun PlayerOsClockOverlay(
+  modifier: Modifier = Modifier
+) {
+  var currentTime by remember { mutableStateOf("") }
+  var currentDate by remember { mutableStateOf("") }
+
+  LaunchedEffect(Unit) {
+    val timeFormat = java.text.SimpleDateFormat("hh:mm a", java.util.Locale.ENGLISH)
+    val dateFormat = java.text.SimpleDateFormat("EEE dd MMM yyyy", java.util.Locale.ENGLISH)
+    while (true) {
+      val now = java.util.Date()
+      currentTime = timeFormat.format(now)
+      currentDate = dateFormat.format(now)
+      kotlinx.coroutines.delay(1000L)
+    }
+  }
+
+  if (currentTime.isNotBlank()) {
+    Column(
+      modifier = modifier
+        .padding(12.dp)
+        .background(Color.Black.copy(alpha = 0.25f), RoundedCornerShape(8.dp))
+        .padding(horizontal = 10.dp, vertical = 6.dp),
+      horizontalAlignment = Alignment.End
+    ) {
+      Text(
+        text = currentTime.toWesternDigits(),
+        color = Color.White.copy(alpha = 0.55f),
+        fontSize = 13.sp,
+        fontWeight = FontWeight.Bold,
+        style = androidx.compose.ui.text.TextStyle(
+          shadow = androidx.compose.ui.graphics.Shadow(
+            color = Color.Black,
+            offset = androidx.compose.ui.geometry.Offset(1f, 1f),
+            blurRadius = 3f
+          )
+        )
+      )
+      Text(
+        text = currentDate.toWesternDigits(),
+        color = Color.White.copy(alpha = 0.55f),
+        fontSize = 11.sp,
+        fontWeight = FontWeight.Medium,
+        style = androidx.compose.ui.text.TextStyle(
+          shadow = androidx.compose.ui.graphics.Shadow(
+            color = Color.Black,
+            offset = androidx.compose.ui.geometry.Offset(1f, 1f),
+            blurRadius = 3f
+          )
+        )
+      )
+    }
+  }
+}

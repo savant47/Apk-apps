@@ -28,6 +28,9 @@ object AppRuntimeMemoryGuard {
   @Volatile
   var hasWebViewBeenCreated: Boolean = false
 
+  @Volatile
+  var appContext: android.content.Context? = null
+
   private val _memoryTrimEvents = MutableSharedFlow<Int>(extraBufferCapacity = 4)
   val memoryTrimEvents: SharedFlow<Int> = _memoryTrimEvents.asSharedFlow()
 
@@ -52,6 +55,7 @@ class TvCinemaApplication : Application(), ImageLoaderFactory {
 
   override fun onCreate() {
     super.onCreate()
+    AppRuntimeMemoryGuard.appContext = applicationContext
 
     // Install global persistent crash handler BEFORE anything else so fatal crashes
     // on 1GB RAM Android TV devices (e.g. Xiaomi MiTV-AESP0) are saved to last_crash_log.txt.

@@ -20,6 +20,15 @@ enum class StreamingPortal(
     searchBaseUrl = "https://topcinema.io/search/?query=",
     description = "أفلام، مسلسلات، عروض، وأنيمي بجودة عالية وسيرفرات سريعة"
   ),
+  F_MOVIES(
+    id = "fmovies",
+    displayNameArabic = "إف موفيس",
+    displayNameEnglish = "FMovies",
+    homeUrl = "https://ww.fmoviess.org/home/",
+    searchBaseUrl = "https://ww.fmoviess.org/search/?q=",
+    description = "أحدث الأفلام والمسلسلات العالمية المترجمة بجودة عالية وسيرفرات سريعة",
+    isEnabled = true
+  ),
   WATCH_SERIES(
     id = "watchseries",
     displayNameArabic = "ووتش سيريز",
@@ -30,11 +39,11 @@ enum class StreamingPortal(
   ),
   FLIXER(
     id = "flixer",
-    displayNameArabic = "سبيس باور فان",
-    displayNameEnglish = "SpacePowerFan",
-    homeUrl = "https://spacepowerfan.com/",
-    searchBaseUrl = "https://spacepowerfan.com/?s=",
-    description = "مكتبة سبيس باور فان الشاملة للأنمي والكرتون المدبلج والمترجم بجودة عالية",
+    displayNameArabic = "فليكسر",
+    displayNameEnglish = "Flixer",
+    homeUrl = "https://flixer.gd/",
+    searchBaseUrl = "https://flixer.gd/search?q=",
+    description = "مكتبة فليكسر الشاملة للأفلام والمسلسلات والأنيمي بجودة عالية",
     isEnabled = true
   ),
   LAROZA(
@@ -49,8 +58,8 @@ enum class StreamingPortal(
     id = "egydead",
     displayNameArabic = "إيجي ديد",
     displayNameEnglish = "EgyDead",
-    homeUrl = "https://tv10.egydead.live/",
-    searchBaseUrl = "https://tv10.egydead.live/?s=",
+    homeUrl = "https://egweg1.sbs/",
+    searchBaseUrl = "https://egweg1.sbs/?s=",
     description = "سيرفر إيجي ديد السريع للأفلام والمسلسلات العربية والأجنبية المترجمة",
     isEnabled = true
   ),
@@ -82,6 +91,9 @@ enum class StreamingPortal(
         val base = homeUrl.substringBefore("/home")
         "$base/search/?query=$encoded&type=all"
       }
+      F_MOVIES -> {
+        "https://ww.fmoviess.org/search/?q=$encoded"
+      }
       WATCH_SERIES -> {
         val base = homeUrl.substringBefore("/home")
         "$base/search/$encoded?q=$encoded"
@@ -93,7 +105,7 @@ enum class StreamingPortal(
         "${homeUrl.trimEnd('/')}/?s=$encoded"
       }
       FLIXER -> {
-        "${homeUrl.trimEnd('/')}/?s=$encoded"
+        "https://flixer.gd/search?q=$encoded"
       }
       PORTAL_5 -> {
         if (searchBaseUrl.isNotBlank()) {
@@ -110,11 +122,13 @@ enum class StreamingPortal(
       val lower = url.lowercase()
       return if (lower.contains("watchseries")) {
         WATCH_SERIES
+      } else if (lower.contains("fmovie")) {
+        F_MOVIES
       } else if (lower.contains("spacepowerfan") || lower.contains("flixer")) {
         FLIXER
       } else if (lower.contains("laroza") || lower.contains("llaroza") || lower.contains("roza")) {
         LAROZA
-      } else if (lower.contains("egydead") || lower.contains("egy-dead")) {
+      } else if (lower.contains("egydead") || lower.contains("egy-dead") || lower.contains("egweg")) {
         EGY_DEAD
       } else if (PORTAL_5.isEnabled && PORTAL_5.homeUrl.isNotBlank() && lower.contains(PORTAL_5.homeUrl.substringAfter("://").substringBefore("/").lowercase())) {
         PORTAL_5
@@ -126,6 +140,7 @@ enum class StreamingPortal(
     fun fromId(id: String): StreamingPortal {
       return when (id.lowercase()) {
         "watchseries" -> WATCH_SERIES
+        "fmovies" -> F_MOVIES
         "laroza" -> LAROZA
         "egydead" -> EGY_DEAD
         "flixer", "spacepowerfan" -> FLIXER
@@ -185,9 +200,10 @@ enum class StreamingPortal(
       if (host.isBlank()) return false
       return when (portal) {
         TOP_CINEMA -> host.contains("topcinema")
+        F_MOVIES -> host.contains("fmovies") || host.contains("fmoviess")
         WATCH_SERIES -> host.contains("watchseries")
         LAROZA -> host.contains("laroza") || host.contains("llaroza") || host.contains("larooza")
-        EGY_DEAD -> host.contains("egydead") || host.contains("egy-dead")
+        EGY_DEAD -> host.contains("egydead") || host.contains("egy-dead") || host.contains("egweg")
         FLIXER -> host.contains("spacepowerfan") || host.contains("flixer")
         PORTAL_5 -> {
           val customHost = portal.homeUrl.substringAfter("://").substringBefore("/").lowercase()

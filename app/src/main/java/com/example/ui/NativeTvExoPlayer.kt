@@ -1854,6 +1854,13 @@ fun NativeTvExoPlayer(
       }
     }
 
+    // Permanent top-right OSD clock overlay
+    PlayerOsClockOverlay(
+      modifier = Modifier
+        .align(Alignment.TopEnd)
+        .testTag("player_os_clock_overlay")
+    )
+
     // Top-Right Thin Flat Overlay: Episodes Sheet Trigger ONLY (audio moved to bottom-end bar)
     AnimatedVisibility(
       visible = videoUrl.isNotBlank() && (isControllerVisible || isPlayerPaused) && !isAnyOverlaySheetOrMenuOpen,
@@ -1862,8 +1869,10 @@ fun NativeTvExoPlayer(
       modifier = Modifier
         .align(Alignment.TopEnd)
         .padding(
-          horizontal = if (isFullscreen) 16.dp else 10.dp,
-          vertical = if (isFullscreen) 12.dp else 6.dp
+          end = 130.dp,
+          top = if (isFullscreen) 12.dp else 6.dp,
+          start = if (isFullscreen) 16.dp else 10.dp,
+          bottom = if (isFullscreen) 12.dp else 6.dp
         )
     ) {
       if (onOpenEpisodesSheet != null) {
