@@ -76,6 +76,18 @@ class SearchAndSubtitlesService {
       .build()
   }
 
+  // Dedicated 10s timeout OkHttp client for Akwam (plain OkHttp + Jsoup, followRedirects = true, NO WebView)
+  private val akwamHttpClient: OkHttpClient by lazy {
+    httpClient.newBuilder()
+      .connectTimeout(10, TimeUnit.SECONDS)
+      .readTimeout(10, TimeUnit.SECONDS)
+      .writeTimeout(10, TimeUnit.SECONDS)
+      .callTimeout(10, TimeUnit.SECONDS)
+      .followRedirects(true)
+      .followSslRedirects(true)
+      .build()
+  }
+
   @Volatile
   private var cachedCatalogBundle: HomeCatalogBundle? = null
   @Volatile
@@ -628,11 +640,11 @@ class SearchAndSubtitlesService {
           StreamingPortal.WATCH_SERIES -> {
             try { searchWatchSeries(cleanQuery) } catch (_: Exception) { emptyList() }
           }
-          StreamingPortal.EGY_DEAD -> {
-            try { searchEgyDead(cleanQuery) } catch (_: Exception) { emptyList() }
-          }
           StreamingPortal.FLIXER -> {
             try { searchFlixer(cleanQuery) } catch (_: Exception) { emptyList() }
+          }
+          StreamingPortal.AKWAM -> {
+            try { searchAkwam(cleanQuery) } catch (_: Exception) { emptyList() }
           }
           else -> emptyList()
         }
@@ -1521,195 +1533,647 @@ class SearchAndSubtitlesService {
     )
   }
 
-  private suspend fun searchEgyDead(query: String): List<SearchResultItem> = withContext(Dispatchers.IO) {
+  // ============================================================================
+  // 2F. REAL SCRAPER FOR AKWAM (https://akwam.ss) - PLAIN OKHTTP + JSOUP (NO WEBVIEW)
+  // ============================================================================
+
+  private fun maskUrl(url: String?): String {
+    if (url.isNullOrBlank()) return "none"
+    val trimmed = url.trim()
+    return try {
+      val uri = java.net.URI(trimmed)
+      val scheme = uri.scheme ?: "https"
+      val host = uri.host ?: trimmed.substringAfter("://").substringBefore("/")
+      val path = uri.path.orEmpty()
+      val query = uri.query.orEmpty()
+      val maskedPath = if (path.length > 40) path.substring(0, 40) + "...[MASKED]" else path
+      val queryPart = if (query.isNotBlank()) {
+        val qVal = query.substringAfter("q=").substringBefore("&")
+        if (qVal.isNotBlank()) "?q=$qVal" else ""
+      } else ""
+      "$scheme://$host$maskedPath$queryPart"
+    } catch (_: Exception) {
+      if (trimmed.length > 50) trimmed.substring(0, 50) + "...[MASKED]" else trimmed
+    }
+  }
+
+  private fun akwamBaseUrl(): String {
+    val configured = StreamingPortal.AKWAM.homeUrl.trim().trimEnd('/')
+    return if (configured.startsWith("http")) configured else com.example.model.AKWAM_BASE_URL
+  }
+
+  private fun executeAkwamGet(url: String, referer: String = "${com.example.model.AKWAM_BASE_URL}/"): Triple<Int, String, String> {
+    val req = Request.Builder()
+      .url(url)
+      .header("User-Agent", desktopUserAgent)
+      .header("Referer", referer.ifBlank { "${com.example.model.AKWAM_BASE_URL}/" })
+      .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+      .header("Accept-Language", "ar,en-US;q=0.9,en;q=0.8")
+      .build()
+    akwamHttpClient.newCall(req).execute().use { resp ->
+      val code = resp.code
+      val finalUrl = resp.request.url.toString().ifBlank { url }
+      val body = resp.body?.string().orEmpty()
+      AppDiagnosticsLogger.log(
+        "Akwam",
+        "HTTP $code | GET ${maskUrl(url)} -> ${maskUrl(finalUrl)} (${body.length} chars)",
+        isError = code >= 400
+      )
+      return Triple(code, body, finalUrl)
+    }
+  }
+
+  private fun searchAkwam(query: String): List<SearchResultItem> {
+    val cleanQuery = stripEpisodeAndSeasonSuffix(query).ifBlank { query.trim() }
+    val encoded = URLEncoder.encode(cleanQuery, "UTF-8")
+    val base = akwamBaseUrl()
     val results = mutableListOf<SearchResultItem>()
     val seenUrls = mutableSetOf<String>()
-    val encodedQuery = URLEncoder.encode(query, "UTF-8")
-    val baseOrigin = "https://egweg1.sbs"
-    val getUrl = "$baseOrigin/?s=$encodedQuery"
-    var statusStr = "ERR"
 
-    fun parseEgyDeadHtml(html: String, baseUri: String) {
-      if (html.isBlank()) return
-      val doc = Jsoup.parse(html, baseUri)
-      val cards = doc.select(
-        ".movieItem a, .MovieItem a, .BlockItem a, article a, a[href*='/film/'], a[href*='/serie/'], a[href*='/season/'], a[href*='/episode/'], a[href*='/movie/'], a[href*='/series/']"
-      )
+    val searchUrls = listOf(
+      "$base/search?q=$encoded&section=series",
+      "$base/search?q=$encoded&section=movie",
+      "$base/search?q=$encoded"
+    )
 
-      for (card in cards) {
-        if (results.size >= 25) break
-        val aTag = if (card.tagName().equals("a", ignoreCase = true)) card else card.selectFirst("a[href]") ?: continue
-        val rawHref = aTag.attr("href").trim().ifBlank { aTag.attr("abs:href").trim() }
-        if (rawHref.isBlank() || rawHref.startsWith("#") || rawHref.startsWith("javascript:")) continue
-        val absoluteLink = when {
-          rawHref.startsWith("http", ignoreCase = true) -> rawHref
-          rawHref.startsWith("//") -> "https:$rawHref"
-          rawHref.startsWith("/") -> "$baseOrigin$rawHref"
-          else -> "$baseOrigin/$rawHref"
-        }
-        val lowerLink = absoluteLink.lowercase()
-        val decodedLower = try { java.net.URLDecoder.decode(lowerLink, "UTF-8") } catch (_: Exception) { lowerLink }
-        val isContentLink = lowerLink.contains("/film/") ||
-          lowerLink.contains("/serie/") ||
-          lowerLink.contains("/series/") ||
-          lowerLink.contains("/season/") ||
-          lowerLink.contains("/movie/") ||
-          lowerLink.contains("/episode/") ||
-          decodedLower.contains("فيلم") ||
-          decodedLower.contains("مسلسل") ||
-          decodedLower.contains("حلقة") ||
-          decodedLower.contains("موسم")
-        if (!isContentLink) continue
-        if (lowerLink.contains("/category/") || lowerLink.contains("/genre/") || lowerLink.contains("/tag/") || lowerLink.contains("/tags/") || lowerLink.contains("/page/")) continue
-
-        val normKey = absoluteLink.trimEnd('/')
-        if (seenUrls.contains(normKey)) continue
-
-        val container = aTag.closest(".movieItem, .MovieItem, .BlockItem, article, li, div") ?: aTag
-        val imgTag = aTag.selectFirst("img") ?: container.selectFirst("img")
-        val rawPoster = imgTag?.attr("data-src")?.trim().orEmpty()
-          .ifBlank { imgTag?.attr("data-lazy-src")?.trim().orEmpty() }
-          .ifBlank { imgTag?.attr("data-original")?.trim().orEmpty() }
-          .ifBlank { imgTag?.attr("abs:src")?.trim().orEmpty() }
-          .ifBlank { imgTag?.attr("src")?.trim().orEmpty() }
-        val absolutePoster = when {
-          rawPoster.startsWith("http", ignoreCase = true) -> rawPoster
-          rawPoster.startsWith("//") -> "https:$rawPoster"
-          rawPoster.startsWith("/") -> "$baseOrigin$rawPoster"
-          rawPoster.isNotBlank() -> "$baseOrigin/$rawPoster"
-          else -> "https://images.unsplash.com/photo-1594909122845-11baa439b7bf?w=400&q=80"
-        }
-
-        val title = cleanHtmlEntities(
-          aTag.selectFirst("h1, h2, h3, .title, .BottomTitle, .name")?.text()?.trim().orEmpty()
-            .ifBlank { container.selectFirst("h1, h2, h3, .title, .BottomTitle, .name")?.text()?.trim().orEmpty() }
-            .ifBlank { aTag.attr("title").trim() }
-            .ifBlank { imgTag?.attr("alt")?.trim().orEmpty() }
-            .ifBlank { aTag.text().replace(whitespaceRegex, " ").trim() }
+    for ((idx, searchUrl) in searchUrls.withIndex()) {
+      // Only run the combined fallback query if section=series and section=movie both returned 0 items
+      if (idx == 2 && results.isNotEmpty()) break
+      try {
+        val (code, html, finalUrl) = executeAkwamGet(searchUrl, "$base/")
+        if (code !in 200..299 || html.isBlank()) continue
+        val doc = Jsoup.parse(html, finalUrl)
+        val cards = doc.select(
+          "div.entry-box, div.widget-body div.col-lg-auto, div.search-results div.entry-box, article, div.movie-box"
         )
+        val elementsToInspect = if (cards.isNotEmpty()) {
+          cards
+        } else {
+          doc.select("a[href*='/series/'], a[href*='/movie/'], a[href*='/episode/'], a[href*='/shows/']")
+        }
 
-        if (title.isNotBlank() && title.length > 1) {
-          seenUrls.add(normKey)
-          val isSeries = title.contains("مسلسل", ignoreCase = true) ||
-            title.contains("حلقة", ignoreCase = true) ||
-            title.contains("موسم", ignoreCase = true) ||
-            title.contains("series", ignoreCase = true) ||
-            title.contains("season", ignoreCase = true) ||
-            lowerLink.contains("/serie") ||
-            lowerLink.contains("/season") ||
-            lowerLink.contains("/episode")
+        for (el in elementsToInspect) {
+          val linkEl = if (el.tagName() == "a") {
+            el
+          } else {
+            el.selectFirst("a[href*='/series/'], a[href*='/movie/'], a[href*='/episode/'], a[href*='/shows/'], h3.entry-title a, a.box")
+          } ?: continue
+
+          val href = linkEl.absUrl("href").ifBlank { resolveRelativeUrl(finalUrl, linkEl.attr("href")) }.trim()
+          if (href.isBlank() || !href.startsWith("http")) continue
+          if (!href.contains("/series/") && !href.contains("/movie/") && !href.contains("/episode/") && !href.contains("/shows/")) {
+            continue
+          }
+          if (!seenUrls.add(href)) continue
+
+          val rawTitle = el.selectFirst("h3.entry-title, .entry-title, .title, h2, h3")?.text()?.trim()
+            ?.takeIf { it.isNotBlank() }
+            ?: linkEl.attr("title").trim().takeIf { it.isNotBlank() }
+            ?: el.selectFirst("img")?.attr("alt")?.trim().orEmpty()
+          if (rawTitle.isBlank() || rawTitle.length < 2) continue
+
+          val imgEl = el.selectFirst("img")
+          val rawPoster = imgEl?.attr("data-src")?.ifBlank { null }
+            ?: imgEl?.attr("data-lazy-src")?.ifBlank { null }
+            ?: imgEl?.attr("src").orEmpty()
+          val posterUrl = when {
+            rawPoster.startsWith("http") -> rawPoster
+            rawPoster.startsWith("//") -> "https:$rawPoster"
+            rawPoster.startsWith("/") -> resolveRelativeUrl(finalUrl, rawPoster)
+            else -> ""
+          }
+
+          val qualityBadge = el.selectFirst(".label.quality, .quality, span.badge-quality")?.text()?.trim()
+            ?.takeIf { it.isNotBlank() } ?: "FHD • 720p"
+          val ratingBadge = el.selectFirst(".label.rating, .rating")?.text()?.trim()
+            ?.takeIf { it.isNotBlank() } ?: "8.5"
+          val yearMatch = Regex("\\b(19\\d{2}|20\\d{2})\\b").find(
+            "${el.text()} $rawTitle"
+          )?.value ?: "2025"
+
+          val isSeries = href.contains("/series/") || href.contains("/episode/") || rawTitle.contains("مسلسل")
           results.add(
             SearchResultItem(
-              id = UUID.randomUUID().toString(),
-              title = title,
-              url = "$normKey/",
-              portal = StreamingPortal.EGY_DEAD,
-              posterUrl = absolutePoster,
-              type = if (isSeries) "مسلسل (إيجي ديد)" else "فيلم (إيجي ديد)",
-              quality = "HD 1080p",
-              year = Regex("(19|20)[0-9]{2}").find(title)?.value ?: "2024",
-              rating = "8.4"
+              id = "ak_${results.size + 1}_${href.hashCode()}",
+              title = rawTitle,
+              url = href,
+              portal = StreamingPortal.AKWAM,
+              posterUrl = posterUrl,
+              type = if (isSeries) "مسلسل • أكوام" else "فيلم • أكوام",
+              quality = qualityBadge,
+              year = yearMatch,
+              rating = ratingBadge
             )
+          )
+          if (results.size >= 24) break
+        }
+      } catch (e: Exception) {
+        AppDiagnosticsLogger.log("Akwam", "Search error on $searchUrl: ${e.message}", isError = true)
+      }
+    }
+
+    if (results.isNotEmpty()) {
+      AppDiagnosticsLogger.log(
+        "Akwam",
+        "Search '$cleanQuery' matched ${results.size} items (top='${results.first().title}' -> ${results.first().url})"
+      )
+    } else {
+      AppDiagnosticsLogger.log("Akwam", "Search '$cleanQuery' returned 0 matches")
+    }
+    return results
+  }
+
+  private fun parseAkwamEpisodeNumber(text: String, url: String): Int? {
+    val decodedUrl = try { java.net.URLDecoder.decode(url, "UTF-8") } catch (_: Exception) { url }
+    val combined = "$text $decodedUrl"
+    Regex("(?:الحلق[ةه]|حلق[ةه]|ep|episode)[\\s\\-:_]*(\\d{1,4})", RegexOption.IGNORE_CASE)
+      .find(combined)?.groupValues?.getOrNull(1)?.toIntOrNull()?.let { return it }
+    // Akwam URL pattern: /episode/{id}/{slug}/... or trailing episode number in slug
+    Regex("/episode/\\d+/[^/]*?(?:الحلقة|حلقة|ح|-|_)(\\d{1,4})(?:/|$)", RegexOption.IGNORE_CASE)
+      .find(decodedUrl)?.groupValues?.getOrNull(1)?.toIntOrNull()?.let { return it }
+    Regex("\\b(\\d{1,3})\\b").findAll(text).lastOrNull()?.groupValues?.getOrNull(1)?.toIntOrNull()?.let { return it }
+    return null
+  }
+
+  private fun extractAkwamDirectMp4Once(
+    targetPageUrl: String,
+    refererUrl: String
+  ): DirectStreamResolution {
+    val base = akwamBaseUrl()
+    val effectiveReferer = refererUrl.ifBlank { "$base/" }
+    val (code, html, finalUrl) = executeAkwamGet(targetPageUrl, effectiveReferer)
+    if (code !in 200..299 || html.isBlank()) {
+      return DirectStreamResolution()
+    }
+
+    val doc = Jsoup.parse(html, finalUrl)
+    val qualitiesByHeight = linkedMapOf<Int, VideoQualityOption>()
+
+    fun parseSourcesFromWatchDoc(watchDoc: org.jsoup.nodes.Document, watchPageUrl: String) {
+      val sourceEls = watchDoc.select("video source[src], source[src][type*='video/mp4'], source[src]")
+      for (srcEl in sourceEls) {
+        val rawSrc = srcEl.absUrl("src").ifBlank { srcEl.attr("src").trim() }
+        val resolvedSrc = when {
+          rawSrc.startsWith("http") -> rawSrc
+          rawSrc.startsWith("//") -> "https:$rawSrc"
+          rawSrc.startsWith("/") -> resolveRelativeUrl(watchPageUrl, rawSrc)
+          else -> ""
+        }
+        if (resolvedSrc.isBlank()) continue
+        val lowerSrc = resolvedSrc.lowercase()
+        val typeAttr = srcEl.attr("type").lowercase()
+        if (!typeAttr.contains("mp4") && !lowerSrc.contains(".mp4")) continue
+
+        val sizeAttr = srcEl.attr("size").trim().removeSuffix("p").toIntOrNull()
+          ?: srcEl.attr("label").trim().removeSuffix("p").toIntOrNull()
+          ?: srcEl.attr("res").trim().removeSuffix("p").toIntOrNull()
+          ?: Regex("(2160|1440|1080|720|480|360|240)p?", RegexOption.IGNORE_CASE)
+            .find(resolvedSrc)?.groupValues?.getOrNull(1)?.toIntOrNull()
+          ?: 720
+
+        if (!qualitiesByHeight.containsKey(sizeAttr)) {
+          qualitiesByHeight[sizeAttr] = VideoQualityOption(
+            id = sizeAttr.toString(),
+            label = formatQualityBadge(sizeAttr),
+            height = sizeAttr,
+            streamUrl = resolvedSrc
           )
         }
       }
     }
 
-    // 1. Try POST form body (search=$query) to https://egweg1.sbs/ with WebView CookieManager cookies attached
-    val initialCookie = safeGetWebViewCookie(getUrl).ifBlank { safeGetWebViewCookie(baseOrigin) }
-    var sawHttp403 = false
-    try {
-      val postBody = FormBody.Builder()
-        .add("search", query)
-        .add("s", query)
-        .build()
-      val postReqBuilder = Request.Builder()
-        .url("$baseOrigin/")
-        .post(postBody)
-        .header("User-Agent", desktopUserAgent)
-        .header("Referer", "$baseOrigin/")
-        .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
-        .header("Accept-Language", "ar,en-US;q=0.9")
-      if (initialCookie.isNotBlank()) {
-        postReqBuilder.header("Cookie", initialCookie)
-      }
+    // 1. Check if the current page is already a /watch/ page with <source type="video/mp4">
+    parseSourcesFromWatchDoc(doc, finalUrl)
 
-      httpClient.newCall(postReqBuilder.build()).execute().use { response ->
-        statusStr = "POST:${response.code}"
-        if (response.code == 403 || response.code == 503) sawHttp403 = true
-        val html = response.body?.string().orEmpty()
-        if (response.isSuccessful && html.isNotBlank()) {
-          parseEgyDeadHtml(html, response.request.url.toString())
+    // 2. Collect direct /watch/ links and intermediate /link/ links from the episode/movie page
+    if (qualitiesByHeight.isEmpty()) {
+      val watchLinks = linkedSetOf<String>()
+      val intermediateLinks = linkedSetOf<String>()
+
+      // Prefer watch tabs over download tabs when both exist
+      for (a in doc.select("a[href*='/watch/'], iframe[src*='/watch/']")) {
+        val rawHref = if (a.tagName() == "iframe") a.absUrl("src").ifBlank { a.attr("src") } else a.absUrl("href").ifBlank { a.attr("href") }
+        val resolved = if (rawHref.startsWith("http")) rawHref else resolveRelativeUrl(finalUrl, rawHref)
+        if (resolved.contains("/watch/")) {
+          watchLinks.add(resolved)
         }
       }
-    } catch (e: Exception) {
-      statusStr = "POST_EX:${e.javaClass.simpleName}"
-    }
 
-    // 2. Also query GET https://egweg1.sbs/?s=$encodedQuery if POST yielded fewer than 5 results
-    if (results.size < 5) {
-      try {
-        val getCookie = safeGetWebViewCookie(getUrl).ifBlank { initialCookie }
-        val getReqBuilder = Request.Builder()
-          .url(getUrl)
-          .header("User-Agent", desktopUserAgent)
-          .header("Referer", "$baseOrigin/")
-          .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
-          .header("Accept-Language", "ar,en-US;q=0.9")
-        if (getCookie.isNotBlank()) {
-          getReqBuilder.header("Cookie", getCookie)
-        }
-
-        httpClient.newCall(getReqBuilder.build()).execute().use { response ->
-          statusStr = "$statusStr|GET:${response.code}"
-          if (response.code == 403 || response.code == 503) sawHttp403 = true
-          val html = response.body?.string().orEmpty()
-          if (response.isSuccessful && html.isNotBlank()) {
-            parseEgyDeadHtml(html, response.request.url.toString())
+      for (a in doc.select("a.link-btn[href*='/link/'], .tab-content a[href*='/link/'], a[href*='/link/']")) {
+        val textAndClasses = "${a.text()} ${a.className()} ${a.parent()?.text().orEmpty()}".lowercase()
+        val resolved = a.absUrl("href").ifBlank { resolveRelativeUrl(finalUrl, a.attr("href")) }
+        if (resolved.contains("/link/")) {
+          // Prioritize watch links ("مشاهدة") before download links ("تحميل")
+          if (textAndClasses.contains("مشاهد") || textAndClasses.contains("watch") || !textAndClasses.contains("تحميل")) {
+            intermediateLinks.add(resolved)
           }
         }
-      } catch (e: Exception) {
-        statusStr = "$statusStr|GET_EX:${e.javaClass.simpleName}"
+      }
+      if (intermediateLinks.isEmpty()) {
+        for (a in doc.select("a[href*='/link/']")) {
+          val resolved = a.absUrl("href").ifBlank { resolveRelativeUrl(finalUrl, a.attr("href")) }
+          if (resolved.contains("/link/")) intermediateLinks.add(resolved)
+        }
+      }
+
+      // Follow up to 4 intermediate /link/ pages to discover /watch/ URLs
+      for (linkUrl in intermediateLinks.take(4)) {
+        try {
+          val (lCode, lHtml, lFinalUrl) = executeAkwamGet(linkUrl, finalUrl)
+          if (lCode !in 200..299 || lHtml.isBlank()) continue
+          val lDoc = Jsoup.parse(lHtml, lFinalUrl)
+          // Check if /link/ redirected directly to a /watch/ page with <source>
+          parseSourcesFromWatchDoc(lDoc, lFinalUrl)
+          for (wEl in lDoc.select("a.download-link[href*='/watch/'], a[href*='/watch/'], a.btn[href*='/watch/'], a.download-link[href]")) {
+            val wHref = wEl.absUrl("href").ifBlank { resolveRelativeUrl(lFinalUrl, wEl.attr("href")) }
+            if (wHref.contains("/watch/")) {
+              watchLinks.add(wHref)
+            } else if (wHref.lowercase().substringBefore('?').endsWith(".mp4")) {
+              val h = Regex("(1080|720|480|360)").find(wHref)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 720
+              if (!qualitiesByHeight.containsKey(h)) {
+                qualitiesByHeight[h] = VideoQualityOption(
+                  id = h.toString(),
+                  label = formatQualityBadge(h),
+                  height = h,
+                  streamUrl = wHref
+                )
+              }
+            }
+          }
+          // Regex fallback for /watch/ URLs inside inline JS on /link/ page
+          val watchRegex = Regex("""https?://[^"'\s<>]+/watch/\d+[^"'\s<>]*""", RegexOption.IGNORE_CASE)
+          for (m in watchRegex.findAll(lHtml)) {
+            watchLinks.add(m.value)
+          }
+          if (qualitiesByHeight.isNotEmpty() || watchLinks.isNotEmpty()) break
+        } catch (e: Exception) {
+          AppDiagnosticsLogger.log("Akwam", "Error following /link/ $linkUrl: ${e.message}", isError = true)
+        }
+      }
+
+      // Fetch discovered /watch/ page(s) and extract all <source src="..." type="video/mp4" size="...">
+      for (watchUrl in watchLinks.take(3)) {
+        try {
+          val (wCode, wHtml, wFinalUrl) = executeAkwamGet(watchUrl, finalUrl)
+          if (wCode !in 200..299 || wHtml.isBlank()) continue
+          val wDoc = Jsoup.parse(wHtml, wFinalUrl)
+          parseSourcesFromWatchDoc(wDoc, wFinalUrl)
+          if (qualitiesByHeight.isNotEmpty()) {
+            val mp4Host = try { java.net.URI(qualitiesByHeight.values.first().streamUrl).host.orEmpty() } catch (_: Exception) { "" }
+            AppDiagnosticsLogger.log(
+              "Akwam",
+              "Extracted ${qualitiesByHeight.size} MP4 qualities ${qualitiesByHeight.keys} from watchUrl=${maskUrl(wFinalUrl)} | mp4Host=$mp4Host"
+            )
+            break
+          }
+        } catch (e: Exception) {
+          AppDiagnosticsLogger.log("Akwam", "Error fetching /watch/ $watchUrl: ${e.message}", isError = true)
+        }
       }
     }
 
-    // 3. If EgyDead still returns 403 or 0 cards, fall back to an 8s headless WebView HTML fetch for Cloudflare Turnstile
-    if (sawHttp403 || results.isEmpty()) {
-      val renderedHtml = fetchRenderedHtmlViaHeadlessWebView(
-        targetUrl = getUrl,
-        refererUrl = "$baseOrigin/",
-        timeoutMs = 8_000L
-      )
-      if (renderedHtml.isNotBlank()) {
-        parseEgyDeadHtml(renderedHtml, getUrl)
-      }
-      statusStr = "$statusStr|WV:${results.size}"
+    if (qualitiesByHeight.isEmpty()) {
+      return DirectStreamResolution()
     }
 
-    AppDiagnosticsLogger.log(
-      "EgyDeadSearch",
-      "[EgyDeadSearch] status=$statusStr cards=${results.size}",
-      isError = results.isEmpty()
+    val sortedQualities = qualitiesByHeight.values.sortedByDescending { it.height }
+    // Prefer 720p by default for Akwam direct ExoPlayer playback
+    val preferredPrimary = sortedQualities.firstOrNull { it.height == 720 }
+      ?: sortedQualities.firstOrNull { it.height == 1080 }
+      ?: sortedQualities.firstOrNull { it.height == 480 }
+      ?: sortedQualities.first()
+
+    val fullQualityList = buildQualityListWithAuto(sortedQualities)
+    return DirectStreamResolution(
+      primaryStreamUrl = preferredPrimary.streamUrl,
+      refererUrl = "${com.example.model.AKWAM_BASE_URL}/",
+      detectedQualities = fullQualityList
     )
-
-    results
   }
 
-  private fun fallbackEgyDeadResults(query: String): List<SearchResultItem> {
-    val encoded = try { URLEncoder.encode(query.trim(), "UTF-8") } catch (_: Exception) { query.trim() }
-    val searchUrl = "https://egweg1.sbs/?s=$encoded"
-    return listOf(
-      SearchResultItem(
-        id = "ed_direct_1",
-        title = "فتح إيجي ديد في المتصفح لتجاوز Cloudflare: $query",
-        url = searchUrl,
-        portal = StreamingPortal.EGY_DEAD,
-        posterUrl = "https://images.unsplash.com/photo-1594909122845-11baa439b7bf?w=400&q=80",
-        type = "تفعيل جلسة إيجي ديد (Cloudflare)",
-        quality = "فتح المتصفح المدمج",
-        year = "2025",
-        rating = "8.4"
+  private fun extractAkwamDirectMp4WithRetry(
+    targetPageUrl: String,
+    refererUrl: String = "${com.example.model.AKWAM_BASE_URL}/"
+  ): DirectStreamResolution {
+    for (attempt in 1..2) {
+      try {
+        val res = extractAkwamDirectMp4Once(targetPageUrl, refererUrl)
+        if (res.primaryStreamUrl.isNotBlank()) {
+          lastAkwamStatusMessage = null
+          return res
+        }
+      } catch (e: Exception) {
+        AppDiagnosticsLogger.log(
+          "Akwam",
+          "Watch extraction attempt $attempt failed for ${maskUrl(targetPageUrl)}: ${e.message}",
+          isError = true
+        )
+      }
+    }
+    lastAkwamStatusMessage = "المصدر غير متاح حاليا"
+    AppDiagnosticsLogger.log(
+      "Akwam",
+      "Extraction failed after retry for ${maskUrl(targetPageUrl)} -> المصدر غير متاح حاليا",
+      isError = true
+    )
+    return DirectStreamResolution()
+  }
+
+  private fun scrapeAkwamSeriesAndWatch(
+    pageUrl: String,
+    titleHint: String,
+    selectedSeasonNumber: Int,
+    selectedEpisodeNumber: Int
+  ): ScrapedSeriesStructure {
+    lastAkwamStatusMessage = null
+    val base = akwamBaseUrl()
+    val cleanSeriesTitleHint = stripEpisodeAndSeasonSuffix(titleHint).ifBlank { titleHint.trim() }
+    val showTokens = extractNormalizedShowTokens(cleanSeriesTitleHint.ifBlank { pageUrl })
+    val seasons = mutableListOf<ScrapedSeasonItem>()
+    val episodes = mutableListOf<ScrapedEpisodeItem>()
+    val seasonUrlMap = linkedMapOf<Int, String>()
+
+    var targetContentUrl = pageUrl.trim()
+
+    // 1. If opened from a search URL (/search?q=...), resolve the matching series or movie page first
+    if (targetContentUrl.contains("/search", ignoreCase = true) || !targetContentUrl.startsWith("http")) {
+      val searchHits = searchAkwam(cleanSeriesTitleHint.ifBlank { titleHint })
+      if (searchHits.isEmpty()) {
+        lastAkwamStatusMessage = "الموسم أو الحلقة غير متوفرة على أكوام"
+        AppDiagnosticsLogger.log("Akwam", "No Akwam search results for '$cleanSeriesTitleHint' -> الموسم أو الحلقة غير متوفرة على أكوام", isError = true)
+        return ScrapedSeriesStructure(
+          isSeries = selectedEpisodeNumber > 0,
+          seriesTitle = cleanSeriesTitleHint,
+          currentSeason = selectedSeasonNumber,
+          selectedSeasonNumber = selectedSeasonNumber,
+          currentEpisodeNumber = selectedEpisodeNumber.coerceAtLeast(1)
+        )
+      }
+
+      // Group matching series results by season number if Akwam has separate /series/ entries per season
+      for (hit in searchHits) {
+        val hitTokens = extractNormalizedShowTokens(hit.title)
+        val matchesShow = showTokens.isEmpty() || showTokens.all { tok -> hitTokens.any { it.contains(tok) || tok.contains(it) } }
+        if (!matchesShow) continue
+        val sNum = extractSeasonNumberFromText("${hit.title} ${hit.url}") ?: 1
+        if (!seasonUrlMap.containsKey(sNum)) {
+          seasonUrlMap[sNum] = hit.url
+        }
+      }
+
+      for ((sNum, sUrl) in seasonUrlMap.entries.sortedBy { it.key }) {
+        seasons.add(
+          ScrapedSeasonItem(
+            seasonNumber = sNum,
+            title = "الموسم $sNum",
+            url = sUrl
+          )
+        )
+      }
+
+      // If the user requested a specific season > 1 and Akwam only matched other seasons, report missing season clearly
+      if (selectedSeasonNumber > 1 && seasonUrlMap.isNotEmpty() && !seasonUrlMap.containsKey(selectedSeasonNumber)) {
+        lastAkwamStatusMessage = "الموسم أو الحلقة غير متوفرة على أكوام"
+        AppDiagnosticsLogger.log(
+          "Akwam",
+          "Requested season $selectedSeasonNumber not found on Akwam (available seasons=${seasonUrlMap.keys}) -> الموسم أو الحلقة غير متوفرة على أكوام",
+          isError = true
+        )
+        return ScrapedSeriesStructure(
+          isSeries = true,
+          seriesTitle = cleanSeriesTitleHint,
+          currentSeason = selectedSeasonNumber,
+          selectedSeasonNumber = selectedSeasonNumber,
+          currentEpisodeNumber = selectedEpisodeNumber.coerceAtLeast(1),
+          seasons = seasons
+        )
+      }
+
+      val chosenHitUrl = seasonUrlMap[selectedSeasonNumber]
+        ?: seasonUrlMap[1]
+        ?: searchHits.first().url
+      val chosenHitTitle = searchHits.firstOrNull { it.url == chosenHitUrl }?.title ?: searchHits.first().title
+      AppDiagnosticsLogger.log("Akwam", "Matched title '$chosenHitTitle' -> $chosenHitUrl")
+      targetContentUrl = chosenHitUrl
+    }
+
+    // 2. Fetch the target /series/, /episode/, or /movie/ page
+    var (code, html, finalUrl) = try {
+      executeAkwamGet(targetContentUrl, "$base/")
+    } catch (_: Exception) {
+      Triple(0, "", targetContentUrl)
+    }
+    if (code !in 200..299 || html.isBlank()) {
+      // Retry once
+      val retryPair = try {
+        executeAkwamGet(targetContentUrl, "$base/")
+      } catch (_: Exception) {
+        Triple(0, "", targetContentUrl)
+      }
+      code = retryPair.first
+      html = retryPair.second
+      finalUrl = retryPair.third
+    }
+
+    if (code !in 200..299 || html.isBlank()) {
+      lastAkwamStatusMessage = "المصدر غير متاح حاليا"
+      return ScrapedSeriesStructure(
+        isSeries = selectedEpisodeNumber > 0,
+        seriesTitle = cleanSeriesTitleHint,
+        currentSeason = selectedSeasonNumber,
+        selectedSeasonNumber = selectedSeasonNumber,
+        currentEpisodeNumber = selectedEpisodeNumber.coerceAtLeast(1),
+        seasons = seasons
       )
+    }
+
+    val doc = Jsoup.parse(html, finalUrl)
+    val pageTitleText = doc.selectFirst("h1.entry-title, h1")?.text()?.trim().orEmpty()
+    val effectiveSeriesTitle = stripEpisodeAndSeasonSuffix(pageTitleText).ifBlank { cleanSeriesTitleHint }
+    val pageSeasonNumber = extractSeasonNumberFromText("$pageTitleText $finalUrl") ?: selectedSeasonNumber.coerceAtLeast(1)
+
+    // If user requested a specific season > 1 and the loaded series page explicitly belongs to a different season
+    if (selectedSeasonNumber > 1 &&
+        extractSeasonNumberFromText("$pageTitleText $finalUrl") != null &&
+        pageSeasonNumber != selectedSeasonNumber &&
+        !seasonUrlMap.containsKey(selectedSeasonNumber)
+    ) {
+      lastAkwamStatusMessage = "الموسم أو الحلقة غير متوفرة على أكوام"
+      AppDiagnosticsLogger.log(
+        "Akwam",
+        "Loaded page is season $pageSeasonNumber but requested season $selectedSeasonNumber -> الموسم أو الحلقة غير متوفرة على أكوام",
+        isError = true
+      )
+      return ScrapedSeriesStructure(
+        isSeries = true,
+        seriesTitle = effectiveSeriesTitle,
+        currentSeason = selectedSeasonNumber,
+        selectedSeasonNumber = selectedSeasonNumber,
+        currentEpisodeNumber = selectedEpisodeNumber.coerceAtLeast(1),
+        seasons = seasons
+      )
+    }
+
+    val isMoviePage = finalUrl.contains("/movie/") && !finalUrl.contains("/series/") && !finalUrl.contains("/episode/")
+    var targetPlayPageUrl = finalUrl
+    var activeEpNumber = if (selectedEpisodeNumber > 0) selectedEpisodeNumber else 1
+
+    if (!isMoviePage) {
+      // Parse episodes from /series/{id}/{slug} (or sibling episode links on /episode/ page)
+      val seenEpNums = mutableSetOf<Int>()
+      val epAnchors = doc.select(
+        "div#series-episodes a[href*='/episode/'], div.widget-body a[href*='/episode/'], h2 a[href*='/episode/'], a[href*='/episode/']"
+      )
+      for (a in epAnchors) {
+        val epUrl = a.absUrl("href").ifBlank { resolveRelativeUrl(finalUrl, a.attr("href")) }.trim()
+        if (!epUrl.startsWith("http") || !epUrl.contains("/episode/")) continue
+        val containerText = a.parent()?.parent()?.text()?.trim().orEmpty()
+        val linkText = a.text().trim().ifBlank { containerText }
+        val epNum = parseAkwamEpisodeNumber(linkText, epUrl) ?: continue
+        if (seenEpNums.add(epNum)) {
+          episodes.add(
+            ScrapedEpisodeItem(
+              episodeNumber = epNum,
+              title = "الحلقة $epNum",
+              url = epUrl,
+              seasonNumber = pageSeasonNumber
+            )
+          )
+        }
+      }
+      episodes.sortBy { it.episodeNumber }
+
+      if (seasons.isEmpty()) {
+        seasons.add(
+          ScrapedSeasonItem(
+            seasonNumber = pageSeasonNumber,
+            title = "الموسم $pageSeasonNumber",
+            url = finalUrl
+          )
+        )
+      }
+
+      if (finalUrl.contains("/series/")) {
+        if (episodes.isEmpty()) {
+          lastAkwamStatusMessage = "الموسم أو الحلقة غير متوفرة على أكوام"
+          AppDiagnosticsLogger.log("Akwam", "Series page $finalUrl has 0 episodes -> الموسم أو الحلقة غير متوفرة على أكوام", isError = true)
+          return ScrapedSeriesStructure(
+            isSeries = true,
+            seriesTitle = effectiveSeriesTitle,
+            currentSeason = pageSeasonNumber,
+            selectedSeasonNumber = pageSeasonNumber,
+            currentEpisodeNumber = activeEpNumber,
+            seasons = seasons,
+            episodes = episodes
+          )
+        }
+
+        val requestedEp = if (selectedEpisodeNumber > 0) {
+          episodes.firstOrNull { it.episodeNumber == selectedEpisodeNumber }
+        } else {
+          episodes.firstOrNull { it.episodeNumber == 1 } ?: episodes.first()
+        }
+
+        if (requestedEp == null) {
+          lastAkwamStatusMessage = "الموسم أو الحلقة غير متوفرة على أكوام"
+          AppDiagnosticsLogger.log(
+            "Akwam",
+            "Requested episode $selectedEpisodeNumber not found in Akwam series $finalUrl (available=${episodes.map { it.episodeNumber }}) -> الموسم أو الحلقة غير متوفرة على أكوام",
+            isError = true
+          )
+          return ScrapedSeriesStructure(
+            isSeries = true,
+            seriesTitle = effectiveSeriesTitle,
+            currentSeason = pageSeasonNumber,
+            selectedSeasonNumber = pageSeasonNumber,
+            currentEpisodeNumber = selectedEpisodeNumber,
+            seasons = seasons,
+            episodes = episodes
+          )
+        }
+
+        targetPlayPageUrl = requestedEp.url
+        activeEpNumber = requestedEp.episodeNumber
+        AppDiagnosticsLogger.log("Akwam", "Selected episode S${pageSeasonNumber}E${activeEpNumber} -> $targetPlayPageUrl")
+      } else if (finalUrl.contains("/episode/")) {
+        val currentEpFromUrl = parseAkwamEpisodeNumber(pageTitleText, finalUrl)
+        // If user explicitly asked for a different episode number than the current /episode/ URL
+        if (selectedEpisodeNumber > 0 && currentEpFromUrl != null && currentEpFromUrl != selectedEpisodeNumber) {
+          val matchingSibling = episodes.firstOrNull { it.episodeNumber == selectedEpisodeNumber }
+          if (matchingSibling != null) {
+            targetPlayPageUrl = matchingSibling.url
+            activeEpNumber = matchingSibling.episodeNumber
+          } else {
+            // Try loading parent /series/ link from breadcrumb to find the requested episode
+            val parentSeriesUrl = doc.selectFirst("a[href*='/series/']")?.let {
+              it.absUrl("href").ifBlank { resolveRelativeUrl(finalUrl, it.attr("href")) }
+            }.orEmpty()
+            if (parentSeriesUrl.startsWith("http")) {
+              return scrapeAkwamSeriesAndWatch(
+                pageUrl = parentSeriesUrl,
+                titleHint = effectiveSeriesTitle,
+                selectedSeasonNumber = selectedSeasonNumber,
+                selectedEpisodeNumber = selectedEpisodeNumber
+              )
+            }
+          }
+        } else if (currentEpFromUrl != null) {
+          activeEpNumber = currentEpFromUrl
+        }
+      }
+    }
+
+    // 3. Extract direct .mp4 stream at play time ONLY (following /link/... -> /watch/... -> <source video/mp4>)
+    val streamResolution = extractAkwamDirectMp4WithRetry(
+      targetPageUrl = targetPlayPageUrl,
+      refererUrl = "$base/"
+    )
+
+    val watchServers = if (streamResolution.primaryStreamUrl.isNotBlank()) {
+      streamResolution.detectedQualities
+        .filter { !it.isAuto && it.streamUrl.isNotBlank() }
+        .mapIndexed { index, q ->
+          ScrapedWatchServer(
+            id = "akwam_mp4_${q.height}_${index + 1}",
+            name = "أكوام مباشر • ${q.height}p",
+            embedUrl = q.streamUrl,
+            qualityLabel = "${q.height}p MP4",
+            isDirectEmbed = true
+          )
+        }
+        .ifEmpty {
+          listOf(
+            ScrapedWatchServer(
+              id = "akwam_mp4_default",
+              name = "أكوام مباشر • MP4",
+              embedUrl = streamResolution.primaryStreamUrl,
+              qualityLabel = "720p MP4",
+              isDirectEmbed = true
+            )
+          )
+        }
+    } else {
+      emptyList()
+    }
+
+    val nextEp = if (!isMoviePage && episodes.isNotEmpty()) {
+      episodes.firstOrNull { it.episodeNumber == activeEpNumber + 1 }
+    } else null
+
+    return ScrapedSeriesStructure(
+      isSeries = !isMoviePage,
+      seriesTitle = effectiveSeriesTitle,
+      currentSeason = pageSeasonNumber,
+      selectedSeasonNumber = pageSeasonNumber,
+      currentEpisodeNumber = if (isMoviePage) 1 else activeEpNumber,
+      seasons = seasons,
+      episodes = episodes,
+      nextEpisode = nextEp,
+      watchServers = watchServers,
+      bestCleanPlayerUrl = targetPlayPageUrl,
+      directStreamUrl = streamResolution.primaryStreamUrl,
+      directStreamReferer = "${com.example.model.AKWAM_BASE_URL}/",
+      detectedQualities = streamResolution.detectedQualities
     )
   }
 
@@ -1801,6 +2265,16 @@ class SearchAndSubtitlesService {
     // 1. Safely normalize watch page URL (NEVER append /watch/ to embed iframes or non-TopCinema hosts!)
     var normalizedWatchUrl = StreamingPortal.sanitizePortalWatchUrl(pageUrl, portal)
 
+    // Akwam is a strictly direct-link ExoPlayer provider (plain OkHttp + Jsoup, NO WebView)
+    if (portal == StreamingPortal.AKWAM || StreamingPortal.belongsToPortalDomain(normalizedWatchUrl, StreamingPortal.AKWAM)) {
+      return@withContext scrapeAkwamSeriesAndWatch(
+        pageUrl = normalizedWatchUrl,
+        titleHint = titleHint,
+        selectedSeasonNumber = selectedSeasonNumber,
+        selectedEpisodeNumber = selectedEpisodeNumber
+      )
+    }
+
     // Safety guard: if an embed iframe URL was passed directly (e.g. from legacy history),
     // treat it as a direct embed server instead of scraping it as a portal watch page.
     if (StreamingPortal.isEmbedIframeUrl(normalizedWatchUrl)) {
@@ -1843,7 +2317,6 @@ class SearchAndSubtitlesService {
 
     val isArabicPortal = portal == StreamingPortal.TOP_CINEMA ||
       portal == StreamingPortal.F_MOVIES ||
-      portal == StreamingPortal.EGY_DEAD ||
       portal == StreamingPortal.LAROZA ||
       portal == StreamingPortal.PORTAL_5
     val portalSeasonMap = linkedMapOf<Int, String>()
@@ -1917,7 +2390,7 @@ class SearchAndSubtitlesService {
 
     var okHttpBlockedByCloudflare = false
 
-    fun fetchHtmlWithResolvedUrl(targetUrl: String, useEgyDeadPost: Boolean = false): Pair<String, String> {
+    fun fetchHtmlWithResolvedUrl(targetUrl: String): Pair<String, String> {
       if (!targetUrl.startsWith("http")) return "" to targetUrl
       val targetOrigin = extractOrigin(targetUrl, portal.homeUrl)
       val cookieHeader = safeGetWebViewCookie(targetUrl)
@@ -1925,12 +2398,9 @@ class SearchAndSubtitlesService {
         val reqBuilder = Request.Builder()
           .url(targetUrl)
           .header("User-Agent", desktopUserAgent)
-          .header("Referer", if (useEgyDeadPost) targetUrl else "$targetOrigin/")
+          .header("Referer", "$targetOrigin/")
           .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
           .header("Accept-Language", "ar,en-US;q=0.9,en;q=0.8")
-        if (useEgyDeadPost) {
-          reqBuilder.post(FormBody.Builder().add("View", "1").build())
-        }
         if (cookieHeader.isNotBlank()) reqBuilder.header("Cookie", cookieHeader)
         fastScraperClient.newCall(reqBuilder.build()).execute().use { resp ->
           val finalUrl = resp.request.url.toString().ifBlank { targetUrl }
@@ -2017,8 +2487,7 @@ class SearchAndSubtitlesService {
         portal != StreamingPortal.FLIXER
       ) {
         var watchOrigin = extractOrigin(normalizedWatchUrl, portal.homeUrl)
-        val useInitialEgyPost = portal == StreamingPortal.EGY_DEAD && !isArabicPortalSearchUrl(normalizedWatchUrl)
-        var (html, resolvedHttpUrl) = fetchHtmlWithResolvedUrl(normalizedWatchUrl, useEgyDeadPost = useInitialEgyPost)
+        var (html, resolvedHttpUrl) = fetchHtmlWithResolvedUrl(normalizedWatchUrl)
         if (resolvedHttpUrl.startsWith("http")) {
           watchOrigin = extractOrigin(resolvedHttpUrl, watchOrigin)
         }
@@ -2027,7 +2496,7 @@ class SearchAndSubtitlesService {
           var doc = Jsoup.parse(html, resolvedHttpUrl)
           activeDocTitle = doc.title()
 
-          // Stage 0 (Arabic Portals): If the opened URL is a search page (e.g. TopCinema /search/?query=..., EgyDead /?s=..., LaRoza search.php),
+          // Stage 0 (Arabic Portals): If the opened URL is a search page (e.g. TopCinema /search/?query=..., LaRoza search.php),
           // harvest ALL matching seasons first, then resolve to the real target season/episode page instead of scraping search cards as episodes!
           if (isArabicPortal && isArabicPortalSearchUrl(normalizedWatchUrl)) {
             collectArabicPortalSeasonsFromDoc(doc, resolvedHttpUrl, portal, showTokens, portalSeasonMap)
@@ -2051,10 +2520,7 @@ class SearchAndSubtitlesService {
 
             if (!preferredTargetUrl.isNullOrBlank() && !isArabicPortalSearchUrl(preferredTargetUrl)) {
               normalizedWatchUrl = StreamingPortal.sanitizePortalWatchUrl(preferredTargetUrl, portal)
-              val (targetHtml, targetFinalUrl) = fetchHtmlWithResolvedUrl(
-                normalizedWatchUrl,
-                useEgyDeadPost = (portal == StreamingPortal.EGY_DEAD)
-              )
+              val (targetHtml, targetFinalUrl) = fetchHtmlWithResolvedUrl(normalizedWatchUrl)
               if (targetHtml.isNotBlank()) {
                 resolvedHttpUrl = targetFinalUrl
                 watchOrigin = extractOrigin(targetFinalUrl, watchOrigin)
@@ -2156,9 +2622,6 @@ class SearchAndSubtitlesService {
                   val detailsUrl = normalizedWatchUrl.substringBefore("/watch").trimEnd('/') + "/"
                   if (detailsUrl != normalizedWatchUrl) parentCandidates.add(detailsUrl)
                 }
-              } else if (portal == StreamingPortal.EGY_DEAD) {
-                findParentOverviewLink(doc, resolvedHttpUrl, listOf("/serie/"), showTokens)?.let { parentCandidates.add(it) }
-                findParentOverviewLink(doc, resolvedHttpUrl, listOf("/season/"), showTokens)?.let { parentCandidates.add(it) }
               } else if (portal == StreamingPortal.FLIXER) {
                 findParentOverviewLink(doc, resolvedHttpUrl, listOf("/anime/", "/series/", "/season/"), showTokens)?.let {
                   parentCandidates.add(it)
@@ -2208,29 +2671,10 @@ class SearchAndSubtitlesService {
                   }
                 }
               }
-
-              // For EgyDead: if /serie/ gave us the active season's /season/ URL and episodes are still empty, fetch that season URL once
-              if (portal == StreamingPortal.EGY_DEAD && episodes.isEmpty()) {
-                val activeSeasonUrl = portalSeasonMap[effectiveSeasonNumber]
-                if (!activeSeasonUrl.isNullOrBlank() && visitedParents.add(activeSeasonUrl.trimEnd('/').lowercase())) {
-                  val (sHtml, sFinalUrl) = fetchHtmlWithResolvedUrl(activeSeasonUrl)
-                  if (sHtml.isNotBlank()) {
-                    collectArabicPortalEpisodesFromDoc(
-                      doc = Jsoup.parse(sHtml, sFinalUrl),
-                      baseUrl = sFinalUrl,
-                      portal = portal,
-                      activeSeasonNumber = effectiveSeasonNumber,
-                      showTokens = showTokens,
-                      episodes = episodes,
-                      seenEpNums = seenEpNums
-                    )
-                  }
-                }
-              }
             }
 
             // Stage 2 (Multi-Season Live Origin Search Discovery):
-            // Many Arabic portals (TopCinema, EgyDead, LaRoza, SpacePowerFan) index each season/part as a separate WordPress post
+            // Many Arabic portals (TopCinema, LaRoza, SpacePowerFan) index each season/part as a separate WordPress post
             // without cross-linking all parts inside /watch/. Query the live portal search ONCE to aggregate ALL parts!
             val looksLikeTvSeries = episodes.isNotEmpty() ||
               portalSeasonMap.isNotEmpty() ||
@@ -2267,7 +2711,6 @@ class SearchAndSubtitlesService {
                 StreamingPortal.F_MOVIES -> listOf(
                   "https://ww.fmoviess.org/search/?q=$encodedQuery"
                 )
-                StreamingPortal.EGY_DEAD -> listOf("$watchOrigin/?s=$encodedQuery")
                 StreamingPortal.FLIXER -> listOf("$watchOrigin/?s=$encodedQuery")
                 StreamingPortal.LAROZA -> listOf("$watchOrigin/search.php?keywords=$encodedQuery")
                 else -> emptyList()
@@ -2413,10 +2856,7 @@ class SearchAndSubtitlesService {
               }
               watchServers.clear()
               seenEmbedUrls.clear()
-              val (epHtml, epFinalUrl) = fetchHtmlWithResolvedUrl(
-                normalizedWatchUrl,
-                useEgyDeadPost = (portal == StreamingPortal.EGY_DEAD)
-              )
+              val (epHtml, epFinalUrl) = fetchHtmlWithResolvedUrl(normalizedWatchUrl)
               if (epHtml.isNotBlank()) {
                 val epOrigin = extractOrigin(epFinalUrl, watchOrigin)
                 val epDoc = Jsoup.parse(epHtml, epFinalUrl)
@@ -2914,7 +3354,7 @@ class SearchAndSubtitlesService {
       "اون", "لاين", "اونلاين", "كامل", "كاملة", "كامله",
       "مشاهدة", "مشاهده", "تحميل", "جميع", "الحلقات", "حلقات", "الحلقة", "الحلقه", "حلقة", "حلقه",
       "الموسم", "موسم", "الجزء", "جزء", "والاخيرة", "الأخيرة", "الاخيرة", "توب", "سينما", "ايجي", "ديد", "لاروزا",
-      "topcinema", "egydead", "laroza", "spacepowerfan", "anime", "cartoon", "part", "watch", "series", "season", "episode",
+      "topcinema", "laroza", "spacepowerfan", "anime", "cartoon", "part", "watch", "series", "season", "episode",
       "hd", "web", "dl", "all", "type", "query", "search", "com", "one", "live", "boats", "the", "of"
     )
 
@@ -2957,7 +3397,6 @@ class SearchAndSubtitlesService {
     return when (portal) {
       StreamingPortal.TOP_CINEMA -> l.contains("/series/")
       StreamingPortal.F_MOVIES -> l.contains("/film/") || l.contains("/series/") || l.contains("/season/")
-      StreamingPortal.EGY_DEAD -> l.contains("/season/") || l.contains("/serie/")
       StreamingPortal.FLIXER -> !l.contains("/watch/") &&
         !l.contains("/account/") &&
         !l.contains("wp-login") && (
@@ -2991,10 +3430,9 @@ class SearchAndSubtitlesService {
     showTokens: List<String>,
     seasonMap: MutableMap<Int, String>
   ) {
-    // 1. Dedicated season containers on TopCinema, EgyDead, & SpacePowerFan (scoped directly to the current show!)
+    // 1. Dedicated season containers on TopCinema & SpacePowerFan (scoped directly to the current show!)
     val scopedSelectors = when (portal) {
       StreamingPortal.TOP_CINEMA -> "section.allSeasons a[href], .SeasonsList a[href], .seasons a[href], .Season--Box a[href]"
-      StreamingPortal.EGY_DEAD -> ".seasons-list a[href], .SeasonsList a[href], .seasons a[href], ul.seasons a[href]"
       StreamingPortal.FLIXER -> ".seasons-list a[href], .SeasonsList a[href], .seasons a[href], .parts a[href], .anime-parts a[href], .related-seasons a[href], .series-parts a[href]"
       else -> ".SeasonsList a[href], .seasons a[href]"
     }
@@ -3075,9 +3513,7 @@ class SearchAndSubtitlesService {
         registerArabicSeasonCandidate(sNum, normalizedCandidate, portal, seasonMap)
       } else if (isOverview && !isEpisodeLink && !seasonMap.containsKey(1)) {
         // Unnumbered /series/ or /anime/ post matching the show (typically Season/Part 1)
-        if (!decodedHref.contains("/serie/", ignoreCase = true) || portal != StreamingPortal.EGY_DEAD) {
-          registerArabicSeasonCandidate(1, absUrl, portal, seasonMap)
-        }
+        registerArabicSeasonCandidate(1, absUrl, portal, seasonMap)
       }
     }
   }
@@ -3094,7 +3530,6 @@ class SearchAndSubtitlesService {
     val scopedSelectors = when (portal) {
       StreamingPortal.TOP_CINEMA -> "div.allepcont a[href], .EpisodesList a[href], ul.Episodes--List a[href], .episodes a[href], .Row a[href]"
       StreamingPortal.F_MOVIES -> ".les-content a, .episodes a, a[data-ep], a[href*='ep='], a[href*='episode']"
-      StreamingPortal.EGY_DEAD -> ".episodes-list a[href], .EpsList a[href], ul.episodes a[href], .EpisodeItem a[href]"
       StreamingPortal.FLIXER -> ".episodes-list a[href], .eps-list a[href], .anime-episodes a[href], .eplister a[href], .episode-list a[href], .list-episodes a[href], .episodes a[href], .EpisodesList a[href], ul.episodes a[href]"
       else -> ".episodes a[href], .EpisodesList a[href]"
     }
@@ -3342,6 +3777,22 @@ class SearchAndSubtitlesService {
       } else {
         return@withContext DirectStreamResolution(refererUrl = refererUrl)
       }
+    }
+
+    if (resolvedEmbedUrl.contains("akwam", ignoreCase = true) ||
+        resolvedEmbedUrl.contains("ak.sv", ignoreCase = true) ||
+        refererUrl.contains("akwam", ignoreCase = true)
+    ) {
+      if (hasDirectMediaPathExtension(resolvedEmbedUrl)) {
+        return@withContext DirectStreamResolution(
+          primaryStreamUrl = resolvedEmbedUrl,
+          refererUrl = "${com.example.model.AKWAM_BASE_URL}/"
+        )
+      }
+      return@withContext extractAkwamDirectMp4WithRetry(
+        targetPageUrl = resolvedEmbedUrl,
+        refererUrl = "${com.example.model.AKWAM_BASE_URL}/"
+      )
     }
 
     if (isDynamicSpaEmbed(resolvedEmbedUrl)) {
@@ -5286,6 +5737,9 @@ class SearchAndSubtitlesService {
         enableModernTls(delegate.createSocket(address, port, localAddress, localPort))
     }
 
+    @Volatile
+    var lastAkwamStatusMessage: String? = null
+
     fun isSyntheticFallbackResult(item: SearchResultItem): Boolean {
       val id = item.id.lowercase()
       return id.startsWith("tc_direct_") ||
@@ -5293,6 +5747,7 @@ class SearchAndSubtitlesService {
         id.startsWith("lr_direct_") ||
         id.startsWith("ed_direct_") ||
         id.startsWith("flx_direct_") ||
+        id.startsWith("ak_direct_") ||
         id.endsWith("_custom_direct")
     }
 

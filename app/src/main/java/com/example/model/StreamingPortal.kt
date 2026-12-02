@@ -2,6 +2,8 @@ package com.example.model
 
 import java.net.URLEncoder
 
+const val AKWAM_BASE_URL = "https://akwam.ss"
+
 enum class StreamingPortal(
   val id: String,
   var displayNameArabic: String,
@@ -54,13 +56,13 @@ enum class StreamingPortal(
     searchBaseUrl = "https://llaroza.boats/search.php?keywords=",
     description = "أفلام ومسلسلات عربية وأجنبية مترجمة وحصرية بجودة عالية وسيرفرات سريعة جداً"
   ),
-  EGY_DEAD(
-    id = "egydead",
-    displayNameArabic = "إيجي ديد",
-    displayNameEnglish = "EgyDead",
-    homeUrl = "https://egweg1.sbs/",
-    searchBaseUrl = "https://egweg1.sbs/?s=",
-    description = "سيرفر إيجي ديد السريع للأفلام والمسلسلات العربية والأجنبية المترجمة",
+  AKWAM(
+    id = "akwam",
+    displayNameArabic = "أكوام",
+    displayNameEnglish = "Akwam",
+    homeUrl = AKWAM_BASE_URL,
+    searchBaseUrl = "$AKWAM_BASE_URL/search?q=",
+    description = "مكتبة أكوام للأفلام والمسلسلات العربية والأجنبية بروابط مباشرة سريعة",
     isEnabled = true
   ),
   PORTAL_5(
@@ -101,11 +103,12 @@ enum class StreamingPortal(
       LAROZA -> {
         "${homeUrl.substringBefore("/home")}/search.php?keywords=$encoded"
       }
-      EGY_DEAD -> {
-        "${homeUrl.trimEnd('/')}/?s=$encoded"
-      }
       FLIXER -> {
         "https://flixer.gd/search?q=$encoded"
+      }
+      AKWAM -> {
+        val base = homeUrl.trimEnd('/').ifBlank { AKWAM_BASE_URL }
+        "$base/search?q=$encoded"
       }
       PORTAL_5 -> {
         if (searchBaseUrl.isNotBlank()) {
@@ -128,8 +131,8 @@ enum class StreamingPortal(
         FLIXER
       } else if (lower.contains("laroza") || lower.contains("llaroza") || lower.contains("roza")) {
         LAROZA
-      } else if (lower.contains("egydead") || lower.contains("egy-dead") || lower.contains("egweg")) {
-        EGY_DEAD
+      } else if (lower.contains("akwam") || lower.contains("ak.sv")) {
+        AKWAM
       } else if (PORTAL_5.isEnabled && PORTAL_5.homeUrl.isNotBlank() && lower.contains(PORTAL_5.homeUrl.substringAfter("://").substringBefore("/").lowercase())) {
         PORTAL_5
       } else {
@@ -142,10 +145,10 @@ enum class StreamingPortal(
         "watchseries" -> WATCH_SERIES
         "fmovies" -> F_MOVIES
         "laroza" -> LAROZA
-        "egydead", "egweg" -> EGY_DEAD
+        "akwam", "akwam.ss", "ak.sv" -> AKWAM
         "flixer", "spacepowerfan" -> FLIXER
         "portal5" -> PORTAL_5
-        else -> TOP_CINEMA
+        else -> WATCH_SERIES
       }
     }
 
@@ -203,8 +206,8 @@ enum class StreamingPortal(
         F_MOVIES -> host.contains("fmovies") || host.contains("fmoviess")
         WATCH_SERIES -> host.contains("watchseries")
         LAROZA -> host.contains("laroza") || host.contains("llaroza") || host.contains("larooza")
-        EGY_DEAD -> host.contains("egydead") || host.contains("egy-dead") || host.contains("egweg")
         FLIXER -> host.contains("spacepowerfan") || host.contains("flixer")
+        AKWAM -> host.contains("akwam") || host.contains("ak.sv")
         PORTAL_5 -> {
           val customHost = portal.homeUrl.substringAfter("://").substringBefore("/").lowercase()
           portal.isEnabled && customHost.isNotBlank() && host.contains(customHost)

@@ -1968,7 +1968,7 @@ class TvPreferencesRepository(context: Context) {
         .replace(Regex("\\b(?:19|20)\\d{2}\\b"), " ")
         // Strip Arabic/English boilerplate streaming words
         .replace(
-          Regex("(?:^|\\s)(?:مشاهده|تحميل|فيلم|مسلسل|مترجم|مترجمه|مدبلج|مدبلجه|اون|لاين|اونلاين|كامل|كامله|والاخيره|الاخيره|بجوده|عاليه|توب|سينما|لاروزا|ايجي|ديد|watch|online|free|hd|fhd|uhd|4k|1080p|720p|480p|web-dl|webrip|bluray|topcinema|watchseries|laroza|egydead)(?=\\s|$)"),
+          Regex("(?:^|\\s)(?:مشاهده|تحميل|فيلم|مسلسل|مترجم|مترجمه|مدبلج|مدبلجه|اون|لاين|اونلاين|كامل|كامله|والاخيره|الاخيره|بجوده|عاليه|توب|سينما|لاروزا|اكوام|أكوام|watch|online|free|hd|fhd|uhd|4k|1080p|720p|480p|web-dl|webrip|bluray|topcinema|watchseries|laroza|akwam)(?=\\s|$)"),
           " "
         )
         // Keep only letters (Latin & Arabic), digits, and spaces

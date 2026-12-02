@@ -858,7 +858,8 @@ fun MainScreen(
    */
   fun selectPreferredDirectStreamUrl(
     primaryUrl: String,
-    qualities: List<VideoQualityOption>
+    qualities: List<VideoQualityOption>,
+    portal: StreamingPortal = activePortal
   ): String {
     if (primaryUrl.isBlank()) return primaryUrl
     val lower = primaryUrl.lowercase()
@@ -868,6 +869,16 @@ fun MainScreen(
     }
     val mp4Variants = qualities.filter { it.height > 0 && it.streamUrl.startsWith("http") }
     if (mp4Variants.isEmpty()) return primaryUrl
+    if (portal == StreamingPortal.AKWAM) {
+      val explicitHeight = currentVideoQuality.removeSuffix("p").toIntOrNull()
+      if (explicitHeight != null) {
+        mp4Variants.firstOrNull { it.height == explicitHeight }?.streamUrl?.let { return it }
+      }
+      return mp4Variants.firstOrNull { it.height == 720 }?.streamUrl
+        ?: mp4Variants.firstOrNull { it.height == 1080 }?.streamUrl
+        ?: mp4Variants.firstOrNull { it.height == 480 }?.streamUrl
+        ?: primaryUrl
+    }
     val pref = TvPreferencesRepository.normalizeQualityId(currentVideoQuality)
     return when {
       pref == TvPreferencesRepository.QUALITY_LOWEST -> {
@@ -1653,13 +1664,13 @@ fun MainScreen(
 
       val normalizedExcluded = excludeUrl.trim().trimEnd('/').lowercase()
       val isLegacyAndroidWebView = Build.VERSION.SDK_INT <= Build.VERSION_CODES.N_MR1
-      // On Android 7.1.2 and older, SPA embeds (WatchSeries/Flixer) fail on Chromium v52-58,
-      // so prioritize direct-stream portals (TopCinema / EgyDead / LaRoza) first!
+      // On Android 7.1.2 and older (or 1GB RAM boxes), SPA embeds (WatchSeries/Flixer) fail on Chromium v52-58,
+      // so place Akwam #1 followed by other direct-stream portals!
       val portalOrder = if (isLegacyAndroidWebView) {
         listOf(
+          StreamingPortal.AKWAM,
           StreamingPortal.TOP_CINEMA,
           StreamingPortal.F_MOVIES,
-          StreamingPortal.EGY_DEAD,
           StreamingPortal.LAROZA,
           preferredPortal,
           StreamingPortal.WATCH_SERIES,
@@ -1668,11 +1679,11 @@ fun MainScreen(
       } else {
         listOf(
           preferredPortal,
+          StreamingPortal.AKWAM,
           StreamingPortal.F_MOVIES,
           StreamingPortal.WATCH_SERIES,
           StreamingPortal.TOP_CINEMA,
           StreamingPortal.LAROZA,
-          StreamingPortal.EGY_DEAD,
           StreamingPortal.FLIXER
         ).distinct()
       }
@@ -1968,12 +1979,19 @@ fun MainScreen(
       // If the scraper resolved a direct .m3u8 / .mp4 stream URL, kill any WebView and launch NativeTvExoPlayer!
       if (scraped.directStreamUrl.isNotBlank()) {
         val chosenDirectUrl = preferredQualityStreamUrl
-          ?: selectPreferredDirectStreamUrl(scraped.directStreamUrl, scraped.detectedQualities)
-        val streamReferer = scraped.directStreamReferer.ifBlank {
-          scraped.bestCleanPlayerUrl.ifBlank { resolvedPortalWatchUrl }
+          ?: selectPreferredDirectStreamUrl(scraped.directStreamUrl, scraped.detectedQualities, req.portal)
+        val streamReferer = if (req.portal == StreamingPortal.AKWAM) {
+          "${com.example.model.AKWAM_BASE_URL}/"
+        } else {
+          scraped.directStreamReferer.ifBlank {
+            scraped.bestCleanPlayerUrl.ifBlank { resolvedPortalWatchUrl }
+          }
         }
-        val bestServer = scraped.watchServers.firstOrNull { it.embedUrl == scraped.bestCleanPlayerUrl }
-        activeServerName = bestServer?.name ?: activeServerName.ifBlank { "سيرفر مباشر" }
+        val bestServer = scraped.watchServers.firstOrNull { it.embedUrl == chosenDirectUrl || it.embedUrl == scraped.bestCleanPlayerUrl }
+          ?: scraped.watchServers.firstOrNull()
+        activeServerName = bestServer?.name ?: activeServerName.ifBlank {
+          if (req.portal == StreamingPortal.AKWAM) "أكوام مباشر • 720p" else "سيرفر مباشر"
+        }
         AppDiagnosticsLogger.activeServerName = activeServerName
         activeEmbedRefererUrl = streamReferer
         detectedVideoUrl = chosenDirectUrl
@@ -1981,14 +1999,20 @@ fun MainScreen(
           "Referer" to streamReferer,
           "User-Agent" to desktopChromeUa
         )
-        if (preferNativePlayer) {
+        if (preferNativePlayer || req.portal == StreamingPortal.AKWAM) {
           hardDestroyWebView("Direct stream resolved by scraper")
           playNativeVideoUrl = chosenDirectUrl
         }
+      } else if (req.portal == StreamingPortal.AKWAM) {
+        // Strictly NO WebView for Akwam: show clear Arabic status message when episode/season is missing or source is down
+        hardDestroyWebView("Akwam is direct-ExoPlayer only (no WebView)")
+        val akwamStatus = SearchAndSubtitlesService.lastAkwamStatusMessage ?: "المصدر غير متاح حاليا"
+        webViewStatusBannerMessage = akwamStatus
+        Toast.makeText(context, akwamStatus, Toast.LENGTH_LONG).show()
       }
 
-      // Only mount & load the embed server into WebView if the scraper did NOT resolve a direct stream!
-      if (req.autoLoadBestEmbed && scraped.bestCleanPlayerUrl.isNotBlank()) {
+      // Only mount & load the embed server into WebView if the scraper did NOT resolve a direct stream (and NEVER for Akwam)!
+      if (req.portal != StreamingPortal.AKWAM && req.autoLoadBestEmbed && scraped.bestCleanPlayerUrl.isNotBlank()) {
         val healthyServers = scraped.watchServers.filterNot {
           SearchAndSubtitlesService.isServerCircuitOpen(it.embedUrl, it.name)
         }
@@ -3994,44 +4018,6 @@ fun MainScreen(
                       )
                     }
                   }
-
-                  // 5. EgyDead Cloudflare Browser Verification Action Button
-                  if (activePortal == StreamingPortal.EGY_DEAD) {
-                    Surface(
-                      onClick = {
-                        showWebGearSettingsSheet = false
-                        val q = lastSearchQuery.ifBlank { standardizedMediaInfo.cleanTitle }.trim()
-                        val encodedQ = try { java.net.URLEncoder.encode(q, "UTF-8") } catch (_: Exception) { q }
-                        val cfUrl = if (encodedQ.isNotBlank()) "https://egweg1.sbs/?s=$encodedQ" else "https://egweg1.sbs/"
-                        Toast.makeText(context, "أكمل التحقق في المتصفح لحفظ جلسة إيجي ديد تلقائياً", Toast.LENGTH_LONG).show()
-                        navigateTo(
-                          url = cfUrl,
-                          portal = StreamingPortal.EGY_DEAD,
-                          title = "فتح إيجي ديد وتجاوز الحماية",
-                          isGeneralBrowser = true,
-                          autoScrapeAndLoadEmbed = false
-                        )
-                      },
-                      color = AppColors.Accent,
-                      shape = AppRadius.ButtonShape,
-                      modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 48.dp)
-                        .testTag("btn_egydead_open_browser_cf")
-                    ) {
-                      Box(
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                        contentAlignment = Alignment.Center
-                      ) {
-                        Text(
-                          text = "فتح إيجي ديد وتجاوز الحماية",
-                          color = Color.Black,
-                          fontSize = 13.sp,
-                          fontWeight = FontWeight.ExtraBold
-                        )
-                      }
-                    }
-                  }
                 }
               }
             }
@@ -4679,21 +4665,13 @@ fun MainScreen(
               repository = repository,
               onLaunchUrl = { url, portal, title ->
                 isWatchSidePanelOpen = false
-                val openInBrowserForCf = portal == StreamingPortal.EGY_DEAD && url.contains("?s=", ignoreCase = true)
-                if (openInBrowserForCf) {
-                  Toast.makeText(context, "أكمل التحقق في المتصفح لحفظ جلسة إيجي ديد تلقائياً", Toast.LENGTH_LONG).show()
-                }
-                navigateTo(url, portal, title, isGeneralBrowser = openInBrowserForCf, autoScrapeAndLoadEmbed = !openInBrowserForCf)
+                navigateTo(url, portal, title, isGeneralBrowser = false, autoScrapeAndLoadEmbed = true)
               },
               onLaunchResultWithSources = { url, portal, title, query, resultsMap ->
                 lastSearchQuery = query
                 lastSearchPortalResults = resultsMap
                 isWatchSidePanelOpen = false
-                val openInBrowserForCf = portal == StreamingPortal.EGY_DEAD && url.contains("?s=", ignoreCase = true)
-                if (openInBrowserForCf) {
-                  Toast.makeText(context, "أكمل التحقق في المتصفح لحفظ جلسة إيجي ديد تلقائياً", Toast.LENGTH_LONG).show()
-                }
-                navigateTo(url, portal, title, isGeneralBrowser = openInBrowserForCf, autoScrapeAndLoadEmbed = !openInBrowserForCf)
+                navigateTo(url, portal, title, isGeneralBrowser = false, autoScrapeAndLoadEmbed = true)
               },
               onOpenBookmarks = { showFavoritesDialog = true },
               onOpenHistory = { showHistoryDialog = true },
@@ -4926,11 +4904,23 @@ fun MainScreen(
               activeServerSelectionJob = scope.launch {
                 val resolution = searchService.extractDirectStreamFromServer(
                   embedUrl = server.embedUrl,
-                  refererUrl = activeWatchPageUrl.ifBlank { activePortal.homeUrl }
+                  refererUrl = if (activePortal == StreamingPortal.AKWAM) {
+                    "${com.example.model.AKWAM_BASE_URL}/"
+                  } else {
+                    activeWatchPageUrl.ifBlank { activePortal.homeUrl }
+                  }
                 )
-                if (resolution.primaryStreamUrl.isNotBlank() && preferNativePlayer) {
-                  val chosenUrl = selectPreferredDirectStreamUrl(resolution.primaryStreamUrl, resolution.detectedQualities)
-                  activeEmbedRefererUrl = resolution.refererUrl.ifBlank { server.embedUrl }
+                if (resolution.primaryStreamUrl.isNotBlank() && (preferNativePlayer || activePortal == StreamingPortal.AKWAM)) {
+                  val chosenUrl = if (activePortal == StreamingPortal.AKWAM && server.embedUrl.contains(".mp4", ignoreCase = true)) {
+                    server.embedUrl
+                  } else {
+                    selectPreferredDirectStreamUrl(resolution.primaryStreamUrl, resolution.detectedQualities, activePortal)
+                  }
+                  activeEmbedRefererUrl = if (activePortal == StreamingPortal.AKWAM) {
+                    "${com.example.model.AKWAM_BASE_URL}/"
+                  } else {
+                    resolution.refererUrl.ifBlank { server.embedUrl }
+                  }
                   detectedVideoUrl = chosenUrl
                   detectedVideoHeaders = mapOf(
                     "Referer" to activeEmbedRefererUrl,
@@ -4941,6 +4931,11 @@ fun MainScreen(
                   }
                   hardDestroyWebView("Selected server resolved direct stream")
                   playNativeVideoUrl = chosenUrl
+                } else if (activePortal == StreamingPortal.AKWAM) {
+                  hardDestroyWebView("Akwam is direct-ExoPlayer only (no WebView)")
+                  val akwamStatus = SearchAndSubtitlesService.lastAkwamStatusMessage ?: "المصدر غير متاح حاليا"
+                  webViewStatusBannerMessage = akwamStatus
+                  Toast.makeText(context, akwamStatus, Toast.LENGTH_LONG).show()
                 } else {
                   val resolvedTarget = resolution.refererUrl.takeIf { it.startsWith("http") }
                     ?: server.embedUrl.takeIf { it.startsWith("http") }
@@ -4964,17 +4959,12 @@ fun MainScreen(
               } else {
                 item.title
               }
-              val openInBrowserForCf = portal == StreamingPortal.EGY_DEAD && (item.id == "ed_direct_1" || item.url.contains("?s=", ignoreCase = true))
-              if (openInBrowserForCf) {
-                isWatchSidePanelOpen = false
-                Toast.makeText(context, "أكمل التحقق في المتصفح لحفظ جلسة إيجي ديد تلقائياً", Toast.LENGTH_LONG).show()
-              }
               navigateTo(
                 url = item.url,
                 portal = portal,
                 title = navTitle,
-                isGeneralBrowser = openInBrowserForCf,
-                autoScrapeAndLoadEmbed = !openInBrowserForCf,
+                isGeneralBrowser = false,
+                autoScrapeAndLoadEmbed = true,
                 selectedSeasonNum = targetSeason,
                 selectedEpisodeNum = targetEpisode
               )
@@ -5000,17 +4990,12 @@ fun MainScreen(
                 cleanShow.isNotBlank() -> cleanShow
                 else -> portal.displayNameArabic
               }
-              val openInBrowserForCf = portal == StreamingPortal.EGY_DEAD && existingRealHit == null && targetUrl.contains("?s=", ignoreCase = true)
-              if (openInBrowserForCf) {
-                isWatchSidePanelOpen = false
-                Toast.makeText(context, "أكمل التحقق في المتصفح لحفظ جلسة إيجي ديد تلقائياً", Toast.LENGTH_LONG).show()
-              }
               navigateTo(
                 url = targetUrl,
                 portal = portal,
                 title = navTitle,
-                isGeneralBrowser = openInBrowserForCf,
-                autoScrapeAndLoadEmbed = !openInBrowserForCf && (cleanShow.isNotBlank() || existingRealHit != null),
+                isGeneralBrowser = false,
+                autoScrapeAndLoadEmbed = cleanShow.isNotBlank() || existingRealHit != null,
                 selectedSeasonNum = targetSeason,
                 selectedEpisodeNum = targetEpisode
               )

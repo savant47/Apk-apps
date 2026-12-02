@@ -242,9 +242,7 @@ class TvWebViewClient(
     // while still blocking heavy raster images/fonts in extractor mode to prevent WebView renderer OOM crashes
     val pathOnly = urlLower.substringBefore('?').substringBefore('#')
     val isStyledSpaPortal = host.contains("watchseries") ||
-      host.contains("flixer") ||
-      host.contains("egweg") ||
-      host.contains("egydead")
+      host.contains("flixer")
     if (isStyledSpaPortal && pathOnly.endsWith(".css")) {
       return false
     }
@@ -317,8 +315,6 @@ class TvWebViewClient(
       val isCurrentlyOnStreamingPortal = currentPageUrl.contains("topcinema") ||
         currentPageUrl.contains("watchseries") ||
         currentPageUrl.contains("laroza") ||
-        currentPageUrl.contains("egydead") ||
-        currentPageUrl.contains("egweg") ||
         currentPageUrl.contains("spacepowerfan") ||
         currentPageUrl.contains("flixer") ||
         currentPageUrl.contains("fmovie")
@@ -367,8 +363,6 @@ class TvWebViewClient(
       clean.contains("laroza") ||
       clean.contains("llaroza") ||
       clean.contains("larooza") ||
-      clean.contains("egydead") ||
-      clean.contains("egweg") ||
       clean.contains("challenges.cloudflare.com") ||
       clean.contains("vidfast") ||
       clean.contains("videasy") ||
@@ -972,7 +966,6 @@ class TvWebViewClient(
                         parsedHost.indexOf('watchseries') === -1 &&
                         parsedHost.indexOf('topcinema') === -1 &&
                         parsedHost.indexOf('laroza') === -1 &&
-                        parsedHost.indexOf('egydead') === -1 &&
                         parsedHost.indexOf('spacepowerfan') === -1 &&
                         parsedHost.indexOf('flixer') === -1 &&
                         parsedHost.indexOf('fmovie') === -1) {
