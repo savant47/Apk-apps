@@ -98,7 +98,7 @@ class SearchAndSubtitlesService {
     var pageFinished = false
     var latestHtml = ""
     try {
-      com.example.AppRuntimeMemoryGuard.markWebViewCreated()
+      com.example.AppRuntimeMemoryGuard.hasWebViewBeenCreated = true
       val wv = android.webkit.WebView(appCtx)
       webView = wv
       wv.settings.apply {
@@ -159,10 +159,10 @@ class SearchAndSubtitlesService {
                   org.json.JSONTokener(rawJson).nextValue()?.toString().orEmpty()
                 } else ""
               } catch (_: Throwable) { "" }
-              if (cont.isActive) cont.resume(decoded) {}
+              if (cont.isActive) cont.resumeWith(Result.success(decoded))
             }
           } catch (_: Throwable) {
-            if (cont.isActive) cont.resume("") {}
+            if (cont.isActive) cont.resumeWith(Result.success(""))
           }
         }
         if (snapshot.isNotBlank()) {
