@@ -867,27 +867,31 @@ fun MainScreen(
     if (lower.contains(".m3u8") || lower.contains(".mpd") || lower.contains(".urlset")) {
       return primaryUrl
     }
-    val mp4Variants = qualities.filter { it.height > 0 && it.streamUrl.startsWith("http") }
-    if (mp4Variants.isEmpty()) return primaryUrl
-    if (portal == StreamingPortal.AKWAM) {
-      val explicitHeight = currentVideoQuality.removeSuffix("p").toIntOrNull()
-      if (explicitHeight != null) {
-        mp4Variants.firstOrNull { it.height == explicitHeight }?.streamUrl?.let { return it }
-      }
-      return mp4Variants.firstOrNull { it.height == 720 }?.streamUrl
-        ?: mp4Variants.firstOrNull { it.height == 1080 }?.streamUrl
-        ?: mp4Variants.firstOrNull { it.height == 480 }?.streamUrl
-        ?: primaryUrl
+    val mp4Variants = qualities.filter {
+      it.height > 0 && it.streamUrl.startsWith("http") &&
+        (portal != StreamingPortal.AKWAM || it.streamUrl.contains(".mp4", ignoreCase = true))
     }
+    if (mp4Variants.isEmpty()) return primaryUrl
     val pref = TvPreferencesRepository.normalizeQualityId(currentVideoQuality)
     return when {
       pref == TvPreferencesRepository.QUALITY_LOWEST -> {
         mp4Variants.minByOrNull { it.height }?.streamUrl ?: primaryUrl
       }
-      pref == TvPreferencesRepository.QUALITY_AUTO -> primaryUrl
+      pref == TvPreferencesRepository.QUALITY_AUTO -> {
+        if (portal == StreamingPortal.AKWAM) {
+          mp4Variants.firstOrNull { it.height == 720 }?.streamUrl
+            ?: mp4Variants.firstOrNull { it.height == 480 }?.streamUrl
+            ?: mp4Variants.firstOrNull { it.height == 360 }?.streamUrl
+            ?: mp4Variants.firstOrNull { it.height == 1080 }?.streamUrl
+            ?: primaryUrl
+        } else {
+          primaryUrl
+        }
+      }
       else -> {
         val cap = pref.toIntOrNull() ?: 480
-        val notExceeding = mp4Variants.filter { it.height <= cap + 45 }.maxByOrNull { it.height }
+        val exactMatch = mp4Variants.firstOrNull { it.height == cap }
+        val notExceeding = exactMatch ?: mp4Variants.filter { it.height <= cap + 45 }.maxByOrNull { it.height }
         (notExceeding ?: mp4Variants.minByOrNull { it.height })?.streamUrl ?: primaryUrl
       }
     }
@@ -1007,20 +1011,53 @@ fun MainScreen(
         currentActiveStream.contains(".mpd", ignoreCase = true)
 
     // Switch URL only if it's a direct MP4 variant OR if we are not currently on a multi-variant adaptive manifest
+    val numericVariants = detectedVideoQualities.filter { it.height > 0 && it.streamUrl.startsWith("http") }
     val resolvedDirectUrl = when {
       directVariantUrl.startsWith("http") -> directVariantUrl
       normalizedId == TvPreferencesRepository.QUALITY_LOWEST && !isCurrentMasterHls -> {
-        detectedVideoQualities
-          .filter { it.height > 0 && it.streamUrl.startsWith("http") }
-          .minByOrNull { it.height }
-          ?.streamUrl ?: ""
+        numericVariants.minByOrNull { it.height }?.streamUrl ?: ""
+      }
+      normalizedId == TvPreferencesRepository.QUALITY_AUTO && !isCurrentMasterHls && activePortal == StreamingPortal.AKWAM -> {
+        numericVariants.firstOrNull { it.height == 720 }?.streamUrl
+          ?: numericVariants.firstOrNull { it.height == 480 }?.streamUrl
+          ?: numericVariants.firstOrNull()?.streamUrl ?: ""
+      }
+      !isCurrentMasterHls -> {
+        val targetH = normalizedId.toIntOrNull()
+        if (targetH != null) {
+          (numericVariants.firstOrNull { it.height == targetH }
+            ?: numericVariants.filter { it.height <= targetH + 45 }.maxByOrNull { it.height }
+            ?: numericVariants.minByOrNull { it.height })?.streamUrl ?: ""
+        } else ""
       }
       else -> ""
     }
-    if (resolvedDirectUrl.startsWith("http") && playNativeVideoUrl != null && normalizedId != TvPreferencesRepository.QUALITY_AUTO) {
-      if ((resolvedDirectUrl.contains(".mp4", ignoreCase = true) || !isCurrentMasterHls) &&
+    if (resolvedDirectUrl.startsWith("http") && playNativeVideoUrl != null) {
+      val isAkwamTabLink = activePortal == StreamingPortal.AKWAM &&
+        !resolvedDirectUrl.contains(".mp4", ignoreCase = true) &&
+        (resolvedDirectUrl.contains("/link/") || resolvedDirectUrl.contains("/watch/"))
+      if (isAkwamTabLink) {
+        scope.launch {
+          val resolution = searchService.extractDirectStreamFromServer(
+            embedUrl = resolvedDirectUrl,
+            refererUrl = "${com.example.model.AKWAM_BASE_URL}/"
+          )
+          if (resolution.primaryStreamUrl.isNotBlank()) {
+            if (resolution.detectedQualities.isNotEmpty()) {
+              mergeDetectedQualities(resolution.detectedQualities)
+            }
+            detectedVideoUrl = resolution.primaryStreamUrl
+            detectedVideoHeaders = mapOf(
+              "Referer" to "${com.example.model.AKWAM_BASE_URL}/",
+              "User-Agent" to desktopChromeUa
+            )
+            playNativeVideoUrl = resolution.primaryStreamUrl
+          }
+        }
+      } else if ((resolvedDirectUrl.contains(".mp4", ignoreCase = true) || !isCurrentMasterHls) &&
           resolvedDirectUrl != playNativeVideoUrl
       ) {
+        detectedVideoUrl = resolvedDirectUrl
         playNativeVideoUrl = resolvedDirectUrl
       }
     }

@@ -1583,6 +1583,72 @@ class SearchAndSubtitlesService {
     }
   }
 
+  private fun normalizeAkwamTitleForMatch(raw: String): String {
+    if (raw.isBlank()) return ""
+    return stripEpisodeAndSeasonSuffix(raw)
+      .lowercase()
+      .replace(Regex("[\u064B-\u065F\u0670]"), "")
+      .replace('أ', 'ا')
+      .replace('إ', 'ا')
+      .replace('آ', 'ا')
+      .replace('ة', 'ه')
+      .replace('ى', 'ي')
+      .replace(Regex("\\b(19\\d{2}|20\\d{2})\\b"), " ")
+      .replace(
+        Regex("(?:^|\\s)(?:مشاهده|مشاهدة|تحميل|فيلم|مسلسل|برنامج|انمي|أنمي|مترجم|مترجمه|مدبلج|مدبلجه|اون|لاين|اونلاين|كامل|كامله|والاخيره|الاخيره|بجوده|عاليه|اكوام|أكوام|watch|online|free|hd|fhd|uhd|4k|1080p|720p|480p|360p|web-dl|webrip|bluray|akwam)(?=\\s|$)"),
+        " "
+      )
+      .replace(Regex("[^a-z0-9\\u0621-\\u064A]+"), " ")
+      .replace(Regex("\\s+"), " ")
+      .trim()
+  }
+
+  private fun computeAkwamTitleRelevanceScore(itemTitle: String, rawQuery: String): Int {
+    val normTitle = normalizeAkwamTitleForMatch(itemTitle)
+    val normQuery = normalizeAkwamTitleForMatch(rawQuery)
+    if (normQuery.isBlank() || normTitle.isBlank()) return 0
+
+    // 1. Exact normalized title match
+    if (normTitle == normQuery) {
+      return 10_000 - normTitle.length.coerceAtMost(200)
+    }
+
+    // 2. StartsWith match
+    if (normTitle.startsWith("$normQuery ") || normTitle.startsWith(normQuery)) {
+      val extraChars = (normTitle.length - normQuery.length).coerceIn(0, 400)
+      return 8_000 - extraChars
+    }
+
+    val queryTokens = normQuery.split(" ").filter { it.isNotBlank() }
+    val titleTokens = normTitle.split(" ").filter { it.isNotBlank() }
+    if (queryTokens.isEmpty() || titleTokens.isEmpty()) return 0
+
+    // 3. Contains all query tokens (exact token match)
+    val allExactTokens = queryTokens.all { qTok -> titleTokens.any { it == qTok } }
+    if (allExactTokens) {
+      val extraTokens = (titleTokens.size - queryTokens.size).coerceIn(0, 50)
+      val positionBonus = if (titleTokens.firstOrNull() == queryTokens.firstOrNull()) 300 else 0
+      return 6_000 + positionBonus - (extraTokens * 15)
+    }
+
+    // 4. Contains all query tokens (prefix/substring token match)
+    val allSubstringTokens = queryTokens.all { qTok ->
+      titleTokens.any { tTok -> tTok.contains(qTok) || (qTok.length >= 3 && qTok.contains(tTok)) }
+    }
+    if (allSubstringTokens) {
+      val extraTokens = (titleTokens.size - queryTokens.size).coerceIn(0, 50)
+      return 4_500 - (extraTokens * 15)
+    }
+
+    // 5. Partial token overlap
+    val exactOverlap = queryTokens.count { qTok -> titleTokens.any { it == qTok } }
+    val partialOverlap = queryTokens.count { qTok ->
+      titleTokens.any { tTok -> tTok.contains(qTok) || (tTok.length >= 3 && qTok.contains(tTok)) }
+    }
+    if (exactOverlap == 0 && partialOverlap == 0) return 0
+    return ((exactOverlap * 2_000) + (partialOverlap * 1_000)) / queryTokens.size
+  }
+
   private fun searchAkwam(query: String): List<SearchResultItem> {
     val cleanQuery = stripEpisodeAndSeasonSuffix(query).ifBlank { query.trim() }
     val encoded = URLEncoder.encode(cleanQuery, "UTF-8")
@@ -1665,22 +1731,30 @@ class SearchAndSubtitlesService {
               rating = ratingBadge
             )
           )
-          if (results.size >= 24) break
+          if (results.size >= 36) break
         }
       } catch (e: Exception) {
         AppDiagnosticsLogger.log("Akwam", "Search error on $searchUrl: ${e.message}", isError = true)
       }
     }
 
-    if (results.isNotEmpty()) {
+    val sortedResults = results
+      .mapIndexed { index, item ->
+        val relevance = computeAkwamTitleRelevanceScore(item.title, cleanQuery)
+        Triple(item, relevance, index)
+      }
+      .sortedWith(compareByDescending<Triple<SearchResultItem, Int, Int>> { it.second }.thenBy { it.third })
+      .map { it.first }
+
+    if (sortedResults.isNotEmpty()) {
       AppDiagnosticsLogger.log(
         "Akwam",
-        "Search '$cleanQuery' matched ${results.size} items (top='${results.first().title}' -> ${results.first().url})"
+        "Search '$cleanQuery' matched ${sortedResults.size} items (top='${sortedResults.first().title}' -> ${maskUrl(sortedResults.first().url)})"
       )
     } else {
       AppDiagnosticsLogger.log("Akwam", "Search '$cleanQuery' returned 0 matches")
     }
-    return results
+    return sortedResults
   }
 
   private fun parseAkwamEpisodeNumber(text: String, url: String): Int? {
@@ -1708,8 +1782,9 @@ class SearchAndSubtitlesService {
 
     val doc = Jsoup.parse(html, finalUrl)
     val qualitiesByHeight = linkedMapOf<Int, VideoQualityOption>()
+    val qualityHeightRegex = Regex("(2160|1440|1080|720|480|360|240)\\s*[pP]?")
 
-    fun parseSourcesFromWatchDoc(watchDoc: org.jsoup.nodes.Document, watchPageUrl: String) {
+    fun parseSourcesFromWatchDoc(watchDoc: org.jsoup.nodes.Document, watchPageUrl: String, hintHeight: Int? = null) {
       val sourceEls = watchDoc.select("video source[src], source[src][type*='video/mp4'], source[src]")
       for (srcEl in sourceEls) {
         val rawSrc = srcEl.absUrl("src").ifBlank { srcEl.attr("src").trim() }
@@ -1724,14 +1799,16 @@ class SearchAndSubtitlesService {
         val typeAttr = srcEl.attr("type").lowercase()
         if (!typeAttr.contains("mp4") && !lowerSrc.contains(".mp4")) continue
 
-        val sizeAttr = srcEl.attr("size").trim().removeSuffix("p").toIntOrNull()
-          ?: srcEl.attr("label").trim().removeSuffix("p").toIntOrNull()
-          ?: srcEl.attr("res").trim().removeSuffix("p").toIntOrNull()
-          ?: Regex("(2160|1440|1080|720|480|360|240)p?", RegexOption.IGNORE_CASE)
-            .find(resolvedSrc)?.groupValues?.getOrNull(1)?.toIntOrNull()
+        val sizeAttr = srcEl.attr("size").trim().removeSuffix("p").removeSuffix("P").toIntOrNull()
+          ?: srcEl.attr("label").trim().removeSuffix("p").removeSuffix("P").toIntOrNull()
+          ?: srcEl.attr("res").trim().removeSuffix("p").removeSuffix("P").toIntOrNull()
+          ?: qualityHeightRegex.find(resolvedSrc)?.groupValues?.getOrNull(1)?.toIntOrNull()
+          ?: hintHeight
           ?: 720
 
-        if (!qualitiesByHeight.containsKey(sizeAttr)) {
+        val existing = qualitiesByHeight[sizeAttr]
+        // Always upgrade a tab placeholder link to a direct .mp4 URL
+        if (existing == null || !existing.streamUrl.lowercase().contains(".mp4")) {
           qualitiesByHeight[sizeAttr] = VideoQualityOption(
             id = sizeAttr.toString(),
             label = formatQualityBadge(sizeAttr),
@@ -1745,105 +1822,231 @@ class SearchAndSubtitlesService {
     // 1. Check if the current page is already a /watch/ page with <source type="video/mp4">
     parseSourcesFromWatchDoc(doc, finalUrl)
 
-    // 2. Collect direct /watch/ links and intermediate /link/ links from the episode/movie page
-    if (qualitiesByHeight.isEmpty()) {
-      val watchLinks = linkedSetOf<String>()
-      val intermediateLinks = linkedSetOf<String>()
+    // 2. Inspect ALL quality tabs/containers on the episode/movie page (240p, 360p, 480p, 720p, 1080p)
+    val tabIdToQualityHeight = linkedMapOf<String, Int>()
+    for (tabHeader in doc.select("ul.header-tabs a[href^='#'], .header-tabs li a, .tabs li a[href^='#'], a[data-toggle='tab'][href^='#']")) {
+      val tabId = tabHeader.attr("href").removePrefix("#").trim()
+      val headerText = tabHeader.text().trim()
+      val h = qualityHeightRegex.find(headerText)?.groupValues?.getOrNull(1)?.toIntOrNull()
+      if (tabId.isNotBlank() && h != null) {
+        tabIdToQualityHeight[tabId] = h
+      }
+    }
 
-      // Prefer watch tabs over download tabs when both exist
-      for (a in doc.select("a[href*='/watch/'], iframe[src*='/watch/']")) {
-        val rawHref = if (a.tagName() == "iframe") a.absUrl("src").ifBlank { a.attr("src") } else a.absUrl("href").ifBlank { a.attr("href") }
-        val resolved = if (rawHref.startsWith("http")) rawHref else resolveRelativeUrl(finalUrl, rawHref)
+    // Map each discovered quality height -> its /watch/ or /link/ URL, plus keep ordered list of all candidate links
+    val discoveredTabUrlsByHeight = linkedMapOf<Int, String>()
+    val untaggedCandidateLinks = linkedSetOf<String>()
+
+    val tabContainers = doc.select("div.tab-content, div.tab-pane, div[id^='tab-']")
+    for (tabEl in tabContainers) {
+      val tabId = tabEl.id().trim()
+      val containerQuality = tabIdToQualityHeight[tabId]
+        ?: qualityHeightRegex.find("${tabEl.attr("data-quality")} ${tabEl.className()} ${tabEl.selectFirst(".quality, .badge, h3, h4")?.text().orEmpty()}")
+          ?.groupValues?.getOrNull(1)?.toIntOrNull()
+
+      var chosenTabUrl = ""
+      // First look for direct /watch/ link inside this tab
+      for (w in tabEl.select("a[href*='/watch/'], iframe[src*='/watch/']")) {
+        val raw = if (w.tagName() == "iframe") w.absUrl("src").ifBlank { w.attr("src") } else w.absUrl("href").ifBlank { w.attr("href") }
+        val resolved = if (raw.startsWith("http")) raw else resolveRelativeUrl(finalUrl, raw)
         if (resolved.contains("/watch/")) {
-          watchLinks.add(resolved)
+          chosenTabUrl = resolved
+          break
         }
       }
-
-      for (a in doc.select("a.link-btn[href*='/link/'], .tab-content a[href*='/link/'], a[href*='/link/']")) {
-        val textAndClasses = "${a.text()} ${a.className()} ${a.parent()?.text().orEmpty()}".lowercase()
-        val resolved = a.absUrl("href").ifBlank { resolveRelativeUrl(finalUrl, a.attr("href")) }
-        if (resolved.contains("/link/")) {
-          // Prioritize watch links ("مشاهدة") before download links ("تحميل")
-          if (textAndClasses.contains("مشاهد") || textAndClasses.contains("watch") || !textAndClasses.contains("تحميل")) {
-            intermediateLinks.add(resolved)
-          }
-        }
-      }
-      if (intermediateLinks.isEmpty()) {
-        for (a in doc.select("a[href*='/link/']")) {
+      // Next look for watch /link/ inside this tab (preferring "مشاهدة" over "تحميل")
+      if (chosenTabUrl.isBlank()) {
+        val tabLinkAnchors = tabEl.select("a.link-btn[href*='/link/'], a.link-show[href*='/link/'], a[href*='/link/']")
+        for (a in tabLinkAnchors) {
+          val ctx = "${a.text()} ${a.className()} ${a.parent()?.text().orEmpty()}".lowercase()
           val resolved = a.absUrl("href").ifBlank { resolveRelativeUrl(finalUrl, a.attr("href")) }
-          if (resolved.contains("/link/")) intermediateLinks.add(resolved)
-        }
-      }
-
-      // Follow up to 4 intermediate /link/ pages to discover /watch/ URLs
-      for (linkUrl in intermediateLinks.take(4)) {
-        try {
-          val (lCode, lHtml, lFinalUrl) = executeAkwamGet(linkUrl, finalUrl)
-          if (lCode !in 200..299 || lHtml.isBlank()) continue
-          val lDoc = Jsoup.parse(lHtml, lFinalUrl)
-          // Check if /link/ redirected directly to a /watch/ page with <source>
-          parseSourcesFromWatchDoc(lDoc, lFinalUrl)
-          for (wEl in lDoc.select("a.download-link[href*='/watch/'], a[href*='/watch/'], a.btn[href*='/watch/'], a.download-link[href]")) {
-            val wHref = wEl.absUrl("href").ifBlank { resolveRelativeUrl(lFinalUrl, wEl.attr("href")) }
-            if (wHref.contains("/watch/")) {
-              watchLinks.add(wHref)
-            } else if (wHref.lowercase().substringBefore('?').endsWith(".mp4")) {
-              val h = Regex("(1080|720|480|360)").find(wHref)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 720
-              if (!qualitiesByHeight.containsKey(h)) {
-                qualitiesByHeight[h] = VideoQualityOption(
-                  id = h.toString(),
-                  label = formatQualityBadge(h),
-                  height = h,
-                  streamUrl = wHref
-                )
-              }
-            }
-          }
-          // Regex fallback for /watch/ URLs inside inline JS on /link/ page
-          val watchRegex = Regex("""https?://[^"'\s<>]+/watch/\d+[^"'\s<>]*""", RegexOption.IGNORE_CASE)
-          for (m in watchRegex.findAll(lHtml)) {
-            watchLinks.add(m.value)
-          }
-          if (qualitiesByHeight.isNotEmpty() || watchLinks.isNotEmpty()) break
-        } catch (e: Exception) {
-          AppDiagnosticsLogger.log("Akwam", "Error following /link/ $linkUrl: ${e.message}", isError = true)
-        }
-      }
-
-      // Fetch discovered /watch/ page(s) and extract all <source src="..." type="video/mp4" size="...">
-      for (watchUrl in watchLinks.take(3)) {
-        try {
-          val (wCode, wHtml, wFinalUrl) = executeAkwamGet(watchUrl, finalUrl)
-          if (wCode !in 200..299 || wHtml.isBlank()) continue
-          val wDoc = Jsoup.parse(wHtml, wFinalUrl)
-          parseSourcesFromWatchDoc(wDoc, wFinalUrl)
-          if (qualitiesByHeight.isNotEmpty()) {
-            val mp4Host = try { java.net.URI(qualitiesByHeight.values.first().streamUrl).host.orEmpty() } catch (_: Exception) { "" }
-            AppDiagnosticsLogger.log(
-              "Akwam",
-              "Extracted ${qualitiesByHeight.size} MP4 qualities ${qualitiesByHeight.keys} from watchUrl=${maskUrl(wFinalUrl)} | mp4Host=$mp4Host"
-            )
+          if (resolved.contains("/link/") && (ctx.contains("مشاهد") || ctx.contains("watch") || ctx.contains("link-show") || !ctx.contains("تحميل"))) {
+            chosenTabUrl = resolved
             break
           }
-        } catch (e: Exception) {
-          AppDiagnosticsLogger.log("Akwam", "Error fetching /watch/ $watchUrl: ${e.message}", isError = true)
+        }
+        if (chosenTabUrl.isBlank()) {
+          val fallbackAnchor = tabLinkAnchors.firstOrNull()
+          if (fallbackAnchor != null) {
+            val resolved = fallbackAnchor.absUrl("href").ifBlank { resolveRelativeUrl(finalUrl, fallbackAnchor.attr("href")) }
+            if (resolved.contains("/link/")) chosenTabUrl = resolved
+          }
+        }
+      }
+
+      if (chosenTabUrl.isNotBlank()) {
+        if (containerQuality != null) {
+          if (!discoveredTabUrlsByHeight.containsKey(containerQuality)) {
+            discoveredTabUrlsByHeight[containerQuality] = chosenTabUrl
+          }
+        } else {
+          untaggedCandidateLinks.add(chosenTabUrl)
         }
       }
     }
 
+    // Also scan any top-level /watch/ or /link/ anchors outside .tab-content
+    for (a in doc.select("a[href*='/watch/'], iframe[src*='/watch/'], a.link-btn[href*='/link/'], a[href*='/link/']")) {
+      val raw = if (a.tagName() == "iframe") a.absUrl("src").ifBlank { a.attr("src") } else a.absUrl("href").ifBlank { a.attr("href") }
+      val resolved = if (raw.startsWith("http")) raw else resolveRelativeUrl(finalUrl, raw)
+      if (!resolved.contains("/watch/") && !resolved.contains("/link/")) continue
+      val ctx = "${a.text()} ${a.className()} ${a.parent()?.text().orEmpty()}".lowercase()
+      if (resolved.contains("/link/") && ctx.contains("تحميل") && !ctx.contains("مشاهد") && !ctx.contains("watch")) {
+        continue
+      }
+      val h = qualityHeightRegex.find(ctx)?.groupValues?.getOrNull(1)?.toIntOrNull()
+      if (h != null && !discoveredTabUrlsByHeight.containsKey(h)) {
+        discoveredTabUrlsByHeight[h] = resolved
+      } else if (resolved !in discoveredTabUrlsByHeight.values) {
+        untaggedCandidateLinks.add(resolved)
+      }
+    }
+
+    val normalizedPref = TvPreferencesRepository.normalizeQualityId(AppDiagnosticsLogger.selectedQualityId)
+    val isDataSaverLowest = normalizedPref == TvPreferencesRepository.QUALITY_LOWEST
+    val explicitTargetHeight = normalizedPref.toIntOrNull()
+
+    if (discoveredTabUrlsByHeight.isNotEmpty() || untaggedCandidateLinks.isNotEmpty()) {
+      AppDiagnosticsLogger.log(
+        "Akwam",
+        "Discovered quality tabs on ${maskUrl(finalUrl)}: tabs=${discoveredTabUrlsByHeight.entries.joinToString { "${it.key}p->${maskUrl(it.value)}" }} | untagged=${untaggedCandidateLinks.size} | pref=$normalizedPref"
+      )
+    }
+
+    // Order the quality tabs to follow so the user's preferred quality (e.g. lowest 240p/360p/480p for Data Saver) is resolved FIRST
+    val orderedTabEntries = discoveredTabUrlsByHeight.entries.sortedWith(
+      Comparator { a, b ->
+        when {
+          isDataSaverLowest -> a.key.compareTo(b.key) // Lowest first (240p -> 360p -> 480p -> 720p -> 1080p)
+          explicitTargetHeight != null -> {
+            val diffA = kotlin.math.abs(a.key - explicitTargetHeight)
+            val diffB = kotlin.math.abs(b.key - explicitTargetHeight)
+            if (diffA != diffB) diffA.compareTo(diffB) else a.key.compareTo(b.key)
+          }
+          else -> {
+            // Auto: prefer 720p first, then 480p, 360p, 1080p
+            val rank = { h: Int ->
+              when (h) {
+                720 -> 0
+                480 -> 1
+                360 -> 2
+                1080 -> 3
+                240 -> 4
+                else -> 5
+              }
+            }
+            rank(a.key).compareTo(rank(b.key))
+          }
+        }
+      }
+    )
+
+    fun followSingleLinkOrWatchUrl(candidateUrl: String, hintHeight: Int?) {
+      if (hintHeight != null && qualitiesByHeight[hintHeight]?.streamUrl?.lowercase()?.contains(".mp4") == true) {
+        return
+      }
+      try {
+        var watchUrlToFetch = if (candidateUrl.contains("/watch/")) candidateUrl else ""
+        if (candidateUrl.contains("/link/")) {
+          val (lCode, lHtml, lFinalUrl) = executeAkwamGet(candidateUrl, finalUrl)
+          if (lCode in 200..299 && lHtml.isNotBlank()) {
+            val lDoc = Jsoup.parse(lHtml, lFinalUrl)
+            parseSourcesFromWatchDoc(lDoc, lFinalUrl, hintHeight)
+            for (wEl in lDoc.select("a.download-link[href*='/watch/'], a[href*='/watch/'], a.btn[href*='/watch/'], a.download-link[href]")) {
+              val wHref = wEl.absUrl("href").ifBlank { resolveRelativeUrl(lFinalUrl, wEl.attr("href")) }
+              if (wHref.contains("/watch/")) {
+                watchUrlToFetch = wHref
+                break
+              } else if (wHref.lowercase().substringBefore('?').endsWith(".mp4")) {
+                val h = qualityHeightRegex.find(wHref)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: hintHeight ?: 720
+                if (qualitiesByHeight[h]?.streamUrl?.lowercase()?.contains(".mp4") != true) {
+                  qualitiesByHeight[h] = VideoQualityOption(
+                    id = h.toString(),
+                    label = formatQualityBadge(h),
+                    height = h,
+                    streamUrl = wHref
+                  )
+                }
+              }
+            }
+            if (watchUrlToFetch.isBlank()) {
+              val watchRegex = Regex("""https?://[^"'\s<>]+/watch/\d+[^"'\s<>]*""", RegexOption.IGNORE_CASE)
+              watchUrlToFetch = watchRegex.find(lHtml)?.value.orEmpty()
+            }
+          }
+        }
+        if (watchUrlToFetch.isNotBlank()) {
+          val (wCode, wHtml, wFinalUrl) = executeAkwamGet(watchUrlToFetch, candidateUrl.ifBlank { finalUrl })
+          if (wCode in 200..299 && wHtml.isNotBlank()) {
+            val wDoc = Jsoup.parse(wHtml, wFinalUrl)
+            parseSourcesFromWatchDoc(wDoc, wFinalUrl, hintHeight)
+          }
+        }
+      } catch (e: Exception) {
+        AppDiagnosticsLogger.log("Akwam", "Error resolving tab ${hintHeight ?: "untagged"} (${maskUrl(candidateUrl)}): ${e.message}", isError = true)
+      }
+    }
+
+    // 3. Follow discovered quality tabs (do NOT stop at the first tab so all qualities 360p/480p/720p/1080p are collected)
+    for ((tabHeight, tabUrl) in orderedTabEntries) {
+      followSingleLinkOrWatchUrl(tabUrl, tabHeight)
+    }
+
+    // If no MP4 was found yet from tagged tabs, follow untagged /watch/ or /link/ links
     if (qualitiesByHeight.isEmpty()) {
+      for (untaggedUrl in untaggedCandidateLinks.take(4)) {
+        followSingleLinkOrWatchUrl(untaggedUrl, null)
+        if (qualitiesByHeight.size >= 2) break
+      }
+    }
+
+    // Ensure every discovered quality tab is exposed in the player's quality selector (even if its tab URL will be resolved on-demand when switched)
+    for ((tabHeight, tabUrl) in discoveredTabUrlsByHeight) {
+      if (!qualitiesByHeight.containsKey(tabHeight)) {
+        qualitiesByHeight[tabHeight] = VideoQualityOption(
+          id = tabHeight.toString(),
+          label = formatQualityBadge(tabHeight),
+          height = tabHeight,
+          streamUrl = tabUrl
+        )
+      }
+    }
+
+    val mp4Qualities = qualitiesByHeight.values.filter { it.streamUrl.lowercase().contains(".mp4") }
+    if (mp4Qualities.isEmpty()) {
       return DirectStreamResolution()
     }
 
-    val sortedQualities = qualitiesByHeight.values.sortedByDescending { it.height }
-    // Prefer 720p by default for Akwam direct ExoPlayer playback
-    val preferredPrimary = sortedQualities.firstOrNull { it.height == 720 }
-      ?: sortedQualities.firstOrNull { it.height == 1080 }
-      ?: sortedQualities.firstOrNull { it.height == 480 }
-      ?: sortedQualities.first()
+    val sortedAllQualities = qualitiesByHeight.values.sortedByDescending { it.height }
+    val sortedMp4Qualities = mp4Qualities.sortedByDescending { it.height }
 
-    val fullQualityList = buildQualityListWithAuto(sortedQualities)
+    // Select primary stream URL honoring Data Saver (`lowest`), explicit height, or 720p default
+    val preferredPrimary = when {
+      isDataSaverLowest -> {
+        sortedMp4Qualities.minByOrNull { it.height } ?: sortedMp4Qualities.first()
+      }
+      explicitTargetHeight != null -> {
+        sortedMp4Qualities.firstOrNull { it.height == explicitTargetHeight }
+          ?: sortedMp4Qualities.filter { it.height <= explicitTargetHeight + 45 }.maxByOrNull { it.height }
+          ?: sortedMp4Qualities.minByOrNull { it.height }
+          ?: sortedMp4Qualities.first()
+      }
+      else -> {
+        sortedMp4Qualities.firstOrNull { it.height == 720 }
+          ?: sortedMp4Qualities.firstOrNull { it.height == 480 }
+          ?: sortedMp4Qualities.firstOrNull { it.height == 360 }
+          ?: sortedMp4Qualities.firstOrNull { it.height == 1080 }
+          ?: sortedMp4Qualities.first()
+      }
+    }
+
+    val mp4Host = try { java.net.URI(preferredPrimary.streamUrl).host.orEmpty() } catch (_: Exception) { "" }
+    AppDiagnosticsLogger.log(
+      "Akwam",
+      "Extracted qualities=${sortedAllQualities.map { "${it.height}p" }} (mp4Ready=${sortedMp4Qualities.map { "${it.height}p" }}) | pref=$normalizedPref | chosen=${preferredPrimary.height}p -> ${maskUrl(preferredPrimary.streamUrl)} | mp4Host=$mp4Host"
+    )
+
+    val fullQualityList = buildQualityListWithAuto(sortedAllQualities)
     return DirectStreamResolution(
       primaryStreamUrl = preferredPrimary.streamUrl,
       refererUrl = "${com.example.model.AKWAM_BASE_URL}/",
@@ -2342,6 +2545,15 @@ class SearchAndSubtitlesService {
           pathNoQuery.endsWith(".ico") ||
           pathNoQuery.endsWith(".css") ||
           pathNoQuery.endsWith(".woff2")
+      ) return
+      if (lower.contains("/search") ||
+          lower.contains("?q=") ||
+          lower.contains("&q=") ||
+          lower.contains("?s=") ||
+          lower.contains("&s=") ||
+          lower.contains("?query=") ||
+          lower.contains("&query=") ||
+          lower.contains("search.php")
       ) return
       if (lower.contains("vidsrc.xyz") ||
           lower.contains("facebook.com") ||
@@ -3043,7 +3255,8 @@ class SearchAndSubtitlesService {
           }
         } else if (extractedTmdbId != null) {
           // Default order for WATCH_SERIES and F_MOVIES:
-          // 1) VidFast 2) Flixer Direct 3) BingeAPI 4) VidLink Pro 5) 2Embed 6) SuperEmbed LAST 7) site's native watch page
+          // 1) BingeAPI (index 0 default primary server - reliable 360p data-saver quality)
+          // 2) VidFast 3) Flixer Direct 4) VidLink Pro 5) 2Embed 6) SuperEmbed LAST 7) site's native watch page
           val preExistingServers = if ((portal == StreamingPortal.WATCH_SERIES || portal == StreamingPortal.F_MOVIES) && watchServers.isNotEmpty()) {
             val copy = watchServers.toList()
             watchServers.clear()
@@ -3054,9 +3267,9 @@ class SearchAndSubtitlesService {
           }
           if (resolvedMediaType == "movie") {
             val tmdbId = extractedTmdbId!!
+            addServerIfValid("BingeAPI", "https://bingeapi.st/embed/movie/$tmdbId", "360p / 720p / 1080p", true)
             addServerIfValid("VidFast", "https://vidfast.pro/movie/$tmdbId", "Fast HD 1080p", true)
             addServerIfValid("Flixer Direct", "https://flixer.gd/watch/movie/$tmdbId", "HD 1080p", true)
-            addServerIfValid("BingeAPI", "https://bingeapi.st/embed/movie/$tmdbId", "Ad-Free 1080p", true)
             addServerIfValid("VidLink Pro", "https://vidlink.pro/movie/$tmdbId?primaryColor=E50914&autoplay=true", "1080p / 720p / 360p", true)
             addServerIfValid("2Embed", "https://www.2embed.cc/embed/$tmdbId", "Multi-Server HD", true)
             addServerIfValid("SuperEmbed", "https://multiembed.mov/?video_id=$tmdbId&tmdb=1", "Full HD / SD", true)
@@ -3125,15 +3338,18 @@ class SearchAndSubtitlesService {
             val s = resolvedSeasonNum.coerceIn(1, maxOf(1, numSeasonsOnTmdb))
             val maxAvailableEp = if (episodes.isNotEmpty()) episodes.maxOf { it.episodeNumber }.coerceAtLeast(1) else 100
             val e = rawEpNum.coerceIn(1, maxAvailableEp)
+            addServerIfValid("BingeAPI (S${s}E${e})", "https://bingeapi.st/embed/tv/$activeTmdbId/$s/$e", "360p / 720p / 1080p", true)
             addServerIfValid("VidFast (S${s}E${e})", "https://vidfast.pro/tv/$activeTmdbId/$s/$e", "Fast HD 1080p", true)
             addServerIfValid("Flixer Direct (S${s}E${e})", "https://flixer.gd/watch/tv/$activeTmdbId/$s/$e", "HD 1080p", true)
-            addServerIfValid("BingeAPI (S${s}E${e})", "https://bingeapi.st/embed/tv/$activeTmdbId/$s/$e", "Ad-Free 1080p", true)
             addServerIfValid("VidLink Pro (S${s}E${e})", "https://vidlink.pro/tv/$activeTmdbId/$s/$e?primaryColor=E50914&autoplay=true", "1080p / 720p / 360p", true)
             addServerIfValid("2Embed (S${s}E${e})", "https://www.2embed.cc/embedtv/$activeTmdbId&s=$s&e=$e", "Multi-Server HD", true)
             addServerIfValid("SuperEmbed (S${s}E${e})", "https://multiembed.mov/?video_id=$activeTmdbId&tmdb=1&s=$s&e=$e", "Full HD / SD", true)
           }
           for (srv in preExistingServers) {
-            if (!srv.embedUrl.contains("vidsrc.xyz", ignoreCase = true) &&
+            val lowerSrvUrl = srv.embedUrl.lowercase()
+            val isSearchUrl = lowerSrvUrl.contains("/search") || lowerSrvUrl.contains("?q=") || lowerSrvUrl.contains("?s=")
+            if (!isSearchUrl &&
+                !lowerSrvUrl.contains("vidsrc.xyz") &&
                 watchServers.none { it.embedUrl == srv.embedUrl } &&
                 seenEmbedUrls.add(srv.embedUrl)
             ) {
@@ -3146,21 +3362,31 @@ class SearchAndSubtitlesService {
       AppDiagnosticsLogger.log("Scraper", "Fast scrape exception on $normalizedWatchUrl: ${e.message}")
     }
 
-    // 7) Always add the site's native watch page LAST in the server list
-    if (portal == StreamingPortal.F_MOVIES) {
+    // 7) Always add the site's native watch page LAST in the server list (only if it is NOT a /search, ?q=, or ?s= page)
+    val lowerWatchUrl = normalizedWatchUrl.lowercase()
+    val isSearchWatchUrl = lowerWatchUrl.contains("/search") ||
+      lowerWatchUrl.contains("?q=") ||
+      lowerWatchUrl.contains("&q=") ||
+      lowerWatchUrl.contains("?s=") ||
+      lowerWatchUrl.contains("&s=") ||
+      lowerWatchUrl.contains("?query=") ||
+      lowerWatchUrl.contains("search.php")
+    if (!isSearchWatchUrl) {
+      if (portal == StreamingPortal.F_MOVIES) {
+        addServerIfValid(
+          name = "FMovies Direct WebView Player",
+          rawEmbedUrl = normalizedWatchUrl,
+          qualityLabel = "HD 1080p",
+          isDirect = true
+        )
+      }
       addServerIfValid(
-        name = "FMovies Direct WebView Player",
+        name = "سيرفر موقع ${portal.displayNameArabic} الأصلي",
         rawEmbedUrl = normalizedWatchUrl,
-        qualityLabel = "HD 1080p",
-        isDirect = true
+        qualityLabel = "المشغل الأصلي",
+        isDirect = (portal == StreamingPortal.F_MOVIES)
       )
     }
-    addServerIfValid(
-      name = "سيرفر موقع ${portal.displayNameArabic} الأصلي",
-      rawEmbedUrl = normalizedWatchUrl,
-      qualityLabel = "المشغل الأصلي",
-      isDirect = (portal == StreamingPortal.F_MOVIES)
-    )
 
     // Case C: URL Pattern Inference if page is an episode URL and episodes list is still empty
     if (episodes.isEmpty()) {
@@ -3200,7 +3426,7 @@ class SearchAndSubtitlesService {
     }
     val directCandidateServers = healthyDirectCandidates.ifEmpty { allDirectCandidates }
     var chosenServer = directCandidateServers.firstOrNull()
-    var bestEmbedUrl = chosenServer?.embedUrl ?: normalizedWatchUrl
+    var bestEmbedUrl = chosenServer?.embedUrl ?: if (isSearchWatchUrl) "" else normalizedWatchUrl
     var extractedDirectStream = ""
     var extractedStreamReferer = normalizedWatchUrl
     var detectedQualities = emptyList<VideoQualityOption>()
