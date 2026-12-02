@@ -165,6 +165,7 @@ class TvWebViewClient(
   private val onRenderProcessGoneCallback: (() -> Unit)? = null,
   private val onAdBlockedCallback: ((String) -> Unit)? = null,
   private val onVideoDetectedCallback: ((String, Map<String, String>) -> Unit)? = null,
+  private val onServerLoadIssueCallback: ((url: String, isHumanCheck: Boolean, detail: String) -> Unit)? = null,
   private val isGeneralBrowserMode: () -> Boolean = { false }
 ) : WebViewClient() {
 
@@ -450,6 +451,98 @@ class TvWebViewClient(
       try {
         handler?.cancel()
       } catch (_: Exception) {}
+    }
+  }
+
+  private fun shouldReportLoadFailureUrl(url: String, isForMainFrame: Boolean): Boolean {
+    if (isGeneralBrowserMode() || isCurrentlyOnLoginPage) return false
+    val lower = url.lowercase()
+    if (lower.isBlank() || lower.startsWith("about:") || lower.startsWith("data:") || lower.startsWith("javascript:")) {
+      return false
+    }
+    for (ad in adHostKeywords) {
+      if (lower.contains(ad)) return false
+    }
+    for (ext in heavyAssetExtensions) {
+      if (lower.substringBefore('?').endsWith(ext)) return false
+    }
+    if (isForMainFrame) return true
+    val host = try { Uri.parse(url).host?.lowercase() ?: "" } catch (_: Exception) { "" }
+    return (host.contains("vidfast") ||
+      host.contains("flixer") ||
+      host.contains("bingeapi") ||
+      host.contains("vidlink") ||
+      host.contains("2embed") ||
+      host.contains("multiembed") ||
+      host.contains("superembed") ||
+      host.contains("autoembed")) &&
+      (lower.contains("/embed") || lower.contains("/tv/") || lower.contains("/movie/") || lower.contains("video_id="))
+  }
+
+  override fun onReceivedError(
+    view: WebView?,
+    request: WebResourceRequest?,
+    error: WebResourceError?
+  ) {
+    super.onReceivedError(view, request, error)
+    val failedUrl = request?.url?.toString() ?: return
+    val isMainFrame = request.isForMainFrame
+    val desc = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+      error?.description?.toString() ?: "net::ERR_FAILED"
+    } else {
+      "net::ERR_FAILED"
+    }
+    val errCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+      error?.errorCode ?: -1
+    } else {
+      -1
+    }
+    val descLower = desc.lowercase()
+    if (descLower.contains("err_blocked_by_orb") ||
+        descLower.contains("err_aborted") ||
+        descLower.contains("err_unknown_url_scheme")
+    ) {
+      return
+    }
+    if (shouldReportLoadFailureUrl(failedUrl, isMainFrame)) {
+      AppDiagnosticsLogger.log(
+        "WebViewError",
+        "Load error on server ($failedUrl): code=$errCode, desc=$desc",
+        isError = true
+      )
+      view?.post {
+        onServerLoadIssueCallback?.invoke(failedUrl, false, "$desc ($errCode)")
+      } ?: onServerLoadIssueCallback?.invoke(failedUrl, false, "$desc ($errCode)")
+    }
+  }
+
+  @Deprecated("Deprecated in Java")
+  override fun onReceivedError(
+    view: WebView?,
+    errorCode: Int,
+    description: String?,
+    failingUrl: String?
+  ) {
+    super.onReceivedError(view, errorCode, description, failingUrl)
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) return
+    val failedUrl = failingUrl ?: return
+    val desc = description ?: "net::ERR_FAILED"
+    val descLower = desc.lowercase()
+    if (descLower.contains("err_blocked_by_orb") ||
+        descLower.contains("err_aborted") ||
+        descLower.contains("err_unknown_url_scheme")
+    ) {
+      return
+    }
+    if (shouldReportLoadFailureUrl(failedUrl, true)) {
+      AppDiagnosticsLogger.log(
+        "WebViewError",
+        "Legacy load error on server ($failedUrl): code=$errorCode, desc=$desc",
+        isError = true
+      )
+      view?.post {
+        onServerLoadIssueCallback?.invoke(failedUrl, false, "$desc ($errorCode)")
+      } ?: onServerLoadIssueCallback?.invoke(failedUrl, false, "$desc ($errorCode)")
     }
   }
 
@@ -1000,6 +1093,76 @@ class TvWebViewClient(
     isCurrentlyOnLoginPage = urlLower.contains("/account/login") ||
       urlLower.contains("wp-login.php") ||
       urlLower.contains("/login/")
+
+    // Lightweight read-only human-check / down-page detector (never attempts to bypass or auto-solve any bot check)
+    if (!isGeneralBrowserMode() && !isCurrentlyOnLoginPage) {
+      val detectIssueJs = """
+        (function() {
+          try {
+            var checkDoc = function(doc) {
+              if (!doc) return '';
+              if (doc.querySelector('video')) return '';
+              var title = ((doc.title || '') + '').toLowerCase();
+              var bodyText = ((doc.body && (doc.body.innerText || doc.body.textContent)) || '').toLowerCase();
+              var hasTurnstileOrChallenge = !!doc.querySelector(
+                '#challenge-running, #challenge-form, #cf-challenge-running, .cf-turnstile, ' +
+                'iframe[src*="challenges.cloudflare.com"], iframe[src*="turnstile"], [id*="cf-chl-widget"]'
+              );
+              if (hasTurnstileOrChallenge ||
+                  bodyText.indexOf('verify you are human') !== -1 ||
+                  bodyText.indexOf('verify you are not a robot') !== -1 ||
+                  bodyText.indexOf('checking if the site connection is secure') !== -1 ||
+                  (title.indexOf('just a moment') !== -1 && (bodyText.indexOf('cloudflare') !== -1 || bodyText.indexOf('ray id') !== -1)) ||
+                  title.indexOf('attention required! | cloudflare') !== -1) {
+                return 'HUMAN_CHECK';
+              }
+              if (title.indexOf('522:') !== -1 ||
+                  title.indexOf('521:') !== -1 ||
+                  title.indexOf('520:') !== -1 ||
+                  title.indexOf('502 bad gateway') !== -1 ||
+                  title.indexOf('503 service temporarily unavailable') !== -1 ||
+                  title.indexOf('504 gateway time-out') !== -1 ||
+                  bodyText.indexOf('error code 522') !== -1 ||
+                  bodyText.indexOf('error code 521') !== -1 ||
+                  bodyText.indexOf('web server is down') !== -1 ||
+                  bodyText.indexOf('connection timed out') !== -1) {
+                return 'SOURCE_DOWN';
+              }
+              return '';
+            };
+            var res = checkDoc(document);
+            if (!res) {
+              var frames = document.querySelectorAll('iframe');
+              for (var i = 0; i < frames.length; i++) {
+                try {
+                  var sub = frames[i].contentDocument || (frames[i].contentWindow && frames[i].contentWindow.document);
+                  res = checkDoc(sub);
+                  if (res) break;
+                } catch(e) {}
+              }
+            }
+            if (res && window.AndroidTvBridge && typeof window.AndroidTvBridge.onServerIssueDetected === 'function') {
+              if (window.__asserLastIssueReported !== res + ':' + window.location.href) {
+                window.__asserLastIssueReported = res + ':' + window.location.href;
+                window.AndroidTvBridge.onServerIssueDetected(window.location.href, res === 'HUMAN_CHECK', res);
+              }
+            }
+            return res;
+          } catch(e) { return ''; }
+        })();
+      """.trimIndent()
+      try {
+        view?.evaluateJavascript(detectIssueJs) { rawResult ->
+          val clean = rawResult?.trim()?.removeSurrounding("\"") ?: ""
+          if (clean == "HUMAN_CHECK") {
+            onServerLoadIssueCallback?.invoke(url, true, "Cloudflare human verification required")
+          } else if (clean == "SOURCE_DOWN") {
+            onServerLoadIssueCallback?.invoke(url, false, "Server returned down/gateway error page")
+          }
+        }
+      } catch (_: Exception) {}
+    }
+
     val isGoogleOrCaptchaOrGeneralWeb = urlLower.contains("google.") ||
       urlLower.contains("gstatic.") ||
       urlLower.contains("recaptcha") ||
@@ -1772,6 +1935,58 @@ class TvWebViewClient(
           return found ? 'APPLIED' : 'NOT_FOUND';
         };
 
+        // Light periodic JS check on flixer.gd that clicks the CLOSE button of the "Share Flixer" modal
+        function dismissFlixerShareModalInDoc(doc) {
+          if (!doc) return;
+          try {
+            var host = (doc.location && doc.location.hostname ? doc.location.hostname : window.location.hostname || '').toLowerCase();
+            if (host.indexOf('flixer') === -1 && (window.location.href || '').toLowerCase().indexOf('flixer') === -1) return;
+            var bodyTxt = ((doc.body && (doc.body.innerText || doc.body.textContent)) || '');
+            if (bodyTxt.toLowerCase().indexOf('share flixer') === -1) return;
+            var buttons = doc.querySelectorAll('button, a, [role="button"], div, span');
+            for (var i = 0; i < buttons.length; i++) {
+              var btn = buttons[i];
+              var label = ((btn.innerText || btn.textContent || btn.getAttribute('aria-label') || '') + '').trim();
+              if (label.toUpperCase() === 'CLOSE' || label.toLowerCase() === 'close') {
+                var container = btn.parentElement;
+                var depth = 0;
+                var matchedShareModal = false;
+                while (container && depth < 7) {
+                  var cText = ((container.innerText || container.textContent || '') + '').toLowerCase();
+                  if (cText.indexOf('share flixer') !== -1) {
+                    matchedShareModal = true;
+                    break;
+                  }
+                  container = container.parentElement;
+                  depth++;
+                }
+                if (matchedShareModal) {
+                  btn.click();
+                  break;
+                }
+              }
+            }
+          } catch(e) {}
+        }
+
+        function runFlixerShareModalCheck() {
+          try {
+            dismissFlixerShareModalInDoc(document);
+            var iframes = document.querySelectorAll('iframe');
+            for (var i = 0; i < iframes.length; i++) {
+              try {
+                var sub = iframes[i].contentDocument || (iframes[i].contentWindow && iframes[i].contentWindow.document);
+                if (sub) dismissFlixerShareModalInDoc(sub);
+              } catch(e) {}
+            }
+          } catch(e) {}
+        }
+
+        if (!window.__asserFlixerShareModalTimer) {
+          window.__asserFlixerShareModalTimer = setInterval(runFlixerShareModalCheck, 1500);
+          setTimeout(runFlixerShareModalCheck, 500);
+        }
+
         setupPlayers();
         setTimeout(setupPlayers, 800);
         setTimeout(setupPlayers, 2000);
@@ -1792,12 +2007,19 @@ open class TvPlayerBridge(
   private val onCenterClickFiltered: (target: String, isPlaying: Boolean) -> Unit = { _, _ -> },
   private val onVideoDetected: (String) -> Unit = {},
   private val onQualitiesDetected: (List<Int>) -> Unit = {},
-  private val onAdBlocked: (String) -> Unit = {}
+  private val onAdBlocked: (String) -> Unit = {},
+  private val onServerIssueDetected: (url: String, isHumanCheck: Boolean, reason: String) -> Unit = { _, _, _ -> }
 ) {
   @android.webkit.JavascriptInterface
   open fun onAdBlocked(reason: String) {
     this.onAdBlocked.invoke(reason)
   }
+
+  @android.webkit.JavascriptInterface
+  open fun onServerIssueDetected(url: String, isHumanCheck: Boolean, reason: String) {
+    this.onServerIssueDetected.invoke(url, isHumanCheck, reason)
+  }
+
   @android.webkit.JavascriptInterface
   open fun onVideoDetected(src: String) {
     if (!src.isNullOrBlank() && src.startsWith("http")) {

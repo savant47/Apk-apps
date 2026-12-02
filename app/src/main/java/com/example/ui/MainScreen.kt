@@ -747,9 +747,12 @@ fun MainScreen(
   var webVideoCurrentTimeMs by remember { mutableStateOf(0L) }
   var webVideoDurationMs by remember { mutableLongStateOf(0L) }
   var isWebVideoPaused by remember { mutableStateOf(false) }
-  var isWebPlayerControlsVisible by remember { mutableStateOf(true) }
+  var showAppBottomBarInWebView by remember { mutableStateOf(false) }
+  var isWebPlayerControlsVisible by remember { mutableStateOf(false) }
   var webControlsAutoHideNonce by remember { mutableIntStateOf(0) }
   var showWebGearSettingsSheet by remember { mutableStateOf(false) }
+  var webViewStatusBannerMessage by remember { mutableStateOf<String?>(null) }
+  var webViewServerLoadNonce by remember { mutableLongStateOf(0L) }
   val failedNativeStreamUrls = remember { mutableSetOf<String>() }
   val failedServerEmbedUrls = remember { mutableSetOf<String>() }
 
@@ -1146,6 +1149,11 @@ fun MainScreen(
     }
 
     AppDiagnosticsLogger.log("STREAM", "التقاط رابط فيديو مباشر ($sourceTag): $resolvedUrl")
+    SearchAndSubtitlesService.recordServerSuccess(
+      embedUrl = activeEmbedRefererUrl.ifBlank { currentUrl },
+      serverName = activeServerName
+    )
+    webViewStatusBannerMessage = null
     detectedVideoUrl = resolvedUrl
     if (resolvedHeaders.isNotEmpty()) {
       detectedVideoHeaders = resolvedHeaders
@@ -1205,11 +1213,13 @@ fun MainScreen(
     AppDiagnosticsLogger.recordBreadcrumb(context, "WEBVIEW_LOAD", cleanTargetUrl)
 
     val lowerTarget = cleanTargetUrl.lowercase()
-    val isStandaloneGlobalEmbed = lowerTarget.contains("vidlink.") ||
-        lowerTarget.contains("vidsrc.") ||
+    val isStandaloneGlobalEmbed = lowerTarget.contains("vidfast.") ||
+        lowerTarget.contains("bingeapi.") ||
+        lowerTarget.contains("vidlink.") ||
         lowerTarget.contains("autoembed.") ||
         lowerTarget.contains("2embed.") ||
         lowerTarget.contains("multiembed.") ||
+        lowerTarget.contains("superembed.") ||
         lowerTarget.contains("flixer.gd") ||
         lowerTarget.contains("fmoviess.") ||
         lowerTarget.contains("fmovies.")
@@ -1306,6 +1316,7 @@ fun MainScreen(
       playNativeVideoUrl = null
       detectedVideoUrl = null
     }
+    webViewServerLoadNonce += 1L
     lastWebViewLoadedKeyRef.set(loadKey)
 
     if (targetWebView != null && isWebViewMounted) {
@@ -1326,6 +1337,100 @@ fun MainScreen(
         isGeneralBrowser = false
       )
       isWebViewMounted = true
+    }
+  }
+
+  fun handleServerFailureAndAdvance(
+    failedUrl: String,
+    isHumanCheck: Boolean,
+    detail: String
+  ) {
+    if (isHomeActive || isGeneralBrowserSession || playNativeVideoUrl != null) return
+    val activeEmbed = currentUrl.ifBlank { failedUrl }
+    if (activeEmbed.isBlank()) return
+    val normalizedActive = activeEmbed.trim().lowercase()
+    if (!failedServerEmbedUrls.add(normalizedActive)) {
+      return
+    }
+    val honestMessage = if (isHumanCheck) {
+      "This source asks for a human check"
+    } else {
+      "Source is down"
+    }
+    webViewStatusBannerMessage = honestMessage
+    SearchAndSubtitlesService.recordServerFailure(
+      embedUrl = activeEmbed,
+      serverName = activeServerName,
+      reason = "$honestMessage ($detail)"
+    )
+    val nextServer = SearchAndSubtitlesService.pickNextHealthyServer(
+      servers = seriesStructure.watchServers,
+      currentFailedEmbedUrl = activeEmbed,
+      alreadyTriedUrls = failedServerEmbedUrls
+    )
+    if (nextServer != null) {
+      AppDiagnosticsLogger.log(
+        "AutoFailover",
+        "$honestMessage on '$activeServerName' ($detail) -> auto-advancing to '${nextServer.name}' (${nextServer.embedUrl})"
+      )
+      Toast.makeText(
+        context,
+        "$honestMessage — switching to ${nextServer.name}",
+        Toast.LENGTH_SHORT
+      ).show()
+      activeServerName = nextServer.name
+      AppDiagnosticsLogger.activeServerName = nextServer.name
+      val refererPage = activeWatchPageUrl.ifBlank { activePortal.homeUrl }
+      if (nextServer.embedUrl.startsWith("topcinema-ajax://")) {
+        activeServerSelectionJob?.cancel()
+        activeServerSelectionJob = scope.launch {
+          val resolution = searchService.extractDirectStreamFromServer(
+            embedUrl = nextServer.embedUrl,
+            refererUrl = refererPage
+          )
+          if (resolution.primaryStreamUrl.isNotBlank() && preferNativePlayer) {
+            val chosenUrl = selectPreferredDirectStreamUrl(resolution.primaryStreamUrl, resolution.detectedQualities)
+            activeEmbedRefererUrl = resolution.refererUrl.ifBlank { nextServer.embedUrl }
+            detectedVideoUrl = chosenUrl
+            detectedVideoHeaders = mapOf(
+              "Referer" to activeEmbedRefererUrl,
+              "User-Agent" to desktopChromeUa
+            )
+            if (resolution.detectedQualities.isNotEmpty()) {
+              mergeDetectedQualities(resolution.detectedQualities)
+            }
+            webViewStatusBannerMessage = null
+            hardDestroyWebView("Auto-failover resolved direct stream")
+            playNativeVideoUrl = chosenUrl
+          } else {
+            val resolvedTarget = resolution.refererUrl.takeIf { it.startsWith("http") } ?: refererPage
+            loadServerIntoWebView(
+              targetWebView = webViewRef,
+              targetServerUrl = resolvedTarget,
+              isDirectEmbed = nextServer.isDirectEmbed,
+              portalRefererPageUrl = refererPage,
+              resetNativePlayer = false,
+              forceReload = true
+            )
+          }
+        }
+      } else {
+        loadServerIntoWebView(
+          targetWebView = webViewRef,
+          targetServerUrl = nextServer.embedUrl,
+          isDirectEmbed = nextServer.isDirectEmbed,
+          portalRefererPageUrl = refererPage,
+          resetNativePlayer = false,
+          forceReload = true
+        )
+      }
+    } else {
+      AppDiagnosticsLogger.log(
+        "AutoFailover",
+        "$honestMessage on '$activeServerName' ($detail) — no more untried servers available",
+        isError = true
+      )
+      Toast.makeText(context, honestMessage, Toast.LENGTH_SHORT).show()
     }
   }
 
@@ -1356,6 +1461,7 @@ fun MainScreen(
     isScrapingSeries = true
     detectedVideoQualities = emptyList()
     userManuallyDismissedNativePlayer = false
+    webViewStatusBannerMessage = null
     failedNativeStreamUrls.clear()
     failedServerEmbedUrls.clear()
 
@@ -1414,6 +1520,7 @@ fun MainScreen(
     isGeneralBrowserSession = isGeneralBrowser
     preferNativePlayer = !isGeneralBrowser
     userManuallyDismissedNativePlayer = false
+    webViewStatusBannerMessage = null
     failedNativeStreamUrls.clear()
     failedServerEmbedUrls.clear()
     detectedVideoUrl = null
@@ -1882,16 +1989,24 @@ fun MainScreen(
 
       // Only mount & load the embed server into WebView if the scraper did NOT resolve a direct stream!
       if (req.autoLoadBestEmbed && scraped.bestCleanPlayerUrl.isNotBlank()) {
-        val rememberedServer = savedShowServerName?.let { savedName ->
-          scraped.watchServers.firstOrNull { it.name.equals(savedName, ignoreCase = true) && it.embedUrl.isNotBlank() }
+        val healthyServers = scraped.watchServers.filterNot {
+          SearchAndSubtitlesService.isServerCircuitOpen(it.embedUrl, it.name)
         }
-        val bestServer = rememberedServer ?: scraped.watchServers.firstOrNull { it.embedUrl == scraped.bestCleanPlayerUrl }
+        val candidatePool = healthyServers.ifEmpty { scraped.watchServers }
+        val rememberedServer = savedShowServerName?.let { savedName ->
+          candidatePool.firstOrNull { it.name.equals(savedName, ignoreCase = true) && it.embedUrl.isNotBlank() }
+        }
+        val bestServer = rememberedServer
+          ?: candidatePool.firstOrNull { it.embedUrl == scraped.bestCleanPlayerUrl }
+          ?: candidatePool.firstOrNull { it.embedUrl.isNotBlank() }
+          ?: scraped.watchServers.firstOrNull { it.embedUrl == scraped.bestCleanPlayerUrl }
         val chosenServerUrl = bestServer?.embedUrl?.takeIf { it.isNotBlank() } ?: scraped.bestCleanPlayerUrl
         val isDirect = bestServer?.isDirectEmbed ?: (chosenServerUrl != resolvedPortalWatchUrl)
         val resolvedName = bestServer?.name ?: "تلقائي"
         activeServerName = resolvedName
         AppDiagnosticsLogger.activeServerName = resolvedName
         if (scraped.directStreamUrl.isBlank()) {
+          webViewStatusBannerMessage = null
           loadServerIntoWebView(
             targetWebView = webViewRef,
             targetServerUrl = chosenServerUrl,
@@ -1899,50 +2014,8 @@ fun MainScreen(
             portalRefererPageUrl = resolvedPortalWatchUrl,
             resetNativePlayer = true
           )
-          // Automatic SPA embed watchdog: if a dynamic embed (BingeAPI/VidFast/VidLink/VidSrc/MultiEmbed/2Embed) does not emit a stream within 9s, auto-switch to the next direct server
-          val lowerBest = scraped.bestCleanPlayerUrl.lowercase()
-          val isSpaCandidate = lowerBest.contains("bingeapi.") ||
-            lowerBest.contains("vidfast.") ||
-            lowerBest.contains("vidlink.") ||
-            lowerBest.contains("vidsrc.") ||
-            lowerBest.contains("multiembed.") ||
-            lowerBest.contains("2embed.") ||
-            lowerBest.contains("autoembed.") ||
-            lowerBest.contains("flixer.gd")
-          val fallbackServer = scraped.watchServers.firstOrNull {
-            it.isDirectEmbed &&
-              it.embedUrl != scraped.bestCleanPlayerUrl &&
-              !it.embedUrl.startsWith("topcinema-ajax://")
-          }
-          if (fallbackServer != null && isSpaCandidate) {
-            val watchdogNonce = req.nonce
-            scope.launch {
-              kotlinx.coroutines.delay(9000L)
-              if (!isHomeActive &&
-                  activeEpisodeScrapeRequest?.nonce == watchdogNonce &&
-                  playNativeVideoUrl == null &&
-                  detectedVideoUrl.isNullOrBlank() &&
-                  currentUrl == scraped.bestCleanPlayerUrl
-              ) {
-                AppDiagnosticsLogger.log(
-                  "AutoFallback",
-                  "سيرفر ${bestServer?.name ?: "الأول"} تأخر في الاستجابة — التحويل تلقائياً إلى ${fallbackServer.name}"
-                )
-                activeServerName = fallbackServer.name
-                AppDiagnosticsLogger.activeServerName = fallbackServer.name
-                loadServerIntoWebView(
-                  targetWebView = webViewRef,
-                  targetServerUrl = fallbackServer.embedUrl,
-                  isDirectEmbed = true,
-                  portalRefererPageUrl = resolvedPortalWatchUrl,
-                  resetNativePlayer = false,
-                  forceReload = true
-                )
-              }
-            }
-          }
         } else {
-          currentUrl = scraped.bestCleanPlayerUrl
+          currentUrl = chosenServerUrl
           isCurrentUrlDirectEmbed = isDirect
         }
       }
@@ -2492,6 +2565,15 @@ fun MainScreen(
                       repository.incrementBlockedAdsCount()
                       AppDiagnosticsLogger.log("ADBLOCK", "حجب نافذة/نقرة إعلانية: $reason")
                     }
+                  },
+                  onServerIssueDetected = { issueUrl, isHumanCheck, reason ->
+                    post {
+                      handleServerFailureAndAdvance(
+                        failedUrl = issueUrl.ifBlank { currentUrl },
+                        isHumanCheck = isHumanCheck,
+                        detail = reason
+                      )
+                    }
                   }
                 ),
                 "AndroidTvBridge"
@@ -2599,6 +2681,15 @@ fun MainScreen(
                       url = url,
                       headers = headers,
                       sourceTag = "WebView-Interceptor"
+                    )
+                  }
+                },
+                onServerLoadIssueCallback = { failedUrl, isHumanCheck, detail ->
+                  post {
+                    handleServerFailureAndAdvance(
+                      failedUrl = failedUrl.ifBlank { currentUrl },
+                      isHumanCheck = isHumanCheck,
+                      detail = detail
                     )
                   }
                 }
@@ -2716,11 +2807,36 @@ fun MainScreen(
           }
         }
 
-        // Auto-hide WebView bottom controls after 4.5s of inactivity
-        LaunchedEffect(isWebPlayerControlsVisible, webControlsAutoHideNonce, showWebGearSettingsSheet) {
-          if (isWebPlayerControlsVisible && !showWebGearSettingsSheet) {
+        // Auto-hide WebView bottom controls after 4.5s of inactivity when the user opted to show the app bar
+        LaunchedEffect(showAppBottomBarInWebView, isWebPlayerControlsVisible, webControlsAutoHideNonce, showWebGearSettingsSheet) {
+          if (showAppBottomBarInWebView && isWebPlayerControlsVisible && !showWebGearSettingsSheet) {
             kotlinx.coroutines.delay(4_500L)
             isWebPlayerControlsVisible = false
+          }
+        }
+
+        // 20-second stream capture watchdog: if no stream is captured within 20s on the active WebView server, mark failure & auto-advance
+        LaunchedEffect(isWebViewMounted, showPrimaryNativePlayer, isGeneralBrowserSession, currentUrl, webViewServerLoadNonce) {
+          val watchedUrl = currentUrl
+          val watchedNonce = webViewServerLoadNonce
+          if (isWebViewMounted && !showPrimaryNativePlayer && !isGeneralBrowserSession && watchedUrl.startsWith("http")) {
+            kotlinx.coroutines.delay(20_000L)
+            val hasActiveHtml5Video = webVideoDurationMs > 0L || webVideoCurrentTimeMs > 0L
+            if (!isHomeActive &&
+                isWebViewMounted &&
+                !isGeneralBrowserSession &&
+                playNativeVideoUrl == null &&
+                detectedVideoUrl.isNullOrBlank() &&
+                !hasActiveHtml5Video &&
+                currentUrl == watchedUrl &&
+                webViewServerLoadNonce == watchedNonce
+            ) {
+              handleServerFailureAndAdvance(
+                failedUrl = watchedUrl,
+                isHumanCheck = false,
+                detail = "No stream captured within 20s"
+              )
+            }
           }
         }
 
@@ -2775,6 +2891,7 @@ fun MainScreen(
                       webVideoCurrentTimeMs = (curSec * 1000.0).toLong().coerceAtLeast(0L)
                       if (durSec > 0.0) {
                         webVideoDurationMs = (durSec * 1000.0).toLong().coerceAtLeast(0L)
+                        webViewStatusBannerMessage = null
                       }
                       isWebVideoPaused = pausedFlag
                     }
@@ -2984,6 +3101,54 @@ fun MainScreen(
           }
         }
 
+        // Honest status message banner when a source asks for a human check or is down
+        webViewStatusBannerMessage?.let { statusMsg ->
+          Surface(
+            color = AppColors.Surface.copy(alpha = 0.94f),
+            shape = AppRadius.CardShape,
+            border = BorderStroke(1.dp, AppColors.Warning),
+            modifier = Modifier
+              .align(Alignment.TopCenter)
+              .padding(top = 62.dp, start = 14.dp, end = 14.dp)
+              .testTag("webview_honest_source_status_banner")
+          ) {
+            Row(
+              modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+              Text(
+                text = statusMsg,
+                color = AppColors.Warning,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Bold
+              )
+              if (seriesStructure.watchServers.size > 1) {
+                Surface(
+                  onClick = {
+                    handleServerFailureAndAdvance(
+                      failedUrl = currentUrl,
+                      isHumanCheck = statusMsg.contains("human check", ignoreCase = true),
+                      detail = "Manual next server click"
+                    )
+                  },
+                  color = AppColors.Accent,
+                  shape = AppRadius.ButtonShape,
+                  modifier = Modifier.testTag("btn_webview_status_next_server")
+                ) {
+                  Text(
+                    text = "السيرفر التالي",
+                    color = Color.Black,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                  )
+                }
+              }
+            }
+          }
+        }
+
         // Live synchronized Subtitle Cue Overlay when using Embedded WebView Player
         if (activeSubtitleItem != null) {
           ActiveSubtitleCueOverlay(
@@ -2992,12 +3157,12 @@ fun MainScreen(
             subtitleStyle = subtitleStyle,
             modifier = Modifier
               .align(Alignment.BottomCenter)
-              .padding(bottom = if (isWebPlayerControlsVisible) 68.dp else 16.dp)
+              .padding(bottom = if (showAppBottomBarInWebView && isWebPlayerControlsVisible) 68.dp else 16.dp)
           )
         }
 
-        // Unified Bottom Control Bar in WebView Mode (Play/Pause, -10s, +10s, Live Seekbar, Subtitles, Settings Gear ⚙️)
-        if (isWebPlayerControlsVisible) {
+        // Unified Bottom Control Bar in WebView Mode (HIDDEN by default so it never covers the website player's own buttons)
+        if (showAppBottomBarInWebView && isWebPlayerControlsVisible) {
           val isNarrowOrPortraitControls = isPortrait || configuration.screenWidthDp < 600
           val safeDurationMs = webVideoDurationMs.coerceAtLeast(1_000L)
           val sliderFraction = if (webVideoDurationMs > 0L) {
@@ -3369,25 +3534,24 @@ fun MainScreen(
             }
           }
         } else {
-          // Compact recall Gear pill at bottom-end when bottom bar auto-hides
+          // Small translucent floating gear button in the bottom-right corner that opens the settings sheet directly
           Surface(
             onClick = {
-              isWebPlayerControlsVisible = true
-              webControlsAutoHideNonce += 1
+              showWebGearSettingsSheet = true
             },
-            color = AppColors.Surface.copy(alpha = 0.78f),
+            color = AppColors.Surface.copy(alpha = 0.62f),
             shape = AppRadius.ButtonShape,
-            border = BorderStroke(1.dp, AppColors.Border),
+            border = BorderStroke(1.dp, AppColors.Border.copy(alpha = 0.65f)),
             modifier = Modifier
               .align(Alignment.BottomEnd)
               .padding(12.dp)
               .size(48.dp)
-              .testTag("btn_webview_reveal_bottom_controls")
+              .testTag("btn_webview_floating_gear_settings")
           ) {
             Box(contentAlignment = Alignment.Center) {
               Icon(
                 imageVector = Icons.Default.Settings,
-                contentDescription = "إظهار شريط التحكم",
+                contentDescription = "إعدادات المشغل والسيرفرات",
                 tint = AppColors.Accent,
                 modifier = Modifier.size(20.dp)
               )
@@ -3782,6 +3946,51 @@ fun MainScreen(
                         color = AppColors.TextPrimary,
                         fontSize = 13.sp,
                         fontWeight = FontWeight.Bold
+                      )
+                    }
+                  }
+
+                  // 4.5 Toggle to show/hide the app's bottom control bar in WebView mode
+                  Surface(
+                    onClick = {
+                      val nextShow = !showAppBottomBarInWebView
+                      showAppBottomBarInWebView = nextShow
+                      isWebPlayerControlsVisible = nextShow
+                      if (nextShow) {
+                        webControlsAutoHideNonce += 1
+                      }
+                    },
+                    color = if (showAppBottomBarInWebView) AppColors.Accent.copy(alpha = 0.16f) else AppColors.SurfaceAlt,
+                    shape = AppRadius.ButtonShape,
+                    border = BorderStroke(1.dp, if (showAppBottomBarInWebView) AppColors.Accent else AppColors.Border),
+                    modifier = Modifier
+                      .fillMaxWidth()
+                      .heightIn(min = 48.dp)
+                      .testTag("btn_toggle_webview_app_bottom_bar")
+                  ) {
+                    Row(
+                      modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                      verticalAlignment = Alignment.CenterVertically,
+                      horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                      Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                          text = "شريط تحكم التطبيق السفلي",
+                          color = AppColors.TextPrimary,
+                          fontSize = 13.sp,
+                          fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                          text = if (showAppBottomBarInWebView) "ظاهر (يختفي تلقائياً بعد عدم الاستخدام)" else "مخفي افتراضياً لعدم تغطية أزرار مشغل الموقع",
+                          color = AppColors.TextSecondary,
+                          fontSize = 11.sp
+                        )
+                      }
+                      Text(
+                        text = if (showAppBottomBarInWebView) "إخفاء" else "إظهار",
+                        color = AppColors.Accent,
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.ExtraBold
                       )
                     }
                   }

@@ -1870,7 +1870,8 @@ class SearchAndSubtitlesService {
           pathNoQuery.endsWith(".css") ||
           pathNoQuery.endsWith(".woff2")
       ) return
-      if (lower.contains("facebook.com") ||
+      if (lower.contains("vidsrc.xyz") ||
+          lower.contains("facebook.com") ||
           lower.contains("twitter.com") ||
           lower.contains("x.com/") ||
           lower.contains("instagram.com") ||
@@ -2458,22 +2459,23 @@ class SearchAndSubtitlesService {
         decodedInitialUrl.contains("الحلقة")
 
       val hasPortalDirectServer = watchServers.any { it.isDirectEmbed }
-      // Never hijack Arabic-dubbed SpacePowerFan anime/cartoons with foreign TMDB VidLink/VidSrc embeds!
-      val shouldQueryTmdb = !okHttpBlockedByCloudflare &&
-        (portal == StreamingPortal.FLIXER ||
-          portal == StreamingPortal.WATCH_SERIES ||
-          portal == StreamingPortal.F_MOVIES ||
-          !hasPortalDirectServer ||
-          (isExpectedTv && episodes.isEmpty())
-        )
+      // Always allow TMDB lookup for WatchSeries, FMovies, Flixer, or when a TV page returned 0 seasons/episodes
+      // (TMDB api.themoviedb.org works even when a portal's HTML was blocked by Cloudflare).
+      val isWatchSeriesTvPage = portal == StreamingPortal.WATCH_SERIES &&
+        (normalizedWatchUrl.contains("/tv/", ignoreCase = true) || isExpectedTv)
+      val shouldQueryTmdb = portal == StreamingPortal.WATCH_SERIES ||
+        portal == StreamingPortal.F_MOVIES ||
+        portal == StreamingPortal.FLIXER ||
+        (isExpectedTv && (seasons.isEmpty() || episodes.isEmpty())) ||
+        (!okHttpBlockedByCloudflare && !hasPortalDirectServer)
 
       if (shouldQueryTmdb) {
         val flixerTmdbId = Regex("flixer\\.gd/(?:watch/)?(?:tv|movie)/(\\d+)", RegexOption.IGNORE_CASE)
           .find(normalizedWatchUrl)?.groupValues?.get(1)?.toIntOrNull()
-        val tmdbIdMatch = Regex("/(?:tv|movie)/[^/]*/?([0-9]{2,8})|/(?:tv|movie)/([0-9]{2,8})").find(normalizedWatchUrl)
+        val tmdbIdMatch = Regex("/(?:tv|movie)/[^/]*/?([0-9]{2,8})|/(?:tv|movie)/([0-9]{2,8})|/(?:tv|movie)/[^/?#]*?-([0-9]{2,8})(?=/|$|\\?)").find(normalizedWatchUrl)
         var extractedTmdbId = flixerTmdbId
           ?: tmdbIdMatch?.groupValues?.drop(1)?.firstOrNull { it.isNotBlank() }?.toIntOrNull()
-        var resolvedMediaType = if (normalizedWatchUrl.contains("/movie/", ignoreCase = true)) {
+        var resolvedMediaType = if (normalizedWatchUrl.contains("/movie/", ignoreCase = true) && !isWatchSeriesTvPage) {
           "movie"
         } else if (normalizedWatchUrl.contains("/tv/", ignoreCase = true) || isExpectedTv) {
           "tv"
@@ -2481,28 +2483,48 @@ class SearchAndSubtitlesService {
           "movie"
         }
 
-        if (extractedTmdbId == null && titleHint.isNotBlank()) {
-          val cleanedQuery = cleanMediaTitleForLookup(titleHint)
-          if (cleanedQuery.isNotBlank()) {
-            val encoded = URLEncoder.encode(cleanedQuery, "UTF-8")
-            val endpoint = if (isExpectedTv) "tv" else "multi"
-            val searchUrl = "https://api.themoviedb.org/3/search/$endpoint?api_key=$tmdbKey&query=$encoded&include_adult=false&language=en-US"
-            val req = Request.Builder().url(searchUrl).header("User-Agent", desktopUserAgent).build()
-            val body = fastScraperClient.newCall(req).execute().use { it.body?.string().orEmpty() }
-            if (body.isNotBlank()) {
-              val resultsArr = JSONObject(body).optJSONArray("results")
-              if (resultsArr != null && resultsArr.length() > 0) {
-                for (i in 0 until resultsArr.length()) {
-                  val obj = resultsArr.getJSONObject(i)
-                  val mt = if (isExpectedTv) "tv" else obj.optString("media_type", "movie")
-                  if (mt == "movie" || mt == "tv") {
-                    extractedTmdbId = obj.optInt("id", 0).takeIf { it > 0 }
-                    resolvedMediaType = mt
-                    break
+        fun lookupTmdbIdByTitleOrUrl(): Pair<Int?, String> {
+          val urlSlugTitle = Regex("/(?:tv|movie)/([^/?#]+)", RegexOption.IGNORE_CASE)
+            .find(normalizedWatchUrl)?.groupValues?.get(1)
+            ?.replace(Regex("-[0-9]{2,8}$"), "")
+            ?.replace('-', ' ')
+            ?.trim()
+            .orEmpty()
+          val candidateQueries = listOf(
+            cleanMediaTitleForLookup(titleHint),
+            cleanMediaTitleForLookup(urlSlugTitle)
+          ).filter { it.length >= 2 }.distinct()
+
+          for (q in candidateQueries) {
+            try {
+              val encoded = URLEncoder.encode(q, "UTF-8")
+              val endpoint = if (isExpectedTv || isWatchSeriesTvPage) "tv" else "multi"
+              val searchUrl = "https://api.themoviedb.org/3/search/$endpoint?api_key=$tmdbKey&query=$encoded&include_adult=false&language=en-US"
+              val req = Request.Builder().url(searchUrl).header("User-Agent", desktopUserAgent).build()
+              val body = fastScraperClient.newCall(req).execute().use { it.body?.string().orEmpty() }
+              if (body.isNotBlank()) {
+                val resultsArr = JSONObject(body).optJSONArray("results")
+                if (resultsArr != null && resultsArr.length() > 0) {
+                  for (i in 0 until resultsArr.length()) {
+                    val obj = resultsArr.getJSONObject(i)
+                    val mt = if (endpoint == "tv") "tv" else obj.optString("media_type", "movie")
+                    if (mt == "movie" || mt == "tv") {
+                      val foundId = obj.optInt("id", 0).takeIf { it > 0 }
+                      if (foundId != null) return foundId to mt
+                    }
                   }
                 }
               }
-            }
+            } catch (_: Exception) {}
+          }
+          return null to resolvedMediaType
+        }
+
+        if (extractedTmdbId == null) {
+          val (foundId, foundMt) = lookupTmdbIdByTitleOrUrl()
+          if (foundId != null) {
+            extractedTmdbId = foundId
+            resolvedMediaType = foundMt
           }
         }
 
@@ -2580,7 +2602,8 @@ class SearchAndSubtitlesService {
             addServerIfValid("Flixer HD Direct Player (S${s}E${e})", "https://flixer.gd/watch/tv/$finalFlixerId/$s/$e", "HD 1080p", true)
           }
         } else if (extractedTmdbId != null) {
-          // For WatchSeries & FMovies, prioritize BingeAPI (#1), VidFast (#2), Flixer Direct, VidLink Pro, and VidSrc.xyz ahead of pre-existing iframes
+          // Default order for WATCH_SERIES and F_MOVIES:
+          // 1) VidFast 2) Flixer Direct 3) BingeAPI 4) VidLink Pro 5) 2Embed 6) SuperEmbed LAST 7) site's native watch page
           val preExistingServers = if ((portal == StreamingPortal.WATCH_SERIES || portal == StreamingPortal.F_MOVIES) && watchServers.isNotEmpty()) {
             val copy = watchServers.toList()
             watchServers.clear()
@@ -2590,21 +2613,33 @@ class SearchAndSubtitlesService {
             emptyList()
           }
           if (resolvedMediaType == "movie") {
-            addServerIfValid("BingeAPI (Ad-Free 12-Server Auto-Failover)", "https://bingeapi.st/embed/movie/$extractedTmdbId", "Ad-Free 1080p", true)
-            addServerIfValid("VidFast HD Player", "https://vidfast.pro/movie/$extractedTmdbId", "Fast HD 1080p", true)
-            addServerIfValid("Flixer Direct", "https://flixer.gd/watch/movie/$extractedTmdbId", "HD 1080p", true)
-            addServerIfValid("VidLink Pro", "https://vidlink.pro/movie/$extractedTmdbId?primaryColor=E50914&autoplay=true", "1080p / 720p / 360p", true)
-            addServerIfValid("VidSrc.xyz", "https://vidsrc.xyz/embed/movie/$extractedTmdbId", "Auto / 1080p / 480p", true)
-            addServerIfValid("مشغل SuperEmbed المتعدد", "https://multiembed.mov/?video_id=$extractedTmdbId&tmdb=1", "Full HD / SD", true)
-            addServerIfValid("مشغل 2Embed العالمي", "https://www.2embed.cc/embed/$extractedTmdbId", "Multi-Server HD", true)
+            val tmdbId = extractedTmdbId!!
+            addServerIfValid("VidFast", "https://vidfast.pro/movie/$tmdbId", "Fast HD 1080p", true)
+            addServerIfValid("Flixer Direct", "https://flixer.gd/watch/movie/$tmdbId", "HD 1080p", true)
+            addServerIfValid("BingeAPI", "https://bingeapi.st/embed/movie/$tmdbId", "Ad-Free 1080p", true)
+            addServerIfValid("VidLink Pro", "https://vidlink.pro/movie/$tmdbId?primaryColor=E50914&autoplay=true", "1080p / 720p / 360p", true)
+            addServerIfValid("2Embed", "https://www.2embed.cc/embed/$tmdbId", "Multi-Server HD", true)
+            addServerIfValid("SuperEmbed", "https://multiembed.mov/?video_id=$tmdbId&tmdb=1", "Full HD / SD", true)
           } else {
+            var activeTmdbId = extractedTmdbId!!
             var numSeasonsOnTmdb = resolvedSeasonNum.coerceAtLeast(1)
             var slug = "series"
+            // Step 2: If the watchseries /tv/ page returns 0 seasons/episodes, build seasons and episodes from the TMDB API
             if (seasons.isEmpty() || episodes.isEmpty()) {
               try {
-                val tvUrl = "https://api.themoviedb.org/3/tv/$extractedTmdbId?api_key=$tmdbKey&language=en-US"
-                val tvJsonStr = fastScraperClient.newCall(Request.Builder().url(tvUrl).header("User-Agent", desktopUserAgent).build())
-                  .execute().use { it.body?.string().orEmpty() }
+                var tvUrl = "https://api.themoviedb.org/3/tv/$activeTmdbId?api_key=$tmdbKey&language=en-US"
+                var tvJsonStr = fastScraperClient.newCall(Request.Builder().url(tvUrl).header("User-Agent", desktopUserAgent).build())
+                  .execute().use { resp -> if (resp.isSuccessful) resp.body?.string().orEmpty() else "" }
+                if (tvJsonStr.isBlank()) {
+                  val (fallbackId, _) = lookupTmdbIdByTitleOrUrl()
+                  if (fallbackId != null && fallbackId != activeTmdbId) {
+                    activeTmdbId = fallbackId
+                    extractedTmdbId = fallbackId
+                    tvUrl = "https://api.themoviedb.org/3/tv/$activeTmdbId?api_key=$tmdbKey&language=en-US"
+                    tvJsonStr = fastScraperClient.newCall(Request.Builder().url(tvUrl).header("User-Agent", desktopUserAgent).build())
+                      .execute().use { resp -> if (resp.isSuccessful) resp.body?.string().orEmpty() else "" }
+                  }
+                }
                 if (tvJsonStr.isNotBlank()) {
                   val tvJson = JSONObject(tvJsonStr)
                   numSeasonsOnTmdb = tvJson.optInt("number_of_seasons", 1).coerceAtLeast(1)
@@ -2612,14 +2647,15 @@ class SearchAndSubtitlesService {
 
                   if (seasons.isEmpty()) {
                     for (sIdx in 1..maxOf(numSeasonsOnTmdb, resolvedSeasonNum)) {
-                      val sUrl = "https://watchseries.bar/tv/$slug/$extractedTmdbId/$sIdx/1"
+                      val sUrl = "https://watchseries.bar/tv/$slug/$activeTmdbId/$sIdx/1"
                       seasons.add(ScrapedSeasonItem(seasonNumber = sIdx, title = "الموسم $sIdx", url = sUrl))
                     }
                   }
 
                   if (episodes.isEmpty()) {
                     val targetSeason = resolvedSeasonNum.coerceIn(1, numSeasonsOnTmdb)
-                    val seasonApiUrl = "https://api.themoviedb.org/3/tv/$extractedTmdbId/season/$targetSeason?api_key=$tmdbKey&language=en-US"
+                    effectiveSeasonNumber = targetSeason
+                    val seasonApiUrl = "https://api.themoviedb.org/3/tv/$activeTmdbId/season/$targetSeason?api_key=$tmdbKey&language=en-US"
                     val sJsonStr = fastScraperClient.newCall(Request.Builder().url(seasonApiUrl).header("User-Agent", desktopUserAgent).build())
                       .execute().use { it.body?.string().orEmpty() }
                     if (sJsonStr.isNotBlank()) {
@@ -2629,7 +2665,7 @@ class SearchAndSubtitlesService {
                           val epObj = epArray.getJSONObject(eIdx)
                           val epNum = epObj.optInt("episode_number", eIdx + 1)
                           val epName = epObj.optString("name", "Episode $epNum")
-                          val epUrl = "https://watchseries.bar/tv/$slug/$extractedTmdbId/$targetSeason/$epNum"
+                          val epUrl = "https://watchseries.bar/tv/$slug/$activeTmdbId/$targetSeason/$epNum"
                           episodes.add(
                             ScrapedEpisodeItem(
                               episodeNumber = epNum,
@@ -2649,16 +2685,18 @@ class SearchAndSubtitlesService {
             val s = resolvedSeasonNum.coerceIn(1, maxOf(1, numSeasonsOnTmdb))
             val maxAvailableEp = if (episodes.isNotEmpty()) episodes.maxOf { it.episodeNumber }.coerceAtLeast(1) else 100
             val e = rawEpNum.coerceIn(1, maxAvailableEp)
-            addServerIfValid("BingeAPI (Ad-Free 12-Server Auto-Failover) (S${s}E${e})", "https://bingeapi.st/embed/tv/$extractedTmdbId/$s/$e", "Ad-Free 1080p", true)
-            addServerIfValid("VidFast HD Player (S${s}E${e})", "https://vidfast.pro/tv/$extractedTmdbId/$s/$e", "Fast HD 1080p", true)
-            addServerIfValid("Flixer Direct (S${s}E${e})", "https://flixer.gd/watch/tv/$extractedTmdbId/$s/$e", "HD 1080p", true)
-            addServerIfValid("VidLink Pro (S${s}E${e})", "https://vidlink.pro/tv/$extractedTmdbId/$s/$e?primaryColor=E50914&autoplay=true", "1080p / 720p / 360p", true)
-            addServerIfValid("VidSrc.xyz (S${s}E${e})", "https://vidsrc.xyz/embed/tv/$extractedTmdbId/$s-$e", "Auto / 1080p / 480p", true)
-            addServerIfValid("مشغل SuperEmbed المتعدد (S${s}E${e})", "https://multiembed.mov/?video_id=$extractedTmdbId&tmdb=1&s=$s&e=$e", "Full HD / SD", true)
-            addServerIfValid("مشغل 2Embed العالمي (S${s}E${e})", "https://www.2embed.cc/embedtv/$extractedTmdbId&s=$s&e=$e", "Multi-Server HD", true)
+            addServerIfValid("VidFast (S${s}E${e})", "https://vidfast.pro/tv/$activeTmdbId/$s/$e", "Fast HD 1080p", true)
+            addServerIfValid("Flixer Direct (S${s}E${e})", "https://flixer.gd/watch/tv/$activeTmdbId/$s/$e", "HD 1080p", true)
+            addServerIfValid("BingeAPI (S${s}E${e})", "https://bingeapi.st/embed/tv/$activeTmdbId/$s/$e", "Ad-Free 1080p", true)
+            addServerIfValid("VidLink Pro (S${s}E${e})", "https://vidlink.pro/tv/$activeTmdbId/$s/$e?primaryColor=E50914&autoplay=true", "1080p / 720p / 360p", true)
+            addServerIfValid("2Embed (S${s}E${e})", "https://www.2embed.cc/embedtv/$activeTmdbId&s=$s&e=$e", "Multi-Server HD", true)
+            addServerIfValid("SuperEmbed (S${s}E${e})", "https://multiembed.mov/?video_id=$activeTmdbId&tmdb=1&s=$s&e=$e", "Full HD / SD", true)
           }
           for (srv in preExistingServers) {
-            if (watchServers.none { it.embedUrl == srv.embedUrl } && seenEmbedUrls.add(srv.embedUrl)) {
+            if (!srv.embedUrl.contains("vidsrc.xyz", ignoreCase = true) &&
+                watchServers.none { it.embedUrl == srv.embedUrl } &&
+                seenEmbedUrls.add(srv.embedUrl)
+            ) {
               watchServers.add(srv.copy(id = "srv_${watchServers.size + 1}"))
             }
           }
@@ -2668,7 +2706,7 @@ class SearchAndSubtitlesService {
       AppDiagnosticsLogger.log("Scraper", "Fast scrape exception on $normalizedWatchUrl: ${e.message}")
     }
 
-    // Always add the normalized portal watch page itself as a server option (keep native watchseries.bar with isDirect = false selectable in the server list)
+    // 7) Always add the site's native watch page LAST in the server list
     if (portal == StreamingPortal.F_MOVIES) {
       addServerIfValid(
         name = "FMovies Direct WebView Player",
@@ -2713,9 +2751,14 @@ class SearchAndSubtitlesService {
       seasons.add(ScrapedSeasonItem(seasonNumber = effectiveSeasonNumber, title = "$fallbackSeasonPrefix $effectiveSeasonNumber", url = normalizedWatchUrl))
     }
 
-    val directCandidateServers = watchServers.filter {
+    val allDirectCandidates = watchServers.filter {
       it.isDirectEmbed && !it.embedUrl.startsWith("topcinema-ajax://")
     }
+    // Filter out servers currently in the 10-minute circuit breaker cooldown
+    val healthyDirectCandidates = allDirectCandidates.filterNot {
+      isServerCircuitOpen(it.embedUrl, it.name)
+    }
+    val directCandidateServers = healthyDirectCandidates.ifEmpty { allDirectCandidates }
     var chosenServer = directCandidateServers.firstOrNull()
     var bestEmbedUrl = chosenServer?.embedUrl ?: normalizedWatchUrl
     var extractedDirectStream = ""
@@ -2774,6 +2817,7 @@ class SearchAndSubtitlesService {
         val extractStartMs = System.currentTimeMillis()
         val resolution = resolveDirectStreamFromEmbed(targetEmbedUrl, normalizedWatchUrl)
         if (resolution.primaryStreamUrl.isNotBlank()) {
+          recordServerSuccess(targetEmbedUrl, actualCandidate.name)
           chosenServer = actualCandidate
           bestEmbedUrl = targetEmbedUrl
           extractedDirectStream = resolution.primaryStreamUrl
@@ -2785,9 +2829,12 @@ class SearchAndSubtitlesService {
             "Resolved selected server [${actualCandidate.name}] in ${extractElapsedMs}ms: ${resolution.primaryStreamUrl} | Qualities: ${detectedQualities.joinToString { it.label }}"
           )
           break
-        } else if (chosenServer == null) {
-          chosenServer = actualCandidate
-          bestEmbedUrl = targetEmbedUrl
+        } else {
+          recordServerFailure(targetEmbedUrl, actualCandidate.name, "Direct stream extraction empty")
+          if (chosenServer == null) {
+            chosenServer = actualCandidate
+            bestEmbedUrl = targetEmbedUrl
+          }
         }
       }
     }
@@ -3172,14 +3219,13 @@ class SearchAndSubtitlesService {
 
   private fun isDynamicSpaEmbed(url: String): Boolean {
     val l = url.lowercase()
-    return l.contains("bingeapi.") ||
-        l.contains("vidfast.") ||
+    return l.contains("vidfast.") ||
+        l.contains("flixer.gd") ||
+        l.contains("bingeapi.") ||
         l.contains("vidlink.pro") ||
-        l.contains("vidsrc.") ||
         l.contains("2embed.") ||
         l.contains("multiembed.") ||
-        l.contains("autoembed.") ||
-        l.contains("flixer.gd")
+        l.contains("autoembed.")
   }
 
   internal fun hasDirectMediaPathExtension(url: String): Boolean {
@@ -3867,9 +3913,8 @@ class SearchAndSubtitlesService {
       host.contains("filelions") -> "FileLions"
       host.contains("streamtape") -> "StreamTape"
       host.contains("mp4upload") -> "Mp4Upload"
-      host.contains("bingeapi") -> "BingeAPI Auto-Failover"
-      host.contains("vidfast") -> "VidFast HD"
-      host.contains("vidsrc") -> "VidSrc.xyz"
+      host.contains("bingeapi") -> "BingeAPI"
+      host.contains("vidfast") -> "VidFast"
       host.contains("vidlink") -> "VidLink Pro"
       pathOnly.contains("/video-embed-page") -> "SpacePower Player"
       pathOnly.endsWith(".m3u8") -> "HLS Stream"
@@ -4851,6 +4896,123 @@ class SearchAndSubtitlesService {
   companion object {
     @Volatile
     private var sslInstalled = false
+
+    private const val CIRCUIT_BREAKER_FAILURE_THRESHOLD = 2
+    private const val CIRCUIT_BREAKER_COOLDOWN_MS = 10L * 60_000L
+
+    private data class ServerCircuitState(
+      val consecutiveFailures: Int = 0,
+      val openUntilMs: Long = 0L
+    )
+
+    private val serverCircuitMap = java.util.concurrent.ConcurrentHashMap<String, ServerCircuitState>()
+
+    fun extractServerCircuitKey(embedUrl: String, serverName: String = ""): String {
+      val trimmed = embedUrl.trim()
+      if (trimmed.startsWith("http", ignoreCase = true)) {
+        try {
+          val host = java.net.URI(trimmed).host?.lowercase()?.removePrefix("www.").orEmpty()
+          if (host.isNotBlank()) return host
+        } catch (_: Exception) {}
+      }
+      return serverName.trim().lowercase().substringBefore('(').trim().ifBlank { trimmed.lowercase() }
+    }
+
+    /**
+     * Records a server failure in the circuit breaker.
+     * If a server fails twice in a row, it is skipped for 10 minutes.
+     * Returns true if the circuit breaker is now tripped (open) for this server.
+     */
+    fun recordServerFailure(embedUrl: String, serverName: String = "", reason: String = ""): Boolean {
+      val key = extractServerCircuitKey(embedUrl, serverName)
+      if (key.isBlank()) return false
+      val now = System.currentTimeMillis()
+      var tripped = false
+      serverCircuitMap.compute(key) { _, existing ->
+        val baseCount = if (existing != null && existing.openUntilMs > 0L && now >= existing.openUntilMs) {
+          0
+        } else {
+          existing?.consecutiveFailures ?: 0
+        }
+        val nextCount = baseCount + 1
+        if (nextCount >= CIRCUIT_BREAKER_FAILURE_THRESHOLD) {
+          tripped = true
+          ServerCircuitState(
+            consecutiveFailures = nextCount,
+            openUntilMs = now + CIRCUIT_BREAKER_COOLDOWN_MS
+          )
+        } else {
+          ServerCircuitState(
+            consecutiveFailures = nextCount,
+            openUntilMs = existing?.openUntilMs ?: 0L
+          )
+        }
+      }
+      if (tripped) {
+        AppDiagnosticsLogger.log(
+          "CircuitBreaker",
+          "Server [$key] failed twice in a row ($reason) — skipping for 10 minutes",
+          isError = true
+        )
+      }
+      return tripped
+    }
+
+    fun recordServerSuccess(embedUrl: String, serverName: String = "") {
+      val key = extractServerCircuitKey(embedUrl, serverName)
+      if (key.isBlank()) return
+      serverCircuitMap.remove(key)
+    }
+
+    fun isServerCircuitOpen(embedUrl: String, serverName: String = ""): Boolean {
+      val key = extractServerCircuitKey(embedUrl, serverName)
+      if (key.isBlank()) return false
+      val state = serverCircuitMap[key] ?: return false
+      if (state.openUntilMs <= 0L) return false
+      val now = System.currentTimeMillis()
+      return if (now < state.openUntilMs) {
+        true
+      } else {
+        serverCircuitMap.remove(key)
+        false
+      }
+    }
+
+    fun pickNextHealthyServer(
+      servers: List<ScrapedWatchServer>,
+      currentEmbedUrl: String,
+      triedUrlsInSession: Set<String> = emptySet()
+    ): ScrapedWatchServer? {
+      if (servers.isEmpty()) return null
+      val currentKey = extractServerCircuitKey(currentEmbedUrl)
+      // 1. Prefer an untried server whose circuit breaker is closed
+      val healthyUntried = servers.firstOrNull { srv ->
+        srv.embedUrl != currentEmbedUrl &&
+          srv.embedUrl !in triedUrlsInSession &&
+          !srv.embedUrl.startsWith("topcinema-ajax://") &&
+          !isServerCircuitOpen(srv.embedUrl, srv.name) &&
+          extractServerCircuitKey(srv.embedUrl, srv.name) != currentKey
+      }
+      if (healthyUntried != null) return healthyUntried
+
+      // 2. Next any server after current in list order whose circuit breaker is closed
+      val currentIdx = servers.indexOfFirst { it.embedUrl == currentEmbedUrl }
+      if (currentIdx >= 0) {
+        for (offset in 1 until servers.size) {
+          val candidate = servers[(currentIdx + offset) % servers.size]
+          if (!candidate.embedUrl.startsWith("topcinema-ajax://") &&
+              !isServerCircuitOpen(candidate.embedUrl, candidate.name)
+          ) {
+            return candidate
+          }
+        }
+      }
+      return servers.firstOrNull {
+        it.embedUrl != currentEmbedUrl &&
+          it.embedUrl !in triedUrlsInSession &&
+          !it.embedUrl.startsWith("topcinema-ajax://")
+      }
+    }
 
     private val trustAllManager = object : X509TrustManager {
       override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {}

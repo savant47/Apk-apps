@@ -232,335 +232,361 @@ fun OpenSubtitlesDialog(
           .widthIn(max = 720.dp)
           .align(Alignment.TopCenter)
       ) {
-        AppFullScreenHeader(
-          title = "الترجمة (CC)",
-          subtitle = if (activeSubtitle != null) {
-            "المفعلة: ${activeSubtitle.releaseName}"
-          } else {
-            "ابحث عن الترجمة أو خصّص المظهر"
-          },
-          onBack = {
-            cancelPendingJobs()
-            onDismiss()
-          },
-          trailingAction = if (activeSubtitle != null) {
-            {
-              AppOutlineButton(
-                text = "إيقاف",
-                borderColor = AppColors.Danger,
-                contentColor = AppColors.Danger,
-                onClick = {
-                  cancelPendingJobs()
-                  onClearSubtitle()
-                  Toast.makeText(context, "تم إيقاف الترجمة", Toast.LENGTH_SHORT).show()
-                },
-                testTag = "btn_clear_active_subtitle"
-              )
-            }
-          } else null,
-          testTag = "subtitles_header"
-        )
+        // Compact one-line title + close button header
+        Row(
+          modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 6.dp)
+            .testTag("subtitles_header"),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+          AppIconButton(
+            icon = AppIcons.Close,
+            contentDescription = "إغلاق",
+            onClick = {
+              cancelPendingJobs()
+              onDismiss()
+            },
+            testTag = "subtitles_header_back"
+          )
+          Text(
+            text = if (activeSubtitle != null) {
+              "الترجمة (CC) • ${activeSubtitle.releaseName}".toWesternDigits()
+            } else {
+              "الترجمة (CC)"
+            },
+            color = AppColors.TextPrimary,
+            fontSize = 16.sp,
+            fontWeight = FontWeight.Bold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f)
+          )
+          if (activeSubtitle != null) {
+            AppOutlineButton(
+              text = "إيقاف",
+              borderColor = AppColors.Danger,
+              contentColor = AppColors.Danger,
+              onClick = {
+                cancelPendingJobs()
+                onClearSubtitle()
+                Toast.makeText(context, "تم إيقاف الترجمة", Toast.LENGTH_SHORT).show()
+              },
+              testTag = "btn_clear_active_subtitle"
+            )
+          }
+        }
 
-        Column(
+        var isInputFocused by remember { mutableStateOf(false) }
+
+        // Single vertically scrollable LazyColumn containing tabs, source chips, search field, language chips, and results
+        LazyColumn(
           modifier = Modifier
             .fillMaxSize()
-            .padding(horizontal = 16.dp, vertical = 12.dp),
+            .testTag("subtitles_unified_lazy_column"),
+          contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
           verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-          AppSegmentedSwitch(
-            options = listOf("البحث", "المظهر"),
-            selectedIndex = selectedDialogTab,
-            onSelect = { selectedDialogTab = it },
-            testTagPrefix = "tab_subtitle"
-          )
+          item(key = "subtitles_tab_switcher") {
+            AppSegmentedSwitch(
+              options = listOf("البحث", "المظهر"),
+              selectedIndex = selectedDialogTab,
+              onSelect = { selectedDialogTab = it },
+              testTagPrefix = "tab_subtitle"
+            )
+          }
 
           if (selectedDialogTab == 1) {
-            SubtitleAppearanceSettingsContent(
-              style = subtitleStyle,
-              onStyleChange = onUpdateSubtitleStyle,
-              modifier = Modifier.weight(1f)
-            )
+            item(key = "subtitles_appearance_settings") {
+              SubtitleAppearanceSettingsContent(
+                style = subtitleStyle,
+                onStyleChange = onUpdateSubtitleStyle,
+                scrollable = false
+              )
+            }
           } else {
             // Source Filter Pills
-            Row(
-              modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState()),
-              horizontalArrangement = Arrangement.spacedBy(8.dp),
-              verticalAlignment = Alignment.CenterVertically
-            ) {
-              SubtitleSourceFilter.values().forEach { filter ->
-                TvSubtitleSelectablePill(
-                  label = filter.labelAr,
-                  isSelected = selectedSource == filter,
-                  onClick = { selectedSource = filter },
-                  modifier = Modifier.testTag("sub_source_${filter.name}")
-                )
+            item(key = "subtitles_source_chips") {
+              Row(
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+              ) {
+                SubtitleSourceFilter.values().forEach { filter ->
+                  TvSubtitleSelectablePill(
+                    label = filter.labelAr,
+                    isSelected = selectedSource == filter,
+                    onClick = { selectedSource = filter },
+                    modifier = Modifier.testTag("sub_source_${filter.name}")
+                  )
+                }
               }
             }
 
             // Search Input & Button
-            var isInputFocused by remember { mutableStateOf(false) }
-            Row(
-              modifier = Modifier.fillMaxWidth(),
-              verticalAlignment = Alignment.CenterVertically,
-              horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-              OutlinedTextField(
-                value = searchQuery,
-                onValueChange = { searchQuery = it },
-                placeholder = {
-                  Text(
-                    "اسم الفيلم أو المسلسل...",
-                    color = AppColors.TextSecondary,
-                    fontSize = 14.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                  )
-                },
-                textStyle = TextStyle(fontSize = 15.sp, color = AppColors.TextPrimary, fontWeight = FontWeight.SemiBold),
-                singleLine = true,
-                leadingIcon = {
-                  Icon(
-                    AppIcons.Search,
-                    contentDescription = null,
-                    tint = if (isInputFocused) AppColors.Accent else AppColors.TextSecondary,
-                    modifier = Modifier.size(18.dp)
-                  )
-                },
-                colors = OutlinedTextFieldDefaults.colors(
-                  focusedTextColor = AppColors.TextPrimary,
-                  unfocusedTextColor = AppColors.TextPrimary,
-                  focusedContainerColor = AppColors.Surface,
-                  unfocusedContainerColor = AppColors.Surface,
-                  focusedBorderColor = AppColors.Accent,
-                  unfocusedBorderColor = AppColors.Border,
-                  cursorColor = AppColors.Accent
-                ),
-                shape = AppRadius.ButtonShape,
-                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                keyboardActions = KeyboardActions(
-                  onSearch = {
-                    keyboardController?.hide()
-                    triggerSearch()
-                  }
-                ),
-                modifier = Modifier
-                  .weight(1f)
-                  .focusRequester(searchInputFocusRequester)
-                  .onFocusChanged { isInputFocused = it.isFocused }
-                  .onPreviewKeyEvent { keyEvent ->
-                    if (keyEvent.type == KeyEventType.KeyUp &&
-                      (keyEvent.key == Key.DirectionCenter || keyEvent.key == Key.Enter || keyEvent.key == Key.NumPadEnter)
-                    ) {
-                      keyboardController?.show()
+            item(key = "subtitles_search_row") {
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+              ) {
+                OutlinedTextField(
+                  value = searchQuery,
+                  onValueChange = { searchQuery = it },
+                  placeholder = {
+                    Text(
+                      "اسم الفيلم أو المسلسل...",
+                      color = AppColors.TextSecondary,
+                      fontSize = 14.sp,
+                      maxLines = 1,
+                      overflow = TextOverflow.Ellipsis
+                    )
+                  },
+                  textStyle = TextStyle(fontSize = 15.sp, color = AppColors.TextPrimary, fontWeight = FontWeight.SemiBold),
+                  singleLine = true,
+                  leadingIcon = {
+                    Icon(
+                      AppIcons.Search,
+                      contentDescription = null,
+                      tint = if (isInputFocused) AppColors.Accent else AppColors.TextSecondary,
+                      modifier = Modifier.size(18.dp)
+                    )
+                  },
+                  colors = OutlinedTextFieldDefaults.colors(
+                    focusedTextColor = AppColors.TextPrimary,
+                    unfocusedTextColor = AppColors.TextPrimary,
+                    focusedContainerColor = AppColors.Surface,
+                    unfocusedContainerColor = AppColors.Surface,
+                    focusedBorderColor = AppColors.Accent,
+                    unfocusedBorderColor = AppColors.Border,
+                    cursorColor = AppColors.Accent
+                  ),
+                  shape = AppRadius.ButtonShape,
+                  keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                  keyboardActions = KeyboardActions(
+                    onSearch = {
+                      keyboardController?.hide()
+                      triggerSearch()
                     }
-                    false
-                  }
-                  .testTag("subtitles_search_input")
-              )
+                  ),
+                  modifier = Modifier
+                    .weight(1f)
+                    .focusRequester(searchInputFocusRequester)
+                    .onFocusChanged { isInputFocused = it.isFocused }
+                    .onPreviewKeyEvent { keyEvent ->
+                      if (keyEvent.type == KeyEventType.KeyUp &&
+                        (keyEvent.key == Key.DirectionCenter || keyEvent.key == Key.Enter || keyEvent.key == Key.NumPadEnter)
+                      ) {
+                        keyboardController?.show()
+                      }
+                      false
+                    }
+                    .testTag("subtitles_search_input")
+                )
 
-              AppPrimaryButton(
-                text = "بحث",
-                icon = AppIcons.Search,
-                onClick = { triggerSearch() },
-                modifier = Modifier
-                  .height(52.dp)
-                  .focusRequester(searchBtnFocusRequester),
-                testTag = "subtitles_search_btn"
-              )
+                AppPrimaryButton(
+                  text = "بحث",
+                  icon = AppIcons.Search,
+                  onClick = { triggerSearch() },
+                  modifier = Modifier
+                    .height(52.dp)
+                    .focusRequester(searchBtnFocusRequester),
+                  testTag = "subtitles_search_btn"
+                )
+              }
             }
 
             // Language Chips
-            Row(
-              modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState()),
-              horizontalArrangement = Arrangement.spacedBy(8.dp),
-              verticalAlignment = Alignment.CenterVertically
-            ) {
-              Text(
-                text = "اللغة:",
-                color = AppColors.TextSecondary,
-                fontSize = 13.5.sp,
-                fontWeight = FontWeight.SemiBold
-              )
-              languages.forEach { (code, label) ->
-                TvSubtitleSelectablePill(
-                  label = label,
-                  isSelected = selectedLang == code,
-                  onClick = { selectedLang = code },
-                  modifier = Modifier.testTag("sub_lang_$code")
+            item(key = "subtitles_language_chips") {
+              Row(
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+              ) {
+                Text(
+                  text = "اللغة:",
+                  color = AppColors.TextSecondary,
+                  fontSize = 13.5.sp,
+                  fontWeight = FontWeight.SemiBold
                 )
+                languages.forEach { (code, label) ->
+                  TvSubtitleSelectablePill(
+                    label = label,
+                    isSelected = selectedLang == code,
+                    onClick = { selectedLang = code },
+                    modifier = Modifier.testTag("sub_lang_$code")
+                  )
+                }
               }
             }
 
-            // Results List
+            // Results List inside the same LazyColumn
             if (isLoading) {
-              Box(
-                modifier = Modifier
-                  .weight(1f)
-                  .fillMaxWidth(),
-                contentAlignment = Alignment.Center
-              ) {
-                AppStatusState(
-                  message = "جاري البحث عن الترجمة...",
-                  isLoading = true
-                )
+              item(key = "subtitles_loading_state") {
+                Box(
+                  modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 24.dp),
+                  contentAlignment = Alignment.Center
+                ) {
+                  AppStatusState(
+                    message = "جاري البحث عن الترجمة...",
+                    isLoading = true
+                  )
+                }
               }
             } else if (subtitles.isEmpty()) {
-              Box(
-                modifier = Modifier
-                  .weight(1f)
-                  .fillMaxWidth(),
-                contentAlignment = Alignment.Center
-              ) {
-                AppStatusState(
-                  message = if (hasSearchedOnce) {
-                    "لا توجد نتائج — جرّب اسماً آخر"
-                  } else {
-                    "اكتب الاسم بالإنجليزية واضغط بحث"
-                  },
-                  icon = AppIcons.Subtitles
-                )
+              item(key = "subtitles_empty_state") {
+                Box(
+                  modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 24.dp),
+                  contentAlignment = Alignment.Center
+                ) {
+                  AppStatusState(
+                    message = if (hasSearchedOnce) {
+                      "لا توجد نتائج — جرّب اسماً آخر"
+                    } else {
+                      "اكتب الاسم بالإنجليزية واضغط بحث"
+                    },
+                    icon = AppIcons.Subtitles
+                  )
+                }
               }
             } else {
-              LazyColumn(
-                modifier = Modifier
-                  .weight(1f)
-                  .fillMaxWidth(),
-                contentPadding = PaddingValues(vertical = 4.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-              ) {
-                itemsIndexed(subtitles, key = { _, item -> item.id }) { index, sub ->
-                  val isDownloadingThis = downloadingSubId == sub.id
-                  val isCurrentlyActive = activeSubtitle?.id == sub.id
-                  val itemInteraction = remember { MutableInteractionSource() }
-                  val isItemFocused by itemInteraction.collectIsFocusedAsState()
-                  val itemBringIntoView = remember { BringIntoViewRequester() }
+              itemsIndexed(subtitles, key = { _, item -> item.id }) { index, sub ->
+                val isDownloadingThis = downloadingSubId == sub.id
+                val isCurrentlyActive = activeSubtitle?.id == sub.id
+                val itemInteraction = remember { MutableInteractionSource() }
+                val isItemFocused by itemInteraction.collectIsFocusedAsState()
+                val itemBringIntoView = remember { BringIntoViewRequester() }
 
-                  LaunchedEffect(isItemFocused) {
-                    if (isItemFocused) itemBringIntoView.bringIntoView()
-                  }
+                LaunchedEffect(isItemFocused) {
+                  if (isItemFocused) itemBringIntoView.bringIntoView()
+                }
 
-                  Surface(
-                    onClick = { downloadAndApplySubtitle(sub) },
-                    enabled = downloadingSubId == null,
-                    interactionSource = itemInteraction,
+                Surface(
+                  onClick = { downloadAndApplySubtitle(sub) },
+                  enabled = downloadingSubId == null,
+                  interactionSource = itemInteraction,
+                  modifier = Modifier
+                    .fillMaxWidth()
+                    .bringIntoViewRequester(itemBringIntoView)
+                    .then(
+                      if (index == 0) Modifier.focusRequester(firstResultFocusRequester)
+                      else Modifier
+                    )
+                    .testTag("subtitle_item_${sub.id}"),
+                  shape = AppRadius.CardShape,
+                  color = when {
+                    isItemFocused -> AppColors.SurfaceAlt
+                    isCurrentlyActive -> AppColors.AccentSubtle
+                    else -> AppColors.Surface
+                  },
+                  border = BorderStroke(
+                    width = if (isItemFocused) 2.dp else 1.dp,
+                    color = when {
+                      isItemFocused -> AppColors.Accent
+                      isCurrentlyActive -> AppColors.Success
+                      else -> AppColors.Border
+                    }
+                  )
+                ) {
+                  Row(
                     modifier = Modifier
                       .fillMaxWidth()
-                      .bringIntoViewRequester(itemBringIntoView)
-                      .then(
-                        if (index == 0) Modifier.focusRequester(firstResultFocusRequester)
-                        else Modifier
-                      )
-                      .testTag("subtitle_item_${sub.id}"),
-                    shape = AppRadius.CardShape,
-                    color = when {
-                      isItemFocused -> AppColors.SurfaceAlt
-                      isCurrentlyActive -> AppColors.AccentSubtle
-                      else -> AppColors.Surface
-                    },
-                    border = BorderStroke(
-                      width = if (isItemFocused) 2.dp else 1.dp,
-                      color = when {
-                        isItemFocused -> AppColors.Accent
-                        isCurrentlyActive -> AppColors.Success
-                        else -> AppColors.Border
-                      }
-                    )
+                      .heightIn(min = 58.dp)
+                      .padding(horizontal = 12.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                   ) {
-                    Row(
-                      modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 58.dp)
-                        .padding(horizontal = 12.dp, vertical = 10.dp),
-                      horizontalArrangement = Arrangement.SpaceBetween,
-                      verticalAlignment = Alignment.CenterVertically
-                    ) {
-                      Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text(
-                          text = sub.releaseName.toWesternDigits(),
-                          color = AppColors.TextPrimary,
-                          fontSize = 14.5.sp,
-                          fontWeight = FontWeight.Bold,
-                          maxLines = 2,
-                          overflow = TextOverflow.Ellipsis
-                        )
-                        Row(
-                          verticalAlignment = Alignment.CenterVertically,
-                          horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                      Text(
+                        text = sub.releaseName.toWesternDigits(),
+                        color = AppColors.TextPrimary,
+                        fontSize = 14.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                      )
+                      Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                      ) {
+                        Surface(
+                          color = AppColors.SurfaceAlt,
+                          shape = AppRadius.ChipShape,
+                          border = BorderStroke(1.dp, AppColors.Border)
                         ) {
-                          Surface(
-                            color = AppColors.SurfaceAlt,
-                            shape = AppRadius.ChipShape,
-                            border = BorderStroke(1.dp, AppColors.Border)
-                          ) {
-                            Text(
-                              text = sub.sourceSite,
-                              color = AppColors.Accent,
-                              fontSize = 12.sp,
-                              fontWeight = FontWeight.SemiBold,
-                              modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                            )
-                          }
                           Text(
-                            text = "${sub.languageName} · ${sub.format.uppercase()} · ${sub.rating}".toWesternDigits(),
-                            color = AppColors.TextSecondary,
-                            fontSize = 12.sp
+                            text = sub.sourceSite,
+                            color = AppColors.Accent,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                           )
                         }
+                        Text(
+                          text = "${sub.languageName} · ${sub.format.uppercase()} · ${sub.rating}".toWesternDigits(),
+                          color = AppColors.TextSecondary,
+                          fontSize = 12.sp
+                        )
                       }
+                    }
 
-                      Spacer(modifier = Modifier.width(10.dp))
+                    Spacer(modifier = Modifier.width(10.dp))
 
-                      Surface(
-                        color = when {
+                    Surface(
+                      color = when {
+                        isDownloadingThis -> AppColors.Accent
+                        isCurrentlyActive -> AppColors.Success
+                        else -> AppColors.SurfaceAlt
+                      },
+                      shape = AppRadius.ButtonShape,
+                      border = BorderStroke(
+                        1.dp,
+                        when {
                           isDownloadingThis -> AppColors.Accent
                           isCurrentlyActive -> AppColors.Success
-                          else -> AppColors.SurfaceAlt
-                        },
-                        shape = AppRadius.ButtonShape,
-                        border = BorderStroke(
-                          1.dp,
-                          when {
-                            isDownloadingThis -> AppColors.Accent
-                            isCurrentlyActive -> AppColors.Success
-                            else -> AppColors.Accent
-                          }
-                        )
+                          else -> AppColors.Accent
+                        }
+                      )
+                    ) {
+                      Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
                       ) {
-                        Row(
-                          modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                          verticalAlignment = Alignment.CenterVertically,
-                          horizontalArrangement = Arrangement.spacedBy(5.dp)
-                        ) {
-                          if (isDownloadingThis) {
-                            CircularProgressIndicator(
-                              color = AppColors.OnAccent,
-                              strokeWidth = 2.dp,
-                              modifier = Modifier.size(15.dp)
-                            )
-                            Text(
-                              text = "تحميل...",
-                              color = AppColors.OnAccent,
-                              fontSize = 13.sp,
-                              fontWeight = FontWeight.Bold
-                            )
-                          } else {
-                            Icon(
-                              imageVector = if (isCurrentlyActive) AppIcons.Check else AppIcons.Download,
-                              contentDescription = null,
-                              tint = if (isCurrentlyActive) AppColors.OnAccent else AppColors.Accent,
-                              modifier = Modifier.size(16.dp)
-                            )
-                            Text(
-                              text = if (isCurrentlyActive) "مفعلة" else "تفعيل",
-                              color = if (isCurrentlyActive) AppColors.OnAccent else AppColors.Accent,
-                              fontSize = 13.sp,
-                              fontWeight = FontWeight.Bold
-                            )
-                          }
+                        if (isDownloadingThis) {
+                          CircularProgressIndicator(
+                            color = AppColors.OnAccent,
+                            strokeWidth = 2.dp,
+                            modifier = Modifier.size(15.dp)
+                          )
+                          Text(
+                            text = "تحميل...",
+                            color = AppColors.OnAccent,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold
+                          )
+                        } else {
+                          Icon(
+                            imageVector = if (isCurrentlyActive) AppIcons.Check else AppIcons.Download,
+                            contentDescription = null,
+                            tint = if (isCurrentlyActive) AppColors.OnAccent else AppColors.Accent,
+                            modifier = Modifier.size(16.dp)
+                          )
+                          Text(
+                            text = if (isCurrentlyActive) "مفعلة" else "تفعيل",
+                            color = if (isCurrentlyActive) AppColors.OnAccent else AppColors.Accent,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold
+                          )
                         }
                       }
                     }
@@ -629,7 +655,8 @@ private fun TvSubtitleSelectablePill(
 fun SubtitleAppearanceSettingsContent(
   style: SubtitleStyleConfig,
   onStyleChange: (SubtitleStyleConfig) -> Unit,
-  modifier: Modifier = Modifier
+  modifier: Modifier = Modifier,
+  scrollable: Boolean = true
 ) {
   // Intentional user-selectable subtitle text color swatches
   val textColors = remember {
@@ -669,7 +696,7 @@ fun SubtitleAppearanceSettingsContent(
   Column(
     modifier = modifier
       .fillMaxWidth()
-      .verticalScroll(rememberScrollState()),
+      .then(if (scrollable) Modifier.verticalScroll(rememberScrollState()) else Modifier),
     verticalArrangement = Arrangement.spacedBy(12.dp)
   ) {
     // 1. Live Subtitle Preview Card

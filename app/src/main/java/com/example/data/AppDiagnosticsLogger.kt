@@ -56,17 +56,113 @@ object AppDiagnosticsLogger {
   @Volatile var actualPlayingResolution: String = "غير محدد"
   @Volatile var lastPlayerError: String = "لا توجد أخطاء"
 
+  private val urlPattern = Regex("""https?://[^\s"'<>)\]]+""", RegexOption.IGNORE_CASE)
+  private val authHeaderPattern = Regex("""(?i)\b(Authorization\s*[:=]\s*(?:Bearer\s+)?)([^\s,"'}\]]+)""")
+  private val bearerTokenPattern = Regex("""(?i)\b(Bearer\s+)([A-Za-z0-9\-._~+/]{12,}=*)""")
+  private val cookieHeaderPattern = Regex("""(?i)\b((?:Set-)?Cookie\s*[:=]\s*)([^\r\n"']+)""")
+  private val tokenKeyValPattern = Regex(
+    """(?i)\b(access_token|refresh_token|id_token|auth_token|api_key|apikey|client_secret|cf_clearance|phpsessid|session_id|token|sig|signature|hdnts|md5)\s*([=:])\s*([^\s&"',;}\]]+)"""
+  )
+  private val searchQueryParamPattern = Regex("""(?i)(?:^|[?&])(q|s|query|search)=([^&#\s]+)""")
+
+  /**
+   * Masks tokens, cookies, Authorization values, and long signed stream URLs
+   * (keeping only scheme + host and the first 40 characters of the path),
+   * while preserving search query strings (`?q=...`, `?s=...`, `?query=...`) for debugging.
+   */
+  fun maskSensitiveLogData(raw: String): String {
+    if (raw.isBlank()) return raw
+    var masked = raw
+    masked = authHeaderPattern.replace(masked) { "${it.groupValues[1]}[MASKED]" }
+    masked = bearerTokenPattern.replace(masked) { "${it.groupValues[1]}[MASKED]" }
+    masked = cookieHeaderPattern.replace(masked) { "${it.groupValues[1]}[MASKED]" }
+    masked = tokenKeyValPattern.replace(masked) { "${it.groupValues[1]}${it.groupValues[2]}[MASKED]" }
+
+    masked = urlPattern.replace(masked) { match ->
+      val fullUrl = match.value
+      try {
+        val uri = java.net.URI(fullUrl)
+        val scheme = uri.scheme ?: "https"
+        val host = uri.AuthorityOrHost()
+        if (host.isBlank()) return@replace fullUrl
+        val rawPath = uri.rawPath.orEmpty()
+        val rawQuery = uri.rawQuery.orEmpty()
+        val lowerUrl = fullUrl.lowercase()
+
+        // Preserve search query strings (?q=..., ?s=..., ?query=...) for debugging
+        val searchMatches = searchQueryParamPattern.findAll(if (rawQuery.isNotBlank()) "?$rawQuery" else "").toList()
+        if (searchMatches.isNotEmpty()) {
+          val preservedQuery = searchMatches.joinToString("&") { "${it.groupValues[1]}=${it.groupValues[2]}" }
+          val truncatedPath = if (rawPath.length > 40) rawPath.take(40) + "..." else rawPath
+          return@replace "$scheme://$host$truncatedPath?$preservedQuery"
+        }
+
+        val isSignedOrStreamUrl = lowerUrl.contains(".m3u8") ||
+          lowerUrl.contains(".mp4") ||
+          lowerUrl.contains(".mpd") ||
+          lowerUrl.contains(".ts") ||
+          lowerUrl.contains(".m4s") ||
+          lowerUrl.contains("videoplayback") ||
+          lowerUrl.contains("token") ||
+          lowerUrl.contains("sig") ||
+          lowerUrl.contains("expires") ||
+          lowerUrl.contains("hdnts") ||
+          lowerUrl.contains("md5") ||
+          lowerUrl.contains("/mp/") ||
+          rawPath.length > 40 ||
+          rawQuery.length > 24
+
+        if (isSignedOrStreamUrl) {
+          val shortPath = rawPath.take(40)
+          val suffix = if (rawPath.length > 40 || rawQuery.isNotBlank()) "...[MASKED]" else ""
+          "$scheme://$host$shortPath$suffix"
+        } else {
+          fullUrl
+        }
+      } catch (_: Exception) {
+        val schemeEnd = fullUrl.indexOf("://")
+        if (schemeEnd > 0) {
+          val afterScheme = fullUrl.substring(schemeEnd + 3)
+          val slashIdx = afterScheme.indexOf('/')
+          if (slashIdx > 0) {
+            val hostPart = fullUrl.substring(0, schemeEnd + 3 + slashIdx)
+            val pathAndQuery = afterScheme.substring(slashIdx)
+            val qMatch = searchQueryParamPattern.find(pathAndQuery)
+            if (qMatch != null) {
+              val cleanPath = pathAndQuery.substringBefore('?').take(40)
+              "$hostPart$cleanPath?${qMatch.groupValues[1]}=${qMatch.groupValues[2]}"
+            } else {
+              val cleanPath = pathAndQuery.substringBefore('?').take(40)
+              val suffix = if (pathAndQuery.length > 40) "...[MASKED]" else ""
+              "$hostPart$cleanPath$suffix"
+            }
+          } else {
+            fullUrl
+          }
+        } else {
+          fullUrl
+        }
+      }
+    }
+    return masked
+  }
+
+  private fun java.net.URI.AuthorityOrHost(): String {
+    return (this.rawAuthority ?: this.host ?: "").trim()
+  }
+
   @Synchronized
   fun log(tag: String, message: String, isError: Boolean = false) {
     val now = timeFormat.format(Date())
+    val safeMessage = maskSensitiveLogData(message)
     val entry = DiagnosticLogEntry(
       timestamp = now,
       tag = tag,
-      message = message,
+      message = safeMessage,
       isError = isError
     )
     if (isError) {
-      lastPlayerError = "[$now] $tag: $message"
+      lastPlayerError = "[$now] $tag: $safeMessage"
     }
     val updated = (_logsFlow.value + entry).takeLast(140)
     _logsFlow.value = updated
@@ -98,11 +194,11 @@ object AppDiagnosticsLogger {
       sb.appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL} (Android ${Build.VERSION.RELEASE}, SDK ${Build.VERSION.SDK_INT})")
       sb.appendLine("Thread: $threadName")
       sb.appendLine("Last Active Portal: ${activePortalName.ifBlank { "N/A" }}")
-      sb.appendLine("Last Watch URL: ${activeWatchUrl.ifBlank { "N/A" }}")
-      sb.appendLine("Last WebView URL: ${currentWebViewUrl.ifBlank { "N/A" }}")
+      sb.appendLine("Last Watch URL: ${maskSensitiveLogData(activeWatchUrl.ifBlank { "N/A" })}")
+      sb.appendLine("Last WebView URL: ${maskSensitiveLogData(currentWebViewUrl.ifBlank { "N/A" })}")
       sb.appendLine("Last Server: ${activeServerName.ifBlank { "Default" }}")
       sb.appendLine("Active Player Mode: $activePlayerMode")
-      sb.appendLine("Last Direct Stream: ${extractedStreamUrl.ifBlank { "NONE" }}")
+      sb.appendLine("Last Direct Stream: ${maskSensitiveLogData(extractedStreamUrl.ifBlank { "NONE" })}")
       sb.appendLine("-----------------------------------------")
       sb.appendLine("Exception: ${throwable.javaClass.name}: ${throwable.message}")
       sb.appendLine(stackTrace)
@@ -116,9 +212,10 @@ object AppDiagnosticsLogger {
         }
       }
 
+      val sanitizedCrashText = maskSensitiveLogData(sb.toString())
       val crashFile = File(context.filesDir, CRASH_LOG_FILE_NAME)
       FileOutputStream(crashFile, false).use { fos ->
-        fos.write(sb.toString().toByteArray(Charsets.UTF_8))
+        fos.write(sanitizedCrashText.toByteArray(Charsets.UTF_8))
         fos.flush()
         try {
           fos.fd.sync()
@@ -133,7 +230,7 @@ object AppDiagnosticsLogger {
     return try {
       val crashFile = File(context.filesDir, CRASH_LOG_FILE_NAME)
       if (crashFile.exists() && crashFile.length() > 0L) {
-        crashFile.readText(Charsets.UTF_8).trim().ifBlank { null }
+        crashFile.readText(Charsets.UTF_8).trim().ifBlank { null }?.let { maskSensitiveLogData(it) }
       } else {
         null
       }
@@ -171,7 +268,7 @@ object AppDiagnosticsLogger {
       val maxMb = (rt.maxMemory() / (1024L * 1024L)).coerceAtLeast(1L)
       val pid = android.os.Process.myPid()
       val ts = breadcrumbTimeFormat.format(Date())
-      val cleanDetail = detail.replace("\n", " ").trim().take(160)
+      val cleanDetail = maskSensitiveLogData(detail.replace("\n", " ").trim()).take(160)
       val newLine = "$ts | PID=$pid | Heap=${usedMb}/${maxMb}MB | [$stage] $cleanDetail"
       val updated = (existingLines + newLine).takeLast(MAX_BREADCRUMB_LINES)
       FileOutputStream(breadcrumbFile, false).use { fos ->
@@ -188,7 +285,7 @@ object AppDiagnosticsLogger {
       val appCtx = context.applicationContext ?: context
       val breadcrumbFile = File(appCtx.filesDir, BREADCRUMB_FILE_NAME)
       if (breadcrumbFile.exists() && breadcrumbFile.length() > 0L) {
-        breadcrumbFile.readText(Charsets.UTF_8).trim().ifBlank { null }
+        breadcrumbFile.readText(Charsets.UTF_8).trim().ifBlank { null }?.let { maskSensitiveLogData(it) }
       } else {
         null
       }
@@ -217,7 +314,7 @@ object AppDiagnosticsLogger {
       logsDir.mkdirs()
     }
     val logFile = File(logsDir, "asser_tv_log.txt")
-    val reportContent = buildFullCopyableReport(context)
+    val reportContent = maskSensitiveLogData(buildFullCopyableReport(context))
     logFile.writeText(reportContent, Charsets.UTF_8)
     return logFile
   }
@@ -226,9 +323,10 @@ object AppDiagnosticsLogger {
     reportText: String,
     maxUtf8Bytes: Int = 96 * 1024
   ): ByteArray {
-    val sanitizedBuilder = StringBuilder(reportText.length.coerceAtMost(maxUtf8Bytes))
+    val maskedReport = maskSensitiveLogData(reportText)
+    val sanitizedBuilder = StringBuilder(maskedReport.length.coerceAtMost(maxUtf8Bytes))
     var prevWasCr = false
-    for (ch in reportText) {
+    for (ch in maskedReport) {
       when {
         ch == '\r' -> {
           sanitizedBuilder.append('\n')
@@ -262,7 +360,7 @@ object AppDiagnosticsLogger {
     }
 
     // Preserve head (crash report + breadcrumbs + device header) and tail (latest logs) within UTF-8 byte budget
-    val marker = "\n\n... [trimmed to fit paste.rs byte limit] ...\n\n"
+    val marker = "\n\n... [trimmed to fit byte limit] ...\n\n"
     val markerBytes = marker.toByteArray(Charsets.UTF_8)
     val available = (maxUtf8Bytes - markerBytes.size).coerceAtLeast(1024)
     val headBudget = (available * 35) / 100
@@ -330,6 +428,7 @@ object AppDiagnosticsLogger {
   }
 
   internal fun buildPasteRsRequestHeaders(byteLength: Int): Map<String, String> = linkedMapOf(
+    "Content-Type" to "text/plain; charset=utf-8",
     "Content-Length" to byteLength.coerceAtLeast(0).toString(),
     "Accept" to "*/*",
     "User-Agent" to "curl/8.0",
@@ -349,143 +448,52 @@ object AppDiagnosticsLogger {
   }
 
   /**
-   * Uploads the diagnostic report to `https://paste.rs/` using raw UTF-8 bytes (`toRequestBody(null)`
-   * without a `charset=utf-8` Content-Type header), clean ASCII `User-Agent: curl/8.0`, and
-   * `protocols(listOf(Protocol.HTTP_1_1))` so Rocket accepts the POST cleanly.
-   *
-   * Automatically falls back to:
-   * 1) `POST https://dpaste.com/api/v2/` (`content`, `syntax=text`, `expiry_days=7`)
-   * 2) `POST https://0x0.st` (multipart `file` with filename `assertv_log.txt`)
+   * Uploads the privacy-masked diagnostic report to `https://dpaste.org/api/`
+   * as `multipart/form-data` with fields `content`, `format=url`, and `expires=3600`.
+   * On failure, returns an exception whose message contains ONLY the HTTP status code (e.g. `HTTP 400`).
    */
   suspend fun uploadReportToPasteRs(reportText: String): Result<String> = withContext(Dispatchers.IO) {
+    var lastStatusCode = 0
     try {
       SearchAndSubtitlesService.installPermissiveSslForStreaming()
 
-      val primaryBytes = sanitizeAndTrimForPasteRs(reportText, maxUtf8Bytes = 64 * 1024)
-      val compactBytes = sanitizeAndTrimForPasteRs(reportText, maxUtf8Bytes = 24 * 1024)
-      val cleanLogText = String(primaryBytes, Charsets.UTF_8)
-      val payloadAttempts = if (compactBytes.size < primaryBytes.size) {
-        listOf("utf8-raw-64k" to primaryBytes, "utf8-raw-24k" to compactBytes)
-      } else {
-        listOf("utf8-raw" to primaryBytes)
-      }
+      val sanitizedBytes = sanitizeAndTrimForPasteRs(reportText, maxUtf8Bytes = 64 * 1024)
+      val cleanLogText = maskSensitiveLogData(String(sanitizedBytes, Charsets.UTF_8))
 
-      var lastCode = 0
-      var lastSummary = ""
+      val multipartBody = MultipartBody.Builder()
+        .setType(MultipartBody.FORM)
+        .addFormDataPart("content", cleanLogText)
+        .addFormDataPart("format", "url")
+        .addFormDataPart("expires", "3600")
+        .build()
 
-      // 1) Primary Upload: POST https://paste.rs/
-      for ((label, bytes) in payloadAttempts) {
-        try {
-          val requestBody = bytes.toRequestBody(null)
-          val requestBuilder = Request.Builder()
-            .url("https://paste.rs/")
-            .post(requestBody)
-            .header("User-Agent", "curl/8.0")
-            .header("Accept", "*/*")
-            .header("Connection", "close")
+      val request = Request.Builder()
+        .url("https://dpaste.org/api/")
+        .post(multipartBody)
+        .header("User-Agent", "curl/8.0")
+        .header("Accept", "text/plain, */*")
+        .build()
 
-          logUploadHttpClient.newCall(requestBuilder.build()).execute().use { response ->
-            val statusCode = response.code
-            val responseText = response.body?.string()?.trim().orEmpty()
-            val pasteUrl = responseText.lineSequence()
-              .map { it.trim() }
-              .firstOrNull { it.startsWith("https://paste.rs/") || it.startsWith("http://paste.rs/") }
+      logUploadHttpClient.newCall(request).execute().use { response ->
+        lastStatusCode = response.code
+        val bodyText = response.body?.string()?.trim().orEmpty()
+        val dpasteUrl = bodyText.lineSequence()
+          .map { it.trim().trim('"') }
+          .firstOrNull { it.startsWith("https://dpaste.org/") || it.startsWith("http://dpaste.org/") }
+          ?: response.header("Location")?.trim()?.takeIf { it.startsWith("http") }
 
-            if (response.isSuccessful && !pasteUrl.isNullOrBlank()) {
-              log("LogExport", "Uploaded log to paste.rs ($label, ${bytes.size}B, HTTP $statusCode): $pasteUrl")
-              return@withContext Result.success(pasteUrl)
-            }
-
-            lastCode = statusCode
-            lastSummary = extractPasteRsErrorSummary(responseText)
-            log(
-              "LogExport",
-              "paste.rs attempt [$label] (${bytes.size}B) -> HTTP $statusCode: $lastSummary",
-              isError = true
-            )
-          }
-        } catch (e: Exception) {
-          lastSummary = e.localizedMessage ?: e.javaClass.simpleName
-          log("LogExport", "paste.rs exception [$label]: $lastSummary", isError = true)
+        if (response.isSuccessful && !dpasteUrl.isNullOrBlank()) {
+          log("LogExport", "Uploaded log to dpaste.org (HTTP $lastStatusCode): $dpasteUrl")
+          return@withContext Result.success(dpasteUrl)
         }
+
+        log("LogExport", "dpaste.org upload failed -> HTTP $lastStatusCode", isError = true)
+        return@withContext Result.failure(Exception("HTTP $lastStatusCode"))
       }
-
-      // 2) Fallback #1: POST https://dpaste.com/api/v2/
-      try {
-        val dpasteForm = FormBody.Builder()
-          .add("content", cleanLogText)
-          .add("syntax", "text")
-          .add("expiry_days", "7")
-          .build()
-        val dpasteReq = Request.Builder()
-          .url("https://dpaste.com/api/v2/")
-          .post(dpasteForm)
-          .header("User-Agent", "curl/8.0")
-          .header("Accept", "text/plain, */*")
-          .build()
-
-        logUploadHttpClient.newCall(dpasteReq).execute().use { response ->
-          val statusCode = response.code
-          val bodyText = response.body?.string()?.trim().orEmpty()
-          val locationHeader = response.header("Location")?.trim().orEmpty()
-          val dpasteUrl = bodyText.lineSequence()
-            .map { it.trim() }
-            .firstOrNull { it.startsWith("https://dpaste.com/") || it.startsWith("http://dpaste.com/") }
-            ?: locationHeader.takeIf { it.startsWith("http") }
-
-          if (response.isSuccessful && !dpasteUrl.isNullOrBlank()) {
-            log("LogExport", "Uploaded log to dpaste.com fallback (HTTP $statusCode): $dpasteUrl")
-            return@withContext Result.success(dpasteUrl)
-          }
-          lastCode = statusCode
-          lastSummary = extractPasteRsErrorSummary(bodyText)
-          log("LogExport", "dpaste.com fallback failed -> HTTP $statusCode: $lastSummary", isError = true)
-        }
-      } catch (e: Exception) {
-        lastSummary = e.localizedMessage ?: e.javaClass.simpleName
-        log("LogExport", "dpaste.com fallback exception: $lastSummary", isError = true)
-      }
-
-      // 3) Fallback #2: POST https://0x0.st (multipart form field `file` with filename `assertv_log.txt`)
-      try {
-        val fileBody = primaryBytes.toRequestBody("text/plain".toMediaType())
-        val multipartBody = MultipartBody.Builder()
-          .setType(MultipartBody.FORM)
-          .addFormDataPart("file", "assertv_log.txt", fileBody)
-          .build()
-        val zeroXReq = Request.Builder()
-          .url("https://0x0.st")
-          .post(multipartBody)
-          .header("User-Agent", "curl/8.0")
-          .header("Accept", "*/*")
-          .build()
-
-        logUploadHttpClient.newCall(zeroXReq).execute().use { response ->
-          val statusCode = response.code
-          val bodyText = response.body?.string()?.trim().orEmpty()
-          val zeroXUrl = bodyText.lineSequence()
-            .map { it.trim() }
-            .firstOrNull { it.startsWith("https://0x0.st/") || it.startsWith("http://0x0.st/") }
-
-          if (response.isSuccessful && !zeroXUrl.isNullOrBlank()) {
-            log("LogExport", "Uploaded log to 0x0.st fallback (HTTP $statusCode): $zeroXUrl")
-            return@withContext Result.success(zeroXUrl)
-          }
-          lastCode = statusCode
-          lastSummary = extractPasteRsErrorSummary(bodyText)
-          log("LogExport", "0x0.st fallback failed -> HTTP $statusCode: $lastSummary", isError = true)
-        }
-      } catch (e: Exception) {
-        lastSummary = e.localizedMessage ?: e.javaClass.simpleName
-        log("LogExport", "0x0.st fallback exception: $lastSummary", isError = true)
-      }
-
-      val msg = "فشل الرفع إلى paste.rs والبدائل (HTTP $lastCode): $lastSummary"
-      Result.failure(Exception(msg))
-    } catch (e: Exception) {
-      val msg = "تعذر الاتصال بخدمة رفع اللوج: ${e.localizedMessage ?: e.javaClass.simpleName}"
-      log("LogExport", msg, isError = true)
-      Result.failure(Exception(msg))
+    } catch (_: Exception) {
+      val codeLabel = if (lastStatusCode > 0) "HTTP $lastStatusCode" else "HTTP 0"
+      log("LogExport", "dpaste.org upload error -> $codeLabel", isError = true)
+      Result.failure(Exception(codeLabel))
     }
   }
 
@@ -515,15 +523,15 @@ object AppDiagnosticsLogger {
     sb.appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL} (Android ${Build.VERSION.RELEASE}, SDK ${Build.VERSION.SDK_INT})")
     sb.appendLine("-----------------------------------------")
     sb.appendLine("Active Portal: ${activePortalName.ifBlank { "N/A" }}")
-    sb.appendLine("Watch Page URL: ${activeWatchUrl.ifBlank { "N/A" }}")
-    sb.appendLine("Current WebView URL: ${currentWebViewUrl.ifBlank { "N/A" }}")
+    sb.appendLine("Watch Page URL: ${maskSensitiveLogData(activeWatchUrl.ifBlank { "N/A" })}")
+    sb.appendLine("Current WebView URL: ${maskSensitiveLogData(currentWebViewUrl.ifBlank { "N/A" })}")
     sb.appendLine("Selected Server: ${activeServerName.ifBlank { "Default" }}")
     sb.appendLine("Active Player Mode: $activePlayerMode")
-    sb.appendLine("Extracted Direct Stream: ${extractedStreamUrl.ifBlank { "NONE (Not extracted yet)" }}")
-    sb.appendLine("Stream Referer: ${streamReferer.ifBlank { "N/A" }}")
+    sb.appendLine("Extracted Direct Stream: ${maskSensitiveLogData(extractedStreamUrl.ifBlank { "NONE (Not extracted yet)" })}")
+    sb.appendLine("Stream Referer: ${maskSensitiveLogData(streamReferer.ifBlank { "N/A" })}")
     sb.appendLine("Detected Video Qualities: $detectedQualitiesSummary")
     sb.appendLine("Selected Quality: $selectedQualityId | Actual Video Size: $actualPlayingResolution")
-    sb.appendLine("Last Error: $lastPlayerError")
+    sb.appendLine("Last Error: ${maskSensitiveLogData(lastPlayerError)}")
     sb.appendLine("-----------------------------------------")
     sb.appendLine("=== App Events Log (${_logsFlow.value.size} entries) ===")
     for (entry in _logsFlow.value.takeLast(80)) {
@@ -564,6 +572,6 @@ object AppDiagnosticsLogger {
     }
 
     sb.appendLine("=== End of Report ===")
-    return sb.toString()
+    return maskSensitiveLogData(sb.toString())
   }
 }

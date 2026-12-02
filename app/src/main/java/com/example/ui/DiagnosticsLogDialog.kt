@@ -131,8 +131,11 @@ fun DiagnosticsLogDialog(
       result.onSuccess { shortUrl ->
         uploadedPasteUrl = shortUrl
       }.onFailure { err ->
-        uploadQrError = err.localizedMessage ?: "فشل رفع اللوج"
-        Toast.makeText(context, uploadQrError, Toast.LENGTH_LONG).show()
+        val statusOnly = err.message?.takeIf { it.startsWith("HTTP ") } ?: "HTTP 0"
+        uploadQrError = statusOnly
+        Toast.makeText(context, statusOnly, Toast.LENGTH_LONG).show()
+        copyReportToClipboard()
+        shareLogFileForTv()
       }
     }
   }

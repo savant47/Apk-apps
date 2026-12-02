@@ -135,8 +135,10 @@ object PasswordSecurity {
   private const val KEY_LENGTH_BYTES = KEY_LENGTH_BITS / 8
   internal const val JCE_ALG_SHA256 = "PBKDF2WithHmacSHA256"
   internal const val JCE_ALG_SHA1 = "PBKDF2WithHmacSHA1"
-  internal const val HASH_PREFIX_SHA256 = "pbkdf2_sha256$"
-  internal const val HASH_PREFIX_SHA1 = "pbkdf2_sha1$"
+  internal const val HASH_PREFIX_SHA256 = "sha256:"
+  internal const val HASH_PREFIX_SHA1 = "sha1:"
+  private const val LEGACY_PREFIX_SHA256 = "pbkdf2_sha256$"
+  private const val LEGACY_PREFIX_SHA1 = "pbkdf2_sha1$"
   private val secureRandom = SecureRandom()
 
   fun generateSaltBase64(): String {
@@ -149,7 +151,7 @@ object PasswordSecurity {
    * RFC 2898 PBKDF2-HMAC-SHA256 pure-Kotlin implementation backed by `Mac("HmacSHA256")`.
    * Available on all Android versions (API 1+) and byte-for-byte identical to
    * `SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")` (API 26+ only), ensuring
-   * existing SHA-256 hashes still verify on older devices.
+   * existing SHA-256 hashes without a prefix still verify on older devices.
    */
   internal fun pbkdf2HmacSha256Fallback(
     password: CharArray,
@@ -204,26 +206,20 @@ object PasswordSecurity {
   ): Pair<String, ByteArray> {
     val chars = password.toCharArray()
     val spec = PBEKeySpec(chars, saltBytes, iterations, keyLengthBits)
-    val preferredAlg = if (!forceSha1 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-      JCE_ALG_SHA256
-    } else {
-      JCE_ALG_SHA1
-    }
+    val useSha256 = !forceSha1 && (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O || Build.VERSION.SDK_INT == 0)
     return try {
-      if (preferredAlg == JCE_ALG_SHA256) {
+      if (useSha256) {
         try {
-          val skf = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
+          val skf = SecretKeyFactory.getInstance(JCE_ALG_SHA256)
           return HASH_PREFIX_SHA256 to skf.generateSecret(spec).encoded
         } catch (_: NoSuchAlgorithmException) {
-          // API < 26 (e.g., Android 7.1.2 SDK 25) does not ship PBKDF2WithHmacSHA256 -> fall back to PBKDF2WithHmacSHA1
+          // Fall back to PBKDF2WithHmacSHA1 if provider lacks SHA256
         }
       }
-      try {
-        val skfSha1 = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA1")
-        HASH_PREFIX_SHA1 to skfSha1.generateSecret(spec).encoded
-      } catch (_: GeneralSecurityException) {
-        HASH_PREFIX_SHA256 to pbkdf2HmacSha256Fallback(chars, saltBytes, iterations, keyLengthBits / 8)
-      }
+      val skfSha1 = SecretKeyFactory.getInstance(JCE_ALG_SHA1)
+      HASH_PREFIX_SHA1 to skfSha1.generateSecret(spec).encoded
+    } catch (_: GeneralSecurityException) {
+      HASH_PREFIX_SHA256 to pbkdf2HmacSha256Fallback(chars, saltBytes, iterations, keyLengthBits / 8)
     } finally {
       spec.clearPassword()
       Arrays.fill(chars, '\u0000')
@@ -241,22 +237,18 @@ object PasswordSecurity {
     val spec = PBEKeySpec(chars, saltBytes, iterations, keyLengthBits)
     return try {
       when (algorithmPrefix) {
-        HASH_PREFIX_SHA1 -> {
-          SecretKeyFactory.getInstance("PBKDF2WithHmacSHA1").generateSecret(spec).encoded
+        HASH_PREFIX_SHA1, LEGACY_PREFIX_SHA1 -> {
+          SecretKeyFactory.getInstance(JCE_ALG_SHA1).generateSecret(spec).encoded
         }
         else -> {
-          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O || Build.VERSION.SDK_INT == 0) {
             try {
-              SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec).encoded
+              SecretKeyFactory.getInstance(JCE_ALG_SHA256).generateSecret(spec).encoded
             } catch (_: GeneralSecurityException) {
               pbkdf2HmacSha256Fallback(chars, saltBytes, iterations, keyLengthBits / 8)
             }
           } else {
-            try {
-              SecretKeyFactory.getInstance("PBKDF2WithHmacSHA1").generateSecret(spec).encoded
-            } catch (_: GeneralSecurityException) {
-              pbkdf2HmacSha256Fallback(chars, saltBytes, iterations, keyLengthBits / 8)
-            }
+            pbkdf2HmacSha256Fallback(chars, saltBytes, iterations, keyLengthBits / 8)
           }
         }
       }
@@ -293,8 +285,12 @@ object PasswordSecurity {
           HASH_PREFIX_SHA1 to expectedHashStored.removePrefix(HASH_PREFIX_SHA1)
         expectedHashStored.startsWith(HASH_PREFIX_SHA256) ->
           HASH_PREFIX_SHA256 to expectedHashStored.removePrefix(HASH_PREFIX_SHA256)
+        expectedHashStored.startsWith(LEGACY_PREFIX_SHA1) ->
+          HASH_PREFIX_SHA1 to expectedHashStored.removePrefix(LEGACY_PREFIX_SHA1)
+        expectedHashStored.startsWith(LEGACY_PREFIX_SHA256) ->
+          HASH_PREFIX_SHA256 to expectedHashStored.removePrefix(LEGACY_PREFIX_SHA256)
         else ->
-          // Backward compatibility: legacy accounts stored raw unprefixed PBKDF2-HMAC-SHA256 Base64 hashes
+          // Verify old hashes without a prefix as SHA256 so existing accounts keep working
           HASH_PREFIX_SHA256 to expectedHashStored
       }
       val expectedBytes = Base64.decode(rawExpectedBase64, Base64.NO_WRAP)
