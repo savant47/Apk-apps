@@ -1016,8 +1016,9 @@ fun NativeTvExoPlayer(
             error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED ||
             error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT
 
-        val httpCode = if (cause is HttpDataSource.InvalidResponseCodeException) {
-          "HTTP ${cause.responseCode}"
+        val httpStatusCode = (cause as? HttpDataSource.InvalidResponseCodeException)?.responseCode ?: 0
+        val httpCode = if (httpStatusCode > 0) {
+          "HTTP $httpStatusCode"
         } else {
           error.errorCodeName
         }
@@ -1029,6 +1030,9 @@ fun NativeTvExoPlayer(
           lastKnownGoodPositionMs = currentPosSnapshot
         }
 
+        val isHttp429 = httpStatusCode == 429 || causeMsg.contains("response code: 429") || causeMsg.contains("429 too many")
+        val isHttp403AtZero = (httpStatusCode == 403 || causeMsg.contains("response code: 403")) && lastKnownGoodPositionMs == 0L
+
         AppDiagnosticsLogger.log(
           "ExoPlayerError",
           "Attempt $retryAttempt failed ($httpCode, eof=$isUnexpectedEof, pos=${lastKnownGoodPositionMs}ms): ${cause?.message ?: error.message} | URL=$videoUrl",
@@ -1039,7 +1043,13 @@ fun NativeTvExoPlayer(
           error.errorCode == PlaybackException.ERROR_CODE_TIMEOUT ||
           error.errorCode == PlaybackException.ERROR_CODE_DECODING_FAILED ||
           error.errorCode == PlaybackException.ERROR_CODE_DECODER_INIT_FAILED
-        val maxRetries = if (isUnexpectedEof) 4 else if (isSurfaceOrDecoderFailure) 3 else 2
+        val maxRetries = when {
+          isHttp429 && lastKnownGoodPositionMs == 0L -> 0
+          isHttp403AtZero -> 1
+          isUnexpectedEof -> 4
+          isSurfaceOrDecoderFailure -> 3
+          else -> 2
+        }
         if (retryAttempt < maxRetries) {
           if (isSurfaceOrDecoderFailure) {
             try {

@@ -18,6 +18,7 @@ import com.example.model.VideoQualityOption
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.ConnectionSpec
@@ -88,115 +89,176 @@ class SearchAndSubtitlesService {
     }
   }
 
+  private val headlessWebViewMutex = kotlinx.coroutines.sync.Mutex()
+
   private suspend fun fetchRenderedHtmlViaHeadlessWebView(
     targetUrl: String,
     refererUrl: String = "",
-    timeoutMs: Long = 5_000L
-  ): String = withContext(Dispatchers.Main) {
-    val appCtx = com.example.AppRuntimeMemoryGuard.appContext ?: return@withContext ""
-    var webView: android.webkit.WebView? = null
-    var pageFinished = false
-    var latestHtml = ""
-    try {
-      com.example.AppRuntimeMemoryGuard.hasWebViewBeenCreated = true
-      val wv = android.webkit.WebView(appCtx)
-      webView = wv
-      wv.settings.apply {
-        javaScriptEnabled = true
-        domStorageEnabled = true
-        loadsImagesAutomatically = false
-        blockNetworkImage = true
-        mediaPlaybackRequiresUserGesture = true
-        userAgentString = desktopUserAgent
-        mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
-      }
+    timeoutMs: Long = 8_000L
+  ): String = headlessWebViewMutex.withLock {
+    withContext(Dispatchers.Main) {
+      val appCtx = com.example.AppRuntimeMemoryGuard.appContext ?: return@withContext ""
+      var webView: android.webkit.WebView? = null
+      var pageFinished = false
+      var latestHtml = ""
       try {
-        val cm = android.webkit.CookieManager.getInstance()
-        cm.setAcceptCookie(true)
-        cm.setAcceptThirdPartyCookies(wv, true)
-      } catch (_: Throwable) {}
-
-      wv.webViewClient = object : android.webkit.WebViewClient() {
-        override fun onPageFinished(view: android.webkit.WebView?, url: String?) {
-          pageFinished = true
+        com.example.AppRuntimeMemoryGuard.hasWebViewBeenCreated = true
+        val wv = android.webkit.WebView(appCtx)
+        webView = wv
+        wv.setLayerType(android.view.View.LAYER_TYPE_SOFTWARE, null)
+        wv.settings.apply {
+          javaScriptEnabled = true
+          domStorageEnabled = true
+          loadsImagesAutomatically = true
+          blockNetworkImage = false
+          mediaPlaybackRequiresUserGesture = true
+          userAgentString = desktopUserAgent
+          mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+          cacheMode = android.webkit.WebSettings.LOAD_NO_CACHE
         }
+        try {
+          val cm = android.webkit.CookieManager.getInstance()
+          cm.setAcceptCookie(true)
+          cm.setAcceptThirdPartyCookies(wv, true)
+        } catch (_: Throwable) {}
 
-        override fun onReceivedSslError(
-          view: android.webkit.WebView?,
-          handler: android.webkit.SslErrorHandler?,
-          error: android.net.http.SslError?
-        ) {
-          handler?.proceed()
-        }
-
-        override fun onRenderProcessGone(
-          view: android.webkit.WebView?,
-          detail: android.webkit.RenderProcessGoneDetail?
-        ): Boolean {
-          pageFinished = true
-          return true
-        }
-      }
-
-      val headers = mutableMapOf(
-        "Accept-Language" to "ar,en-US;q=0.9,en;q=0.8"
-      )
-      if (refererUrl.isNotBlank()) {
-        headers["Referer"] = refererUrl
-      }
-      wv.loadUrl(targetUrl, headers)
-
-      val startMs = System.currentTimeMillis()
-      while (System.currentTimeMillis() - startMs < timeoutMs) {
-        kotlinx.coroutines.delay(350L)
-        val snapshot = kotlinx.coroutines.suspendCancellableCoroutine<String> { cont ->
-          try {
-            wv.evaluateJavascript(
-              "(function(){return document && document.documentElement ? document.documentElement.outerHTML : '';})();"
-            ) { rawJson ->
-              val decoded = try {
-                if (!rawJson.isNullOrBlank() && rawJson != "null") {
-                  org.json.JSONTokener(rawJson).nextValue()?.toString().orEmpty()
-                } else ""
-              } catch (_: Throwable) { "" }
-              if (cont.isActive) cont.resumeWith(Result.success(decoded))
+        wv.webViewClient = object : android.webkit.WebViewClient() {
+          override fun shouldInterceptRequest(
+            view: android.webkit.WebView?,
+            request: android.webkit.WebResourceRequest?
+          ): android.webkit.WebResourceResponse? {
+            val reqUrl = request?.url?.toString()?.lowercase() ?: return null
+            val host = request.url?.host?.lowercase().orEmpty()
+            val isCfOrTurnstile = host.contains("cloudflare") ||
+              reqUrl.contains("/cdn-cgi/") ||
+              reqUrl.contains("turnstile") ||
+              reqUrl.contains("challenge")
+            if (!isCfOrTurnstile) {
+              val pathOnly = reqUrl.substringBefore('?').substringBefore('#')
+              if (pathOnly.endsWith(".jpg") ||
+                  pathOnly.endsWith(".jpeg") ||
+                  pathOnly.endsWith(".png") ||
+                  pathOnly.endsWith(".webp") ||
+                  pathOnly.endsWith(".gif") ||
+                  pathOnly.endsWith(".woff") ||
+                  pathOnly.endsWith(".woff2") ||
+                  pathOnly.endsWith(".ttf") ||
+                  pathOnly.endsWith(".mp4") ||
+                  pathOnly.endsWith(".m3u8") ||
+                  host.contains("doubleclick") ||
+                  host.contains("googlesyndication") ||
+                  host.contains("adsterra") ||
+                  host.contains("popads") ||
+                  host.contains("propeller") ||
+                  host.contains("histats") ||
+                  host.contains("yandex")
+              ) {
+                return android.webkit.WebResourceResponse(
+                  "text/plain",
+                  "UTF-8",
+                  java.io.ByteArrayInputStream(ByteArray(0))
+                )
+              }
             }
-          } catch (_: Throwable) {
-            if (cont.isActive) cont.resumeWith(Result.success(""))
+            return super.shouldInterceptRequest(view, request)
+          }
+
+          override fun onPageFinished(view: android.webkit.WebView?, url: String?) {
+            pageFinished = true
+          }
+
+          override fun onReceivedSslError(
+            view: android.webkit.WebView?,
+            handler: android.webkit.SslErrorHandler?,
+            error: android.net.http.SslError?
+          ) {
+            handler?.proceed()
+          }
+
+          override fun onRenderProcessGone(
+            view: android.webkit.WebView?,
+            detail: android.webkit.RenderProcessGoneDetail?
+          ): Boolean {
+            pageFinished = true
+            try {
+              view?.destroy()
+            } catch (_: Throwable) {}
+            if (webView === view) {
+              webView = null
+            }
+            return true
           }
         }
-        if (snapshot.isNotBlank()) {
-          latestHtml = snapshot
-          val lower = snapshot.lowercase()
-          val hasCards = lower.contains("/film/") ||
-            lower.contains("/serie/") ||
-            lower.contains("/season/") ||
-            lower.contains("movieitem") ||
-            lower.contains("blockitem")
-          val isCfChallenge = lower.contains("just a moment...") ||
-            lower.contains("cf-browser-verification") ||
-            lower.contains("/cdn-cgi/challenge-platform")
-          if (hasCards || (pageFinished && !isCfChallenge && snapshot.length > 1500)) {
-            break
+
+        val headers = mutableMapOf(
+          "Accept-Language" to "ar,en-US;q=0.9,en;q=0.8"
+        )
+        if (refererUrl.isNotBlank()) {
+          headers["Referer"] = refererUrl
+        }
+        wv.loadUrl(targetUrl, headers)
+
+        val startMs = System.currentTimeMillis()
+        while (System.currentTimeMillis() - startMs < timeoutMs) {
+          kotlinx.coroutines.delay(500L)
+          val activeWv = webView ?: break
+          val snapshot = kotlinx.coroutines.suspendCancellableCoroutine<String> { cont ->
+            try {
+              activeWv.evaluateJavascript(
+                "(function(){var t=document&&document.title?document.title:'';var h=document&&document.documentElement?document.documentElement.outerHTML:'';return t+'|||CF_SPLIT|||'+h;})();"
+              ) { rawJson ->
+                val decoded = try {
+                  if (!rawJson.isNullOrBlank() && rawJson != "null") {
+                    org.json.JSONTokener(rawJson).nextValue()?.toString().orEmpty()
+                  } else ""
+                } catch (_: Throwable) { "" }
+                if (cont.isActive) cont.resumeWith(Result.success(decoded))
+              }
+            } catch (_: Throwable) {
+              if (cont.isActive) cont.resumeWith(Result.success(""))
+            }
+          }
+          if (snapshot.isNotBlank()) {
+            val pageTitle = snapshot.substringBefore("|||CF_SPLIT|||", "").lowercase()
+            val htmlBody = snapshot.substringAfter("|||CF_SPLIT|||", snapshot)
+            if (htmlBody.isNotBlank()) {
+              latestHtml = htmlBody
+              val lower = htmlBody.lowercase()
+              val hasCards = lower.contains("/film/") ||
+                lower.contains("/serie/") ||
+                lower.contains("/season/") ||
+                lower.contains("/episode/") ||
+                lower.contains("movieitem") ||
+                lower.contains("blockitem")
+              val isCfChallenge = pageTitle.contains("just a moment") ||
+                pageTitle.contains("cloudflare") ||
+                pageTitle.contains("attention required") ||
+                lower.contains("just a moment...") ||
+                lower.contains("cf-browser-verification") ||
+                lower.contains("/cdn-cgi/challenge-platform")
+              if ((!isCfChallenge && hasCards) || (pageFinished && !isCfChallenge && htmlBody.length > 1800)) {
+                break
+              }
+            }
           }
         }
+        try {
+          android.webkit.CookieManager.getInstance().flush()
+        } catch (_: Throwable) {}
+        latestHtml
+      } catch (e: Throwable) {
+        AppDiagnosticsLogger.log("HeadlessWebView", "Headless fetch failed for $targetUrl: ${e.message}")
+        latestHtml
+      } finally {
+        try {
+          webView?.stopLoading()
+          webView?.loadUrl("about:blank")
+          webView?.clearHistory()
+          webView?.removeAllViews()
+          webView?.destroy()
+        } catch (_: Throwable) {}
+        webView = null
       }
-      try {
-        android.webkit.CookieManager.getInstance().flush()
-      } catch (_: Throwable) {}
-      latestHtml
-    } catch (e: Throwable) {
-      AppDiagnosticsLogger.log("HeadlessWebView", "Headless fetch failed for $targetUrl: ${e.message}")
-      latestHtml
-    } finally {
-      try {
-        webView?.stopLoading()
-        webView?.loadUrl("about:blank")
-        webView?.clearHistory()
-        webView?.removeAllViews()
-        webView?.destroy()
-      } catch (_: Throwable) {}
-      webView = null
     }
   }
 
@@ -1611,12 +1673,12 @@ class SearchAndSubtitlesService {
       }
     }
 
-    // 3. If EgyDead still returns 403 or 0 cards, fall back to a fast 5s headless WebView HTML fetch
+    // 3. If EgyDead still returns 403 or 0 cards, fall back to an 8s headless WebView HTML fetch for Cloudflare Turnstile
     if (sawHttp403 || results.isEmpty()) {
       val renderedHtml = fetchRenderedHtmlViaHeadlessWebView(
         targetUrl = getUrl,
         refererUrl = "$baseOrigin/",
-        timeoutMs = 5_000L
+        timeoutMs = 8_000L
       )
       if (renderedHtml.isNotBlank()) {
         parseEgyDeadHtml(renderedHtml, getUrl)
@@ -1634,16 +1696,17 @@ class SearchAndSubtitlesService {
   }
 
   private fun fallbackEgyDeadResults(query: String): List<SearchResultItem> {
-    val searchUrl = StreamingPortal.EGY_DEAD.buildSearchUrl(query)
+    val encoded = try { URLEncoder.encode(query.trim(), "UTF-8") } catch (_: Exception) { query.trim() }
+    val searchUrl = "https://egweg1.sbs/?s=$encoded"
     return listOf(
       SearchResultItem(
         id = "ed_direct_1",
-        title = "$query - مشاهدة مباشرة وحلقات كاملة (إيجي ديد)",
+        title = "فتح إيجي ديد في المتصفح لتجاوز Cloudflare: $query",
         url = searchUrl,
         portal = StreamingPortal.EGY_DEAD,
         posterUrl = "https://images.unsplash.com/photo-1594909122845-11baa439b7bf?w=400&q=80",
-        type = "إيجي ديد (EgyDead)",
-        quality = "سيرفرات سريعة HD",
+        type = "تفعيل جلسة إيجي ديد (Cloudflare)",
+        quality = "فتح المتصفح المدمج",
         year = "2025",
         rating = "8.4"
       )
@@ -1947,7 +2010,11 @@ class SearchAndSubtitlesService {
 
     try {
       // Case A: Fast OkHttp + Jsoup HTML Fetch First (8s hard callTimeout) before any WebView fallback
-      if (normalizedWatchUrl.startsWith("http")) {
+      // Skip static HTML scraping on WatchSeries and Flixer SPA routes because watchseries.bar static HTML defaults to "Details: Lost"
+      if (normalizedWatchUrl.startsWith("http") &&
+        portal != StreamingPortal.WATCH_SERIES &&
+        portal != StreamingPortal.FLIXER
+      ) {
         var watchOrigin = extractOrigin(normalizedWatchUrl, portal.homeUrl)
         val useInitialEgyPost = portal == StreamingPortal.EGY_DEAD && !isArabicPortalSearchUrl(normalizedWatchUrl)
         var (html, resolvedHttpUrl) = fetchHtmlWithResolvedUrl(normalizedWatchUrl, useEgyDeadPost = useInitialEgyPost)
@@ -2394,9 +2461,10 @@ class SearchAndSubtitlesService {
       // Never hijack Arabic-dubbed SpacePowerFan anime/cartoons with foreign TMDB VidLink/VidSrc embeds!
       val shouldQueryTmdb = !okHttpBlockedByCloudflare &&
         (portal == StreamingPortal.FLIXER ||
+          portal == StreamingPortal.WATCH_SERIES ||
+          portal == StreamingPortal.F_MOVIES ||
           !hasPortalDirectServer ||
-          (isExpectedTv && episodes.isEmpty()) ||
-          portal == StreamingPortal.WATCH_SERIES
+          (isExpectedTv && episodes.isEmpty())
         )
 
       if (shouldQueryTmdb) {
@@ -2512,7 +2580,7 @@ class SearchAndSubtitlesService {
             addServerIfValid("Flixer HD Direct Player (S${s}E${e})", "https://flixer.gd/watch/tv/$finalFlixerId/$s/$e", "HD 1080p", true)
           }
         } else if (extractedTmdbId != null) {
-          // For WatchSeries, ensure VidLink Pro and VidSrc Pro are prioritized ahead of any raw watchseries.bar iframe
+          // For WatchSeries, ensure Flixer Direct, VidLink Pro, and VidSrc Pro are prioritized ahead of any raw watchseries.bar iframe
           val preExistingServers = if (portal == StreamingPortal.WATCH_SERIES && watchServers.isNotEmpty()) {
             val copy = watchServers.toList()
             watchServers.clear()
@@ -2521,8 +2589,9 @@ class SearchAndSubtitlesService {
             emptyList()
           }
           if (resolvedMediaType == "movie") {
-            addServerIfValid("مشغل VidLink الذكي (تعدد الجودات + ترجمة)", "https://vidlink.pro/movie/$extractedTmdbId?primaryColor=E50914&autoplay=true", "1080p / 720p / 360p")
-            addServerIfValid("مشغل VidSrc Pro النظيف", "https://vidsrc.cc/v2/embed/movie/$extractedTmdbId", "Auto / 1080p / 480p")
+            addServerIfValid("Flixer HD Direct Player", "https://flixer.gd/watch/movie/$extractedTmdbId", "HD 1080p", true)
+            addServerIfValid("مشغل VidLink الذكي (تعدد الجودات + ترجمة)", "https://vidlink.pro/movie/$extractedTmdbId?primaryColor=E50914&autoplay=true", "1080p / 720p / 360p", true)
+            addServerIfValid("مشغل VidSrc Pro النظيف", "https://vidsrc.cc/v2/embed/movie/$extractedTmdbId", "Auto / 1080p / 480p", true)
             addServerIfValid("مشغل SuperEmbed المتعدد", "https://multiembed.mov/?video_id=$extractedTmdbId&tmdb=1", "Full HD / SD")
             addServerIfValid("مشغل 2Embed العالمي", "https://www.2embed.cc/embed/$extractedTmdbId", "Multi-Server HD")
           } else {
@@ -2577,8 +2646,9 @@ class SearchAndSubtitlesService {
             val s = resolvedSeasonNum.coerceIn(1, maxOf(1, numSeasonsOnTmdb))
             val maxAvailableEp = if (episodes.isNotEmpty()) episodes.maxOf { it.episodeNumber }.coerceAtLeast(1) else 100
             val e = rawEpNum.coerceIn(1, maxAvailableEp)
-            addServerIfValid("مشغل VidLink الذكي (S${s}E${e})", "https://vidlink.pro/tv/$extractedTmdbId/$s/$e?primaryColor=E50914&autoplay=true", "1080p / 720p / 360p")
-            addServerIfValid("مشغل VidSrc Pro النظيف (S${s}E${e})", "https://vidsrc.cc/v2/embed/tv/$extractedTmdbId/$s/$e", "Auto / 1080p / 480p")
+            addServerIfValid("Flixer HD Direct Player (S${s}E${e})", "https://flixer.gd/watch/tv/$extractedTmdbId/$s/$e", "HD 1080p", true)
+            addServerIfValid("مشغل VidLink الذكي (S${s}E${e})", "https://vidlink.pro/tv/$extractedTmdbId/$s/$e?primaryColor=E50914&autoplay=true", "1080p / 720p / 360p", true)
+            addServerIfValid("مشغل VidSrc Pro النظيف (S${s}E${e})", "https://vidsrc.cc/v2/embed/tv/$extractedTmdbId/$s/$e", "Auto / 1080p / 480p", true)
             addServerIfValid("مشغل SuperEmbed المتعدد (S${s}E${e})", "https://multiembed.mov/?video_id=$extractedTmdbId&tmdb=1&s=$s&e=$e", "Full HD / SD")
             addServerIfValid("مشغل 2Embed العالمي (S${s}E${e})", "https://www.2embed.cc/embedtv/$extractedTmdbId&s=$s&e=$e", "Multi-Server HD")
           }
@@ -3101,7 +3171,8 @@ class SearchAndSubtitlesService {
         l.contains("vidsrc.") ||
         l.contains("2embed.") ||
         l.contains("multiembed.") ||
-        l.contains("autoembed.")
+        l.contains("autoembed.") ||
+        l.contains("flixer.gd")
   }
 
   internal fun hasDirectMediaPathExtension(url: String): Boolean {

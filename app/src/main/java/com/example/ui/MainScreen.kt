@@ -18,6 +18,8 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -32,19 +34,32 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.BugReport
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Forward10
 import androidx.compose.material.icons.filled.Fullscreen
 import androidx.compose.material.icons.filled.FullscreenExit
+import androidx.compose.material.icons.filled.HighQuality
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Replay10
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.SkipNext
+import androidx.compose.material.icons.filled.Subtitles
 import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material.icons.filled.VideoLibrary
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -730,6 +745,11 @@ fun MainScreen(
   val audioBoostPercent by repository.audioBoostPercentFlow.collectAsState()
   val watchedEpisodes by repository.watchedEpisodesFlow.collectAsState()
   var webVideoCurrentTimeMs by remember { mutableStateOf(0L) }
+  var webVideoDurationMs by remember { mutableLongStateOf(0L) }
+  var isWebVideoPaused by remember { mutableStateOf(false) }
+  var isWebPlayerControlsVisible by remember { mutableStateOf(true) }
+  var webControlsAutoHideNonce by remember { mutableIntStateOf(0) }
+  var showWebGearSettingsSheet by remember { mutableStateOf(false) }
   val failedNativeStreamUrls = remember { mutableSetOf<String>() }
   val failedServerEmbedUrls = remember { mutableSetOf<String>() }
 
@@ -1189,7 +1209,10 @@ fun MainScreen(
         lowerTarget.contains("vidsrc.") ||
         lowerTarget.contains("autoembed.") ||
         lowerTarget.contains("2embed.") ||
-        lowerTarget.contains("multiembed.")
+        lowerTarget.contains("multiembed.") ||
+        lowerTarget.contains("flixer.gd") ||
+        lowerTarget.contains("fmoviess.") ||
+        lowerTarget.contains("fmovies.")
 
     if (isDirectEmbed && !isStandaloneGlobalEmbed) {
       val cleanIframeHtml = """
@@ -1882,7 +1905,8 @@ fun MainScreen(
             lowerBest.contains("vidsrc.") ||
             lowerBest.contains("multiembed.") ||
             lowerBest.contains("2embed.") ||
-            lowerBest.contains("autoembed.")
+            lowerBest.contains("autoembed.") ||
+            lowerBest.contains("flixer.gd")
           val fallbackServer = scraped.watchServers.firstOrNull {
             it.isDirectEmbed &&
               it.embedUrl != scraped.bestCleanPlayerUrl &&
@@ -2367,6 +2391,8 @@ fun MainScreen(
               settings.apply {
                 javaScriptEnabled = true
                 domStorageEnabled = true
+                loadsImagesAutomatically = true
+                blockNetworkImage = false
                 // Permanent Low-RAM profile (Xiaomi TV Stick & all devices): minimize WebView memory footprint
                 databaseEnabled = false
                 mediaPlaybackRequiresUserGesture = false
@@ -2389,6 +2415,14 @@ fun MainScreen(
 
                 val useAndroidUa = isGeneralBrowserSession && (currentUrl.contains("google.") || displayMode == AppDisplayMode.MOBILE)
                 userAgentString = if (useAndroidUa) cleanAndroidChromeUa else desktopChromeUa
+              }
+
+              setOnTouchListener { _, event ->
+                if (event?.action == MotionEvent.ACTION_DOWN) {
+                  isWebPlayerControlsVisible = true
+                  webControlsAutoHideNonce += 1
+                }
+                false
               }
 
               addJavascriptInterface(
@@ -2680,6 +2714,119 @@ fun MainScreen(
           }
         }
 
+        // Auto-hide WebView bottom controls after 4.5s of inactivity
+        LaunchedEffect(isWebPlayerControlsVisible, webControlsAutoHideNonce, showWebGearSettingsSheet) {
+          if (isWebPlayerControlsVisible && !showWebGearSettingsSheet) {
+            kotlinx.coroutines.delay(4_500L)
+            isWebPlayerControlsVisible = false
+          }
+        }
+
+        // 1-second live sync with <video> inside WebView (currentTime, duration, paused, and direct stream takeover check)
+        LaunchedEffect(isWebViewMounted, showPrimaryNativePlayer, isGeneralBrowserSession, currentUrl) {
+          while (isWebViewMounted && !showPrimaryNativePlayer && !isGeneralBrowserSession) {
+            try {
+              val jsPoll = """
+                (function() {
+                  try {
+                    var findVid = function(doc) {
+                      if (!doc) return null;
+                      var v = doc.querySelector('video');
+                      if (v) return v;
+                      var ifs = doc.querySelectorAll('iframe');
+                      for (var i = 0; i < ifs.length; i++) {
+                        try {
+                          var sub = ifs[i].contentDocument || (ifs[i].contentWindow && ifs[i].contentWindow.document);
+                          if (sub) {
+                            var sv = sub.querySelector('video');
+                            if (sv) return sv;
+                          }
+                        } catch(e) {}
+                      }
+                      return null;
+                    };
+                    var vid = findVid(document);
+                    if (!vid) return '';
+                    var src = vid.currentSrc || vid.src || '';
+                    if (src && src.indexOf('http') === 0 && (src.indexOf('.m3u8') !== -1 || src.indexOf('.mp4') !== -1)) {
+                      if (window.AndroidTvBridge && typeof window.AndroidTvBridge.onVideoDetected === 'function' && window.__asserLastVideoBridgeSrc !== src) {
+                        window.__asserLastVideoBridgeSrc = src;
+                        window.AndroidTvBridge.onVideoDetected(src);
+                      }
+                    }
+                    var ct = isFinite(vid.currentTime) ? vid.currentTime : 0;
+                    var dur = (isFinite(vid.duration) && vid.duration > 0) ? vid.duration : 0;
+                    var p = vid.paused ? '1' : '0';
+                    return ct + '|' + dur + '|' + p;
+                  } catch(e) { return ''; }
+                })();
+              """.trimIndent()
+              webViewRef?.evaluateJavascript(jsPoll) { rawResult ->
+                try {
+                  val clean = rawResult?.trim()?.removeSurrounding("\"") ?: ""
+                  if (clean.contains("|")) {
+                    val parts = clean.split("|")
+                    if (parts.size >= 3) {
+                      val curSec = parts[0].toDoubleOrNull() ?: 0.0
+                      val durSec = parts[1].toDoubleOrNull() ?: 0.0
+                      val pausedFlag = parts[2] == "1"
+                      webVideoCurrentTimeMs = (curSec * 1000.0).toLong().coerceAtLeast(0L)
+                      if (durSec > 0.0) {
+                        webVideoDurationMs = (durSec * 1000.0).toLong().coerceAtLeast(0L)
+                      }
+                      isWebVideoPaused = pausedFlag
+                    }
+                  }
+                } catch (_: Throwable) {}
+              }
+            } catch (_: Throwable) {}
+            kotlinx.coroutines.delay(1_000L)
+          }
+        }
+
+        fun evaluateOnWebViewVideo(actionJsBody: String) {
+          val js = """
+            (function() {
+              try {
+                var runOnDoc = function(doc) {
+                  if (!doc) return false;
+                  var vids = doc.querySelectorAll('video');
+                  var hit = false;
+                  for (var i = 0; i < vids.length; i++) {
+                    var v = vids[i];
+                    $actionJsBody
+                    hit = true;
+                  }
+                  var ifs = doc.querySelectorAll('iframe');
+                  for (var j = 0; j < ifs.length; j++) {
+                    try {
+                      var sub = ifs[j].contentDocument || (ifs[j].contentWindow && ifs[j].contentWindow.document);
+                      if (sub && runOnDoc(sub)) hit = true;
+                    } catch(e) {}
+                  }
+                  return hit;
+                };
+                runOnDoc(document);
+              } catch(e) {}
+            })();
+          """.trimIndent()
+          try {
+            webViewRef?.evaluateJavascript(js, null)
+          } catch (_: Throwable) {}
+        }
+
+        fun formatWebPlayerMs(ms: Long): String {
+          val totalSec = (ms / 1000L).coerceAtLeast(0L)
+          val hrs = totalSec / 3600L
+          val mins = (totalSec % 3600L) / 60L
+          val secs = totalSec % 60L
+          return if (hrs > 0) {
+            String.format(java.util.Locale.US, "%d:%02d:%02d", hrs, mins, secs)
+          } else {
+            String.format(java.util.Locale.US, "%02d:%02d", mins, secs)
+          }
+        }
+
         val webOverlayTitle = standardizedMediaInfo.displayTitle.trim()
         CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
           Row(
@@ -2700,6 +2847,10 @@ fun MainScreen(
                   modifier = Modifier
                     .background(AppColors.Surface.copy(alpha = 0.88f), AppRadius.ButtonShape)
                     .border(1.dp, AppColors.Border, AppRadius.ButtonShape)
+                    .clickable {
+                      isWebPlayerControlsVisible = !isWebPlayerControlsVisible
+                      webControlsAutoHideNonce += 1
+                    }
                     .padding(horizontal = 10.dp, vertical = 6.dp)
                     .testTag("webview_top_left_episode_title_container")
                 ) {
@@ -2729,6 +2880,8 @@ fun MainScreen(
               // Aspect Ratio toggle button (ملاءمة / ملء / تكبير)
               Surface(
                 onClick = {
+                  isWebPlayerControlsVisible = true
+                  webControlsAutoHideNonce += 1
                   val nextMode = when (webResizeNormalized) {
                     TvPreferencesRepository.RESIZE_MODE_FIT -> TvPreferencesRepository.RESIZE_MODE_STRETCH
                     TvPreferencesRepository.RESIZE_MODE_STRETCH -> TvPreferencesRepository.RESIZE_MODE_FILL
@@ -2768,7 +2921,11 @@ fun MainScreen(
 
               // Fullscreen toggle button (locks/unlocks landscape rotation)
               Surface(
-                onClick = { toggleVideoFullscreen(!isFullscreenVideo) },
+                onClick = {
+                  isWebPlayerControlsVisible = true
+                  webControlsAutoHideNonce += 1
+                  toggleVideoFullscreen(!isFullscreenVideo)
+                },
                 color = AppColors.Surface.copy(alpha = 0.90f),
                 shape = AppRadius.ButtonShape,
                 border = BorderStroke(1.dp, AppColors.Border),
@@ -2824,17 +2981,669 @@ fun MainScreen(
             }
           }
         }
-      }
 
-      // Live synchronized Subtitle Cue Overlay when using Embedded WebView Player
-      if (!isGeneralBrowserSession && !showPrimaryNativePlayer && activeSubtitleItem != null) {
-        ActiveSubtitleCueOverlay(
-          activeSubtitle = activeSubtitleItem,
-          currentPositionMs = webVideoCurrentTimeMs,
-          subtitleStyle = subtitleStyle,
-          modifier = Modifier
-            .align(Alignment.BottomCenter)
-        )
+        // Live synchronized Subtitle Cue Overlay when using Embedded WebView Player
+        if (activeSubtitleItem != null) {
+          ActiveSubtitleCueOverlay(
+            activeSubtitle = activeSubtitleItem,
+            currentPositionMs = webVideoCurrentTimeMs,
+            subtitleStyle = subtitleStyle,
+            modifier = Modifier
+              .align(Alignment.BottomCenter)
+              .padding(bottom = if (isWebPlayerControlsVisible) 68.dp else 16.dp)
+          )
+        }
+
+        // Unified Bottom Control Bar in WebView Mode (Play/Pause, -10s, +10s, Live Seekbar, Subtitles, Settings Gear ⚙️)
+        if (isWebPlayerControlsVisible) {
+          CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+            Surface(
+              color = AppColors.Surface.copy(alpha = 0.92f),
+              shape = AppRadius.CardShape,
+              border = BorderStroke(1.dp, AppColors.Border),
+              modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp, vertical = 8.dp)
+                .testTag("webview_unified_bottom_control_bar")
+            ) {
+              Row(
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .padding(horizontal = 10.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+              ) {
+                // Play / Pause button
+                Surface(
+                  onClick = {
+                    webControlsAutoHideNonce += 1
+                    isWebVideoPaused = !isWebVideoPaused
+                    evaluateOnWebViewVideo("if (v.paused) { v.play(); } else { v.pause(); }")
+                  },
+                  color = AppColors.Accent,
+                  shape = AppRadius.ButtonShape,
+                  modifier = Modifier
+                    .size(48.dp)
+                    .testTag("btn_webview_play_pause")
+                ) {
+                  Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                      imageVector = if (isWebVideoPaused) Icons.Default.PlayArrow else Icons.Default.Pause,
+                      contentDescription = if (isWebVideoPaused) "تشغيل" else "إيقاف مؤقت",
+                      tint = Color.Black,
+                      modifier = Modifier.size(22.dp)
+                    )
+                  }
+                }
+
+                // -10s button
+                Surface(
+                  onClick = {
+                    webControlsAutoHideNonce += 1
+                    webVideoCurrentTimeMs = (webVideoCurrentTimeMs - 10_000L).coerceAtLeast(0L)
+                    evaluateOnWebViewVideo("v.currentTime = Math.max(0, (v.currentTime || 0) - 10);")
+                  },
+                  color = AppColors.SurfaceAlt,
+                  shape = AppRadius.ButtonShape,
+                  border = BorderStroke(1.dp, AppColors.Border),
+                  modifier = Modifier
+                    .size(48.dp)
+                    .testTag("btn_webview_rewind_10s")
+                ) {
+                  Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                      imageVector = Icons.Default.Replay10,
+                      contentDescription = "رجوع 10 ثواني",
+                      tint = AppColors.TextPrimary,
+                      modifier = Modifier.size(20.dp)
+                    )
+                  }
+                }
+
+                // +10s button
+                Surface(
+                  onClick = {
+                    webControlsAutoHideNonce += 1
+                    val maxDur = if (webVideoDurationMs > 0L) webVideoDurationMs else Long.MAX_VALUE
+                    webVideoCurrentTimeMs = (webVideoCurrentTimeMs + 10_000L).coerceAtMost(maxDur)
+                    evaluateOnWebViewVideo("v.currentTime = Math.min(v.duration || 999999, (v.currentTime || 0) + 10);")
+                  },
+                  color = AppColors.SurfaceAlt,
+                  shape = AppRadius.ButtonShape,
+                  border = BorderStroke(1.dp, AppColors.Border),
+                  modifier = Modifier
+                    .size(48.dp)
+                    .testTag("btn_webview_forward_10s")
+                ) {
+                  Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                      imageVector = Icons.Default.Forward10,
+                      contentDescription = "تقديم 10 ثواني",
+                      tint = AppColors.TextPrimary,
+                      modifier = Modifier.size(20.dp)
+                    )
+                  }
+                }
+
+                // Live Seekbar + Time Label
+                val safeDurationMs = webVideoDurationMs.coerceAtLeast(1_000L)
+                val sliderFraction = if (webVideoDurationMs > 0L) {
+                  (webVideoCurrentTimeMs.toFloat() / safeDurationMs.toFloat()).coerceIn(0f, 1f)
+                } else 0f
+
+                Column(
+                  modifier = Modifier.weight(1f),
+                  verticalArrangement = Arrangement.Center
+                ) {
+                  Slider(
+                    value = sliderFraction,
+                    onValueChange = { frac ->
+                      webControlsAutoHideNonce += 1
+                      if (webVideoDurationMs > 0L) {
+                        val targetMs = (frac * safeDurationMs).toLong().coerceIn(0L, safeDurationMs)
+                        webVideoCurrentTimeMs = targetMs
+                        val targetSec = targetMs / 1000.0
+                        evaluateOnWebViewVideo("v.currentTime = $targetSec;")
+                      }
+                    },
+                    colors = SliderDefaults.colors(
+                      thumbColor = AppColors.Accent,
+                      activeTrackColor = AppColors.Accent,
+                      inactiveTrackColor = AppColors.Border
+                    ),
+                    modifier = Modifier
+                      .fillMaxWidth()
+                      .heightIn(min = 28.dp)
+                      .testTag("webview_player_seekbar")
+                  )
+                  Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                  ) {
+                    Text(
+                      text = formatWebPlayerMs(webVideoCurrentTimeMs),
+                      color = AppColors.TextSecondary,
+                      fontSize = 11.sp,
+                      fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                      text = if (webVideoDurationMs > 0L) formatWebPlayerMs(webVideoDurationMs) else "--:--",
+                      color = AppColors.TextSecondary,
+                      fontSize = 11.sp,
+                      fontWeight = FontWeight.SemiBold
+                    )
+                  }
+                }
+
+                // Subtitles button
+                Surface(
+                  onClick = {
+                    webControlsAutoHideNonce += 1
+                    showSubtitlesDialog = true
+                  },
+                  color = AppColors.SurfaceAlt,
+                  shape = AppRadius.ButtonShape,
+                  border = BorderStroke(1.dp, if (activeSubtitleItem != null) AppColors.Accent else AppColors.Border),
+                  modifier = Modifier
+                    .size(48.dp)
+                    .testTag("btn_webview_bottom_subtitles")
+                ) {
+                  Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                      imageVector = Icons.Default.Subtitles,
+                      contentDescription = "الترجمة",
+                      tint = if (activeSubtitleItem != null) AppColors.Accent else AppColors.TextPrimary,
+                      modifier = Modifier.size(20.dp)
+                    )
+                  }
+                }
+
+                // Settings Gear (⚙️) button opening the unified settings sheet
+                Surface(
+                  onClick = {
+                    webControlsAutoHideNonce += 1
+                    showWebGearSettingsSheet = true
+                  },
+                  color = AppColors.SurfaceAlt,
+                  shape = AppRadius.ButtonShape,
+                  border = BorderStroke(1.dp, AppColors.Accent),
+                  modifier = Modifier
+                    .size(48.dp)
+                    .testTag("btn_webview_bottom_settings_gear")
+                ) {
+                  Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                      imageVector = Icons.Default.Settings,
+                      contentDescription = "إعدادات المشغل والسيرفرات",
+                      tint = AppColors.Accent,
+                      modifier = Modifier.size(21.dp)
+                    )
+                  }
+                }
+              }
+            }
+          }
+        } else {
+          // Compact recall Gear pill at bottom-end when bottom bar auto-hides
+          Surface(
+            onClick = {
+              isWebPlayerControlsVisible = true
+              webControlsAutoHideNonce += 1
+            },
+            color = AppColors.Surface.copy(alpha = 0.78f),
+            shape = AppRadius.ButtonShape,
+            border = BorderStroke(1.dp, AppColors.Border),
+            modifier = Modifier
+              .align(Alignment.BottomEnd)
+              .padding(12.dp)
+              .size(48.dp)
+              .testTag("btn_webview_reveal_bottom_controls")
+          ) {
+            Box(contentAlignment = Alignment.Center) {
+              Icon(
+                imageVector = Icons.Default.Settings,
+                contentDescription = "إظهار شريط التحكم",
+                tint = AppColors.Accent,
+                modifier = Modifier.size(20.dp)
+              )
+            }
+          }
+        }
+
+        // Unified Settings Gear (⚙️) Sheet in WebView Mode (Servers, Qualities, Aspect Ratio, Subtitles)
+        if (showWebGearSettingsSheet) {
+          Box(
+            modifier = Modifier
+              .fillMaxSize()
+              .background(Color.Black.copy(alpha = 0.78f))
+              .clickable { showWebGearSettingsSheet = false },
+            contentAlignment = Alignment.Center
+          ) {
+            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+              Surface(
+                color = AppColors.Surface,
+                shape = AppRadius.CardShape,
+                border = BorderStroke(1.dp, AppColors.Border),
+                modifier = Modifier
+                  .fillMaxWidth(0.94f)
+                  .widthIn(max = 500.dp)
+                  .padding(12.dp)
+                  .clickable(enabled = false) {}
+                  .testTag("webview_gear_settings_sheet")
+              ) {
+                Column(
+                  modifier = Modifier
+                    .padding(horizontal = 16.dp, vertical = 14.dp)
+                    .verticalScroll(rememberScrollState()),
+                  verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                  Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                  ) {
+                    Row(
+                      verticalAlignment = Alignment.CenterVertically,
+                      horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                      Icon(
+                        imageVector = Icons.Default.Settings,
+                        contentDescription = null,
+                        tint = AppColors.Accent,
+                        modifier = Modifier.size(20.dp)
+                      )
+                      Column {
+                        Text(
+                          text = "إعدادات المشغل والسيرفرات",
+                          color = AppColors.TextPrimary,
+                          fontSize = 16.sp,
+                          fontWeight = FontWeight.ExtraBold
+                        )
+                        Text(
+                          text = "السيرفر الحالي: $activeServerName",
+                          color = AppColors.Accent,
+                          fontSize = 12.sp,
+                          fontWeight = FontWeight.SemiBold
+                        )
+                      }
+                    }
+
+                    Surface(
+                      onClick = { showWebGearSettingsSheet = false },
+                      color = AppColors.SurfaceAlt,
+                      shape = AppRadius.ButtonShape,
+                      border = BorderStroke(1.dp, AppColors.Border),
+                      modifier = Modifier
+                        .size(48.dp)
+                        .testTag("btn_close_webview_gear_sheet")
+                    ) {
+                      Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                          imageVector = Icons.Default.Close,
+                          contentDescription = "إغلاق",
+                          tint = AppColors.TextPrimary,
+                          modifier = Modifier.size(18.dp)
+                        )
+                      }
+                    }
+                  }
+
+                  // 1. Switch Watch Servers directly
+                  if (seriesStructure.watchServers.isNotEmpty()) {
+                    Text(
+                      text = "تبديل السيرفر (${seriesStructure.watchServers.size}):",
+                      color = AppColors.Accent,
+                      fontSize = 13.5.sp,
+                      fontWeight = FontWeight.Bold
+                    )
+                    Row(
+                      modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                      horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                      seriesStructure.watchServers.forEach { srv ->
+                        val isCurrentSrv = srv.name == activeServerName || srv.embedUrl == currentUrl
+                        Surface(
+                          onClick = {
+                            showWebGearSettingsSheet = false
+                            userManuallyDismissedNativePlayer = false
+                            preferNativePlayer = true
+                            activeEmbedRefererUrl = srv.embedUrl
+                            activeServerName = srv.name
+                            AppDiagnosticsLogger.activeServerName = srv.name
+                            activeServerSelectionJob?.cancel()
+                            activeServerSelectionJob = scope.launch {
+                              val resolution = searchService.extractDirectStreamFromServer(
+                                embedUrl = srv.embedUrl,
+                                refererUrl = activeWatchPageUrl.ifBlank { activePortal.homeUrl }
+                              )
+                              if (resolution.primaryStreamUrl.isNotBlank() && preferNativePlayer) {
+                                val chosenUrl = selectPreferredDirectStreamUrl(resolution.primaryStreamUrl, resolution.detectedQualities)
+                                activeEmbedRefererUrl = resolution.refererUrl.ifBlank { srv.embedUrl }
+                                detectedVideoUrl = chosenUrl
+                                detectedVideoHeaders = mapOf(
+                                  "Referer" to activeEmbedRefererUrl,
+                                  "User-Agent" to desktopChromeUa
+                                )
+                                if (resolution.detectedQualities.isNotEmpty()) {
+                                  mergeDetectedQualities(resolution.detectedQualities)
+                                }
+                                hardDestroyWebView("Gear server switch resolved direct stream")
+                                playNativeVideoUrl = chosenUrl
+                              } else {
+                                val resolvedTarget = resolution.refererUrl.takeIf { it.startsWith("http") }
+                                  ?: srv.embedUrl.takeIf { it.startsWith("http") }
+                                  ?: activeWatchPageUrl.ifBlank { activePortal.homeUrl }
+                                loadServerIntoWebView(
+                                  targetWebView = webViewRef,
+                                  targetServerUrl = resolvedTarget,
+                                  isDirectEmbed = srv.isDirectEmbed,
+                                  portalRefererPageUrl = activeWatchPageUrl.ifBlank { activePortal.homeUrl },
+                                  forceReload = true
+                                )
+                              }
+                            }
+                            Toast.makeText(context, "جاري تشغيل: ${srv.name}", Toast.LENGTH_SHORT).show()
+                          },
+                          color = if (isCurrentSrv) AppColors.Accent else AppColors.SurfaceAlt,
+                          shape = AppRadius.ButtonShape,
+                          border = BorderStroke(1.dp, if (isCurrentSrv) AppColors.Accent else AppColors.Border),
+                          modifier = Modifier.heightIn(min = 48.dp)
+                        ) {
+                          Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                          ) {
+                            Text(
+                              text = srv.name,
+                              color = if (isCurrentSrv) Color.Black else AppColors.TextPrimary,
+                              fontSize = 12.5.sp,
+                              fontWeight = FontWeight.Bold
+                            )
+                          }
+                        }
+                      }
+                    }
+                  }
+
+                  // 2. Video Quality Selection
+                  if (detectedVideoQualities.isNotEmpty()) {
+                    Row(
+                      verticalAlignment = Alignment.CenterVertically,
+                      horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                      Icon(
+                        imageVector = Icons.Default.HighQuality,
+                        contentDescription = null,
+                        tint = AppColors.Accent,
+                        modifier = Modifier.size(17.dp)
+                      )
+                      Text(
+                        text = "الجودة:",
+                        color = AppColors.Accent,
+                        fontSize = 13.5.sp,
+                        fontWeight = FontWeight.Bold
+                      )
+                    }
+                    Row(
+                      modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                      horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                      detectedVideoQualities.forEach { qOpt ->
+                        val isSelected = TvPreferencesRepository.normalizeQualityId(currentVideoQuality) == qOpt.id
+                        Surface(
+                          onClick = {
+                            applyVideoQualityInPlayer(qOpt.id, qOpt.label, qOpt.streamUrl)
+                            showWebGearSettingsSheet = false
+                          },
+                          color = if (isSelected) AppColors.Accent else AppColors.SurfaceAlt,
+                          shape = AppRadius.ButtonShape,
+                          border = BorderStroke(1.dp, if (isSelected) AppColors.Accent else AppColors.Border),
+                          modifier = Modifier.heightIn(min = 48.dp)
+                        ) {
+                          Box(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            contentAlignment = Alignment.Center
+                          ) {
+                            Text(
+                              text = qOpt.label,
+                              color = if (isSelected) Color.Black else AppColors.TextPrimary,
+                              fontSize = 12.5.sp,
+                              fontWeight = FontWeight.Bold
+                            )
+                          }
+                        }
+                      }
+                    }
+                  }
+
+                  // 3. Aspect Ratio & Subtitles Quick Row
+                  Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                  ) {
+                    Surface(
+                      onClick = {
+                        val nextMode = when (webResizeNormalized) {
+                          TvPreferencesRepository.RESIZE_MODE_FIT -> TvPreferencesRepository.RESIZE_MODE_STRETCH
+                          TvPreferencesRepository.RESIZE_MODE_STRETCH -> TvPreferencesRepository.RESIZE_MODE_FILL
+                          else -> TvPreferencesRepository.RESIZE_MODE_FIT
+                        }
+                        repository.setVideoResizeMode(nextMode)
+                        applyResizeModeToWebViewVideo(nextMode)
+                      },
+                      color = AppColors.SurfaceAlt,
+                      shape = AppRadius.ButtonShape,
+                      border = BorderStroke(1.dp, AppColors.Border),
+                      modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                    ) {
+                      Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Center
+                      ) {
+                        Icon(
+                          imageVector = AppIcons.AspectRatio,
+                          contentDescription = null,
+                          tint = AppColors.Accent,
+                          modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                          text = "الأبعاد: $webResizeShortLabel",
+                          color = AppColors.TextPrimary,
+                          fontSize = 12.5.sp,
+                          fontWeight = FontWeight.Bold
+                        )
+                      }
+                    }
+
+                    Surface(
+                      onClick = {
+                        showWebGearSettingsSheet = false
+                        showSubtitlesDialog = true
+                      },
+                      color = AppColors.SurfaceAlt,
+                      shape = AppRadius.ButtonShape,
+                      border = BorderStroke(1.dp, AppColors.Border),
+                      modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                    ) {
+                      Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Center
+                      ) {
+                        Icon(
+                          imageVector = Icons.Default.Subtitles,
+                          contentDescription = null,
+                          tint = AppColors.Accent,
+                          modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                          text = "الترجمة والتزامن",
+                          color = AppColors.TextPrimary,
+                          fontSize = 12.5.sp,
+                          fontWeight = FontWeight.Bold
+                        )
+                      }
+                    }
+                  }
+
+                  // 3.5 Audio Boost Control (100% .. 400%)
+                  Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                  ) {
+                    Text(
+                      text = "مستوى تضخيم الصوت (${audioBoostPercent}%):",
+                      color = AppColors.Accent,
+                      fontSize = 13.5.sp,
+                      fontWeight = FontWeight.Bold
+                    )
+                    Row(
+                      modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                      horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                      listOf(100, 150, 200, 300, 400).forEach { boostOpt ->
+                        val isBoostSelected = audioBoostPercent == boostOpt
+                        Surface(
+                          onClick = {
+                            repository.setAudioBoostPercent(boostOpt)
+                            val gainVal = (boostOpt / 100.0).coerceIn(1.0, 4.0)
+                            evaluateOnWebViewVideo(
+                              """
+                              v.muted = false;
+                              v.volume = 1.0;
+                              try {
+                                if (!v.__asserGainNode) {
+                                  var AudioCtx = window.AudioContext || window.webkitAudioContext;
+                                  if (AudioCtx) {
+                                    var ctx = new AudioCtx();
+                                    var src = ctx.createMediaElementSource(v);
+                                    var gain = ctx.createGain();
+                                    src.connect(gain);
+                                    gain.connect(ctx.destination);
+                                    v.__asserGainNode = gain;
+                                  }
+                                }
+                                if (v.__asserGainNode) {
+                                  v.__asserGainNode.gain.value = $gainVal;
+                                }
+                              } catch(ea) {}
+                              """.trimIndent()
+                            )
+                          },
+                          color = if (isBoostSelected) AppColors.Accent else AppColors.SurfaceAlt,
+                          shape = AppRadius.ButtonShape,
+                          border = BorderStroke(1.dp, if (isBoostSelected) AppColors.Accent else AppColors.Border),
+                          modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("btn_webview_audio_boost_$boostOpt")
+                        ) {
+                          Box(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            contentAlignment = Alignment.Center
+                          ) {
+                            Text(
+                              text = "${boostOpt}%",
+                              color = if (isBoostSelected) Color.Black else AppColors.TextPrimary,
+                              fontSize = 12.5.sp,
+                              fontWeight = FontWeight.Bold
+                            )
+                          }
+                        }
+                      }
+                    }
+                  }
+
+                  // 4. Open Full Episodes & Sources Sheet
+                  Surface(
+                    onClick = {
+                      showWebGearSettingsSheet = false
+                      isWatchSidePanelOpen = true
+                    },
+                    color = AppColors.SurfaceAlt,
+                    shape = AppRadius.ButtonShape,
+                    border = BorderStroke(1.dp, AppColors.Accent),
+                    modifier = Modifier
+                      .fillMaxWidth()
+                      .heightIn(min = 48.dp)
+                  ) {
+                    Row(
+                      modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                      verticalAlignment = Alignment.CenterVertically,
+                      horizontalArrangement = Arrangement.Center
+                    ) {
+                      Icon(
+                        imageVector = AppIcons.ListEpisodes,
+                        contentDescription = null,
+                        tint = AppColors.Accent,
+                        modifier = Modifier.size(18.dp)
+                      )
+                      Spacer(modifier = Modifier.width(8.dp))
+                      Text(
+                        text = "قائمة الحلقات وجميع المصادر",
+                        color = AppColors.TextPrimary,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold
+                      )
+                    }
+                  }
+
+                  // 5. EgyDead Cloudflare Browser Verification Action Button
+                  if (activePortal == StreamingPortal.EGY_DEAD) {
+                    Surface(
+                      onClick = {
+                        showWebGearSettingsSheet = false
+                        val q = lastSearchQuery.ifBlank { standardizedMediaInfo.cleanTitle }.trim()
+                        val encodedQ = try { java.net.URLEncoder.encode(q, "UTF-8") } catch (_: Exception) { q }
+                        val cfUrl = if (encodedQ.isNotBlank()) "https://egweg1.sbs/?s=$encodedQ" else "https://egweg1.sbs/"
+                        Toast.makeText(context, "أكمل التحقق في المتصفح لحفظ جلسة إيجي ديد تلقائياً", Toast.LENGTH_LONG).show()
+                        navigateTo(
+                          url = cfUrl,
+                          portal = StreamingPortal.EGY_DEAD,
+                          title = "فتح إيجي ديد وتجاوز الحماية",
+                          isGeneralBrowser = true,
+                          autoScrapeAndLoadEmbed = false
+                        )
+                      },
+                      color = AppColors.Accent,
+                      shape = AppRadius.ButtonShape,
+                      modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .testTag("btn_egydead_open_browser_cf")
+                    ) {
+                      Box(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        contentAlignment = Alignment.Center
+                      ) {
+                        Text(
+                          text = "فتح إيجي ديد وتجاوز الحماية",
+                          color = Color.Black,
+                          fontSize = 13.sp,
+                          fontWeight = FontWeight.ExtraBold
+                        )
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
       }
 
       // Loading state directly on the video area itself (spinner + title, never a list of servers)
@@ -3048,25 +3857,45 @@ fun MainScreen(
             }
           },
           onFallbackToWebPlayer = {
-            playNativeVideoUrl?.let { failedNativeStreamUrls.add(it) }
-            detectedVideoUrl?.let { failedNativeStreamUrls.add(it) }
+            val failedPlayUrl = playNativeVideoUrl.orEmpty()
+            val failedDetUrl = detectedVideoUrl.orEmpty()
+            if (failedPlayUrl.isNotBlank()) {
+              failedNativeStreamUrls.add(failedPlayUrl)
+              failedServerEmbedUrls.add(failedPlayUrl)
+            }
+            if (failedDetUrl.isNotBlank()) {
+              failedNativeStreamUrls.add(failedDetUrl)
+              failedServerEmbedUrls.add(failedDetUrl)
+            }
             if (activeEmbedRefererUrl.isNotBlank()) {
               failedServerEmbedUrls.add(activeEmbedRefererUrl)
             }
             if (currentUrl.isNotBlank()) {
               failedServerEmbedUrls.add(currentUrl)
             }
+            // Also mark any server entry whose name or URL matches the failed active server so it is never reloaded
+            seriesStructure.watchServers.forEach { srv ->
+              if (srv.name == activeServerName ||
+                  srv.embedUrl == failedPlayUrl ||
+                  srv.embedUrl == failedDetUrl
+              ) {
+                failedServerEmbedUrls.add(srv.embedUrl)
+              }
+            }
             playNativeVideoUrl = null
 
-            // Try up to 2 remaining direct servers automatically before dropping back to WebView
+            // Advance immediately to the next available direct/embed server (e.g. Flixer Direct, VidLink Pro, VidSrc Pro, or FMovies Direct WebView Player)
             val nextCandidateServer = seriesStructure.watchServers.firstOrNull { srv ->
               srv.isDirectEmbed &&
+                srv.name != activeServerName &&
                 srv.embedUrl !in failedServerEmbedUrls &&
+                srv.embedUrl !in failedNativeStreamUrls &&
                 srv.embedUrl != activeEmbedRefererUrl &&
                 srv.embedUrl != currentUrl
             }
-            if (nextCandidateServer != null && failedServerEmbedUrls.size <= 3) {
+            if (nextCandidateServer != null && failedServerEmbedUrls.size <= 10) {
               failedServerEmbedUrls.add(nextCandidateServer.embedUrl)
+              activeEmbedRefererUrl = nextCandidateServer.embedUrl
               activeServerName = nextCandidateServer.name
               AppDiagnosticsLogger.activeServerName = nextCandidateServer.name
               AppDiagnosticsLogger.log(
@@ -3106,8 +3935,9 @@ fun MainScreen(
                   hardDestroyWebView("Auto-fallback server resolved direct stream")
                   playNativeVideoUrl = chosenUrl
                 } else {
-                  preferNativePlayer = false
-                  val resolvedTarget = resolution.refererUrl.takeIf { it.startsWith("http") }
+                  // Keep preferNativePlayer = true so if an SPA embed (Flixer/VidLink/VidSrc) emits an HLS/MP4 stream in WebView, ExoPlayer takes over automatically
+                  preferNativePlayer = true
+                  val resolvedTarget = resolution.refererUrl.takeIf { it.startsWith("http") && it !in failedNativeStreamUrls }
                     ?: nextCandidateServer.embedUrl.takeIf { it.startsWith("http") }
                     ?: targetWatchReferer
                   loadServerIntoWebView(
@@ -3122,11 +3952,18 @@ fun MainScreen(
               }
             } else {
               preferNativePlayer = false
-              val fallbackServerUrl = activeEmbedRefererUrl.ifBlank { currentUrl }
+              val safeWebFallbackServer = seriesStructure.watchServers.firstOrNull { srv ->
+                srv.embedUrl !in failedNativeStreamUrls &&
+                  !srv.embedUrl.endsWith(".mp4", ignoreCase = true) &&
+                  !srv.embedUrl.endsWith(".m3u8", ignoreCase = true)
+              }
+              val fallbackServerUrl = safeWebFallbackServer?.embedUrl
+                ?: activeWatchPageUrl.ifBlank { currentUrl.ifBlank { activePortal.homeUrl } }
+              val fallbackIsDirect = safeWebFallbackServer?.isDirectEmbed ?: false
               loadServerIntoWebView(
                 targetWebView = webViewRef,
                 targetServerUrl = fallbackServerUrl,
-                isDirectEmbed = isCurrentUrlDirectEmbed,
+                isDirectEmbed = fallbackIsDirect,
                 portalRefererPageUrl = activeWatchPageUrl.ifBlank { activePortal.homeUrl },
                 resetNativePlayer = false,
                 forceReload = true
@@ -3412,13 +4249,21 @@ fun MainScreen(
               repository = repository,
               onLaunchUrl = { url, portal, title ->
                 isWatchSidePanelOpen = false
-                navigateTo(url, portal, title, isGeneralBrowser = false, autoScrapeAndLoadEmbed = true)
+                val openInBrowserForCf = portal == StreamingPortal.EGY_DEAD && url.contains("?s=", ignoreCase = true)
+                if (openInBrowserForCf) {
+                  Toast.makeText(context, "أكمل التحقق في المتصفح لحفظ جلسة إيجي ديد تلقائياً", Toast.LENGTH_LONG).show()
+                }
+                navigateTo(url, portal, title, isGeneralBrowser = openInBrowserForCf, autoScrapeAndLoadEmbed = !openInBrowserForCf)
               },
               onLaunchResultWithSources = { url, portal, title, query, resultsMap ->
                 lastSearchQuery = query
                 lastSearchPortalResults = resultsMap
                 isWatchSidePanelOpen = false
-                navigateTo(url, portal, title, isGeneralBrowser = false, autoScrapeAndLoadEmbed = true)
+                val openInBrowserForCf = portal == StreamingPortal.EGY_DEAD && url.contains("?s=", ignoreCase = true)
+                if (openInBrowserForCf) {
+                  Toast.makeText(context, "أكمل التحقق في المتصفح لحفظ جلسة إيجي ديد تلقائياً", Toast.LENGTH_LONG).show()
+                }
+                navigateTo(url, portal, title, isGeneralBrowser = openInBrowserForCf, autoScrapeAndLoadEmbed = !openInBrowserForCf)
               },
               onOpenBookmarks = { showFavoritesDialog = true },
               onOpenHistory = { showHistoryDialog = true },
@@ -3689,12 +4534,17 @@ fun MainScreen(
               } else {
                 item.title
               }
+              val openInBrowserForCf = portal == StreamingPortal.EGY_DEAD && (item.id == "ed_direct_1" || item.url.contains("?s=", ignoreCase = true))
+              if (openInBrowserForCf) {
+                isWatchSidePanelOpen = false
+                Toast.makeText(context, "أكمل التحقق في المتصفح لحفظ جلسة إيجي ديد تلقائياً", Toast.LENGTH_LONG).show()
+              }
               navigateTo(
                 url = item.url,
                 portal = portal,
                 title = navTitle,
-                isGeneralBrowser = false,
-                autoScrapeAndLoadEmbed = true,
+                isGeneralBrowser = openInBrowserForCf,
+                autoScrapeAndLoadEmbed = !openInBrowserForCf,
                 selectedSeasonNum = targetSeason,
                 selectedEpisodeNum = targetEpisode
               )
@@ -3720,12 +4570,17 @@ fun MainScreen(
                 cleanShow.isNotBlank() -> cleanShow
                 else -> portal.displayNameArabic
               }
+              val openInBrowserForCf = portal == StreamingPortal.EGY_DEAD && existingRealHit == null && targetUrl.contains("?s=", ignoreCase = true)
+              if (openInBrowserForCf) {
+                isWatchSidePanelOpen = false
+                Toast.makeText(context, "أكمل التحقق في المتصفح لحفظ جلسة إيجي ديد تلقائياً", Toast.LENGTH_LONG).show()
+              }
               navigateTo(
                 url = targetUrl,
                 portal = portal,
                 title = navTitle,
-                isGeneralBrowser = false,
-                autoScrapeAndLoadEmbed = cleanShow.isNotBlank() || existingRealHit != null,
+                isGeneralBrowser = openInBrowserForCf,
+                autoScrapeAndLoadEmbed = !openInBrowserForCf && (cleanShow.isNotBlank() || existingRealHit != null),
                 selectedSeasonNum = targetSeason,
                 selectedEpisodeNum = targetEpisode
               )

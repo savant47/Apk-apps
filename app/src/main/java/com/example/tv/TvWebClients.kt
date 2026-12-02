@@ -207,7 +207,7 @@ class TvWebViewClient(
   private fun shouldBlockHeavyExtractorAsset(urlLower: String, host: String): Boolean {
     if (isGeneralBrowserMode() || isCurrentlyOnLoginPage) return false
 
-    // Never block media streams, subtitles, or verification challenges
+    // 1. Never block media streams, subtitles, or verification challenges
     if (urlLower.contains(".m3u8") ||
       urlLower.contains(".mp4") ||
       urlLower.contains(".mpd") ||
@@ -219,26 +219,37 @@ class TvWebViewClient(
       urlLower.contains("/m3u8") ||
       urlLower.contains("recaptcha") ||
       urlLower.contains("hcaptcha") ||
+      urlLower.contains("turnstile") ||
       urlLower.contains("/cdn-cgi/") ||
-      host.contains("cloudflare")
+      host.contains("cloudflare") ||
+      host.contains("challenges.cloudflare.com")
     ) {
       return false
     }
 
-    // Strip query string / fragment before checking file extension
-    val pathOnly = urlLower.substringBefore('?').substringBefore('#')
-    for (ext in heavyAssetExtensions) {
-      if (pathOnly.endsWith(ext)) {
-        return true
-      }
-    }
-
-    // Block known ad/analytics/font CDN hosts in extractor mode
+    // 2. Always block known ad/analytics/font CDN hosts in extractor mode first
     if (host.contains("fonts.googleapis.com") || host.contains("fonts.gstatic.com")) {
       return true
     }
     for (ad in adHostKeywords) {
       if (host.contains(ad) || urlLower.contains(ad)) {
+        return true
+      }
+    }
+
+    // 3. On WatchSeries, Flixer, and EgyDead, allow CSS stylesheets (.css) so the page UI is never unstyled,
+    // while still blocking heavy raster images/fonts in extractor mode to prevent WebView renderer OOM crashes
+    val pathOnly = urlLower.substringBefore('?').substringBefore('#')
+    val isStyledSpaPortal = host.contains("watchseries") ||
+      host.contains("flixer") ||
+      host.contains("egweg") ||
+      host.contains("egydead")
+    if (isStyledSpaPortal && pathOnly.endsWith(".css")) {
+      return false
+    }
+
+    for (ext in heavyAssetExtensions) {
+      if (pathOnly.endsWith(ext)) {
         return true
       }
     }
@@ -283,6 +294,8 @@ class TvWebViewClient(
       lower.contains("googleapis.") ||
       lower.contains("recaptcha") ||
       lower.contains("hcaptcha") ||
+      lower.contains("turnstile") ||
+      lower.contains("challenges.cloudflare.com") ||
       lower.contains("cloudflare") ||
       lower.contains("/sorry/")
 
@@ -304,6 +317,7 @@ class TvWebViewClient(
         currentPageUrl.contains("watchseries") ||
         currentPageUrl.contains("laroza") ||
         currentPageUrl.contains("egydead") ||
+        currentPageUrl.contains("egweg") ||
         currentPageUrl.contains("spacepowerfan") ||
         currentPageUrl.contains("flixer") ||
         currentPageUrl.contains("fmovie")
@@ -353,6 +367,8 @@ class TvWebViewClient(
       clean.contains("llaroza") ||
       clean.contains("larooza") ||
       clean.contains("egydead") ||
+      clean.contains("egweg") ||
+      clean.contains("challenges.cloudflare.com") ||
       clean.contains("vidfast") ||
       clean.contains("videasy") ||
       clean.contains("vidrock") ||
@@ -582,7 +598,9 @@ class TvWebViewClient(
       host.contains("googleapis.") ||
       host.contains("recaptcha") ||
       host.contains("hcaptcha") ||
+      host.contains("challenges.cloudflare.com") ||
       host.contains("cloudflare") ||
+      urlLower.contains("turnstile") ||
       urlLower.contains("recaptcha") ||
       urlLower.contains("captcha") ||
       urlLower.contains("/sorry/")
@@ -908,17 +926,18 @@ class TvWebViewClient(
             }, true);
           }
 
-          // 5. Early Fetch / XHR Media Stream Sniffer (captures HLS/MP4 streams fetched inside SPA embeds like VidLink/VidSrc)
+          // 5. Early Fetch / XHR / HTMLMediaElement Media Stream Sniffer (captures HLS/MP4 streams fetched inside SPA embeds like Flixer/VidLink/VidSrc)
           if (!window.__asserNetSnifferHooked) {
             window.__asserNetSnifferHooked = true;
             var notifyStreamUrl = function(candidateUrl) {
               try {
                 if (!candidateUrl || typeof candidateUrl !== 'string') return;
                 var u = candidateUrl.trim();
+                if (u.indexOf('blob:') === 0 || u.indexOf('data:') === 0) return;
                 if (u.indexOf('//') === 0) u = 'https:' + u;
                 if (u.indexOf('http') !== 0) return;
                 var lower = u.toLowerCase();
-                if ((lower.indexOf('.m3u8') !== -1 || lower.indexOf('.mp4') !== -1 || lower.indexOf('/m3u8') !== -1 || lower.indexOf('/mp/resource/') !== -1) &&
+                if ((lower.indexOf('.m3u8') !== -1 || lower.indexOf('.mp4') !== -1 || lower.indexOf('/m3u8') !== -1 || lower.indexOf('master.txt') !== -1 || lower.indexOf('/mp/resource/') !== -1) &&
                     lower.indexOf('.ts') === -1 &&
                     lower.indexOf('/mp/bt/') === -1 &&
                     window.__asserLastDetectedSrc !== u) {
@@ -936,7 +955,17 @@ class TvWebViewClient(
                   var reqUrl = (typeof input === 'string') ? input : (input && input.url ? input.url : '');
                   notifyStreamUrl(reqUrl);
                 } catch(ef) {}
-                return origFetch.apply(this, arguments);
+                var p = origFetch.apply(this, arguments);
+                try {
+                  if (p && typeof p.then === 'function') {
+                    p.then(function(res) {
+                      try {
+                        if (res && res.url) notifyStreamUrl(res.url);
+                      } catch(er) {}
+                    }).catch(function(){});
+                  }
+                } catch(ep) {}
+                return p;
               };
             }
             if (window.XMLHttpRequest && window.XMLHttpRequest.prototype && window.XMLHttpRequest.prototype.open) {
