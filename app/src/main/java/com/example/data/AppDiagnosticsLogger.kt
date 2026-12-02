@@ -8,7 +8,9 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
+import okhttp3.FormBody
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Request
@@ -19,8 +21,6 @@ import java.io.FileOutputStream
 import java.io.InputStreamReader
 import java.io.PrintWriter
 import java.io.StringWriter
-import java.net.HttpURLConnection
-import java.net.URL
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -330,17 +330,32 @@ object AppDiagnosticsLogger {
   }
 
   internal fun buildPasteRsRequestHeaders(byteLength: Int): Map<String, String> = linkedMapOf(
-    "Content-Type" to "text/plain; charset=utf-8",
     "Content-Length" to byteLength.coerceAtLeast(0).toString(),
     "Accept" to "*/*",
-    "User-Agent" to "curl/8.5.0",
+    "User-Agent" to "curl/8.0",
     "Connection" to "close"
   )
 
+  private val logUploadHttpClient: OkHttpClient by lazy {
+    SearchAndSubtitlesService.buildSslTolerantHttpClient()
+      .newBuilder()
+      .protocols(listOf(Protocol.HTTP_1_1))
+      .connectTimeout(15, TimeUnit.SECONDS)
+      .readTimeout(25, TimeUnit.SECONDS)
+      .writeTimeout(20, TimeUnit.SECONDS)
+      .followRedirects(true)
+      .followSslRedirects(true)
+      .build()
+  }
+
   /**
-   * Performs an HTTP/1.1 POST request exclusively to https://paste.rs/ with UTF-8 `text/plain`
-   * body and explicit fixed-length `Content-Length` (no chunked transfer encoding), returning
-   * the short paste.rs URL.
+   * Uploads the diagnostic report to `https://paste.rs/` using raw UTF-8 bytes (`toRequestBody(null)`
+   * without a `charset=utf-8` Content-Type header), clean ASCII `User-Agent: curl/8.0`, and
+   * `protocols(listOf(Protocol.HTTP_1_1))` so Rocket accepts the POST cleanly.
+   *
+   * Automatically falls back to:
+   * 1) `POST https://dpaste.com/api/v2/` (`content`, `syntax=text`, `expiry_days=7`)
+   * 2) `POST https://0x0.st` (multipart `file` with filename `assertv_log.txt`)
    */
   suspend fun uploadReportToPasteRs(reportText: String): Result<String> = withContext(Dispatchers.IO) {
     try {
@@ -348,76 +363,127 @@ object AppDiagnosticsLogger {
 
       val primaryBytes = sanitizeAndTrimForPasteRs(reportText, maxUtf8Bytes = 64 * 1024)
       val compactBytes = sanitizeAndTrimForPasteRs(reportText, maxUtf8Bytes = 24 * 1024)
+      val cleanLogText = String(primaryBytes, Charsets.UTF_8)
       val payloadAttempts = if (compactBytes.size < primaryBytes.size) {
-        listOf("utf8-plain-64k" to primaryBytes, "utf8-plain-24k" to compactBytes)
+        listOf("utf8-raw-64k" to primaryBytes, "utf8-raw-24k" to compactBytes)
       } else {
-        listOf("utf8-plain" to primaryBytes)
+        listOf("utf8-raw" to primaryBytes)
       }
 
       var lastCode = 0
       var lastSummary = ""
 
+      // 1) Primary Upload: POST https://paste.rs/
       for ((label, bytes) in payloadAttempts) {
-        var conn: HttpURLConnection? = null
         try {
-          conn = (URL("https://paste.rs/").openConnection() as HttpURLConnection).apply {
-            requestMethod = "POST"
-            doOutput = true
-            doInput = true
-            useCaches = false
-            connectTimeout = 15_000
-            readTimeout = 25_000
-            instanceFollowRedirects = true
-            // Explicit fixed length guarantees a concrete Content-Length header and disables chunked transfer encoding
-            setFixedLengthStreamingMode(bytes.size)
-            for ((k, v) in buildPasteRsRequestHeaders(bytes.size)) {
-              setRequestProperty(k, v)
+          val requestBody = bytes.toRequestBody(null)
+          val requestBuilder = Request.Builder()
+            .url("https://paste.rs/")
+            .post(requestBody)
+            .header("User-Agent", "curl/8.0")
+            .header("Accept", "*/*")
+            .header("Connection", "close")
+
+          logUploadHttpClient.newCall(requestBuilder.build()).execute().use { response ->
+            val statusCode = response.code
+            val responseText = response.body?.string()?.trim().orEmpty()
+            val pasteUrl = responseText.lineSequence()
+              .map { it.trim() }
+              .firstOrNull { it.startsWith("https://paste.rs/") || it.startsWith("http://paste.rs/") }
+
+            if (response.isSuccessful && !pasteUrl.isNullOrBlank()) {
+              log("LogExport", "Uploaded log to paste.rs ($label, ${bytes.size}B, HTTP $statusCode): $pasteUrl")
+              return@withContext Result.success(pasteUrl)
             }
+
+            lastCode = statusCode
+            lastSummary = extractPasteRsErrorSummary(responseText)
+            log(
+              "LogExport",
+              "paste.rs attempt [$label] (${bytes.size}B) -> HTTP $statusCode: $lastSummary",
+              isError = true
+            )
           }
-
-          conn.outputStream.use { out ->
-            out.write(bytes)
-            out.flush()
-          }
-
-          val statusCode = conn.responseCode
-          val stream = if (statusCode in 200..299) conn.inputStream else conn.errorStream
-          val responseText = stream?.use { input ->
-            BufferedReader(InputStreamReader(input, Charsets.UTF_8)).readText().trim()
-          }.orEmpty()
-
-          val pasteUrl = responseText.lineSequence()
-            .map { it.trim() }
-            .firstOrNull { it.startsWith("https://paste.rs/") || it.startsWith("http://paste.rs/") }
-
-          if ((statusCode in 200..299) && !pasteUrl.isNullOrBlank()) {
-            log("LogExport", "Uploaded log to paste.rs ($label, ${bytes.size}B, HTTP $statusCode): $pasteUrl")
-            return@withContext Result.success(pasteUrl)
-          }
-
-          lastCode = statusCode
-          lastSummary = extractPasteRsErrorSummary(responseText)
-          log(
-            "LogExport",
-            "paste.rs attempt [$label] (${bytes.size}B, Content-Length=${bytes.size}) -> HTTP $statusCode: $lastSummary",
-            isError = true
-          )
-
-          if (statusCode != 400 && statusCode != 413) {
-            val msg = "فشل الرفع إلى paste.rs (HTTP $lastCode): $lastSummary"
-            return@withContext Result.failure(Exception(msg))
-          }
-        } finally {
-          try {
-            conn?.disconnect()
-          } catch (_: Throwable) {}
+        } catch (e: Exception) {
+          lastSummary = e.localizedMessage ?: e.javaClass.simpleName
+          log("LogExport", "paste.rs exception [$label]: $lastSummary", isError = true)
         }
       }
 
-      val msg = "فشل الرفع إلى paste.rs (HTTP $lastCode): $lastSummary"
+      // 2) Fallback #1: POST https://dpaste.com/api/v2/
+      try {
+        val dpasteForm = FormBody.Builder()
+          .add("content", cleanLogText)
+          .add("syntax", "text")
+          .add("expiry_days", "7")
+          .build()
+        val dpasteReq = Request.Builder()
+          .url("https://dpaste.com/api/v2/")
+          .post(dpasteForm)
+          .header("User-Agent", "curl/8.0")
+          .header("Accept", "text/plain, */*")
+          .build()
+
+        logUploadHttpClient.newCall(dpasteReq).execute().use { response ->
+          val statusCode = response.code
+          val bodyText = response.body?.string()?.trim().orEmpty()
+          val locationHeader = response.header("Location")?.trim().orEmpty()
+          val dpasteUrl = bodyText.lineSequence()
+            .map { it.trim() }
+            .firstOrNull { it.startsWith("https://dpaste.com/") || it.startsWith("http://dpaste.com/") }
+            ?: locationHeader.takeIf { it.startsWith("http") }
+
+          if (response.isSuccessful && !dpasteUrl.isNullOrBlank()) {
+            log("LogExport", "Uploaded log to dpaste.com fallback (HTTP $statusCode): $dpasteUrl")
+            return@withContext Result.success(dpasteUrl)
+          }
+          lastCode = statusCode
+          lastSummary = extractPasteRsErrorSummary(bodyText)
+          log("LogExport", "dpaste.com fallback failed -> HTTP $statusCode: $lastSummary", isError = true)
+        }
+      } catch (e: Exception) {
+        lastSummary = e.localizedMessage ?: e.javaClass.simpleName
+        log("LogExport", "dpaste.com fallback exception: $lastSummary", isError = true)
+      }
+
+      // 3) Fallback #2: POST https://0x0.st (multipart form field `file` with filename `assertv_log.txt`)
+      try {
+        val fileBody = primaryBytes.toRequestBody("text/plain".toMediaType())
+        val multipartBody = MultipartBody.Builder()
+          .setType(MultipartBody.FORM)
+          .addFormDataPart("file", "assertv_log.txt", fileBody)
+          .build()
+        val zeroXReq = Request.Builder()
+          .url("https://0x0.st")
+          .post(multipartBody)
+          .header("User-Agent", "curl/8.0")
+          .header("Accept", "*/*")
+          .build()
+
+        logUploadHttpClient.newCall(zeroXReq).execute().use { response ->
+          val statusCode = response.code
+          val bodyText = response.body?.string()?.trim().orEmpty()
+          val zeroXUrl = bodyText.lineSequence()
+            .map { it.trim() }
+            .firstOrNull { it.startsWith("https://0x0.st/") || it.startsWith("http://0x0.st/") }
+
+          if (response.isSuccessful && !zeroXUrl.isNullOrBlank()) {
+            log("LogExport", "Uploaded log to 0x0.st fallback (HTTP $statusCode): $zeroXUrl")
+            return@withContext Result.success(zeroXUrl)
+          }
+          lastCode = statusCode
+          lastSummary = extractPasteRsErrorSummary(bodyText)
+          log("LogExport", "0x0.st fallback failed -> HTTP $statusCode: $lastSummary", isError = true)
+        }
+      } catch (e: Exception) {
+        lastSummary = e.localizedMessage ?: e.javaClass.simpleName
+        log("LogExport", "0x0.st fallback exception: $lastSummary", isError = true)
+      }
+
+      val msg = "فشل الرفع إلى paste.rs والبدائل (HTTP $lastCode): $lastSummary"
       Result.failure(Exception(msg))
     } catch (e: Exception) {
-      val msg = "تعذر الاتصال بـ paste.rs: ${e.localizedMessage ?: e.javaClass.simpleName}"
+      val msg = "تعذر الاتصال بخدمة رفع اللوج: ${e.localizedMessage ?: e.javaClass.simpleName}"
       log("LogExport", msg, isError = true)
       Result.failure(Exception(msg))
     }

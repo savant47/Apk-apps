@@ -1899,9 +1899,11 @@ fun MainScreen(
             portalRefererPageUrl = resolvedPortalWatchUrl,
             resetNativePlayer = true
           )
-          // Automatic SPA embed watchdog: if a dynamic embed (VidLink/VidSrc/MultiEmbed/2Embed) does not emit a stream within 9s, auto-switch to the next direct server
+          // Automatic SPA embed watchdog: if a dynamic embed (BingeAPI/VidFast/VidLink/VidSrc/MultiEmbed/2Embed) does not emit a stream within 9s, auto-switch to the next direct server
           val lowerBest = scraped.bestCleanPlayerUrl.lowercase()
-          val isSpaCandidate = lowerBest.contains("vidlink.") ||
+          val isSpaCandidate = lowerBest.contains("bingeapi.") ||
+            lowerBest.contains("vidfast.") ||
+            lowerBest.contains("vidlink.") ||
             lowerBest.contains("vidsrc.") ||
             lowerBest.contains("multiembed.") ||
             lowerBest.contains("2embed.") ||
@@ -2996,6 +2998,14 @@ fun MainScreen(
 
         // Unified Bottom Control Bar in WebView Mode (Play/Pause, -10s, +10s, Live Seekbar, Subtitles, Settings Gear ⚙️)
         if (isWebPlayerControlsVisible) {
+          val isNarrowOrPortraitControls = isPortrait || configuration.screenWidthDp < 600
+          val safeDurationMs = webVideoDurationMs.coerceAtLeast(1_000L)
+          val sliderFraction = if (webVideoDurationMs > 0L) {
+            (webVideoCurrentTimeMs.toFloat() / safeDurationMs.toFloat()).coerceIn(0f, 1f)
+          } else 0f
+          val currentTimestampLabel = formatWebPlayerMs(webVideoCurrentTimeMs)
+          val durationTimestampLabel = if (webVideoDurationMs > 0L) formatWebPlayerMs(webVideoDurationMs) else "00:00"
+
           CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
             Surface(
               color = AppColors.Surface.copy(alpha = 0.92f),
@@ -3007,178 +3017,352 @@ fun MainScreen(
                 .padding(horizontal = 10.dp, vertical = 8.dp)
                 .testTag("webview_unified_bottom_control_bar")
             ) {
-              Row(
-                modifier = Modifier
-                  .fillMaxWidth()
-                  .padding(horizontal = 10.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-              ) {
-                // Play / Pause button
-                Surface(
-                  onClick = {
-                    webControlsAutoHideNonce += 1
-                    isWebVideoPaused = !isWebVideoPaused
-                    evaluateOnWebViewVideo("if (v.paused) { v.play(); } else { v.pause(); }")
-                  },
-                  color = AppColors.Accent,
-                  shape = AppRadius.ButtonShape,
-                  modifier = Modifier
-                    .size(48.dp)
-                    .testTag("btn_webview_play_pause")
-                ) {
-                  Box(contentAlignment = Alignment.Center) {
-                    Icon(
-                      imageVector = if (isWebVideoPaused) Icons.Default.PlayArrow else Icons.Default.Pause,
-                      contentDescription = if (isWebVideoPaused) "تشغيل" else "إيقاف مؤقت",
-                      tint = Color.Black,
-                      modifier = Modifier.size(22.dp)
-                    )
-                  }
-                }
-
-                // -10s button
-                Surface(
-                  onClick = {
-                    webControlsAutoHideNonce += 1
-                    webVideoCurrentTimeMs = (webVideoCurrentTimeMs - 10_000L).coerceAtLeast(0L)
-                    evaluateOnWebViewVideo("v.currentTime = Math.max(0, (v.currentTime || 0) - 10);")
-                  },
-                  color = AppColors.SurfaceAlt,
-                  shape = AppRadius.ButtonShape,
-                  border = BorderStroke(1.dp, AppColors.Border),
-                  modifier = Modifier
-                    .size(48.dp)
-                    .testTag("btn_webview_rewind_10s")
-                ) {
-                  Box(contentAlignment = Alignment.Center) {
-                    Icon(
-                      imageVector = Icons.Default.Replay10,
-                      contentDescription = "رجوع 10 ثواني",
-                      tint = AppColors.TextPrimary,
-                      modifier = Modifier.size(20.dp)
-                    )
-                  }
-                }
-
-                // +10s button
-                Surface(
-                  onClick = {
-                    webControlsAutoHideNonce += 1
-                    val maxDur = if (webVideoDurationMs > 0L) webVideoDurationMs else Long.MAX_VALUE
-                    webVideoCurrentTimeMs = (webVideoCurrentTimeMs + 10_000L).coerceAtMost(maxDur)
-                    evaluateOnWebViewVideo("v.currentTime = Math.min(v.duration || 999999, (v.currentTime || 0) + 10);")
-                  },
-                  color = AppColors.SurfaceAlt,
-                  shape = AppRadius.ButtonShape,
-                  border = BorderStroke(1.dp, AppColors.Border),
-                  modifier = Modifier
-                    .size(48.dp)
-                    .testTag("btn_webview_forward_10s")
-                ) {
-                  Box(contentAlignment = Alignment.Center) {
-                    Icon(
-                      imageVector = Icons.Default.Forward10,
-                      contentDescription = "تقديم 10 ثواني",
-                      tint = AppColors.TextPrimary,
-                      modifier = Modifier.size(20.dp)
-                    )
-                  }
-                }
-
-                // Live Seekbar + Time Label
-                val safeDurationMs = webVideoDurationMs.coerceAtLeast(1_000L)
-                val sliderFraction = if (webVideoDurationMs > 0L) {
-                  (webVideoCurrentTimeMs.toFloat() / safeDurationMs.toFloat()).coerceIn(0f, 1f)
-                } else 0f
-
+              if (isNarrowOrPortraitControls) {
                 Column(
-                  modifier = Modifier.weight(1f),
-                  verticalArrangement = Arrangement.Center
+                  modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                  verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                  Slider(
-                    value = sliderFraction,
-                    onValueChange = { frac ->
-                      webControlsAutoHideNonce += 1
-                      if (webVideoDurationMs > 0L) {
-                        val targetMs = (frac * safeDurationMs).toLong().coerceIn(0L, safeDurationMs)
-                        webVideoCurrentTimeMs = targetMs
-                        val targetSec = targetMs / 1000.0
-                        evaluateOnWebViewVideo("v.currentTime = $targetSec;")
-                      }
-                    },
-                    colors = SliderDefaults.colors(
-                      thumbColor = AppColors.Accent,
-                      activeTrackColor = AppColors.Accent,
-                      inactiveTrackColor = AppColors.Border
-                    ),
-                    modifier = Modifier
-                      .fillMaxWidth()
-                      .heightIn(min = 28.dp)
-                      .testTag("webview_player_seekbar")
-                  )
+                  // Top Row (Full Width): Seekbar flanked by non-wrapping single-line timestamps
                   Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                   ) {
                     Text(
-                      text = formatWebPlayerMs(webVideoCurrentTimeMs),
+                      text = currentTimestampLabel,
                       color = AppColors.TextSecondary,
                       fontSize = 11.sp,
-                      fontWeight = FontWeight.SemiBold
+                      fontWeight = FontWeight.SemiBold,
+                      maxLines = 1,
+                      softWrap = false
+                    )
+                    Slider(
+                      value = sliderFraction,
+                      onValueChange = { frac ->
+                        webControlsAutoHideNonce += 1
+                        if (webVideoDurationMs > 0L) {
+                          val targetMs = (frac * safeDurationMs).toLong().coerceIn(0L, safeDurationMs)
+                          webVideoCurrentTimeMs = targetMs
+                          val targetSec = targetMs / 1000.0
+                          evaluateOnWebViewVideo("v.currentTime = $targetSec;")
+                        }
+                      },
+                      colors = SliderDefaults.colors(
+                        thumbColor = AppColors.Accent,
+                        activeTrackColor = AppColors.Accent,
+                        inactiveTrackColor = AppColors.Border
+                      ),
+                      modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 28.dp)
+                        .testTag("webview_player_seekbar")
                     )
                     Text(
-                      text = if (webVideoDurationMs > 0L) formatWebPlayerMs(webVideoDurationMs) else "--:--",
+                      text = durationTimestampLabel,
                       color = AppColors.TextSecondary,
                       fontSize = 11.sp,
-                      fontWeight = FontWeight.SemiBold
+                      fontWeight = FontWeight.SemiBold,
+                      maxLines = 1,
+                      softWrap = false
                     )
                   }
-                }
 
-                // Subtitles button
-                Surface(
-                  onClick = {
-                    webControlsAutoHideNonce += 1
-                    showSubtitlesDialog = true
-                  },
-                  color = AppColors.SurfaceAlt,
-                  shape = AppRadius.ButtonShape,
-                  border = BorderStroke(1.dp, if (activeSubtitleItem != null) AppColors.Accent else AppColors.Border),
-                  modifier = Modifier
-                    .size(48.dp)
-                    .testTag("btn_webview_bottom_subtitles")
-                ) {
-                  Box(contentAlignment = Alignment.Center) {
-                    Icon(
-                      imageVector = Icons.Default.Subtitles,
-                      contentDescription = "الترجمة",
-                      tint = if (activeSubtitleItem != null) AppColors.Accent else AppColors.TextPrimary,
-                      modifier = Modifier.size(20.dp)
-                    )
+                  // Bottom Row (Action Controls): Play/Pause, -10s, +10s, Subtitles, Settings Gear ⚙️
+                  Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceEvenly
+                  ) {
+                    // Play / Pause button
+                    Surface(
+                      onClick = {
+                        webControlsAutoHideNonce += 1
+                        isWebVideoPaused = !isWebVideoPaused
+                        evaluateOnWebViewVideo("if (v.paused) { v.play(); } else { v.pause(); }")
+                      },
+                      color = AppColors.Accent,
+                      shape = AppRadius.ButtonShape,
+                      modifier = Modifier
+                        .size(46.dp)
+                        .testTag("btn_webview_play_pause")
+                    ) {
+                      Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                          imageVector = if (isWebVideoPaused) Icons.Default.PlayArrow else Icons.Default.Pause,
+                          contentDescription = if (isWebVideoPaused) "تشغيل" else "إيقاف مؤقت",
+                          tint = Color.Black,
+                          modifier = Modifier.size(22.dp)
+                        )
+                      }
+                    }
+
+                    // -10s button
+                    Surface(
+                      onClick = {
+                        webControlsAutoHideNonce += 1
+                        webVideoCurrentTimeMs = (webVideoCurrentTimeMs - 10_000L).coerceAtLeast(0L)
+                        evaluateOnWebViewVideo("v.currentTime = Math.max(0, (v.currentTime || 0) - 10);")
+                      },
+                      color = AppColors.SurfaceAlt,
+                      shape = AppRadius.ButtonShape,
+                      border = BorderStroke(1.dp, AppColors.Border),
+                      modifier = Modifier
+                        .size(46.dp)
+                        .testTag("btn_webview_rewind_10s")
+                    ) {
+                      Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                          imageVector = Icons.Default.Replay10,
+                          contentDescription = "رجوع 10 ثواني",
+                          tint = AppColors.TextPrimary,
+                          modifier = Modifier.size(20.dp)
+                        )
+                      }
+                    }
+
+                    // +10s button
+                    Surface(
+                      onClick = {
+                        webControlsAutoHideNonce += 1
+                        val maxDur = if (webVideoDurationMs > 0L) webVideoDurationMs else Long.MAX_VALUE
+                        webVideoCurrentTimeMs = (webVideoCurrentTimeMs + 10_000L).coerceAtMost(maxDur)
+                        evaluateOnWebViewVideo("v.currentTime = Math.min(v.duration || 999999, (v.currentTime || 0) + 10);")
+                      },
+                      color = AppColors.SurfaceAlt,
+                      shape = AppRadius.ButtonShape,
+                      border = BorderStroke(1.dp, AppColors.Border),
+                      modifier = Modifier
+                        .size(46.dp)
+                        .testTag("btn_webview_forward_10s")
+                    ) {
+                      Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                          imageVector = Icons.Default.Forward10,
+                          contentDescription = "تقديم 10 ثواني",
+                          tint = AppColors.TextPrimary,
+                          modifier = Modifier.size(20.dp)
+                        )
+                      }
+                    }
+
+                    // Subtitles button
+                    Surface(
+                      onClick = {
+                        webControlsAutoHideNonce += 1
+                        showSubtitlesDialog = true
+                      },
+                      color = AppColors.SurfaceAlt,
+                      shape = AppRadius.ButtonShape,
+                      border = BorderStroke(1.dp, if (activeSubtitleItem != null) AppColors.Accent else AppColors.Border),
+                      modifier = Modifier
+                        .size(46.dp)
+                        .testTag("btn_webview_bottom_subtitles")
+                    ) {
+                      Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                          imageVector = Icons.Default.Subtitles,
+                          contentDescription = "الترجمة",
+                          tint = if (activeSubtitleItem != null) AppColors.Accent else AppColors.TextPrimary,
+                          modifier = Modifier.size(20.dp)
+                        )
+                      }
+                    }
+
+                    // Settings Gear (⚙️) button opening the unified settings sheet
+                    Surface(
+                      onClick = {
+                        webControlsAutoHideNonce += 1
+                        showWebGearSettingsSheet = true
+                      },
+                      color = AppColors.SurfaceAlt,
+                      shape = AppRadius.ButtonShape,
+                      border = BorderStroke(1.dp, AppColors.Accent),
+                      modifier = Modifier
+                        .size(46.dp)
+                        .testTag("btn_webview_bottom_settings_gear")
+                    ) {
+                      Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                          imageVector = Icons.Default.Settings,
+                          contentDescription = "إعدادات المشغل والسيرفرات",
+                          tint = AppColors.Accent,
+                          modifier = Modifier.size(21.dp)
+                        )
+                      }
+                    }
                   }
                 }
-
-                // Settings Gear (⚙️) button opening the unified settings sheet
-                Surface(
-                  onClick = {
-                    webControlsAutoHideNonce += 1
-                    showWebGearSettingsSheet = true
-                  },
-                  color = AppColors.SurfaceAlt,
-                  shape = AppRadius.ButtonShape,
-                  border = BorderStroke(1.dp, AppColors.Accent),
+              } else {
+                Row(
                   modifier = Modifier
-                    .size(48.dp)
-                    .testTag("btn_webview_bottom_settings_gear")
+                    .fillMaxWidth()
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                  Box(contentAlignment = Alignment.Center) {
-                    Icon(
-                      imageVector = Icons.Default.Settings,
-                      contentDescription = "إعدادات المشغل والسيرفرات",
-                      tint = AppColors.Accent,
-                      modifier = Modifier.size(21.dp)
+                  // Play / Pause button
+                  Surface(
+                    onClick = {
+                      webControlsAutoHideNonce += 1
+                      isWebVideoPaused = !isWebVideoPaused
+                      evaluateOnWebViewVideo("if (v.paused) { v.play(); } else { v.pause(); }")
+                    },
+                    color = AppColors.Accent,
+                    shape = AppRadius.ButtonShape,
+                    modifier = Modifier
+                      .size(48.dp)
+                      .testTag("btn_webview_play_pause")
+                  ) {
+                    Box(contentAlignment = Alignment.Center) {
+                      Icon(
+                        imageVector = if (isWebVideoPaused) Icons.Default.PlayArrow else Icons.Default.Pause,
+                        contentDescription = if (isWebVideoPaused) "تشغيل" else "إيقاف مؤقت",
+                        tint = Color.Black,
+                        modifier = Modifier.size(22.dp)
+                      )
+                    }
+                  }
+
+                  // -10s button
+                  Surface(
+                    onClick = {
+                      webControlsAutoHideNonce += 1
+                      webVideoCurrentTimeMs = (webVideoCurrentTimeMs - 10_000L).coerceAtLeast(0L)
+                      evaluateOnWebViewVideo("v.currentTime = Math.max(0, (v.currentTime || 0) - 10);")
+                    },
+                    color = AppColors.SurfaceAlt,
+                    shape = AppRadius.ButtonShape,
+                    border = BorderStroke(1.dp, AppColors.Border),
+                    modifier = Modifier
+                      .size(48.dp)
+                      .testTag("btn_webview_rewind_10s")
+                  ) {
+                    Box(contentAlignment = Alignment.Center) {
+                      Icon(
+                        imageVector = Icons.Default.Replay10,
+                        contentDescription = "رجوع 10 ثواني",
+                        tint = AppColors.TextPrimary,
+                        modifier = Modifier.size(20.dp)
+                      )
+                    }
+                  }
+
+                  // +10s button
+                  Surface(
+                    onClick = {
+                      webControlsAutoHideNonce += 1
+                      val maxDur = if (webVideoDurationMs > 0L) webVideoDurationMs else Long.MAX_VALUE
+                      webVideoCurrentTimeMs = (webVideoCurrentTimeMs + 10_000L).coerceAtMost(maxDur)
+                      evaluateOnWebViewVideo("v.currentTime = Math.min(v.duration || 999999, (v.currentTime || 0) + 10);")
+                    },
+                    color = AppColors.SurfaceAlt,
+                    shape = AppRadius.ButtonShape,
+                    border = BorderStroke(1.dp, AppColors.Border),
+                    modifier = Modifier
+                      .size(48.dp)
+                      .testTag("btn_webview_forward_10s")
+                  ) {
+                    Box(contentAlignment = Alignment.Center) {
+                      Icon(
+                        imageVector = Icons.Default.Forward10,
+                        contentDescription = "تقديم 10 ثواني",
+                        tint = AppColors.TextPrimary,
+                        modifier = Modifier.size(20.dp)
+                      )
+                    }
+                  }
+
+                  // Live Seekbar flanked by single-line non-wrapping timestamps
+                  Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                  ) {
+                    Text(
+                      text = currentTimestampLabel,
+                      color = AppColors.TextSecondary,
+                      fontSize = 11.sp,
+                      fontWeight = FontWeight.SemiBold,
+                      maxLines = 1,
+                      softWrap = false
                     )
+                    Slider(
+                      value = sliderFraction,
+                      onValueChange = { frac ->
+                        webControlsAutoHideNonce += 1
+                        if (webVideoDurationMs > 0L) {
+                          val targetMs = (frac * safeDurationMs).toLong().coerceIn(0L, safeDurationMs)
+                          webVideoCurrentTimeMs = targetMs
+                          val targetSec = targetMs / 1000.0
+                          evaluateOnWebViewVideo("v.currentTime = $targetSec;")
+                        }
+                      },
+                      colors = SliderDefaults.colors(
+                        thumbColor = AppColors.Accent,
+                        activeTrackColor = AppColors.Accent,
+                        inactiveTrackColor = AppColors.Border
+                      ),
+                      modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 28.dp)
+                        .testTag("webview_player_seekbar")
+                    )
+                    Text(
+                      text = durationTimestampLabel,
+                      color = AppColors.TextSecondary,
+                      fontSize = 11.sp,
+                      fontWeight = FontWeight.SemiBold,
+                      maxLines = 1,
+                      softWrap = false
+                    )
+                  }
+
+                  // Subtitles button
+                  Surface(
+                    onClick = {
+                      webControlsAutoHideNonce += 1
+                      showSubtitlesDialog = true
+                    },
+                    color = AppColors.SurfaceAlt,
+                    shape = AppRadius.ButtonShape,
+                    border = BorderStroke(1.dp, if (activeSubtitleItem != null) AppColors.Accent else AppColors.Border),
+                    modifier = Modifier
+                      .size(48.dp)
+                      .testTag("btn_webview_bottom_subtitles")
+                  ) {
+                    Box(contentAlignment = Alignment.Center) {
+                      Icon(
+                        imageVector = Icons.Default.Subtitles,
+                        contentDescription = "الترجمة",
+                        tint = if (activeSubtitleItem != null) AppColors.Accent else AppColors.TextPrimary,
+                        modifier = Modifier.size(20.dp)
+                      )
+                    }
+                  }
+
+                  // Settings Gear (⚙️) button opening the unified settings sheet
+                  Surface(
+                    onClick = {
+                      webControlsAutoHideNonce += 1
+                      showWebGearSettingsSheet = true
+                    },
+                    color = AppColors.SurfaceAlt,
+                    shape = AppRadius.ButtonShape,
+                    border = BorderStroke(1.dp, AppColors.Accent),
+                    modifier = Modifier
+                      .size(48.dp)
+                      .testTag("btn_webview_bottom_settings_gear")
+                  ) {
+                    Box(contentAlignment = Alignment.Center) {
+                      Icon(
+                        imageVector = Icons.Default.Settings,
+                        contentDescription = "إعدادات المشغل والسيرفرات",
+                        tint = AppColors.Accent,
+                        modifier = Modifier.size(21.dp)
+                      )
+                    }
                   }
                 }
               }
@@ -4093,17 +4277,54 @@ fun MainScreen(
 
                   Spacer(modifier = Modifier.width(8.dp))
 
-                  Text(
-                    text = standardizedMediaInfo.displayTitle.ifBlank {
-                      standardizedMediaInfo.cleanTitle.ifBlank { activePortal.displayNameArabic }
-                    }.toWesternDigits(),
-                    color = AppColors.TextPrimary,
-                    fontSize = 15.5.sp,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f)
-                  )
+                  val selectedServerName = activeServerName.trim().ifBlank {
+                    seriesStructure.watchServers.firstOrNull {
+                      it.embedUrl == currentUrl || it.embedUrl == activeEmbedRefererUrl
+                    }?.name ?: "تلقائي"
+                  }
+                  val extractedDirectHost = remember(playNativeVideoUrl) {
+                    val streamUrl = playNativeVideoUrl.orEmpty().trim()
+                    if (streamUrl.isNotBlank()) {
+                      try {
+                        java.net.URI(streamUrl).host?.removePrefix("www.")?.takeIf { it.isNotBlank() }
+                      } catch (_: Exception) {
+                        null
+                      }
+                    } else {
+                      null
+                    }
+                  }
+                  val activeSourceServerSubtitle = buildString {
+                    append("${activePortal.displayNameArabic} • $selectedServerName")
+                    if (!extractedDirectHost.isNullOrBlank()) {
+                      append(" • $extractedDirectHost")
+                    }
+                  }.toWesternDigits()
+
+                  Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(1.dp)
+                  ) {
+                    Text(
+                      text = standardizedMediaInfo.displayTitle.ifBlank {
+                        standardizedMediaInfo.cleanTitle.ifBlank { activePortal.displayNameArabic }
+                      }.toWesternDigits(),
+                      color = AppColors.TextPrimary,
+                      fontSize = 15.5.sp,
+                      fontWeight = FontWeight.Bold,
+                      maxLines = 1,
+                      overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                      text = activeSourceServerSubtitle,
+                      color = AppColors.Accent.copy(alpha = 0.85f),
+                      fontSize = 11.sp,
+                      fontWeight = FontWeight.Medium,
+                      maxLines = 1,
+                      overflow = TextOverflow.Ellipsis,
+                      modifier = Modifier.testTag("top_bar_active_source_server_subtitle")
+                    )
+                  }
 
                   Spacer(modifier = Modifier.width(8.dp))
 

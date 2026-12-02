@@ -2580,20 +2580,23 @@ class SearchAndSubtitlesService {
             addServerIfValid("Flixer HD Direct Player (S${s}E${e})", "https://flixer.gd/watch/tv/$finalFlixerId/$s/$e", "HD 1080p", true)
           }
         } else if (extractedTmdbId != null) {
-          // For WatchSeries, ensure Flixer Direct, VidLink Pro, and VidSrc Pro are prioritized ahead of any raw watchseries.bar iframe
-          val preExistingServers = if (portal == StreamingPortal.WATCH_SERIES && watchServers.isNotEmpty()) {
+          // For WatchSeries & FMovies, prioritize BingeAPI (#1), VidFast (#2), Flixer Direct, VidLink Pro, and VidSrc.xyz ahead of pre-existing iframes
+          val preExistingServers = if ((portal == StreamingPortal.WATCH_SERIES || portal == StreamingPortal.F_MOVIES) && watchServers.isNotEmpty()) {
             val copy = watchServers.toList()
             watchServers.clear()
+            seenEmbedUrls.clear()
             copy
           } else {
             emptyList()
           }
           if (resolvedMediaType == "movie") {
-            addServerIfValid("Flixer HD Direct Player", "https://flixer.gd/watch/movie/$extractedTmdbId", "HD 1080p", true)
-            addServerIfValid("مشغل VidLink الذكي (تعدد الجودات + ترجمة)", "https://vidlink.pro/movie/$extractedTmdbId?primaryColor=E50914&autoplay=true", "1080p / 720p / 360p", true)
-            addServerIfValid("مشغل VidSrc Pro النظيف", "https://vidsrc.cc/v2/embed/movie/$extractedTmdbId", "Auto / 1080p / 480p", true)
-            addServerIfValid("مشغل SuperEmbed المتعدد", "https://multiembed.mov/?video_id=$extractedTmdbId&tmdb=1", "Full HD / SD")
-            addServerIfValid("مشغل 2Embed العالمي", "https://www.2embed.cc/embed/$extractedTmdbId", "Multi-Server HD")
+            addServerIfValid("BingeAPI (Ad-Free 12-Server Auto-Failover)", "https://bingeapi.st/embed/movie/$extractedTmdbId", "Ad-Free 1080p", true)
+            addServerIfValid("VidFast HD Player", "https://vidfast.pro/movie/$extractedTmdbId", "Fast HD 1080p", true)
+            addServerIfValid("Flixer Direct", "https://flixer.gd/watch/movie/$extractedTmdbId", "HD 1080p", true)
+            addServerIfValid("VidLink Pro", "https://vidlink.pro/movie/$extractedTmdbId?primaryColor=E50914&autoplay=true", "1080p / 720p / 360p", true)
+            addServerIfValid("VidSrc.xyz", "https://vidsrc.xyz/embed/movie/$extractedTmdbId", "Auto / 1080p / 480p", true)
+            addServerIfValid("مشغل SuperEmbed المتعدد", "https://multiembed.mov/?video_id=$extractedTmdbId&tmdb=1", "Full HD / SD", true)
+            addServerIfValid("مشغل 2Embed العالمي", "https://www.2embed.cc/embed/$extractedTmdbId", "Multi-Server HD", true)
           } else {
             var numSeasonsOnTmdb = resolvedSeasonNum.coerceAtLeast(1)
             var slug = "series"
@@ -2646,14 +2649,16 @@ class SearchAndSubtitlesService {
             val s = resolvedSeasonNum.coerceIn(1, maxOf(1, numSeasonsOnTmdb))
             val maxAvailableEp = if (episodes.isNotEmpty()) episodes.maxOf { it.episodeNumber }.coerceAtLeast(1) else 100
             val e = rawEpNum.coerceIn(1, maxAvailableEp)
-            addServerIfValid("Flixer HD Direct Player (S${s}E${e})", "https://flixer.gd/watch/tv/$extractedTmdbId/$s/$e", "HD 1080p", true)
-            addServerIfValid("مشغل VidLink الذكي (S${s}E${e})", "https://vidlink.pro/tv/$extractedTmdbId/$s/$e?primaryColor=E50914&autoplay=true", "1080p / 720p / 360p", true)
-            addServerIfValid("مشغل VidSrc Pro النظيف (S${s}E${e})", "https://vidsrc.cc/v2/embed/tv/$extractedTmdbId/$s/$e", "Auto / 1080p / 480p", true)
-            addServerIfValid("مشغل SuperEmbed المتعدد (S${s}E${e})", "https://multiembed.mov/?video_id=$extractedTmdbId&tmdb=1&s=$s&e=$e", "Full HD / SD")
-            addServerIfValid("مشغل 2Embed العالمي (S${s}E${e})", "https://www.2embed.cc/embedtv/$extractedTmdbId&s=$s&e=$e", "Multi-Server HD")
+            addServerIfValid("BingeAPI (Ad-Free 12-Server Auto-Failover) (S${s}E${e})", "https://bingeapi.st/embed/tv/$extractedTmdbId/$s/$e", "Ad-Free 1080p", true)
+            addServerIfValid("VidFast HD Player (S${s}E${e})", "https://vidfast.pro/tv/$extractedTmdbId/$s/$e", "Fast HD 1080p", true)
+            addServerIfValid("Flixer Direct (S${s}E${e})", "https://flixer.gd/watch/tv/$extractedTmdbId/$s/$e", "HD 1080p", true)
+            addServerIfValid("VidLink Pro (S${s}E${e})", "https://vidlink.pro/tv/$extractedTmdbId/$s/$e?primaryColor=E50914&autoplay=true", "1080p / 720p / 360p", true)
+            addServerIfValid("VidSrc.xyz (S${s}E${e})", "https://vidsrc.xyz/embed/tv/$extractedTmdbId/$s-$e", "Auto / 1080p / 480p", true)
+            addServerIfValid("مشغل SuperEmbed المتعدد (S${s}E${e})", "https://multiembed.mov/?video_id=$extractedTmdbId&tmdb=1&s=$s&e=$e", "Full HD / SD", true)
+            addServerIfValid("مشغل 2Embed العالمي (S${s}E${e})", "https://www.2embed.cc/embedtv/$extractedTmdbId&s=$s&e=$e", "Multi-Server HD", true)
           }
           for (srv in preExistingServers) {
-            if (watchServers.none { it.embedUrl == srv.embedUrl }) {
+            if (watchServers.none { it.embedUrl == srv.embedUrl } && seenEmbedUrls.add(srv.embedUrl)) {
               watchServers.add(srv.copy(id = "srv_${watchServers.size + 1}"))
             }
           }
@@ -2663,7 +2668,7 @@ class SearchAndSubtitlesService {
       AppDiagnosticsLogger.log("Scraper", "Fast scrape exception on $normalizedWatchUrl: ${e.message}")
     }
 
-    // Always add the normalized portal watch page itself as a server option (for FMovies, mark isDirect = true so it opens directly as a WebView player server)
+    // Always add the normalized portal watch page itself as a server option (keep native watchseries.bar with isDirect = false selectable in the server list)
     if (portal == StreamingPortal.F_MOVIES) {
       addServerIfValid(
         name = "FMovies Direct WebView Player",
@@ -3167,7 +3172,9 @@ class SearchAndSubtitlesService {
 
   private fun isDynamicSpaEmbed(url: String): Boolean {
     val l = url.lowercase()
-    return l.contains("vidlink.pro") ||
+    return l.contains("bingeapi.") ||
+        l.contains("vidfast.") ||
+        l.contains("vidlink.pro") ||
         l.contains("vidsrc.") ||
         l.contains("2embed.") ||
         l.contains("multiembed.") ||
@@ -3860,7 +3867,9 @@ class SearchAndSubtitlesService {
       host.contains("filelions") -> "FileLions"
       host.contains("streamtape") -> "StreamTape"
       host.contains("mp4upload") -> "Mp4Upload"
-      host.contains("vidsrc") -> "VidSrc Pro"
+      host.contains("bingeapi") -> "BingeAPI Auto-Failover"
+      host.contains("vidfast") -> "VidFast HD"
+      host.contains("vidsrc") -> "VidSrc.xyz"
       host.contains("vidlink") -> "VidLink Pro"
       pathOnly.contains("/video-embed-page") -> "SpacePower Player"
       pathOnly.endsWith(".m3u8") -> "HLS Stream"

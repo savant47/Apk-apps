@@ -1,6 +1,7 @@
 package com.example.data.db
 
 import android.content.Context
+import android.os.Build
 import android.util.Base64
 import androidx.room.Dao
 import androidx.room.Database
@@ -203,17 +204,22 @@ object PasswordSecurity {
   ): Pair<String, ByteArray> {
     val chars = password.toCharArray()
     val spec = PBEKeySpec(chars, saltBytes, iterations, keyLengthBits)
+    val preferredAlg = if (!forceSha1 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+      JCE_ALG_SHA256
+    } else {
+      JCE_ALG_SHA1
+    }
     return try {
-      if (!forceSha1 && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+      if (preferredAlg == JCE_ALG_SHA256) {
         try {
-          val skf = SecretKeyFactory.getInstance(JCE_ALG_SHA256)
+          val skf = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
           return HASH_PREFIX_SHA256 to skf.generateSecret(spec).encoded
         } catch (_: NoSuchAlgorithmException) {
-          // API <= 25 (e.g., Android 7.1.2) does not ship PBKDF2WithHmacSHA256 -> fall back to PBKDF2WithHmacSHA1
+          // API < 26 (e.g., Android 7.1.2 SDK 25) does not ship PBKDF2WithHmacSHA256 -> fall back to PBKDF2WithHmacSHA1
         }
       }
       try {
-        val skfSha1 = SecretKeyFactory.getInstance(JCE_ALG_SHA1)
+        val skfSha1 = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA1")
         HASH_PREFIX_SHA1 to skfSha1.generateSecret(spec).encoded
       } catch (_: GeneralSecurityException) {
         HASH_PREFIX_SHA256 to pbkdf2HmacSha256Fallback(chars, saltBytes, iterations, keyLengthBits / 8)
@@ -236,17 +242,21 @@ object PasswordSecurity {
     return try {
       when (algorithmPrefix) {
         HASH_PREFIX_SHA1 -> {
-          SecretKeyFactory.getInstance(JCE_ALG_SHA1).generateSecret(spec).encoded
+          SecretKeyFactory.getInstance("PBKDF2WithHmacSHA1").generateSecret(spec).encoded
         }
         else -> {
-          if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             try {
-              SecretKeyFactory.getInstance(JCE_ALG_SHA256).generateSecret(spec).encoded
+              SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec).encoded
             } catch (_: GeneralSecurityException) {
               pbkdf2HmacSha256Fallback(chars, saltBytes, iterations, keyLengthBits / 8)
             }
           } else {
-            pbkdf2HmacSha256Fallback(chars, saltBytes, iterations, keyLengthBits / 8)
+            try {
+              SecretKeyFactory.getInstance("PBKDF2WithHmacSHA1").generateSecret(spec).encoded
+            } catch (_: GeneralSecurityException) {
+              pbkdf2HmacSha256Fallback(chars, saltBytes, iterations, keyLengthBits / 8)
+            }
           }
         }
       }
