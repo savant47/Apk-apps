@@ -516,36 +516,6 @@ class TvWebViewClient(
     }
   }
 
-  @Deprecated("Deprecated in Java")
-  override fun onReceivedError(
-    view: WebView?,
-    errorCode: Int,
-    description: String?,
-    failingUrl: String?
-  ) {
-    super.onReceivedError(view, errorCode, description, failingUrl)
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) return
-    val failedUrl = failingUrl ?: return
-    val desc = description ?: "net::ERR_FAILED"
-    val descLower = desc.lowercase()
-    if (descLower.contains("err_blocked_by_orb") ||
-        descLower.contains("err_aborted") ||
-        descLower.contains("err_unknown_url_scheme")
-    ) {
-      return
-    }
-    if (shouldReportLoadFailureUrl(failedUrl, true)) {
-      AppDiagnosticsLogger.log(
-        "WebViewError",
-        "Legacy load error on server ($failedUrl): code=$errorCode, desc=$desc",
-        isError = true
-      )
-      view?.post {
-        onServerLoadIssueCallback?.invoke(failedUrl, false, "$desc ($errorCode)")
-      } ?: onServerLoadIssueCallback?.invoke(failedUrl, false, "$desc ($errorCode)")
-    }
-  }
-
   override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
     val didCrash = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
       try {

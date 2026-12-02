@@ -1365,8 +1365,8 @@ fun MainScreen(
     )
     val nextServer = SearchAndSubtitlesService.pickNextHealthyServer(
       servers = seriesStructure.watchServers,
-      currentFailedEmbedUrl = activeEmbed,
-      alreadyTriedUrls = failedServerEmbedUrls
+      currentEmbedUrl = activeEmbed,
+      triedUrlsInSession = failedServerEmbedUrls
     )
     if (nextServer != null) {
       AppDiagnosticsLogger.log(
@@ -3106,7 +3106,7 @@ fun MainScreen(
           Surface(
             color = AppColors.Surface.copy(alpha = 0.94f),
             shape = AppRadius.CardShape,
-            border = BorderStroke(1.dp, AppColors.Warning),
+            border = BorderStroke(1.dp, AppColors.Danger),
             modifier = Modifier
               .align(Alignment.TopCenter)
               .padding(top = 62.dp, start = 14.dp, end = 14.dp)
@@ -3119,7 +3119,7 @@ fun MainScreen(
             ) {
               Text(
                 text = statusMsg,
-                color = AppColors.Warning,
+                color = AppColors.Danger,
                 fontSize = 13.sp,
                 fontWeight = FontWeight.Bold
               )
