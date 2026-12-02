@@ -81,11 +81,122 @@ class SearchAndSubtitlesService {
   private var cachedCatalogTimestampMs: Long = 0L
 
   private fun safeGetWebViewCookie(url: String): String {
-    if (!com.example.AppRuntimeMemoryGuard.hasWebViewBeenCreated) return ""
     return try {
-      android.webkit.CookieManager.getInstance()?.getCookie(url) ?: ""
+      android.webkit.CookieManager.getInstance()?.getCookie(url).orEmpty()
     } catch (_: Throwable) {
       ""
+    }
+  }
+
+  private suspend fun fetchRenderedHtmlViaHeadlessWebView(
+    targetUrl: String,
+    refererUrl: String = "",
+    timeoutMs: Long = 5_000L
+  ): String = withContext(Dispatchers.Main) {
+    val appCtx = com.example.AppRuntimeMemoryGuard.appContext ?: return@withContext ""
+    var webView: android.webkit.WebView? = null
+    var pageFinished = false
+    var latestHtml = ""
+    try {
+      com.example.AppRuntimeMemoryGuard.markWebViewCreated()
+      val wv = android.webkit.WebView(appCtx)
+      webView = wv
+      wv.settings.apply {
+        javaScriptEnabled = true
+        domStorageEnabled = true
+        loadsImagesAutomatically = false
+        blockNetworkImage = true
+        mediaPlaybackRequiresUserGesture = true
+        userAgentString = desktopUserAgent
+        mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+      }
+      try {
+        val cm = android.webkit.CookieManager.getInstance()
+        cm.setAcceptCookie(true)
+        cm.setAcceptThirdPartyCookies(wv, true)
+      } catch (_: Throwable) {}
+
+      wv.webViewClient = object : android.webkit.WebViewClient() {
+        override fun onPageFinished(view: android.webkit.WebView?, url: String?) {
+          pageFinished = true
+        }
+
+        override fun onReceivedSslError(
+          view: android.webkit.WebView?,
+          handler: android.webkit.SslErrorHandler?,
+          error: android.net.http.SslError?
+        ) {
+          handler?.proceed()
+        }
+
+        override fun onRenderProcessGone(
+          view: android.webkit.WebView?,
+          detail: android.webkit.RenderProcessGoneDetail?
+        ): Boolean {
+          pageFinished = true
+          return true
+        }
+      }
+
+      val headers = mutableMapOf(
+        "Accept-Language" to "ar,en-US;q=0.9,en;q=0.8"
+      )
+      if (refererUrl.isNotBlank()) {
+        headers["Referer"] = refererUrl
+      }
+      wv.loadUrl(targetUrl, headers)
+
+      val startMs = System.currentTimeMillis()
+      while (System.currentTimeMillis() - startMs < timeoutMs) {
+        kotlinx.coroutines.delay(350L)
+        val snapshot = kotlinx.coroutines.suspendCancellableCoroutine<String> { cont ->
+          try {
+            wv.evaluateJavascript(
+              "(function(){return document && document.documentElement ? document.documentElement.outerHTML : '';})();"
+            ) { rawJson ->
+              val decoded = try {
+                if (!rawJson.isNullOrBlank() && rawJson != "null") {
+                  org.json.JSONTokener(rawJson).nextValue()?.toString().orEmpty()
+                } else ""
+              } catch (_: Throwable) { "" }
+              if (cont.isActive) cont.resume(decoded) {}
+            }
+          } catch (_: Throwable) {
+            if (cont.isActive) cont.resume("") {}
+          }
+        }
+        if (snapshot.isNotBlank()) {
+          latestHtml = snapshot
+          val lower = snapshot.lowercase()
+          val hasCards = lower.contains("/film/") ||
+            lower.contains("/serie/") ||
+            lower.contains("/season/") ||
+            lower.contains("movieitem") ||
+            lower.contains("blockitem")
+          val isCfChallenge = lower.contains("just a moment...") ||
+            lower.contains("cf-browser-verification") ||
+            lower.contains("/cdn-cgi/challenge-platform")
+          if (hasCards || (pageFinished && !isCfChallenge && snapshot.length > 1500)) {
+            break
+          }
+        }
+      }
+      try {
+        android.webkit.CookieManager.getInstance().flush()
+      } catch (_: Throwable) {}
+      latestHtml
+    } catch (e: Throwable) {
+      AppDiagnosticsLogger.log("HeadlessWebView", "Headless fetch failed for $targetUrl: ${e.message}")
+      latestHtml
+    } finally {
+      try {
+        webView?.stopLoading()
+        webView?.loadUrl("about:blank")
+        webView?.clearHistory()
+        webView?.removeAllViews()
+        webView?.destroy()
+      } catch (_: Throwable) {}
+      webView = null
     }
   }
 
@@ -481,95 +592,118 @@ class SearchAndSubtitlesService {
     val url = "https://ww.fmoviess.org/search/?q=$encodedQuery"
     val chromeAndroidUa = "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Mobile Safari/537.36"
     var statusStr = "ERR"
+    val seenUrls = mutableSetOf<String>()
+
+    fun parseFMoviesHtml(html: String, baseUri: String) {
+      if (html.isBlank()) return
+      val doc = Jsoup.parse(html, baseUri)
+      val anchors = doc.select("a[href*='/film/'], a[href*='/serie/'], a[href*='/season/'], a[href*='/movie/'], a[href*='/tv/']")
+      val cardMap = linkedMapOf<String, Pair<String, String>>()
+
+      for (aTag in anchors) {
+        val rawHref = aTag.attr("href").trim()
+        if (rawHref.isBlank() || rawHref.contains("/home") || rawHref.contains("/search") || rawHref.contains("/genre") || rawHref.contains("/country") || rawHref.contains("/filter")) continue
+        val lowerHref = rawHref.lowercase()
+        if (!lowerHref.contains("/film/") && !lowerHref.contains("/serie/") && !lowerHref.contains("/season/") && !lowerHref.contains("/movie/") && !lowerHref.contains("/tv/")) continue
+
+        val absoluteLink = when {
+          rawHref.startsWith("http", ignoreCase = true) -> rawHref
+          rawHref.startsWith("//") -> "https:$rawHref"
+          rawHref.startsWith("/") -> "https://ww.fmoviess.org$rawHref"
+          else -> "https://ww.fmoviess.org/$rawHref"
+        }
+        val normKey = absoluteLink.trimEnd('/')
+
+        val imgTag = aTag.selectFirst("img") ?: aTag.parent()?.selectFirst("img") ?: aTag.parent()?.parent()?.selectFirst("img")
+        val posterUrl = imgTag?.attr("data-src")?.trim().orEmpty()
+          .ifBlank { imgTag?.attr("data-original")?.trim().orEmpty() }
+          .ifBlank { imgTag?.attr("abs:src")?.trim().orEmpty() }
+          .ifBlank { imgTag?.attr("src")?.trim().orEmpty() }
+        val absolutePoster = when {
+          posterUrl.startsWith("http") -> posterUrl
+          posterUrl.startsWith("//") -> "https:$posterUrl"
+          posterUrl.startsWith("/") -> "https://ww.fmoviess.org$posterUrl"
+          else -> ""
+        }
+
+        val candidateTitle = cleanHtmlEntities(
+          aTag.attr("title").trim().orEmpty()
+            .ifBlank { imgTag?.attr("alt")?.trim().orEmpty() }
+            .ifBlank { aTag.selectFirst("h2, h3, h1, span, .title, .film-name")?.text()?.trim().orEmpty() }
+            .ifBlank { aTag.parent()?.selectFirst("h2, h3, h1, span, .title, .film-name")?.text()?.trim().orEmpty() }
+            .ifBlank { aTag.text().trim().orEmpty() }
+        )
+
+        val existing = cardMap[normKey]
+        val bestTitle = if (!existing?.first.isNullOrBlank()) existing!!.first else candidateTitle
+        val bestPoster = if (!existing?.second.isNullOrBlank()) existing!!.second else absolutePoster
+        cardMap[normKey] = bestTitle to bestPoster
+      }
+
+      for ((normLink, pair) in cardMap) {
+        if (results.size >= 25) break
+        var (title, poster) = pair
+        if (title.isBlank() || title.equals("watch", ignoreCase = true) || title.equals("play", ignoreCase = true)) {
+          val slug = normLink.substringAfter("/film/").substringBefore("/").replace(Regex("-[0-9]{5,}$"), "")
+          title = slug.split("-").filter { it.isNotBlank() }.joinToString(" ") { part ->
+            part.replaceFirstChar { if (it.isLowerCase()) it.titlecase(java.util.Locale.ENGLISH) else it.toString() }
+          }
+        }
+        if (title.isBlank() || title.length <= 1) continue
+        if (!seenUrls.add(normLink)) continue
+
+        val finalPoster = poster.ifBlank { "https://images.unsplash.com/photo-1574375927938-d5a98e8ffe85?w=400&q=80" }
+        val lowerHref = normLink.lowercase()
+        val isSeries = title.contains("season", ignoreCase = true) || lowerHref.contains("season") || lowerHref.contains("/serie") || lowerHref.contains("/tv/") || title.contains("series", ignoreCase = true) || title.contains("tv", ignoreCase = true)
+        results.add(
+          SearchResultItem(
+            id = UUID.randomUUID().toString(),
+            title = title,
+            url = "$normLink/",
+            portal = StreamingPortal.F_MOVIES,
+            posterUrl = finalPoster,
+            type = if (isSeries) "مسلسل (FMovies)" else "فيلم (FMovies)",
+            quality = "HD 1080p",
+            year = Regex("(19|20)[0-9]{2}").find(title)?.value ?: "2024",
+            rating = "8.5"
+          )
+        )
+      }
+    }
 
     try {
-      val request = Request.Builder()
+      val cookieHeader = safeGetWebViewCookie(url).ifBlank { safeGetWebViewCookie("https://ww.fmoviess.org") }
+      val requestBuilder = Request.Builder()
         .url(url)
         .header("User-Agent", chromeAndroidUa)
         .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
         .header("Accept-Language", "en-US,en;q=0.9")
         .header("Referer", "https://ww.fmoviess.org/home/")
-        .build()
+      if (cookieHeader.isNotBlank()) {
+        requestBuilder.header("Cookie", cookieHeader)
+      }
 
-      httpClient.newCall(request).execute().use { response ->
+      httpClient.newCall(requestBuilder.build()).execute().use { response ->
         statusStr = response.code.toString()
         val html = response.body?.string() ?: ""
         if (response.code == 200 && html.isNotBlank()) {
-          val doc = Jsoup.parse(html, url)
-          val anchors = doc.select("a[href*='/film/']")
-          val seenUrls = mutableSetOf<String>()
-          val cardMap = linkedMapOf<String, Pair<String, String>>()
-
-          for (aTag in anchors) {
-            val rawHref = aTag.attr("href").trim()
-            if (rawHref.isBlank() || rawHref.contains("/home") || rawHref.contains("/search") || rawHref.contains("/genre") || rawHref.contains("/country") || rawHref.contains("/filter")) continue
-            val lowerHref = rawHref.lowercase()
-            if (!lowerHref.contains("/film/")) continue
-
-            val absoluteLink = if (rawHref.startsWith("/")) "https://ww.fmoviess.org$rawHref" else rawHref
-            val normKey = absoluteLink.trimEnd('/')
-
-            val imgTag = aTag.selectFirst("img") ?: aTag.parent()?.selectFirst("img") ?: aTag.parent()?.parent()?.selectFirst("img")
-            val posterUrl = imgTag?.attr("data-src")?.trim().orEmpty()
-              .ifBlank { imgTag?.attr("data-original")?.trim().orEmpty() }
-              .ifBlank { imgTag?.attr("abs:src")?.trim().orEmpty() }
-              .ifBlank { imgTag?.attr("src")?.trim().orEmpty() }
-            val absolutePoster = when {
-              posterUrl.startsWith("http") -> posterUrl
-              posterUrl.startsWith("//") -> "https:$posterUrl"
-              posterUrl.startsWith("/") -> "https://ww.fmoviess.org$posterUrl"
-              else -> ""
-            }
-
-            val candidateTitle = cleanHtmlEntities(
-              aTag.attr("title").trim().orEmpty()
-                .ifBlank { imgTag?.attr("alt")?.trim().orEmpty() }
-                .ifBlank { aTag.selectFirst("h2, h3, h1, span, .title, .film-name")?.text()?.trim().orEmpty() }
-                .ifBlank { aTag.parent()?.selectFirst("h2, h3, h1, span, .title, .film-name")?.text()?.trim().orEmpty() }
-                .ifBlank { aTag.text().trim().orEmpty() }
-            )
-
-            val existing = cardMap[normKey]
-            val bestTitle = if (!existing?.first.isNullOrBlank()) existing!!.first else candidateTitle
-            val bestPoster = if (!existing?.second.isNullOrBlank()) existing!!.second else absolutePoster
-            cardMap[normKey] = bestTitle to bestPoster
-          }
-
-          var count = 0
-          for ((normLink, pair) in cardMap) {
-            if (count >= 25) break
-            var (title, poster) = pair
-            if (title.isBlank() || title.equals("watch", ignoreCase = true) || title.equals("play", ignoreCase = true)) {
-              val slug = normLink.substringAfter("/film/").substringBefore("/").replace(Regex("-[0-9]{5,}$"), "")
-              title = slug.split("-").filter { it.isNotBlank() }.joinToString(" ") { part ->
-                part.replaceFirstChar { if (it.isLowerCase()) it.titlecase(java.util.Locale.ENGLISH) else it.toString() }
-              }
-            }
-            if (title.isBlank() || title.length <= 1) continue
-            if (!seenUrls.add(normLink)) continue
-
-            val finalPoster = poster.ifBlank { "https://images.unsplash.com/photo-1574375927938-d5a98e8ffe85?w=400&q=80" }
-            val lowerHref = normLink.lowercase()
-            val isSeries = title.contains("season", ignoreCase = true) || lowerHref.contains("season") || title.contains("series", ignoreCase = true) || title.contains("tv", ignoreCase = true)
-            results.add(
-              SearchResultItem(
-                id = UUID.randomUUID().toString(),
-                title = title,
-                url = "$normLink/",
-                portal = StreamingPortal.F_MOVIES,
-                posterUrl = finalPoster,
-                type = if (isSeries) "مسلسل (FMovies)" else "فيلم (FMovies)",
-                quality = "HD 1080p",
-                year = Regex("(19|20)[0-9]{2}").find(title)?.value ?: "2024",
-                rating = "8.5"
-              )
-            )
-            count++
-          }
+          parseFMoviesHtml(html, url)
         }
       }
     } catch (e: Exception) {
       statusStr = "EX:${e.javaClass.simpleName}"
+    }
+
+    if (results.isEmpty()) {
+      val wvHtml = fetchRenderedHtmlViaHeadlessWebView(
+        targetUrl = url,
+        refererUrl = "https://ww.fmoviess.org/home/",
+        timeoutMs = 5_000L
+      )
+      if (wvHtml.isNotBlank()) {
+        parseFMoviesHtml(wvHtml, url)
+      }
+      statusStr = "$statusStr|WV:${results.size}"
     }
 
     AppDiagnosticsLogger.log("FMoviesSearch", "[FMoviesSearch] status=$statusStr cards=${results.size}", isError = results.isEmpty())
@@ -1419,23 +1553,28 @@ class SearchAndSubtitlesService {
       }
     }
 
-    // 1. Try POST form body (search=$query) to https://egweg1.sbs/
+    // 1. Try POST form body (search=$query) to https://egweg1.sbs/ with WebView CookieManager cookies attached
+    val initialCookie = safeGetWebViewCookie(getUrl).ifBlank { safeGetWebViewCookie(baseOrigin) }
+    var sawHttp403 = false
     try {
       val postBody = FormBody.Builder()
         .add("search", query)
         .add("s", query)
         .build()
-      val postRequest = Request.Builder()
+      val postReqBuilder = Request.Builder()
         .url("$baseOrigin/")
         .post(postBody)
         .header("User-Agent", desktopUserAgent)
         .header("Referer", "$baseOrigin/")
         .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
         .header("Accept-Language", "ar,en-US;q=0.9")
-        .build()
+      if (initialCookie.isNotBlank()) {
+        postReqBuilder.header("Cookie", initialCookie)
+      }
 
-      httpClient.newCall(postRequest).execute().use { response ->
+      httpClient.newCall(postReqBuilder.build()).execute().use { response ->
         statusStr = "POST:${response.code}"
+        if (response.code == 403 || response.code == 503) sawHttp403 = true
         val html = response.body?.string().orEmpty()
         if (response.isSuccessful && html.isNotBlank()) {
           parseEgyDeadHtml(html, response.request.url.toString())
@@ -1448,16 +1587,20 @@ class SearchAndSubtitlesService {
     // 2. Also query GET https://egweg1.sbs/?s=$encodedQuery if POST yielded fewer than 5 results
     if (results.size < 5) {
       try {
-        val getRequest = Request.Builder()
+        val getCookie = safeGetWebViewCookie(getUrl).ifBlank { initialCookie }
+        val getReqBuilder = Request.Builder()
           .url(getUrl)
           .header("User-Agent", desktopUserAgent)
           .header("Referer", "$baseOrigin/")
           .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
           .header("Accept-Language", "ar,en-US;q=0.9")
-          .build()
+        if (getCookie.isNotBlank()) {
+          getReqBuilder.header("Cookie", getCookie)
+        }
 
-        httpClient.newCall(getRequest).execute().use { response ->
+        httpClient.newCall(getReqBuilder.build()).execute().use { response ->
           statusStr = "$statusStr|GET:${response.code}"
+          if (response.code == 403 || response.code == 503) sawHttp403 = true
           val html = response.body?.string().orEmpty()
           if (response.isSuccessful && html.isNotBlank()) {
             parseEgyDeadHtml(html, response.request.url.toString())
@@ -1466,6 +1609,19 @@ class SearchAndSubtitlesService {
       } catch (e: Exception) {
         statusStr = "$statusStr|GET_EX:${e.javaClass.simpleName}"
       }
+    }
+
+    // 3. If EgyDead still returns 403 or 0 cards, fall back to a fast 5s headless WebView HTML fetch
+    if (sawHttp403 || results.isEmpty()) {
+      val renderedHtml = fetchRenderedHtmlViaHeadlessWebView(
+        targetUrl = getUrl,
+        refererUrl = "$baseOrigin/",
+        timeoutMs = 5_000L
+      )
+      if (renderedHtml.isNotBlank()) {
+        parseEgyDeadHtml(renderedHtml, getUrl)
+      }
+      statusStr = "$statusStr|WV:${results.size}"
     }
 
     AppDiagnosticsLogger.log(
@@ -1859,7 +2015,8 @@ class SearchAndSubtitlesService {
           if (hitInitialLoginGate) {
             AppDiagnosticsLogger.log("Scraper", "SpacePowerFan login gate hit on $normalizedWatchUrl -> $resolvedHttpUrl")
             tryRecoverSpacePowerFanServers(normalizedWatchUrl, watchOrigin)
-          } else {
+          } else if (portal != StreamingPortal.WATCH_SERIES) {
+            // For WatchSeries, do not scrape raw watchseries.bar iframes ahead of VidLink Pro / VidSrc Pro
             extractServersFromDocument(doc, watchOrigin)
           }
 
@@ -2355,6 +2512,14 @@ class SearchAndSubtitlesService {
             addServerIfValid("Flixer HD Direct Player (S${s}E${e})", "https://flixer.gd/watch/tv/$finalFlixerId/$s/$e", "HD 1080p", true)
           }
         } else if (extractedTmdbId != null) {
+          // For WatchSeries, ensure VidLink Pro and VidSrc Pro are prioritized ahead of any raw watchseries.bar iframe
+          val preExistingServers = if (portal == StreamingPortal.WATCH_SERIES && watchServers.isNotEmpty()) {
+            val copy = watchServers.toList()
+            watchServers.clear()
+            copy
+          } else {
+            emptyList()
+          }
           if (resolvedMediaType == "movie") {
             addServerIfValid("مشغل VidLink الذكي (تعدد الجودات + ترجمة)", "https://vidlink.pro/movie/$extractedTmdbId?primaryColor=E50914&autoplay=true", "1080p / 720p / 360p")
             addServerIfValid("مشغل VidSrc Pro النظيف", "https://vidsrc.cc/v2/embed/movie/$extractedTmdbId", "Auto / 1080p / 480p")
@@ -2416,6 +2581,11 @@ class SearchAndSubtitlesService {
             addServerIfValid("مشغل VidSrc Pro النظيف (S${s}E${e})", "https://vidsrc.cc/v2/embed/tv/$extractedTmdbId/$s/$e", "Auto / 1080p / 480p")
             addServerIfValid("مشغل SuperEmbed المتعدد (S${s}E${e})", "https://multiembed.mov/?video_id=$extractedTmdbId&tmdb=1&s=$s&e=$e", "Full HD / SD")
             addServerIfValid("مشغل 2Embed العالمي (S${s}E${e})", "https://www.2embed.cc/embedtv/$extractedTmdbId&s=$s&e=$e", "Multi-Server HD")
+          }
+          for (srv in preExistingServers) {
+            if (watchServers.none { it.embedUrl == srv.embedUrl }) {
+              watchServers.add(srv.copy(id = "srv_${watchServers.size + 1}"))
+            }
           }
         }
       }

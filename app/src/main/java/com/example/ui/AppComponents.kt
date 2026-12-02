@@ -889,7 +889,7 @@ fun PlayerOsClockOverlay(
   if (currentTime.isNotBlank()) {
     Column(
       modifier = modifier
-        .padding(12.dp)
+        .padding(horizontal = 4.dp, vertical = 2.dp)
         .background(Color.Black.copy(alpha = 0.25f), RoundedCornerShape(8.dp))
         .padding(horizontal = 10.dp, vertical = 6.dp),
       horizontalAlignment = Alignment.End

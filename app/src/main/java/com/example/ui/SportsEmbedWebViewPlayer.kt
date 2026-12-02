@@ -400,6 +400,33 @@ fun SportsEmbedWebViewPlayer(
       }
     }
 
+    var webResizeMode by remember { mutableStateOf("fit") }
+    val webResizeLabel = when (webResizeMode) {
+      "stretch" -> "ملء"
+      "fill" -> "تكبير"
+      else -> "ملاءمة"
+    }
+    fun applyWebVideoAspectRatio(mode: String) {
+      val cssFit = when (mode) {
+        "stretch" -> "fill"
+        "fill" -> "cover"
+        else -> "contain"
+      }
+      val js = """
+        (function() {
+          try {
+            var vids = document.querySelectorAll('video');
+            for (var i = 0; i < vids.length; i++) {
+              vids[i].style.setProperty('object-fit', '$cssFit', 'important');
+              vids[i].style.setProperty('width', '100%', 'important');
+              vids[i].style.setProperty('height', '100%', 'important');
+            }
+          } catch(e) {}
+        })();
+      """.trimIndent()
+      webViewRef?.evaluateJavascript(js, null)
+    }
+
     if (controlsVisible) {
       // Top locked-down header bar
       Surface(
@@ -441,6 +468,21 @@ fun SportsEmbedWebViewPlayer(
               overflow = TextOverflow.Ellipsis
             )
           }
+
+          AppOutlineButton(
+            text = webResizeLabel,
+            icon = AppIcons.AspectRatio,
+            onClick = {
+              controlsInteractionNonce++
+              webResizeMode = when (webResizeMode) {
+                "fit" -> "stretch"
+                "stretch" -> "fill"
+                else -> "fit"
+              }
+              applyWebVideoAspectRatio(webResizeMode)
+            },
+            testTag = "btn_sports_embed_aspect_ratio"
+          )
 
           AppIconButton(
             icon = AppIcons.EyeOff,

@@ -197,13 +197,19 @@ fun interface ActivityKeyEventCallback {
   fun onDispatchKeyEvent(event: KeyEvent): Boolean
 }
 
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+  is Activity -> this
+  is android.content.ContextWrapper -> baseContext.findActivity()
+  else -> null
+}
+
 @Composable
 fun MainScreen(
   repository: TvPreferencesRepository,
   modifier: Modifier = Modifier
 ) {
   val context = LocalContext.current
-  val activity = context as? Activity
+  val activity = remember(context) { context.findActivity() }
   val configuration = LocalConfiguration.current
   val isPortrait = configuration.orientation == Configuration.ORIENTATION_PORTRAIT
   val scope = rememberCoroutineScope()
@@ -644,6 +650,12 @@ fun MainScreen(
 
   val currentVideoQuality by repository.preferredQualityFlow.collectAsState()
   val currentVideoResizeMode by repository.videoResizeModeFlow.collectAsState()
+  // Default video aspect ratio mode to "fit" (AspectRatioFrameLayout.RESIZE_MODE_FIT) so portrait 1280x720 videos are never stretched/cropped to 3694x2078
+  LaunchedEffect(Unit) {
+    if (repository.getVideoResizeMode() == TvPreferencesRepository.RESIZE_MODE_FILL) {
+      repository.setVideoResizeMode(TvPreferencesRepository.RESIZE_MODE_FIT)
+    }
+  }
   var detectedVideoQualities by remember { mutableStateOf<List<VideoQualityOption>>(emptyList()) }
   var isHomeActive by remember { mutableStateOf(true) }
   var selectedMainTab by remember { mutableStateOf(AppMainTab.ASSER_TV) }
@@ -928,7 +940,7 @@ fun MainScreen(
     isFullscreenVideo = enable
     isBarVisible = !enable
 
-    activity?.let { act ->
+    (activity ?: context.findActivity())?.let { act ->
       val window = act.window
       val insetsController = WindowCompat.getInsetsController(window, window.decorView)
       insetsController.systemBarsBehavior =
@@ -938,11 +950,7 @@ fun MainScreen(
         act.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
       } else {
         insetsController.show(WindowInsetsCompat.Type.systemBars())
-        if (displayMode == AppDisplayMode.TV) {
-          act.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-        } else {
-          act.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-        }
+        act.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
       }
     }
 
@@ -2622,47 +2630,194 @@ fun MainScreen(
           isScrapingSeries &&
           !isWebViewMounted
 
-      // Permanent top-right OSD clock overlay when playing in WebView player
+      // Coordinated Top Overlay Bar when playing in WebView player:
+      // Left = Title Pill (weight(1f) + Ellipsis), Right = [Aspect Ratio: ملاءمة / ملء / تكبير] + [Fullscreen] + [الحلقات] + [Clock] with 8.dp spacing
       if (!isGeneralBrowserSession && !showPrimaryNativePlayer) {
-        PlayerOsClockOverlay(
-          modifier = Modifier
-            .align(Alignment.TopEnd)
-            .testTag("webview_player_os_clock_overlay")
-        )
-      }
+        val webResizeNormalized = TvPreferencesRepository.normalizeVideoResizeMode(currentVideoResizeMode)
+        val webResizeShortLabel = when (webResizeNormalized) {
+          TvPreferencesRepository.RESIZE_MODE_FIT -> "ملاءمة"
+          TvPreferencesRepository.RESIZE_MODE_STRETCH -> "ملء"
+          else -> "تكبير"
+        }
+        fun applyResizeModeToWebViewVideo(mode: String) {
+          val cssObjectFit = when (TvPreferencesRepository.normalizeVideoResizeMode(mode)) {
+            TvPreferencesRepository.RESIZE_MODE_STRETCH -> "fill"
+            TvPreferencesRepository.RESIZE_MODE_FILL -> "cover"
+            else -> "contain"
+          }
+          val js = """
+            (function() {
+              try {
+                var applyFit = function(doc) {
+                  if (!doc) return;
+                  var vids = doc.querySelectorAll('video');
+                  for (var i = 0; i < vids.length; i++) {
+                    vids[i].style.setProperty('object-fit', '$cssObjectFit', 'important');
+                    vids[i].style.setProperty('width', '100%', 'important');
+                    vids[i].style.setProperty('height', '100%', 'important');
+                  }
+                };
+                applyFit(document);
+                var frames = document.querySelectorAll('iframe');
+                for (var j = 0; j < frames.length; j++) {
+                  try { applyFit(frames[j].contentDocument || frames[j].contentWindow.document); } catch(e) {}
+                }
+              } catch(e) {}
+            })();
+          """.trimIndent()
+          try {
+            webViewRef?.evaluateJavascript(js, null)
+          } catch (_: Throwable) {}
+        }
 
-      // Floating top-end single button to open Episodes & Advanced bottom sheet when using WebView player
-      if (!isGeneralBrowserSession && !showPrimaryNativePlayer) {
-        Surface(
-          onClick = { isWatchSidePanelOpen = true },
-          color = AppColors.Surface.copy(alpha = 0.90f),
-          shape = AppRadius.ButtonShape,
-          border = BorderStroke(1.dp, AppColors.Border),
-          modifier = Modifier
-            .align(Alignment.TopEnd)
-            .padding(top = 10.dp, end = 130.dp, start = 10.dp, bottom = 10.dp)
-            .heightIn(min = 48.dp)
-            .testTag("btn_open_watch_side_panel")
-        ) {
+        LaunchedEffect(webResizeNormalized, currentUrl, isWebViewMounted) {
+          if (isWebViewMounted) {
+            applyResizeModeToWebViewVideo(webResizeNormalized)
+          }
+        }
+
+        val webOverlayTitle = standardizedMediaInfo.displayTitle.trim()
+        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
           Row(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            modifier = Modifier
+              .align(Alignment.TopCenter)
+              .fillMaxWidth()
+              .padding(horizontal = 10.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
           ) {
-            Icon(
-              imageVector = AppIcons.ListEpisodes,
-              contentDescription = "الحلقات والمصادر",
-              tint = AppColors.Accent,
-              modifier = Modifier.size(18.dp)
-            )
-            Text(
-              text = "الحلقات",
-              color = AppColors.TextPrimary,
-              fontSize = 13.sp,
-              fontWeight = FontWeight.SemiBold,
-              maxLines = 1,
-              softWrap = false
-            )
+            Box(
+              modifier = Modifier.weight(1f),
+              contentAlignment = Alignment.CenterStart
+            ) {
+              if (webOverlayTitle.isNotBlank() && !webOverlayTitle.equals("Asser TV", ignoreCase = true)) {
+                Row(
+                  verticalAlignment = Alignment.CenterVertically,
+                  modifier = Modifier
+                    .background(AppColors.Surface.copy(alpha = 0.88f), AppRadius.ButtonShape)
+                    .border(1.dp, AppColors.Border, AppRadius.ButtonShape)
+                    .padding(horizontal = 10.dp, vertical = 6.dp)
+                    .testTag("webview_top_left_episode_title_container")
+                ) {
+                  Box(
+                    modifier = Modifier
+                      .size(7.dp)
+                      .clip(CircleShape)
+                      .background(AppColors.Accent)
+                  )
+                  Spacer(modifier = Modifier.width(6.dp))
+                  Text(
+                    text = webOverlayTitle.toWesternDigits(),
+                    color = AppColors.TextPrimary,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                  )
+                }
+              }
+            }
+
+            Row(
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+              // Aspect Ratio toggle button (ملاءمة / ملء / تكبير)
+              Surface(
+                onClick = {
+                  val nextMode = when (webResizeNormalized) {
+                    TvPreferencesRepository.RESIZE_MODE_FIT -> TvPreferencesRepository.RESIZE_MODE_STRETCH
+                    TvPreferencesRepository.RESIZE_MODE_STRETCH -> TvPreferencesRepository.RESIZE_MODE_FILL
+                    else -> TvPreferencesRepository.RESIZE_MODE_FIT
+                  }
+                  repository.setVideoResizeMode(nextMode)
+                  applyResizeModeToWebViewVideo(nextMode)
+                },
+                color = AppColors.Surface.copy(alpha = 0.90f),
+                shape = AppRadius.ButtonShape,
+                border = BorderStroke(1.dp, AppColors.Border),
+                modifier = Modifier
+                  .heightIn(min = 48.dp)
+                  .testTag("btn_webview_aspect_ratio")
+              ) {
+                Row(
+                  modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                  Icon(
+                    imageVector = AppIcons.AspectRatio,
+                    contentDescription = "أبعاد الصورة: $webResizeShortLabel",
+                    tint = AppColors.Accent,
+                    modifier = Modifier.size(18.dp)
+                  )
+                  Text(
+                    text = webResizeShortLabel,
+                    color = AppColors.TextPrimary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    softWrap = false
+                  )
+                }
+              }
+
+              // Fullscreen toggle button (locks/unlocks landscape rotation)
+              Surface(
+                onClick = { toggleVideoFullscreen(!isFullscreenVideo) },
+                color = AppColors.Surface.copy(alpha = 0.90f),
+                shape = AppRadius.ButtonShape,
+                border = BorderStroke(1.dp, AppColors.Border),
+                modifier = Modifier
+                  .size(48.dp)
+                  .testTag("btn_webview_fullscreen")
+              ) {
+                Box(contentAlignment = Alignment.Center) {
+                  Icon(
+                    imageVector = if (isFullscreenVideo) AppIcons.Minimize else AppIcons.Maximize,
+                    contentDescription = if (isFullscreenVideo) "إنهاء ملء الشاشة" else "ملء الشاشة",
+                    tint = AppColors.TextPrimary,
+                    modifier = Modifier.size(20.dp)
+                  )
+                }
+              }
+
+              // الحلقات button cleanly to the left of the clock
+              Surface(
+                onClick = { isWatchSidePanelOpen = true },
+                color = AppColors.Surface.copy(alpha = 0.90f),
+                shape = AppRadius.ButtonShape,
+                border = BorderStroke(1.dp, AppColors.Border),
+                modifier = Modifier
+                  .heightIn(min = 48.dp)
+                  .testTag("btn_open_watch_side_panel")
+              ) {
+                Row(
+                  modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                  Icon(
+                    imageVector = AppIcons.ListEpisodes,
+                    contentDescription = "الحلقات والمصادر",
+                    tint = AppColors.Accent,
+                    modifier = Modifier.size(18.dp)
+                  )
+                  Text(
+                    text = "الحلقات",
+                    color = AppColors.TextPrimary,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    softWrap = false
+                  )
+                }
+              }
+
+              PlayerOsClockOverlay(
+                modifier = Modifier.testTag("webview_player_os_clock_overlay")
+              )
+            }
           }
         }
       }
@@ -3123,9 +3278,9 @@ fun MainScreen(
                       testTag = "btn_top_toggle_side_panel"
                     )
                     AppIconButton(
-                      icon = AppIcons.Maximize,
-                      contentDescription = "ملء شاشة الفيديو",
-                      onClick = { toggleVideoFullscreen(true) },
+                      icon = if (isFullscreenVideo) AppIcons.Minimize else AppIcons.Maximize,
+                      contentDescription = if (isFullscreenVideo) "تصغير شاشة الفيديو" else "ملء شاشة الفيديو",
+                      onClick = { toggleVideoFullscreen(!isFullscreenVideo) },
                       testTag = "btn_top_video_fullscreen"
                     )
                   }

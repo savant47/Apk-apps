@@ -180,7 +180,7 @@ fun NativeTvExoPlayer(
   capturedHeaders: Map<String, String> = emptyMap(),
   userAgent: String = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
   selectedQuality: String = TvPreferencesRepository.QUALITY_LOWEST,
-  selectedResizeMode: String = TvPreferencesRepository.RESIZE_MODE_FILL,
+  selectedResizeMode: String = TvPreferencesRepository.RESIZE_MODE_FIT,
   onSelectResizeMode: (String) -> Unit = {},
   availableQualities: List<VideoQualityOption> = emptyList(),
   onSelectQualityOption: (VideoQualityOption) -> Unit = {},
@@ -443,15 +443,15 @@ fun NativeTvExoPlayer(
   }
 
   fun resizeModeShortLabel(mode: String): String = when (TvPreferencesRepository.normalizeVideoResizeMode(mode)) {
-    TvPreferencesRepository.RESIZE_MODE_STRETCH -> "تمديد"
-    TvPreferencesRepository.RESIZE_MODE_FIT -> "أصلي"
-    else -> "ملء"
+    TvPreferencesRepository.RESIZE_MODE_FIT -> "ملاءمة"
+    TvPreferencesRepository.RESIZE_MODE_STRETCH -> "ملء"
+    else -> "تكبير"
   }
 
   fun resizeModeHudLabel(mode: String): String = when (TvPreferencesRepository.normalizeVideoResizeMode(mode)) {
-    TvPreferencesRepository.RESIZE_MODE_STRETCH -> "تمديد للحدود (Stretch)"
-    TvPreferencesRepository.RESIZE_MODE_FIT -> "الأبعاد الأصلية (Fit)"
-    else -> "ملء الشاشة تلقائياً (Fill)"
+    TvPreferencesRepository.RESIZE_MODE_FIT -> "ملاءمة الأبعاد الأصلية (ملاءمة)"
+    TvPreferencesRepository.RESIZE_MODE_STRETCH -> "ملء الشاشة بالكامل (ملء)"
+    else -> "تكبير لملء الحواف (تكبير)"
   }
 
   /**
@@ -569,10 +569,10 @@ fun NativeTvExoPlayer(
   }
 
   fun cycleResizeMode() {
-    val nextMode = when (activeResizeMode) {
-      TvPreferencesRepository.RESIZE_MODE_FILL -> TvPreferencesRepository.RESIZE_MODE_STRETCH
-      TvPreferencesRepository.RESIZE_MODE_STRETCH -> TvPreferencesRepository.RESIZE_MODE_FIT
-      else -> TvPreferencesRepository.RESIZE_MODE_FILL
+    val nextMode = when (TvPreferencesRepository.normalizeVideoResizeMode(activeResizeMode)) {
+      TvPreferencesRepository.RESIZE_MODE_FIT -> TvPreferencesRepository.RESIZE_MODE_STRETCH
+      TvPreferencesRepository.RESIZE_MODE_STRETCH -> TvPreferencesRepository.RESIZE_MODE_FILL
+      else -> TvPreferencesRepository.RESIZE_MODE_FIT
     }
     selectResizeModeAndPersist(nextMode, showHud = true)
   }
@@ -1807,115 +1807,114 @@ fun NativeTvExoPlayer(
       }
     }
 
-    // Minimal, Unobtrusive Top-Left Episode / Movie Title Pill ONLY (e.g., "Silo S01E01" or "Dune (2024)")
-    // All player controls (quality, subtitles, fill/stretch/fit, speed, next episode, web player) live cleanly
-    // inside the Gear Settings modal triggered by ExoPlayer's built-in bottom-right gear button.
+    // Coordinated Top Overlay Bar: Left = Episode/Movie Title Pill (weight 1f with Ellipsis), Right = [الحلقات] + [Clock] with 8.dp spacing (never overlaps!)
     val cleanDisplayTitle = title.trim().takeIf {
       it.isNotBlank() && !it.equals("Asser TV", ignoreCase = true)
     } ?: ""
-    AnimatedVisibility(
-      visible = cleanDisplayTitle.isNotBlank() && (isControllerVisible || isPlayerPaused || videoUrl.isBlank()) && !isAnyOverlaySheetOrMenuOpen,
-      enter = if (isLightweightMode) EnterTransition.None else fadeIn(),
-      exit = if (isLightweightMode) ExitTransition.None else fadeOut(),
-      modifier = Modifier
-        .align(Alignment.TopStart)
-    ) {
-      CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+    val showTopTitlePill = cleanDisplayTitle.isNotBlank() &&
+      (isControllerVisible || isPlayerPaused || videoUrl.isBlank()) &&
+      !isAnyOverlaySheetOrMenuOpen
+    val showTopEpisodesButton = onOpenEpisodesSheet != null &&
+      videoUrl.isNotBlank() &&
+      (isControllerVisible || isPlayerPaused) &&
+      !isAnyOverlaySheetOrMenuOpen
+
+    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+      Row(
+        modifier = Modifier
+          .align(Alignment.TopCenter)
+          .fillMaxWidth()
+          .padding(
+            horizontal = if (isFullscreen) 16.dp else 10.dp,
+            vertical = if (isFullscreen) 10.dp else 6.dp
+          ),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+      ) {
+        Box(
+          modifier = Modifier.weight(1f),
+          contentAlignment = Alignment.CenterStart
+        ) {
+          if (showTopTitlePill) {
+            Row(
+              verticalAlignment = Alignment.CenterVertically,
+              modifier = Modifier
+                .background(AppColors.Surface.copy(alpha = 0.88f), AppRadius.ButtonShape)
+                .border(1.dp, AppColors.Border, AppRadius.ButtonShape)
+                .padding(horizontal = 12.dp, vertical = 7.dp)
+                .testTag("exo_top_left_episode_title_container")
+            ) {
+              Box(
+                modifier = Modifier
+                  .size(7.dp)
+                  .clip(CircleShape)
+                  .background(if (isPlayerPaused) AppColors.TextSecondary else AppColors.Accent)
+              )
+              Spacer(modifier = Modifier.width(8.dp))
+              Text(
+                text = cleanDisplayTitle.toWesternDigits(),
+                color = AppColors.TextPrimary,
+                fontSize = if (isFullscreen) 15.sp else 13.5.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.testTag("exo_top_left_episode_title")
+              )
+            }
+          }
+        }
+
         Row(
           verticalAlignment = Alignment.CenterVertically,
-          modifier = Modifier
-            .padding(
-              horizontal = if (isFullscreen) 16.dp else 10.dp,
-              vertical = if (isFullscreen) 14.dp else 8.dp
-            )
-            .widthIn(max = if (isFullscreen) 420.dp else 250.dp)
-            .background(AppColors.Surface.copy(alpha = 0.88f), AppRadius.ButtonShape)
-            .border(1.dp, AppColors.Border, AppRadius.ButtonShape)
-            .padding(horizontal = 12.dp, vertical = 7.dp)
-            .testTag("exo_top_left_episode_title_container")
+          horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-          Box(
-            modifier = Modifier
-              .size(7.dp)
-              .clip(CircleShape)
-              .background(if (isPlayerPaused) AppColors.TextSecondary else AppColors.Accent)
-          )
-          Spacer(modifier = Modifier.width(8.dp))
-          Text(
-            text = cleanDisplayTitle.toWesternDigits(),
-            color = AppColors.TextPrimary,
-            fontSize = if (isFullscreen) 16.sp else 14.sp,
-            fontWeight = FontWeight.Bold,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.testTag("exo_top_left_episode_title")
-          )
-        }
-      }
-    }
-
-    // Permanent top-right OSD clock overlay
-    PlayerOsClockOverlay(
-      modifier = Modifier
-        .align(Alignment.TopEnd)
-        .testTag("player_os_clock_overlay")
-    )
-
-    // Top-Right Thin Flat Overlay: Episodes Sheet Trigger ONLY (audio moved to bottom-end bar)
-    AnimatedVisibility(
-      visible = videoUrl.isNotBlank() && (isControllerVisible || isPlayerPaused) && !isAnyOverlaySheetOrMenuOpen,
-      enter = if (isLightweightMode) EnterTransition.None else fadeIn(),
-      exit = if (isLightweightMode) ExitTransition.None else fadeOut(),
-      modifier = Modifier
-        .align(Alignment.TopEnd)
-        .padding(
-          end = 130.dp,
-          top = if (isFullscreen) 12.dp else 6.dp,
-          start = if (isFullscreen) 16.dp else 10.dp,
-          bottom = if (isFullscreen) 12.dp else 6.dp
-        )
-    ) {
-      if (onOpenEpisodesSheet != null) {
-        val sheetInteraction = remember { MutableInteractionSource() }
-        val isSheetFocused by sheetInteraction.collectIsFocusedAsState()
-        Surface(
-          onClick = {
-            showGearSettingsMenu = false
-            showQuickAudioPanel = false
-            onOpenEpisodesSheet()
-          },
-          interactionSource = sheetInteraction,
-          color = if (isSheetFocused) AppColors.SurfaceAlt else AppColors.Surface.copy(alpha = 0.88f),
-          shape = AppRadius.ButtonShape,
-          border = BorderStroke(
-            width = if (isSheetFocused) 2.dp else 1.dp,
-            color = if (isSheetFocused) AppColors.Accent else AppColors.Border
-          ),
-          modifier = Modifier
-            .heightIn(min = 48.dp)
-            .focusable(interactionSource = sheetInteraction)
-            .testTag("btn_player_open_episodes_sheet")
-        ) {
-          Row(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
-          ) {
-            Icon(
-              imageVector = AppIcons.ListEpisodes,
-              contentDescription = "الحلقات والمصادر",
-              tint = if (isSheetFocused) AppColors.Accent else AppColors.TextPrimary,
-              modifier = Modifier.size(20.dp)
-            )
-            Text(
-              text = "الحلقات",
-              color = if (isSheetFocused) AppColors.Accent else AppColors.TextPrimary,
-              fontSize = 13.sp,
-              fontWeight = FontWeight.SemiBold,
-              maxLines = 1,
-              softWrap = false
-            )
+          if (showTopEpisodesButton && onOpenEpisodesSheet != null) {
+            val sheetInteraction = remember { MutableInteractionSource() }
+            val isSheetFocused by sheetInteraction.collectIsFocusedAsState()
+            Surface(
+              onClick = {
+                showGearSettingsMenu = false
+                showQuickAudioPanel = false
+                onOpenEpisodesSheet()
+              },
+              interactionSource = sheetInteraction,
+              color = if (isSheetFocused) AppColors.SurfaceAlt else AppColors.Surface.copy(alpha = 0.88f),
+              shape = AppRadius.ButtonShape,
+              border = BorderStroke(
+                width = if (isSheetFocused) 2.dp else 1.dp,
+                color = if (isSheetFocused) AppColors.Accent else AppColors.Border
+              ),
+              modifier = Modifier
+                .heightIn(min = 48.dp)
+                .focusable(interactionSource = sheetInteraction)
+                .testTag("btn_player_open_episodes_sheet")
+            ) {
+              Row(
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+              ) {
+                Icon(
+                  imageVector = AppIcons.ListEpisodes,
+                  contentDescription = "الحلقات والمصادر",
+                  tint = if (isSheetFocused) AppColors.Accent else AppColors.TextPrimary,
+                  modifier = Modifier.size(20.dp)
+                )
+                Text(
+                  text = "الحلقات",
+                  color = if (isSheetFocused) AppColors.Accent else AppColors.TextPrimary,
+                  fontSize = 13.sp,
+                  fontWeight = FontWeight.SemiBold,
+                  maxLines = 1,
+                  softWrap = false
+                )
+              }
+            }
           }
+
+          PlayerOsClockOverlay(
+            modifier = Modifier.testTag("player_os_clock_overlay")
+          )
         }
       }
     }
@@ -2074,7 +2073,49 @@ fun NativeTvExoPlayer(
             }
           }
 
-          // 2. Settings Gear button
+          // 2. Visible Aspect Ratio toggle button (ملاءمة / ملء / تكبير)
+          val aspectBtnInteraction = remember { MutableInteractionSource() }
+          val isAspectBtnFocused by aspectBtnInteraction.collectIsFocusedAsState()
+          Surface(
+            onClick = {
+              controllerAutoHideResetNonce += 1
+              cycleResizeMode()
+            },
+            interactionSource = aspectBtnInteraction,
+            color = if (isAspectBtnFocused) AppColors.SurfaceAlt else AppColors.Surface.copy(alpha = 0.90f),
+            shape = AppRadius.ButtonShape,
+            border = BorderStroke(
+              width = if (isAspectBtnFocused) 2.dp else 1.dp,
+              color = if (isAspectBtnFocused) AppColors.Accent else AppColors.Border
+            ),
+            modifier = Modifier
+              .heightIn(min = 48.dp)
+              .focusable(interactionSource = aspectBtnInteraction)
+              .testTag("btn_player_bottom_aspect_ratio")
+          ) {
+            Row(
+              modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+              Icon(
+                imageVector = AppIcons.AspectRatio,
+                contentDescription = "أبعاد الصورة: ${resizeModeShortLabel(activeResizeMode)}",
+                tint = if (isAspectBtnFocused) AppColors.Accent else AppColors.TextPrimary,
+                modifier = Modifier.size(18.dp)
+              )
+              Text(
+                text = resizeModeShortLabel(activeResizeMode),
+                color = if (isAspectBtnFocused) AppColors.Accent else AppColors.TextPrimary,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                softWrap = false
+              )
+            }
+          }
+
+          // 3. Settings Gear button
           Surface(
             onClick = {
               showQuickAudioPanel = false
@@ -2105,7 +2146,7 @@ fun NativeTvExoPlayer(
             }
           }
 
-          // 3. Fullscreen toggle button
+          // 4. Fullscreen toggle button
           Surface(
             onClick = {
               controllerAutoHideResetNonce += 1
