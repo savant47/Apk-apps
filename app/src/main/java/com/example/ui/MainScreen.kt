@@ -55,6 +55,8 @@ import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.Subtitles
 import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material.icons.filled.VideoLibrary
+import androidx.compose.material.icons.filled.VolumeMute
+import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Scaffold
@@ -2219,7 +2221,12 @@ fun MainScreen(
       } else if (req.portal == StreamingPortal.AKWAM) {
         // Strictly NO WebView for Akwam: show clear Arabic status message when episode/season is missing or source is down
         hardDestroyWebView("Akwam is direct-ExoPlayer only (no WebView)")
-        val akwamStatus = SearchAndSubtitlesService.lastAkwamStatusMessage ?: "المصدر غير متاح حاليا"
+        val rawAkwamStatus = SearchAndSubtitlesService.lastAkwamStatusMessage?.trim().orEmpty()
+        val akwamStatus = when {
+          rawAkwamStatus.isBlank() -> "المصدر غير متاح حاليا"
+          rawAkwamStatus.contains("المصدر غير متاح حاليا") -> rawAkwamStatus
+          else -> "المصدر غير متاح حاليا ($rawAkwamStatus)"
+        }
         webViewStatusBannerMessage = akwamStatus
         Toast.makeText(context, akwamStatus, Toast.LENGTH_LONG).show()
       }
@@ -3483,7 +3490,6 @@ fun MainScreen(
         val isSeriesContentForNext = !isGeneralBrowserSession &&
           (seriesStructure.isSeries || seriesStructure.episodes.isNotEmpty() || standardizedMediaInfo.isSeries)
         val canShowNextEpisodeButton = isSeriesContentForNext && nextEpisodeItem != null
-        var preMuteWebAudioPercent by remember { mutableIntStateOf(100) }
         val volumePopoverPositionProvider = remember {
           object : PopupPositionProvider {
             override fun calculatePosition(
@@ -3532,10 +3538,10 @@ fun MainScreen(
             ) {
               Box(contentAlignment = Alignment.Center) {
                 Icon(
-                  imageVector = if (isMutedNow) AppIcons.VolumeOff else AppIcons.VolumeOn,
+                  imageVector = if (isMutedNow) Icons.Default.VolumeMute else Icons.Default.VolumeUp,
                   contentDescription = "التحكم في الصوت (${audioBoostPercent}%)",
                   tint = if (isMutedNow) AppColors.Danger else if (showWebVolumePopover) AppColors.Accent else AppColors.TextPrimary,
-                  modifier = Modifier.size(20.dp)
+                  modifier = Modifier.size(21.dp)
                 )
               }
             }
@@ -3546,100 +3552,47 @@ fun MainScreen(
                 onDismissRequest = { showWebVolumePopover = false },
                 properties = PopupProperties(focusable = true)
               ) {
-                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
                   Surface(
                     color = AppColors.Surface.copy(alpha = 0.96f),
                     shape = AppRadius.CardShape,
-                    border = BorderStroke(1.dp, AppColors.Accent.copy(alpha = 0.72f)),
+                    border = BorderStroke(1.dp, AppColors.Accent.copy(alpha = 0.78f)),
                     modifier = Modifier
-                      .width(232.dp)
+                      .width(224.dp)
                       .testTag("webview_volume_popover")
                   ) {
-                    Column(
-                      modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                      verticalArrangement = Arrangement.spacedBy(6.dp)
+                    Row(
+                      modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                      verticalAlignment = Alignment.CenterVertically,
+                      horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                      Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                      ) {
-                        Row(
-                          verticalAlignment = Alignment.CenterVertically,
-                          horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                          Surface(
-                            onClick = {
-                              webControlsAutoHideNonce += 1
-                              if (audioBoostPercent > 0) {
-                                preMuteWebAudioPercent = audioBoostPercent
-                                repository.setAudioBoostPercent(0)
-                                applyWebViewAudioBoost(0)
-                              } else {
-                                val restore = preMuteWebAudioPercent.coerceIn(50, 400)
-                                repository.setAudioBoostPercent(restore)
-                                applyWebViewAudioBoost(restore)
-                              }
-                            },
-                            color = if (isMutedNow) AppColors.DangerSubtle else AppColors.SurfaceAlt,
-                            shape = AppRadius.ButtonShape,
-                            border = BorderStroke(1.dp, if (isMutedNow) AppColors.Danger else AppColors.Border),
-                            modifier = Modifier
-                              .size(48.dp)
-                              .testTag("btn_webview_volume_popover_mute")
-                          ) {
-                            Box(contentAlignment = Alignment.Center) {
-                              Icon(
-                                imageVector = if (isMutedNow) AppIcons.VolumeOff else AppIcons.VolumeOn,
-                                contentDescription = if (isMutedNow) "إلغاء الكتم" else "كتم الصوت",
-                                tint = if (isMutedNow) AppColors.Danger else AppColors.Accent,
-                                modifier = Modifier.size(18.dp)
-                              )
-                            }
-                          }
-                          Text(
-                            text = "الصوت",
-                            color = AppColors.TextPrimary,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.Bold
-                          )
-                        }
-
-                        Surface(
-                          color = if (isMutedNow) AppColors.DangerSubtle else AppColors.AccentSubtle,
-                          shape = AppRadius.ChipShape,
-                          border = BorderStroke(1.dp, if (isMutedNow) AppColors.Danger else AppColors.Accent.copy(alpha = 0.6f))
-                        ) {
-                          Text(
-                            text = (if (isMutedNow) "كتم 0%" else "${audioBoostPercent}%").toWesternDigits(),
-                            color = if (isMutedNow) AppColors.Danger else AppColors.Accent,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.ExtraBold,
-                            modifier = Modifier
-                              .padding(horizontal = 8.dp, vertical = 3.dp)
-                              .testTag("txt_webview_volume_popover_percent")
-                          )
-                        }
-                      }
-
                       Slider(
                         value = audioBoostPercent.toFloat().coerceIn(0f, 400f),
                         onValueChange = { raw ->
                           webControlsAutoHideNonce += 1
                           val stepped = ((raw / 5f).roundToInt() * 5).coerceIn(0, 400)
-                          if (stepped > 0) preMuteWebAudioPercent = stepped
                           repository.setAudioBoostPercent(stepped)
                           applyWebViewAudioBoost(stepped)
                         },
                         valueRange = 0f..400f,
                         colors = SliderDefaults.colors(
-                          thumbColor = AppColors.Accent,
-                          activeTrackColor = AppColors.Accent,
+                          thumbColor = if (isMutedNow) AppColors.Danger else AppColors.Accent,
+                          activeTrackColor = if (isMutedNow) AppColors.Danger else AppColors.Accent,
                           inactiveTrackColor = AppColors.Border
                         ),
                         modifier = Modifier
-                          .fillMaxWidth()
+                          .weight(1f)
                           .testTag("slider_webview_volume_popover")
+                      )
+
+                      Text(
+                        text = "${audioBoostPercent}%".toWesternDigits(),
+                        color = if (isMutedNow) AppColors.Danger else if (audioBoostPercent > 100) AppColors.Accent else AppColors.TextPrimary,
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        softWrap = false,
+                        modifier = Modifier.testTag("txt_webview_volume_popover_percent")
                       )
                     }
                   }
@@ -3682,6 +3635,23 @@ fun MainScreen(
         // Unified Bottom Control Bar in WebView Mode (HIDDEN by default so it never covers the website player's own buttons)
         if (showAppBottomBarInWebView && isWebPlayerControlsVisible) {
           val isNarrowOrPortraitControls = isPortrait || configuration.screenWidthDp < 600
+          val renderedWebBarButtons = remember(canShowNextEpisodeButton) {
+            buildList {
+              add("play_pause")
+              add("rewind_10s")
+              add("forward_10s")
+              add("subtitles")
+              add("volume_icon")
+              if (canShowNextEpisodeButton) add("next_episode")
+              add("settings")
+            }
+          }
+          LaunchedEffect(currentUrl, canShowNextEpisodeButton) {
+            AppDiagnosticsLogger.log(
+              "PlayerBar",
+              "[PLAYER_BAR] webview_bar rendered buttons=${renderedWebBarButtons.joinToString(", ")}"
+            )
+          }
           val safeDurationMs = webVideoDurationMs.coerceAtLeast(1_000L)
           val sliderFraction = if (webVideoDurationMs > 0L) {
             (webVideoCurrentTimeMs.toFloat() / safeDurationMs.toFloat()).coerceIn(0f, 1f)
@@ -4085,6 +4055,19 @@ fun MainScreen(
           }
         } else {
           // Floating bottom-right corner cluster: [Speaker 🔉] + [Next Episode ⏭️ (when available)] + [Settings Gear ⚙️]
+          val renderedFloatingButtons = remember(canShowNextEpisodeButton) {
+            buildList {
+              add("volume_icon")
+              if (canShowNextEpisodeButton) add("next_episode")
+              add("settings")
+            }
+          }
+          LaunchedEffect(currentUrl, canShowNextEpisodeButton) {
+            AppDiagnosticsLogger.log(
+              "PlayerBar",
+              "[PLAYER_BAR] webview_floating rendered buttons=${renderedFloatingButtons.joinToString(", ")}"
+            )
+          }
           CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
             Row(
               modifier = Modifier
