@@ -91,14 +91,22 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntRect
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Popup
+import androidx.compose.ui.window.PopupPositionProvider
+import androidx.compose.ui.window.PopupProperties
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.viewmodel.compose.viewModel
+import kotlin.math.roundToInt
 import com.example.data.AppDiagnosticsLogger
 import com.example.data.AppDisplayMode
 import com.example.data.SearchAndSubtitlesService
@@ -812,6 +820,7 @@ fun MainScreen(
   var isWebPlayerControlsVisible by remember { mutableStateOf(false) }
   var webControlsAutoHideNonce by remember { mutableIntStateOf(0) }
   var showWebGearSettingsSheet by remember { mutableStateOf(false) }
+  var showWebVolumePopover by remember { mutableStateOf(false) }
   var webViewStatusBannerMessage by remember { mutableStateOf<String?>(null) }
   var webViewServerLoadNonce by remember { mutableLongStateOf(0L) }
   val failedNativeStreamUrls = remember { mutableSetOf<String>() }
@@ -1009,6 +1018,8 @@ fun MainScreen(
       activeEpisodeScrapeRequest = null
       inFlightScrapeKeyRef.set(null)
       lastResolvedScrapeKeyRef.set(null)
+      showWebVolumePopover = false
+      showWebGearSettingsSheet = false
       playNativeVideoUrl = null
       hardDestroyWebView("Returned to Home dashboard")
     }
@@ -1632,7 +1643,8 @@ fun MainScreen(
     selectedSeasonNum: Int = 1,
     selectedEpisodeNum: Int = 0,
     allowAutoPortalRecovery: Boolean = false,
-    isMovieHint: Boolean = false
+    isMovieHint: Boolean = false,
+    preserveSubtitle: Boolean = false
   ) {
     val targetPortal = portal ?: activePortal
     val cleanUrl = if (isGeneralBrowser) {
@@ -1660,6 +1672,7 @@ fun MainScreen(
     isGeneralBrowserSession = isGeneralBrowser
     preferNativePlayer = !isGeneralBrowser
     userManuallyDismissedNativePlayer = false
+    showWebVolumePopover = false
     webViewStatusBannerMessage = null
     failedNativeStreamUrls.clear()
     failedServerEmbedUrls.clear()
@@ -1668,9 +1681,12 @@ fun MainScreen(
     detectedVideoQualities = emptyList()
     playNativeVideoUrl = null
     AppDiagnosticsLogger.extractedStreamUrl = ""
-    // Clear previous episode's subtitle file and stale direct stream URLs so AutoNext / episode switch never replays the previous episode's MP4
+    // Clear previous episode's stale direct stream URLs so AutoNext / episode switch never replays the previous episode's MP4,
+    // while preserving activeSubtitleItem when explicitly switching episodes within the same show.
     if (!isGeneralBrowser) {
-      activeSubtitleItem = null
+      if (!preserveSubtitle) {
+        activeSubtitleItem = null
+      }
       seriesStructure = seriesStructure.copy(
         selectedSeasonNumber = if (selectedEpisodeNum > 0) selectedSeasonNum.coerceAtLeast(1) else seriesStructure.selectedSeasonNumber,
         currentSeason = if (selectedEpisodeNum > 0) selectedSeasonNum.coerceAtLeast(1) else seriesStructure.currentSeason,
@@ -1797,27 +1813,22 @@ fun MainScreen(
 
       val normalizedExcluded = excludeUrl.trim().trimEnd('/').lowercase()
       val isLegacyAndroidWebView = Build.VERSION.SDK_INT <= Build.VERSION_CODES.N_MR1
-      // On Android 7.1.2 and older (or 1GB RAM boxes), SPA embeds (WatchSeries/Flixer) fail on Chromium v52-58,
-      // so place Akwam #1 followed by other direct-stream portals!
+      // Keep TopCinema #1 and Akwam #2 directly below TopCinema across portal ordering.
       val portalOrder = if (isLegacyAndroidWebView) {
         listOf(
-          StreamingPortal.AKWAM,
           StreamingPortal.TOP_CINEMA,
-          StreamingPortal.F_MOVIES,
+          StreamingPortal.AKWAM,
           StreamingPortal.LAROZA,
           preferredPortal,
-          StreamingPortal.WATCH_SERIES,
-          StreamingPortal.FLIXER
+          StreamingPortal.WATCH_SERIES
         ).distinct()
       } else {
         listOf(
-          preferredPortal,
-          StreamingPortal.AKWAM,
-          StreamingPortal.F_MOVIES,
-          StreamingPortal.WATCH_SERIES,
           StreamingPortal.TOP_CINEMA,
-          StreamingPortal.LAROZA,
-          StreamingPortal.FLIXER
+          StreamingPortal.AKWAM,
+          preferredPortal,
+          StreamingPortal.WATCH_SERIES,
+          StreamingPortal.LAROZA
         ).distinct()
       }
 
@@ -2021,9 +2032,10 @@ fun MainScreen(
       if (scraped == null) {
         AppDiagnosticsLogger.recordBreadcrumb(context, "SCRAPE_TIMEOUT", "${req.portal.id}: ${req.targetUrl}")
         isScrapingSeries = false
+        webViewStatusBannerMessage = "المصدر غير متاح حاليا"
         Toast.makeText(
           context,
-          "انتهت مهلة سحب المصادر من ${req.portal.displayNameArabic} — يمكنك التبديل إلى بوابة أخرى",
+          "المصدر غير متاح حاليا",
           Toast.LENGTH_LONG
         ).show()
         return@LaunchedEffect
@@ -2209,6 +2221,19 @@ fun MainScreen(
           currentUrl = chosenServerUrl
           isCurrentUrlDirectEmbed = isDirect
         }
+      } else if (req.portal != StreamingPortal.AKWAM &&
+        scraped.directStreamUrl.isBlank() &&
+        scraped.watchServers.isEmpty() &&
+        scraped.bestCleanPlayerUrl.isBlank()
+      ) {
+        webViewStatusBannerMessage = "المصدر غير متاح حاليا"
+        Toast.makeText(context, "المصدر غير متاح حاليا", Toast.LENGTH_LONG).show()
+      }
+    } catch (t: Throwable) {
+      if (isRequestStillCurrent()) {
+        AppDiagnosticsLogger.log("Scraper", "Episode scrape failed safely: ${t.message}", isError = true)
+        webViewStatusBannerMessage = "المصدر غير متاح حاليا"
+        Toast.makeText(context, "المصدر غير متاح حاليا", Toast.LENGTH_LONG).show()
       }
     } finally {
       inFlightScrapeKeyRef.compareAndSet(req.requestKey, null)
@@ -2272,6 +2297,12 @@ fun MainScreen(
 
   fun resolveNextEpisode(): ScrapedEpisodeItem? {
     if (isGeneralBrowserSession) return null
+    val isSeriesContent = seriesStructure.isSeries ||
+      seriesStructure.episodes.isNotEmpty() ||
+      standardizedMediaInfo.isSeries ||
+      (standardizedMediaInfo.episodeNumber ?: 0) > 0
+    if (!isSeriesContent) return null
+
     val currentWatchUrl = activeWatchPageUrl.ifBlank { currentUrl }
     val normalizedCurrent = normalizePortalUrlForCompare(currentWatchUrl)
     val currentSeason = (standardizedMediaInfo.seasonNumber ?: seriesStructure.selectedSeasonNumber).coerceAtLeast(1)
@@ -2283,12 +2314,15 @@ fun MainScreen(
 
     // 1. Next episode in scraped episode list for current season (highest accuracy)
     val sortedEpisodes = seriesStructure.episodes.sortedBy { it.episodeNumber }
-    if (sortedEpisodes.isNotEmpty()) {
-      val currentIndex = sortedEpisodes.indexOfFirst { ep ->
+    val currentIndex = if (sortedEpisodes.isNotEmpty()) {
+      sortedEpisodes.indexOfFirst { ep ->
         val normEp = normalizePortalUrlForCompare(ep.url)
         (normEp.isNotBlank() && normEp == normalizedCurrent) ||
           (currentEpNum != null && ep.episodeNumber == currentEpNum)
       }
+    } else -1
+
+    if (sortedEpisodes.isNotEmpty()) {
       if (currentIndex in 0 until sortedEpisodes.lastIndex) {
         return sortedEpisodes[currentIndex + 1]
       }
@@ -2313,7 +2347,10 @@ fun MainScreen(
     if (seriesStructure.seasons.isNotEmpty()) {
       val nextSeason = seriesStructure.seasons.firstOrNull { it.seasonNumber == currentSeason + 1 }
       val maxEpInSeason = sortedEpisodes.maxOfOrNull { it.episodeNumber }
-      if (nextSeason != null && (maxEpInSeason == null || (currentEpNum != null && currentEpNum >= maxEpInSeason))) {
+      val isAtEndOfCurrentSeason = maxEpInSeason == null ||
+        (currentEpNum != null && currentEpNum >= maxEpInSeason) ||
+        (sortedEpisodes.isNotEmpty() && currentIndex == sortedEpisodes.lastIndex)
+      if (nextSeason != null && isAtEndOfCurrentSeason && nextSeason.url.isNotBlank()) {
         return ScrapedEpisodeItem(
           episodeNumber = 1,
           title = "الموسم ${nextSeason.seasonNumber} - الحلقة 1",
@@ -2390,14 +2427,19 @@ fun MainScreen(
   }
 
   fun playNextEpisodeAutomatically(nextEp: ScrapedEpisodeItem) {
+    if (nextEp.url.isBlank()) {
+      webViewStatusBannerMessage = "المصدر غير متاح حاليا"
+      Toast.makeText(context, "المصدر غير متاح حاليا", Toast.LENGTH_LONG).show()
+      return
+    }
     val nextTitle = buildCleanEpisodeNavTitle(nextEp.seasonNumber, nextEp.episodeNumber, nextEp.title)
     AppDiagnosticsLogger.log(
       "AutoNext",
-      "تشغيل الحلقة التالية تلقائياً: $nextTitle | URL=${nextEp.url} | S${nextEp.seasonNumber}E${nextEp.episodeNumber}"
+      "تشغيل الحلقة التالية: $nextTitle | URL=${nextEp.url} | S${nextEp.seasonNumber}E${nextEp.episodeNumber}"
     )
     Toast.makeText(
       context,
-      "جاري تشغيل الحلقة التالية تلقائياً: $nextTitle",
+      "جاري تشغيل الحلقة التالية: $nextTitle",
       Toast.LENGTH_SHORT
     ).show()
     navigateTo(
@@ -2407,7 +2449,8 @@ fun MainScreen(
       isGeneralBrowser = false,
       autoScrapeAndLoadEmbed = true,
       selectedSeasonNum = nextEp.seasonNumber,
-      selectedEpisodeNum = nextEp.episodeNumber
+      selectedEpisodeNum = nextEp.episodeNumber,
+      preserveSubtitle = true
     )
   }
 
@@ -2465,6 +2508,12 @@ fun MainScreen(
           true
         } else if (showSubtitlesDialog) {
           showSubtitlesDialog = false
+          true
+        } else if (showWebVolumePopover) {
+          showWebVolumePopover = false
+          true
+        } else if (showWebGearSettingsSheet) {
+          showWebGearSettingsSheet = false
           true
         } else if (showQualityDialog) {
           showQualityDialog = false
@@ -2538,6 +2587,10 @@ fun MainScreen(
       showGuideDialog = false
     } else if (showSubtitlesDialog) {
       showSubtitlesDialog = false
+    } else if (showWebVolumePopover) {
+      showWebVolumePopover = false
+    } else if (showWebGearSettingsSheet) {
+      showWebGearSettingsSheet = false
     } else if (showQualityDialog) {
       showQualityDialog = false
     } else if (isFullscreenVideo) {
@@ -3000,8 +3053,8 @@ fun MainScreen(
         }
 
         // Auto-hide WebView bottom controls after 4.5s of inactivity when the user opted to show the app bar
-        LaunchedEffect(showAppBottomBarInWebView, isWebPlayerControlsVisible, webControlsAutoHideNonce, showWebGearSettingsSheet) {
-          if (showAppBottomBarInWebView && isWebPlayerControlsVisible && !showWebGearSettingsSheet) {
+        LaunchedEffect(showAppBottomBarInWebView, isWebPlayerControlsVisible, webControlsAutoHideNonce, showWebGearSettingsSheet, showWebVolumePopover) {
+          if (showAppBottomBarInWebView && isWebPlayerControlsVisible && !showWebGearSettingsSheet && !showWebVolumePopover) {
             kotlinx.coroutines.delay(4_500L)
             isWebPlayerControlsVisible = false
           }
@@ -3124,6 +3177,41 @@ fun MainScreen(
           try {
             webViewRef?.evaluateJavascript(js, null)
           } catch (_: Throwable) {}
+        }
+
+        fun applyWebViewAudioBoost(boostPct: Int) {
+          val clamped = boostPct.coerceIn(0, 400)
+          val htmlVol = if (clamped <= 100) (clamped / 100.0) else 1.0
+          val gainVal = if (clamped > 100) (clamped / 100.0).coerceIn(1.0, 4.0) else 1.0
+          val isMutedJs = if (clamped == 0) "true" else "false"
+          evaluateOnWebViewVideo(
+            """
+            v.muted = $isMutedJs;
+            v.volume = $htmlVol;
+            try {
+              if ($clamped > 100 && !v.__asserGainNode) {
+                var AudioCtx = window.AudioContext || window.webkitAudioContext;
+                if (AudioCtx) {
+                  var ctx = new AudioCtx();
+                  var src = ctx.createMediaElementSource(v);
+                  var gain = ctx.createGain();
+                  src.connect(gain);
+                  gain.connect(ctx.destination);
+                  v.__asserGainNode = gain;
+                }
+              }
+              if (v.__asserGainNode) {
+                v.__asserGainNode.gain.value = $gainVal;
+              }
+            } catch(ea) {}
+            """.trimIndent()
+          )
+        }
+
+        LaunchedEffect(audioBoostPercent, currentUrl, isWebViewMounted, webVideoDurationMs > 0L) {
+          if (isWebViewMounted) {
+            applyWebViewAudioBoost(audioBoostPercent)
+          }
         }
 
         fun formatWebPlayerMs(ms: Long): String {
@@ -3353,6 +3441,205 @@ fun MainScreen(
           )
         }
 
+        val isSeriesContentForNext = !isGeneralBrowserSession &&
+          (seriesStructure.isSeries || seriesStructure.episodes.isNotEmpty() || standardizedMediaInfo.isSeries)
+        val canShowNextEpisodeButton = isSeriesContentForNext && nextEpisodeItem != null
+        var preMuteWebAudioPercent by remember { mutableIntStateOf(100) }
+        val volumePopoverPositionProvider = remember {
+          object : PopupPositionProvider {
+            override fun calculatePosition(
+              anchorBounds: IntRect,
+              windowSize: IntSize,
+              layoutDirection: LayoutDirection,
+              popupContentSize: IntSize
+            ): IntOffset {
+              val marginPx = 12
+              val x = (anchorBounds.left + (anchorBounds.width - popupContentSize.width) / 2)
+                .coerceIn(marginPx, (windowSize.width - popupContentSize.width - marginPx).coerceAtLeast(marginPx))
+              val y = (anchorBounds.top - popupContentSize.height - marginPx)
+                .coerceAtLeast(marginPx)
+              return IntOffset(x, y)
+            }
+          }
+        }
+
+        @Composable
+        fun WebVolumeIconWithPopover(
+          translucent: Boolean,
+          buttonTestTag: String,
+          modifier: Modifier = Modifier
+        ) {
+          val isMutedNow = audioBoostPercent == 0
+          val bgAlpha = if (translucent) 0.62f else 1f
+          val baseColor = if (translucent) AppColors.Surface.copy(alpha = bgAlpha) else AppColors.SurfaceAlt
+          val borderColor = when {
+            showWebVolumePopover -> AppColors.Accent
+            isMutedNow -> AppColors.Danger
+            translucent -> AppColors.Border.copy(alpha = 0.65f)
+            else -> AppColors.Border
+          }
+          Box(modifier = modifier) {
+            Surface(
+              onClick = {
+                webControlsAutoHideNonce += 1
+                showWebVolumePopover = !showWebVolumePopover
+              },
+              color = baseColor,
+              shape = AppRadius.ButtonShape,
+              border = BorderStroke(1.dp, borderColor),
+              modifier = Modifier
+                .size(48.dp)
+                .testTag(buttonTestTag)
+            ) {
+              Box(contentAlignment = Alignment.Center) {
+                Icon(
+                  imageVector = if (isMutedNow) AppIcons.VolumeOff else AppIcons.VolumeOn,
+                  contentDescription = "التحكم في الصوت (${audioBoostPercent}%)",
+                  tint = if (isMutedNow) AppColors.Danger else if (showWebVolumePopover) AppColors.Accent else AppColors.TextPrimary,
+                  modifier = Modifier.size(20.dp)
+                )
+              }
+            }
+
+            if (showWebVolumePopover) {
+              Popup(
+                popupPositionProvider = volumePopoverPositionProvider,
+                onDismissRequest = { showWebVolumePopover = false },
+                properties = PopupProperties(focusable = true)
+              ) {
+                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+                  Surface(
+                    color = AppColors.Surface.copy(alpha = 0.96f),
+                    shape = AppRadius.CardShape,
+                    border = BorderStroke(1.dp, AppColors.Accent.copy(alpha = 0.72f)),
+                    modifier = Modifier
+                      .width(232.dp)
+                      .testTag("webview_volume_popover")
+                  ) {
+                    Column(
+                      modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                      verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                      Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                      ) {
+                        Row(
+                          verticalAlignment = Alignment.CenterVertically,
+                          horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                          Surface(
+                            onClick = {
+                              webControlsAutoHideNonce += 1
+                              if (audioBoostPercent > 0) {
+                                preMuteWebAudioPercent = audioBoostPercent
+                                repository.setAudioBoostPercent(0)
+                                applyWebViewAudioBoost(0)
+                              } else {
+                                val restore = preMuteWebAudioPercent.coerceIn(50, 400)
+                                repository.setAudioBoostPercent(restore)
+                                applyWebViewAudioBoost(restore)
+                              }
+                            },
+                            color = if (isMutedNow) AppColors.DangerSubtle else AppColors.SurfaceAlt,
+                            shape = AppRadius.ButtonShape,
+                            border = BorderStroke(1.dp, if (isMutedNow) AppColors.Danger else AppColors.Border),
+                            modifier = Modifier
+                              .size(48.dp)
+                              .testTag("btn_webview_volume_popover_mute")
+                          ) {
+                            Box(contentAlignment = Alignment.Center) {
+                              Icon(
+                                imageVector = if (isMutedNow) AppIcons.VolumeOff else AppIcons.VolumeOn,
+                                contentDescription = if (isMutedNow) "إلغاء الكتم" else "كتم الصوت",
+                                tint = if (isMutedNow) AppColors.Danger else AppColors.Accent,
+                                modifier = Modifier.size(18.dp)
+                              )
+                            }
+                          }
+                          Text(
+                            text = "الصوت",
+                            color = AppColors.TextPrimary,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold
+                          )
+                        }
+
+                        Surface(
+                          color = if (isMutedNow) AppColors.DangerSubtle else AppColors.AccentSubtle,
+                          shape = AppRadius.ChipShape,
+                          border = BorderStroke(1.dp, if (isMutedNow) AppColors.Danger else AppColors.Accent.copy(alpha = 0.6f))
+                        ) {
+                          Text(
+                            text = (if (isMutedNow) "كتم 0%" else "${audioBoostPercent}%").toWesternDigits(),
+                            color = if (isMutedNow) AppColors.Danger else AppColors.Accent,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            modifier = Modifier
+                              .padding(horizontal = 8.dp, vertical = 3.dp)
+                              .testTag("txt_webview_volume_popover_percent")
+                          )
+                        }
+                      }
+
+                      Slider(
+                        value = audioBoostPercent.toFloat().coerceIn(0f, 400f),
+                        onValueChange = { raw ->
+                          webControlsAutoHideNonce += 1
+                          val stepped = ((raw / 5f).roundToInt() * 5).coerceIn(0, 400)
+                          if (stepped > 0) preMuteWebAudioPercent = stepped
+                          repository.setAudioBoostPercent(stepped)
+                          applyWebViewAudioBoost(stepped)
+                        },
+                        valueRange = 0f..400f,
+                        colors = SliderDefaults.colors(
+                          thumbColor = AppColors.Accent,
+                          activeTrackColor = AppColors.Accent,
+                          inactiveTrackColor = AppColors.Border
+                        ),
+                        modifier = Modifier
+                          .fillMaxWidth()
+                          .testTag("slider_webview_volume_popover")
+                      )
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+
+        @Composable
+        fun WebNextEpisodeIconButton(
+          translucent: Boolean,
+          buttonTestTag: String,
+          modifier: Modifier = Modifier
+        ) {
+          Surface(
+            onClick = {
+              webControlsAutoHideNonce += 1
+              showWebVolumePopover = false
+              nextEpisodeItem?.let { playNextEpisodeAutomatically(it) }
+            },
+            color = if (translucent) AppColors.Surface.copy(alpha = 0.62f) else AppColors.SurfaceAlt,
+            shape = AppRadius.ButtonShape,
+            border = BorderStroke(1.dp, if (translucent) AppColors.Border.copy(alpha = 0.65f) else AppColors.Border),
+            modifier = modifier
+              .size(48.dp)
+              .testTag(buttonTestTag)
+          ) {
+            Box(contentAlignment = Alignment.Center) {
+              Icon(
+                imageVector = Icons.Default.SkipNext,
+                contentDescription = "تخطي للحلقة التالية",
+                tint = AppColors.Accent,
+                modifier = Modifier.size(21.dp)
+              )
+            }
+          }
+        }
+
         // Unified Bottom Control Bar in WebView Mode (HIDDEN by default so it never covers the website player's own buttons)
         if (showAppBottomBarInWebView && isWebPlayerControlsVisible) {
           val isNarrowOrPortraitControls = isPortrait || configuration.screenWidthDp < 600
@@ -3426,7 +3713,7 @@ fun MainScreen(
                     )
                   }
 
-                  // Bottom Row (Action Controls): Play/Pause, -10s, +10s, Subtitles, Settings Gear ⚙️
+                  // Bottom Row (Action Controls): Play/Pause, -10s, +10s, Subtitles, Speaker 🔉, Next Episode ⏭️, Settings Gear ⚙️
                   Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
@@ -3442,7 +3729,7 @@ fun MainScreen(
                       color = AppColors.Accent,
                       shape = AppRadius.ButtonShape,
                       modifier = Modifier
-                        .size(46.dp)
+                        .size(48.dp)
                         .testTag("btn_webview_play_pause")
                     ) {
                       Box(contentAlignment = Alignment.Center) {
@@ -3466,7 +3753,7 @@ fun MainScreen(
                       shape = AppRadius.ButtonShape,
                       border = BorderStroke(1.dp, AppColors.Border),
                       modifier = Modifier
-                        .size(46.dp)
+                        .size(48.dp)
                         .testTag("btn_webview_rewind_10s")
                     ) {
                       Box(contentAlignment = Alignment.Center) {
@@ -3491,7 +3778,7 @@ fun MainScreen(
                       shape = AppRadius.ButtonShape,
                       border = BorderStroke(1.dp, AppColors.Border),
                       modifier = Modifier
-                        .size(46.dp)
+                        .size(48.dp)
                         .testTag("btn_webview_forward_10s")
                     ) {
                       Box(contentAlignment = Alignment.Center) {
@@ -3508,13 +3795,14 @@ fun MainScreen(
                     Surface(
                       onClick = {
                         webControlsAutoHideNonce += 1
+                        showWebVolumePopover = false
                         showSubtitlesDialog = true
                       },
                       color = AppColors.SurfaceAlt,
                       shape = AppRadius.ButtonShape,
                       border = BorderStroke(1.dp, if (activeSubtitleItem != null) AppColors.Accent else AppColors.Border),
                       modifier = Modifier
-                        .size(46.dp)
+                        .size(48.dp)
                         .testTag("btn_webview_bottom_subtitles")
                     ) {
                       Box(contentAlignment = Alignment.Center) {
@@ -3527,17 +3815,32 @@ fun MainScreen(
                       }
                     }
 
+                    // Compact Speaker 🔉 + Anchored Floating Volume Popover
+                    WebVolumeIconWithPopover(
+                      translucent = false,
+                      buttonTestTag = "btn_webview_bottom_volume"
+                    )
+
+                    // Fixed Next Episode button (hidden for movies or when no next episode exists)
+                    if (canShowNextEpisodeButton) {
+                      WebNextEpisodeIconButton(
+                        translucent = false,
+                        buttonTestTag = "btn_webview_bottom_next_episode"
+                      )
+                    }
+
                     // Settings Gear (⚙️) button opening the unified settings sheet
                     Surface(
                       onClick = {
                         webControlsAutoHideNonce += 1
+                        showWebVolumePopover = false
                         showWebGearSettingsSheet = true
                       },
                       color = AppColors.SurfaceAlt,
                       shape = AppRadius.ButtonShape,
                       border = BorderStroke(1.dp, AppColors.Accent),
                       modifier = Modifier
-                        .size(46.dp)
+                        .size(48.dp)
                         .testTag("btn_webview_bottom_settings_gear")
                     ) {
                       Box(contentAlignment = Alignment.Center) {
@@ -3680,6 +3983,7 @@ fun MainScreen(
                   Surface(
                     onClick = {
                       webControlsAutoHideNonce += 1
+                      showWebVolumePopover = false
                       showSubtitlesDialog = true
                     },
                     color = AppColors.SurfaceAlt,
@@ -3699,10 +4003,25 @@ fun MainScreen(
                     }
                   }
 
+                  // Compact Speaker 🔉 + Anchored Floating Volume Popover
+                  WebVolumeIconWithPopover(
+                    translucent = false,
+                    buttonTestTag = "btn_webview_bottom_volume"
+                  )
+
+                  // Fixed Next Episode button (hidden for movies or when no next episode exists)
+                  if (canShowNextEpisodeButton) {
+                    WebNextEpisodeIconButton(
+                      translucent = false,
+                      buttonTestTag = "btn_webview_bottom_next_episode"
+                    )
+                  }
+
                   // Settings Gear (⚙️) button opening the unified settings sheet
                   Surface(
                     onClick = {
                       webControlsAutoHideNonce += 1
+                      showWebVolumePopover = false
                       showWebGearSettingsSheet = true
                     },
                     color = AppColors.SurfaceAlt,
@@ -3726,27 +4045,48 @@ fun MainScreen(
             }
           }
         } else {
-          // Small translucent floating gear button in the bottom-right corner that opens the settings sheet directly
-          Surface(
-            onClick = {
-              showWebGearSettingsSheet = true
-            },
-            color = AppColors.Surface.copy(alpha = 0.62f),
-            shape = AppRadius.ButtonShape,
-            border = BorderStroke(1.dp, AppColors.Border.copy(alpha = 0.65f)),
-            modifier = Modifier
-              .align(Alignment.BottomEnd)
-              .padding(12.dp)
-              .size(48.dp)
-              .testTag("btn_webview_floating_gear_settings")
-          ) {
-            Box(contentAlignment = Alignment.Center) {
-              Icon(
-                imageVector = Icons.Default.Settings,
-                contentDescription = "إعدادات المشغل والسيرفرات",
-                tint = AppColors.Accent,
-                modifier = Modifier.size(20.dp)
+          // Floating bottom-right corner cluster: [Speaker 🔉] + [Next Episode ⏭️ (when available)] + [Settings Gear ⚙️]
+          CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+            Row(
+              modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .padding(12.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+              WebVolumeIconWithPopover(
+                translucent = true,
+                buttonTestTag = "btn_webview_floating_volume"
               )
+
+              if (canShowNextEpisodeButton) {
+                WebNextEpisodeIconButton(
+                  translucent = true,
+                  buttonTestTag = "btn_webview_floating_next_episode"
+                )
+              }
+
+              Surface(
+                onClick = {
+                  showWebVolumePopover = false
+                  showWebGearSettingsSheet = true
+                },
+                color = AppColors.Surface.copy(alpha = 0.62f),
+                shape = AppRadius.ButtonShape,
+                border = BorderStroke(1.dp, AppColors.Border.copy(alpha = 0.65f)),
+                modifier = Modifier
+                  .size(48.dp)
+                  .testTag("btn_webview_floating_gear_settings")
+              ) {
+                Box(contentAlignment = Alignment.Center) {
+                  Icon(
+                    imageVector = Icons.Default.Settings,
+                    contentDescription = "إعدادات المشغل والسيرفرات",
+                    tint = AppColors.Accent,
+                    modifier = Modifier.size(20.dp)
+                  )
+                }
+              }
             }
           }
         }
@@ -4061,29 +4401,7 @@ fun MainScreen(
                         Surface(
                           onClick = {
                             repository.setAudioBoostPercent(boostOpt)
-                            val gainVal = (boostOpt / 100.0).coerceIn(1.0, 4.0)
-                            evaluateOnWebViewVideo(
-                              """
-                              v.muted = false;
-                              v.volume = 1.0;
-                              try {
-                                if (!v.__asserGainNode) {
-                                  var AudioCtx = window.AudioContext || window.webkitAudioContext;
-                                  if (AudioCtx) {
-                                    var ctx = new AudioCtx();
-                                    var src = ctx.createMediaElementSource(v);
-                                    var gain = ctx.createGain();
-                                    src.connect(gain);
-                                    gain.connect(ctx.destination);
-                                    v.__asserGainNode = gain;
-                                  }
-                                }
-                                if (v.__asserGainNode) {
-                                  v.__asserGainNode.gain.value = $gainVal;
-                                }
-                              } catch(ea) {}
-                              """.trimIndent()
-                            )
+                            applyWebViewAudioBoost(boostOpt)
                           },
                           color = if (isBoostSelected) AppColors.Accent else AppColors.SurfaceAlt,
                           shape = AppRadius.ButtonShape,
@@ -5224,7 +5542,8 @@ fun MainScreen(
                 isGeneralBrowser = false,
                 autoScrapeAndLoadEmbed = true,
                 selectedSeasonNum = episode.seasonNumber,
-                selectedEpisodeNum = episode.episodeNumber
+                selectedEpisodeNum = episode.episodeNumber,
+                preserveSubtitle = true
               )
             },
             onRescrapePage = {

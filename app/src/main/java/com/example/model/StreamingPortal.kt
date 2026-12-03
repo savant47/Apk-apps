@@ -22,13 +22,13 @@ enum class StreamingPortal(
     searchBaseUrl = "https://topcinema.io/search/?query=",
     description = "أفلام، مسلسلات، عروض، وأنيمي بجودة عالية وسيرفرات سريعة"
   ),
-  F_MOVIES(
-    id = "fmovies",
-    displayNameArabic = "إف موفيس",
-    displayNameEnglish = "FMovies",
-    homeUrl = "https://ww.fmoviess.org/home/",
-    searchBaseUrl = "https://ww.fmoviess.org/search/?q=",
-    description = "أحدث الأفلام والمسلسلات العالمية المترجمة بجودة عالية وسيرفرات سريعة",
+  AKWAM(
+    id = "akwam",
+    displayNameArabic = "أكوام",
+    displayNameEnglish = "Akwam",
+    homeUrl = AKWAM_BASE_URL,
+    searchBaseUrl = "$AKWAM_BASE_URL/search?q=",
+    description = "مكتبة أكوام للأفلام والمسلسلات العربية والأجنبية بروابط مباشرة سريعة",
     isEnabled = true
   ),
   WATCH_SERIES(
@@ -39,15 +39,6 @@ enum class StreamingPortal(
     searchBaseUrl = "https://watchseries.bar/search",
     description = "أحدث المسلسلات التلفزيونية العالمية والحلقات كاملة بجميع المواسم"
   ),
-  FLIXER(
-    id = "flixer",
-    displayNameArabic = "فليكسر",
-    displayNameEnglish = "Flixer",
-    homeUrl = "https://flixer.gd/",
-    searchBaseUrl = "https://flixer.gd/search?q=",
-    description = "مكتبة فليكسر الشاملة للأفلام والمسلسلات والأنيمي بجودة عالية",
-    isEnabled = true
-  ),
   LAROZA(
     id = "laroza",
     displayNameArabic = "لاروزا",
@@ -55,15 +46,6 @@ enum class StreamingPortal(
     homeUrl = "https://llaroza.boats/home.24",
     searchBaseUrl = "https://llaroza.boats/search.php?keywords=",
     description = "أفلام ومسلسلات عربية وأجنبية مترجمة وحصرية بجودة عالية وسيرفرات سريعة جداً"
-  ),
-  AKWAM(
-    id = "akwam",
-    displayNameArabic = "أكوام",
-    displayNameEnglish = "Akwam",
-    homeUrl = AKWAM_BASE_URL,
-    searchBaseUrl = "$AKWAM_BASE_URL/search?q=",
-    description = "مكتبة أكوام للأفلام والمسلسلات العربية والأجنبية بروابط مباشرة سريعة",
-    isEnabled = true
   ),
   PORTAL_5(
     id = "portal5",
@@ -93,8 +75,9 @@ enum class StreamingPortal(
         val base = homeUrl.substringBefore("/home")
         "$base/search/?query=$encoded&type=all"
       }
-      F_MOVIES -> {
-        "https://ww.fmoviess.org/search/?q=$encoded"
+      AKWAM -> {
+        val base = homeUrl.trimEnd('/').ifBlank { AKWAM_BASE_URL }
+        "$base/search?q=$encoded"
       }
       WATCH_SERIES -> {
         val base = homeUrl.substringBefore("/home")
@@ -102,13 +85,6 @@ enum class StreamingPortal(
       }
       LAROZA -> {
         "${homeUrl.substringBefore("/home")}/search.php?keywords=$encoded"
-      }
-      FLIXER -> {
-        "https://flixer.gd/search?q=$encoded"
-      }
-      AKWAM -> {
-        val base = homeUrl.trimEnd('/').ifBlank { AKWAM_BASE_URL }
-        "$base/search?q=$encoded"
       }
       PORTAL_5 -> {
         if (searchBaseUrl.isNotBlank()) {
@@ -123,12 +99,8 @@ enum class StreamingPortal(
   companion object {
     fun fromUrl(url: String): StreamingPortal {
       val lower = url.lowercase()
-      return if (lower.contains("watchseries")) {
+      return if (lower.contains("watchseries") || lower.contains("fmovie") || lower.contains("spacepowerfan") || lower.contains("flixer")) {
         WATCH_SERIES
-      } else if (lower.contains("fmovie")) {
-        F_MOVIES
-      } else if (lower.contains("spacepowerfan") || lower.contains("flixer")) {
-        FLIXER
       } else if (lower.contains("laroza") || lower.contains("llaroza") || lower.contains("roza")) {
         LAROZA
       } else if (lower.contains("akwam") || lower.contains("ak.sv")) {
@@ -142,11 +114,9 @@ enum class StreamingPortal(
 
     fun fromId(id: String): StreamingPortal {
       return when (id.lowercase()) {
-        "watchseries" -> WATCH_SERIES
-        "fmovies" -> F_MOVIES
+        "watchseries", "fmovies", "flixer", "spacepowerfan" -> WATCH_SERIES
         "laroza" -> LAROZA
         "akwam", "akwam.ss", "ak.sv" -> AKWAM
-        "flixer", "spacepowerfan" -> FLIXER
         "portal5" -> PORTAL_5
         else -> WATCH_SERIES
       }
@@ -203,11 +173,9 @@ enum class StreamingPortal(
       if (host.isBlank()) return false
       return when (portal) {
         TOP_CINEMA -> host.contains("topcinema")
-        F_MOVIES -> host.contains("fmovies") || host.contains("fmoviess")
+        AKWAM -> host.contains("akwam") || host.contains("ak.sv")
         WATCH_SERIES -> host.contains("watchseries")
         LAROZA -> host.contains("laroza") || host.contains("llaroza") || host.contains("larooza")
-        FLIXER -> host.contains("spacepowerfan") || host.contains("flixer")
-        AKWAM -> host.contains("akwam") || host.contains("ak.sv")
         PORTAL_5 -> {
           val customHost = portal.homeUrl.substringAfter("://").substringBefore("/").lowercase()
           portal.isEnabled && customHost.isNotBlank() && host.contains(customHost)
