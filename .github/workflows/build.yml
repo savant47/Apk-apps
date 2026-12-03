@@ -35,14 +35,14 @@ jobs:
             echo "No artifacts found. Storage quota is clean (0 MB used)."
           fi
 
-      - name: Compute Dynamic Monotonic Version (GITHUB_RUN_NUMBER + 100)
+      - name: Set Release Version (182 / 1.0.182)
         id: version
         run: |
-          VERSION_CODE=$(( ${{ github.run_number }} + 100 ))
-          VERSION_NAME="1.0.${VERSION_CODE}"
+          VERSION_CODE=182
+          VERSION_NAME="1.0.182"
           echo "code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
           echo "name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
-          echo "Computed dynamic version: v${VERSION_NAME} (versionCode=${VERSION_CODE})"
+          echo "Using version: v${VERSION_NAME} (versionCode=${VERSION_CODE})"
 
       - name: Set up JDK 17 (No Cache to Save Storage Quota)
         uses: actions/setup-java@v4

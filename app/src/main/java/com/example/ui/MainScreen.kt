@@ -747,6 +747,11 @@ fun MainScreen(
   var detectedVideoQualities by remember { mutableStateOf<List<VideoQualityOption>>(emptyList()) }
   var isHomeActive by remember { mutableStateOf(true) }
   var selectedMainTab by remember { mutableStateOf(AppMainTab.ASSER_TV) }
+  var isMovieSearchScreenOpen by remember { mutableStateOf(false) }
+  var movieSearchInitialQuery by remember { mutableStateOf("") }
+  var movieSearchMediaType by remember { mutableStateOf<String?>(null) }
+  var movieSearchRequestNonce by remember { mutableIntStateOf(0) }
+  var activeBackgroundPortalSearchJob by remember { mutableStateOf<Job?>(null) }
   var isGeneralBrowserSession by remember { mutableStateOf(false) }
 
   // Unified Player Episodes & Advanced Bottom Sheet State (closed by default so video fills whole screen)
@@ -761,6 +766,33 @@ fun MainScreen(
   // Portal & Control Mode
   var activePortal by remember { mutableStateOf(repository.getActivePortal()) }
   var controlMode by remember { mutableStateOf(repository.getControlMode()) }
+
+  fun openMovieSearchScreen(
+    query: String = "",
+    mediaType: String? = null,
+    source: String = "search_entry"
+  ) {
+    val cleanQuery = query.trim()
+    val normalizedType = mediaType?.trim()?.lowercase()?.ifBlank { null }
+    val providers = SearchAndSubtitlesService.resolveSearchPortals(normalizedType)
+    AppDiagnosticsLogger.recordBreadcrumb(
+      context,
+      "SEARCH_TAP",
+      "activePortal=${activePortal.id}, source=$source, mediaType=${normalizedType ?: "all"}, providers=${providers.joinToString(",") { it.id }}"
+    )
+    AppDiagnosticsLogger.log(
+      "Search",
+      "[SEARCH_TAP] activePortal=${activePortal.id}, source=$source, mediaType=${normalizedType ?: "all"}"
+    )
+    isWatchSidePanelOpen = false
+    selectedSportsMatch = null
+    selectedMainTab = AppMainTab.ASSER_TV
+    isHomeActive = true
+    movieSearchInitialQuery = cleanQuery
+    movieSearchMediaType = normalizedType
+    movieSearchRequestNonce += 1
+    isMovieSearchScreenOpen = true
+  }
 
   // Web & Player State
   var isBarVisible by remember { mutableStateOf(true) }
@@ -1349,10 +1381,7 @@ fun MainScreen(
         lowerTarget.contains("autoembed.") ||
         lowerTarget.contains("2embed.") ||
         lowerTarget.contains("multiembed.") ||
-        lowerTarget.contains("superembed.") ||
-        lowerTarget.contains("flixer.gd") ||
-        lowerTarget.contains("fmoviess.") ||
-        lowerTarget.contains("fmovies.")
+        lowerTarget.contains("superembed.")
 
     if (isDirectEmbed && !isStandaloneGlobalEmbed) {
       val cleanIframeHtml = """
@@ -1801,10 +1830,11 @@ fun MainScreen(
       Toast.LENGTH_SHORT
     ).show()
 
-    scope.launch {
+    activeBackgroundPortalSearchJob?.cancel()
+    activeBackgroundPortalSearchJob = scope.launch {
       isScrapingSeries = true
       val allResults = withTimeoutOrNull(18_000L) {
-        searchService.searchAllPortals(cleanShow)
+        searchService.searchAllPortals(cleanShow, mediaType = if (isMovie) "movie" else "tv")
       } ?: emptyMap()
       lastSearchQuery = cleanShow
       if (allResults.isNotEmpty()) {
@@ -1945,9 +1975,13 @@ fun MainScreen(
 
     // Populate alternative portals list asynchronously so the user can switch portals immediately
     if (cleanShowTitle.isNotBlank()) {
-      scope.launch {
+      activeBackgroundPortalSearchJob?.cancel()
+      activeBackgroundPortalSearchJob = scope.launch {
         val bgHits = withTimeoutOrNull(14_000L) {
-          searchService.searchAllPortals(cleanShowTitle)
+          searchService.searchAllPortals(
+            query = cleanShowTitle,
+            mediaType = if (isSeriesEntry) "tv" else "movie"
+          )
         }
         if (!bgHits.isNullOrEmpty() && lastSearchQuery.equals(cleanShowTitle, ignoreCase = true)) {
           lastSearchPortalResults = bgHits
@@ -2527,6 +2561,9 @@ fun MainScreen(
         } else if (!isHomeActive) {
           isHomeActive = true
           true
+        } else if (selectedMainTab == AppMainTab.ASSER_TV && isMovieSearchScreenOpen) {
+          isMovieSearchScreenOpen = false
+          true
         } else {
           val now = System.currentTimeMillis()
           if (now - lastBackPressTime < 2500) {
@@ -2603,6 +2640,8 @@ fun MainScreen(
       } else {
         isHomeActive = true
       }
+    } else if (selectedMainTab == AppMainTab.ASSER_TV && isMovieSearchScreenOpen) {
+      isMovieSearchScreenOpen = false
     } else {
       val now = System.currentTimeMillis()
       if (now - lastBackPressTime < 2500) {
@@ -4917,7 +4956,8 @@ fun MainScreen(
             onOpenSubtitles = { showSubtitlesDialog = true },
             onSearchDirect = { portal, query ->
               lastSearchQuery = query
-              scope.launch {
+              activeBackgroundPortalSearchJob?.cancel()
+              activeBackgroundPortalSearchJob = scope.launch {
                 lastSearchPortalResults = searchService.searchAllPortals(query)
               }
               val searchUrl = portal.buildSearchUrl(query)
@@ -5082,6 +5122,14 @@ fun MainScreen(
             if (tab != AppMainTab.MATCHES) {
               selectedSportsMatch = null
             }
+            if (tab == AppMainTab.ASSER_TV) {
+              AppDiagnosticsLogger.recordBreadcrumb(
+                context,
+                "SEARCH_TAP",
+                "activePortal=${activePortal.id}, source=tab_asser_tv"
+              )
+              isMovieSearchScreenOpen = false
+            }
             selectedMainTab = tab
           },
           controlMode = controlMode,
@@ -5121,7 +5169,7 @@ fun MainScreen(
                 }
               },
               onSwitchToAsserTv = {
-                selectedMainTab = AppMainTab.ASSER_TV
+                openMovieSearchScreen(source = "browser_unified_search")
               },
               onOpenBookmarks = { showFavoritesDialog = true },
               onOpenHistory = { showHistoryDialog = true },
@@ -5180,74 +5228,103 @@ fun MainScreen(
           }
 
           AppMainTab.ASSER_TV -> {
-            HomeDashboardScreen(
-              repository = repository,
-              onLaunchUrl = { url, portal, title ->
-                isWatchSidePanelOpen = false
-                navigateTo(url, portal, title, isGeneralBrowser = false, autoScrapeAndLoadEmbed = true)
-              },
-              onLaunchResultWithSources = { url, portal, title, query, resultsMap ->
-                lastSearchQuery = query
-                lastSearchPortalResults = resultsMap
-                isWatchSidePanelOpen = false
-                navigateTo(url, portal, title, isGeneralBrowser = false, autoScrapeAndLoadEmbed = true)
-              },
-              onOpenBookmarks = { showFavoritesDialog = true },
-              onOpenHistory = { showHistoryDialog = true },
-              onOpenDisplayMode = { showDisplayModeDialog = true },
-              onOpenAdBlockSettings = { showAdBlockDialog = true },
-              onOpenUpdate = { showUpdateDialog = true },
-              onOpenSettings = { showSettingsDialog = true },
-              onOpenTrakt = {
-                selectedMainTab = AppMainTab.TRAKT
-                isHomeActive = true
-              },
-              onPlayUpNext = { item ->
-                resolveAndLaunchShowEpisode(
-                  showTitle = item.showTitle,
-                  seasonNumber = item.seasonNumber,
-                  episodeNumber = item.episodeNumber,
-                  isMovie = false,
-                  preferredPortal = item.preferredPortal,
-                  directWatchUrl = item.watchUrl
-                )
-              },
-              onMarkUpNextWatched = { item ->
-                markUpNextItemWatchedOfficial(item, showToast = true)
-              },
-              onPlayTraktCalendarItem = { calItem ->
-                resolveAndLaunchShowEpisode(
-                  showTitle = calItem.showTitle,
-                  seasonNumber = calItem.seasonNumber,
-                  episodeNumber = calItem.episodeNumber,
-                  isMovie = false,
-                  preferredPortal = StreamingPortal.WATCH_SERIES
-                )
-              },
-              onPlayTraktWatchlistItem = { wlItem ->
-                resolveAndLaunchShowEpisode(
-                  showTitle = wlItem.title,
-                  seasonNumber = if (wlItem.mediaType == "movie") null else 1,
-                  episodeNumber = if (wlItem.mediaType == "movie") null else 1,
-                  isMovie = wlItem.mediaType == "movie",
-                  preferredPortal = StreamingPortal.WATCH_SERIES
-                )
-              },
-              onSyncTraktFromHome = {
-                triggerFullTraktSync(showToast = true)
-              },
-              onResumeHistory = { entry ->
-                resumeHistoryEntry(entry)
-              },
-              onDeleteHistoryEntry = { entry ->
-                deleteContinueWatchingEntry(entry.id)
-              },
-              onClearHistoryAll = {
-                clearContinueWatchingHistory()
-              },
-              modifier = Modifier.weight(1f),
-              searchService = searchService
-            )
+            if (isMovieSearchScreenOpen) {
+              MovieSearchScreen(
+                initialQuery = movieSearchInitialQuery,
+                initialMediaType = movieSearchMediaType,
+                requestNonce = movieSearchRequestNonce,
+                activePortal = activePortal,
+                repository = repository,
+                searchService = searchService,
+                onLaunchResultWithSources = { url, portal, title, query, resultsMap ->
+                  lastSearchQuery = query
+                  lastSearchPortalResults = resultsMap
+                  isWatchSidePanelOpen = false
+                  navigateTo(
+                    url = url,
+                    portal = portal,
+                    title = title,
+                    isGeneralBrowser = false,
+                    autoScrapeAndLoadEmbed = true,
+                    isMovieHint = (movieSearchMediaType == "movie")
+                  )
+                },
+                onCloseSearch = { isMovieSearchScreenOpen = false },
+                modifier = Modifier.weight(1f)
+              )
+            } else {
+              HomeDashboardScreen(
+                repository = repository,
+                onLaunchUrl = { url, portal, title ->
+                  isWatchSidePanelOpen = false
+                  navigateTo(url, portal, title, isGeneralBrowser = false, autoScrapeAndLoadEmbed = true)
+                },
+                onLaunchResultWithSources = { url, portal, title, query, resultsMap ->
+                  lastSearchQuery = query
+                  lastSearchPortalResults = resultsMap
+                  isWatchSidePanelOpen = false
+                  navigateTo(url, portal, title, isGeneralBrowser = false, autoScrapeAndLoadEmbed = true)
+                },
+                onOpenBookmarks = { showFavoritesDialog = true },
+                onOpenHistory = { showHistoryDialog = true },
+                onOpenDisplayMode = { showDisplayModeDialog = true },
+                onOpenAdBlockSettings = { showAdBlockDialog = true },
+                onOpenUpdate = { showUpdateDialog = true },
+                onOpenSettings = { showSettingsDialog = true },
+                onOpenTrakt = {
+                  selectedMainTab = AppMainTab.TRAKT
+                  isHomeActive = true
+                },
+                onPlayUpNext = { item ->
+                  resolveAndLaunchShowEpisode(
+                    showTitle = item.showTitle,
+                    seasonNumber = item.seasonNumber,
+                    episodeNumber = item.episodeNumber,
+                    isMovie = false,
+                    preferredPortal = item.preferredPortal,
+                    directWatchUrl = item.watchUrl
+                  )
+                },
+                onMarkUpNextWatched = { item ->
+                  markUpNextItemWatchedOfficial(item, showToast = true)
+                },
+                onPlayTraktCalendarItem = { calItem ->
+                  resolveAndLaunchShowEpisode(
+                    showTitle = calItem.showTitle,
+                    seasonNumber = calItem.seasonNumber,
+                    episodeNumber = calItem.episodeNumber,
+                    isMovie = false,
+                    preferredPortal = StreamingPortal.WATCH_SERIES
+                  )
+                },
+                onPlayTraktWatchlistItem = { wlItem ->
+                  resolveAndLaunchShowEpisode(
+                    showTitle = wlItem.title,
+                    seasonNumber = if (wlItem.mediaType == "movie") null else 1,
+                    episodeNumber = if (wlItem.mediaType == "movie") null else 1,
+                    isMovie = wlItem.mediaType == "movie",
+                    preferredPortal = StreamingPortal.WATCH_SERIES
+                  )
+                },
+                onSyncTraktFromHome = {
+                  triggerFullTraktSync(showToast = true)
+                },
+                onResumeHistory = { entry ->
+                  resumeHistoryEntry(entry)
+                },
+                onDeleteHistoryEntry = { entry ->
+                  deleteContinueWatchingEntry(entry.id)
+                },
+                onClearHistoryAll = {
+                  clearContinueWatchingHistory()
+                },
+                onOpenMovieSearch = { query, mediaType, source ->
+                  openMovieSearchScreen(query = query, mediaType = mediaType, source = source)
+                },
+                modifier = Modifier.weight(1f),
+                searchService = searchService
+              )
+            }
           }
 
           AppMainTab.MATCHES -> {

@@ -18,6 +18,8 @@ import com.example.model.VideoQualityOption
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -617,43 +619,40 @@ class SearchAndSubtitlesService {
   // ============================================================================
 
   suspend fun searchAllPortals(
-    query: String
+    query: String,
+    mediaType: String? = null
   ): Map<StreamingPortal, List<SearchResultItem>> = coroutineScope {
     val cleanQuery = query.trim()
     if (cleanQuery.isBlank()) {
       return@coroutineScope emptyMap()
     }
 
-    val priorityOrder = listOf(
-      StreamingPortal.TOP_CINEMA,
-      StreamingPortal.AKWAM,
-      StreamingPortal.WATCH_SERIES,
-      StreamingPortal.LAROZA,
-      StreamingPortal.PORTAL_5
-    )
-    val enabledPortals = priorityOrder.filter { it.isEnabled }
-    val deferreds = enabledPortals.associateWith { portal ->
+    val normalizedMediaType = mediaType?.trim()?.lowercase()?.ifBlank { null }
+    val activePortals = resolveSearchPortals(normalizedMediaType)
+    val deferreds = activePortals.associateWith { portal ->
       async(Dispatchers.IO) {
+        ensureActive()
         when (portal) {
           StreamingPortal.TOP_CINEMA -> {
-            try { searchTopCinema(cleanQuery) } catch (_: Exception) { emptyList() }
+            try { searchTopCinema(cleanQuery, normalizedMediaType) } catch (_: Exception) { emptyList() }
           }
           StreamingPortal.AKWAM -> {
-            try { searchAkwam(cleanQuery) } catch (_: Exception) { emptyList() }
+            try {
+              searchAkwam(cleanQuery, normalizedMediaType) { !isActive }
+            } catch (_: Exception) {
+              emptyList()
+            }
           }
           StreamingPortal.WATCH_SERIES -> {
-            try { searchWatchSeries(cleanQuery) } catch (_: Exception) { emptyList() }
+            try { searchWatchSeries(cleanQuery, normalizedMediaType) } catch (_: Exception) { emptyList() }
           }
-          StreamingPortal.LAROZA -> {
-            try { searchLaRoza(cleanQuery) } catch (_: Exception) { emptyList() }
-          }
-          StreamingPortal.PORTAL_5 -> emptyList()
+          StreamingPortal.LAROZA, StreamingPortal.PORTAL_5 -> emptyList()
         }
       }
     }
 
     val orderedResults = linkedMapOf<StreamingPortal, List<SearchResultItem>>()
-    for (portal in enabledPortals) {
+    for (portal in activePortals) {
       orderedResults[portal] = try {
         deferreds[portal]?.await() ?: emptyList()
       } catch (_: Exception) {
@@ -776,7 +775,7 @@ class SearchAndSubtitlesService {
     )
   }
 
-  private suspend fun searchTopCinema(query: String): List<SearchResultItem> = withContext(Dispatchers.IO) {
+  private suspend fun searchTopCinema(query: String, mediaType: String? = null): List<SearchResultItem> = withContext(Dispatchers.IO) {
     val results = mutableListOf<SearchResultItem>()
     val encoded = URLEncoder.encode(query, "UTF-8")
     val baseHome = StreamingPortal.TOP_CINEMA.homeUrl.substringBefore("/home").trimEnd('/').ifBlank { "https://topcinema.io" }
@@ -853,13 +852,25 @@ class SearchAndSubtitlesService {
       }
     } catch (_: Exception) {}
 
-    // Prefer /series/ overview items first so tapping a show opens its full season structure immediately
-    results.sortedByDescending { it.url.contains("/series/", ignoreCase = true) }
+    when {
+      mediaType.equals("movie", ignoreCase = true) -> {
+        val movieOnly = results.filter { !it.type.contains("مسلسل") && !it.url.contains("/series/", ignoreCase = true) }
+        if (movieOnly.isNotEmpty()) movieOnly else results
+      }
+      mediaType.equals("tv", ignoreCase = true) || mediaType.equals("series", ignoreCase = true) -> {
+        val seriesPreferred = results.sortedByDescending { it.url.contains("/series/", ignoreCase = true) || it.type.contains("مسلسل") }
+        val seriesOnly = seriesPreferred.filter { it.url.contains("/series/", ignoreCase = true) || it.type.contains("مسلسل") }
+        if (seriesOnly.isNotEmpty()) seriesOnly else seriesPreferred
+      }
+      else -> results.sortedByDescending { it.url.contains("/series/", ignoreCase = true) }
+    }
   }
 
-  private suspend fun searchWatchSeries(query: String): List<SearchResultItem> = withContext(Dispatchers.IO) {
+  private suspend fun searchWatchSeries(query: String, mediaType: String? = null): List<SearchResultItem> = withContext(Dispatchers.IO) {
     val results = mutableListOf<SearchResultItem>()
     val seenIds = mutableSetOf<Int>()
+    val wantsSeriesOnly = mediaType.equals("tv", ignoreCase = true) || mediaType.equals("series", ignoreCase = true)
+    val wantsMovieOnly = mediaType.equals("movie", ignoreCase = true)
 
     val queriesToTry = mutableListOf(query)
     val separatedQuery = query.replace("([a-z])([A-Z])".toRegex(), "$1 $2").trim()
@@ -888,14 +899,16 @@ class SearchAndSubtitlesService {
 
         for (i in 0 until itemsArray.length()) {
           val item = itemsArray.getJSONObject(i)
-          val mediaType = item.optString("media_type")
-          if (mediaType != "movie" && mediaType != "tv") continue
+          val itemMediaType = item.optString("media_type")
+          if (itemMediaType != "movie" && itemMediaType != "tv") continue
+          if (wantsSeriesOnly && itemMediaType != "tv") continue
+          if (wantsMovieOnly && itemMediaType != "movie") continue
 
           val id = item.optInt("id", 0)
           if (id <= 0 || seenIds.contains(id)) continue
           seenIds.add(id)
 
-          val rawTitle = if (mediaType == "movie") {
+          val rawTitle = if (itemMediaType == "movie") {
             item.optString("title", item.optString("original_title", "Movie"))
           } else {
             item.optString("name", item.optString("original_name", "TV Series"))
@@ -919,13 +932,13 @@ class SearchAndSubtitlesService {
             .trim('-')
             .ifBlank { "watch" }
 
-          val targetUrl = if (mediaType == "movie") {
+          val targetUrl = if (itemMediaType == "movie") {
             "https://watchseries.bar/movie/$safeSlug/$id"
           } else {
             "https://watchseries.bar/tv/$safeSlug/$id"
           }
 
-          val isSeries = mediaType == "tv"
+          val isSeries = itemMediaType == "tv"
           val displayTitle = if (year.isNotBlank()) "$rawTitle ($year)" else rawTitle
 
           results.add(
@@ -1113,41 +1126,44 @@ class SearchAndSubtitlesService {
     return ((exactOverlap * 2_000) + (partialOverlap * 1_000)) / queryTokens.size
   }
 
-  private fun searchAkwam(query: String): List<SearchResultItem> {
+  private fun searchAkwam(
+    query: String,
+    mediaType: String? = null,
+    shouldStop: () -> Boolean = { false }
+  ): List<SearchResultItem> {
     val cleanQuery = stripEpisodeAndSeasonSuffix(query).ifBlank { query.trim() }
+    if (cleanQuery.isBlank() || shouldStop()) return emptyList()
     val encoded = URLEncoder.encode(cleanQuery, "UTF-8")
     val base = akwamBaseUrl()
     val results = mutableListOf<SearchResultItem>()
     val seenUrls = mutableSetOf<String>()
 
-    val searchUrls = listOf(
-      "$base/search?q=$encoded&section=series",
-      "$base/search?q=$encoded&section=movie",
-      "$base/search?q=$encoded"
-    )
+    // Strictly singular section query parameter: section=movie for films, section=series for series
+    val sections = when (mediaType?.trim()?.lowercase()) {
+      "movie" -> listOf("movie")
+      "tv", "series" -> listOf("series")
+      else -> listOf("movie", "series")
+    }
 
-    for ((idx, searchUrl) in searchUrls.withIndex()) {
-      // Only run the combined fallback query if section=series and section=movie both returned 0 items
-      if (idx == 2 && results.isNotEmpty()) break
+    fun fetchAndParseAkwamPage(pageUrl: String): Pair<Int, List<SearchResultItem>> {
+      if (shouldStop() || Thread.currentThread().isInterrupted) return 0 to emptyList()
+      val parsed = mutableListOf<SearchResultItem>()
       try {
-        val (code, html, finalUrl) = executeAkwamGet(searchUrl, "$base/")
-        if (code !in 200..299 || html.isBlank()) continue
+        val (code, html, finalUrl) = executeAkwamGet(pageUrl, "$base/")
+        if (code !in 200..299 || html.isBlank()) return 0 to emptyList()
         val doc = Jsoup.parse(html, finalUrl)
-        val cards = doc.select(
-          "div.entry-box, div.widget-body div.col-lg-auto, div.search-results div.entry-box, article, div.movie-box"
-        )
-        val elementsToInspect = if (cards.isNotEmpty()) {
-          cards
-        } else {
-          doc.select("a[href*='/series/'], a[href*='/movie/'], a[href*='/episode/'], a[href*='/shows/']")
+        // Detect "no results" strictly as zero div.entry-box elements inside the results container
+        val resultsContainer = doc.selectFirst("div.widget-body, div.search-results, div#search-results")
+        val entryBoxes = resultsContainer?.select("div.entry-box") ?: doc.select("div.entry-box")
+        if (entryBoxes.isEmpty()) {
+          AppDiagnosticsLogger.log("Akwam", "No results (0 div.entry-box) on ${maskUrl(pageUrl)}")
+          return 0 to emptyList()
         }
 
-        for (el in elementsToInspect) {
-          val linkEl = if (el.tagName() == "a") {
-            el
-          } else {
-            el.selectFirst("a[href*='/series/'], a[href*='/movie/'], a[href*='/episode/'], a[href*='/shows/'], h3.entry-title a, a.box")
-          } ?: continue
+        for (el in entryBoxes) {
+          val linkEl = el.selectFirst("a[href*='/series/'], a[href*='/movie/'], a[href*='/episode/'], a[href*='/shows/'], h3.entry-title a, a.box")
+            ?: el.selectFirst("a[href]")
+            ?: continue
 
           val href = linkEl.absUrl("href").ifBlank { resolveRelativeUrl(finalUrl, linkEl.attr("href")) }.trim()
           if (href.isBlank() || !href.startsWith("http")) continue
@@ -1182,9 +1198,9 @@ class SearchAndSubtitlesService {
           )?.value ?: "2025"
 
           val isSeries = href.contains("/series/") || href.contains("/episode/") || rawTitle.contains("مسلسل")
-          results.add(
+          parsed.add(
             SearchResultItem(
-              id = "ak_${results.size + 1}_${href.hashCode()}",
+              id = "ak_${seenUrls.size}_${href.hashCode()}",
               title = rawTitle,
               url = href,
               portal = StreamingPortal.AKWAM,
@@ -1195,11 +1211,30 @@ class SearchAndSubtitlesService {
               rating = ratingBadge
             )
           )
-          if (results.size >= 36) break
         }
+        return entryBoxes.size to parsed
       } catch (e: Exception) {
-        AppDiagnosticsLogger.log("Akwam", "Search error on $searchUrl: ${e.message}", isError = true)
+        AppDiagnosticsLogger.log("Akwam", "Search error on ${maskUrl(pageUrl)}: ${e.message}", isError = true)
+        return 0 to emptyList()
       }
+    }
+
+    for (section in sections) {
+      if (shouldStop() || Thread.currentThread().isInterrupted) break
+      val page1Url = "$base/search?q=$encoded&section=$section"
+      val (_, page1Items) = fetchAndParseAkwamPage(page1Url)
+      results.addAll(page1Items)
+
+      val hasStrongMatchOnPage1 = page1Items.any {
+        computeAkwamTitleRelevanceScore(it.title, cleanQuery) >= 6_000
+      }
+      // Follow at most one extra results page (&page=2) before reporting a title missing
+      if (!hasStrongMatchOnPage1 && !shouldStop() && !Thread.currentThread().isInterrupted) {
+        val page2Url = "$base/search?q=$encoded&section=$section&page=2"
+        val (_, page2Items) = fetchAndParseAkwamPage(page2Url)
+        results.addAll(page2Items)
+      }
+      if (results.size >= 36) break
     }
 
     val sortedResults = results
@@ -1570,7 +1605,8 @@ class SearchAndSubtitlesService {
         targetContentUrl.contains(".mp4", ignoreCase = true) ||
         !targetContentUrl.startsWith("http")
     ) {
-      val searchHits = searchAkwam(cleanSeriesTitleHint.ifBlank { titleHint })
+      val akwamHintType = if (selectedEpisodeNumber > 0 || targetContentUrl.contains("/series/")) "series" else null
+      val searchHits = searchAkwam(cleanSeriesTitleHint.ifBlank { titleHint }, akwamHintType)
       if (searchHits.isEmpty()) {
         lastAkwamStatusMessage = "الموسم أو الحلقة غير متوفرة على أكوام"
         AppDiagnosticsLogger.log("Akwam", "No Akwam search results for '$cleanSeriesTitleHint' -> الموسم أو الحلقة غير متوفرة على أكوام", isError = true)
@@ -5075,6 +5111,25 @@ class SearchAndSubtitlesService {
 
     @Volatile
     var lastAkwamStatusMessage: String? = null
+
+    fun resolveSearchPortals(mediaType: String? = null): List<StreamingPortal> {
+      return when (mediaType?.trim()?.lowercase()) {
+        "movie" -> listOf(
+          StreamingPortal.TOP_CINEMA,
+          StreamingPortal.AKWAM
+        )
+        "tv", "series" -> listOf(
+          StreamingPortal.TOP_CINEMA,
+          StreamingPortal.AKWAM,
+          StreamingPortal.WATCH_SERIES
+        )
+        else -> listOf(
+          StreamingPortal.TOP_CINEMA,
+          StreamingPortal.AKWAM,
+          StreamingPortal.WATCH_SERIES
+        )
+      }
+    }
 
     fun isSyntheticFallbackResult(item: SearchResultItem): Boolean {
       val id = item.id.lowercase()

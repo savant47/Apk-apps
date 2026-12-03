@@ -47,8 +47,10 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.activity.compose.BackHandler
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -85,6 +87,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import com.example.data.AppDiagnosticsLogger
 import com.example.data.AppDisplayMode
 import com.example.data.SearchAndSubtitlesService
 import com.example.data.TvPreferencesRepository
@@ -100,7 +103,9 @@ import com.example.ui.theme.AppRadius
 import com.example.ui.theme.LocalLightweightMode
 import com.example.ui.theme.formatWestern
 import com.example.ui.theme.toWesternDigits
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlin.math.abs
 
@@ -136,6 +141,7 @@ fun HomeDashboardScreen(
   onResumeHistory: ((HistoryEntry) -> Unit)? = null,
   onDeleteHistoryEntry: ((HistoryEntry) -> Unit)? = null,
   onClearHistoryAll: (() -> Unit)? = null,
+  onOpenMovieSearch: ((query: String, mediaType: String?, source: String) -> Unit)? = null,
   modifier: Modifier = Modifier,
   searchService: SearchAndSubtitlesService? = null
 ) {
@@ -150,10 +156,10 @@ fun HomeDashboardScreen(
   val listState = rememberLazyListState()
 
   var searchQuery by remember { mutableStateOf("") }
-  var isSearching by remember { mutableStateOf(false) }
-  var portalResultsMap by remember { mutableStateOf<Map<StreamingPortal, List<SearchResultItem>>>(emptyMap()) }
-  var hasSearched by remember { mutableStateOf(false) }
-  var spellingSuggestion by remember { mutableStateOf<String?>(null) }
+  var localSearchOpen by remember { mutableStateOf(false) }
+  var localSearchInitialQuery by remember { mutableStateOf("") }
+  var localSearchMediaType by remember { mutableStateOf<String?>(null) }
+  var localSearchNonce by remember { mutableIntStateOf(0) }
 
   var trendingItems by remember { mutableStateOf<List<CatalogMediaItem>>(emptyList()) }
   var top10Movies by remember { mutableStateOf<List<CatalogMediaItem>>(emptyList()) }
@@ -206,21 +212,43 @@ fun HomeDashboardScreen(
     )
   }
 
-  fun executeMultiSourceSearch(query: String) {
-    val q = query.trim()
-    if (q.isBlank()) return
-    searchQuery = q
+  fun openMovieSearch(query: String, mediaType: String?, source: String) {
+    val cleanQuery = query.trim()
     keyboardController?.hide()
     focusManager.clearFocus()
-    isSearching = true
-    hasSearched = true
-    spellingSuggestion = getSpellingSuggestion(q)
-
-    scope.launch {
-      val results = effectiveSearchService.searchAllPortals(q)
-      portalResultsMap = results
-      isSearching = false
+    if (onOpenMovieSearch != null) {
+      onOpenMovieSearch(cleanQuery, mediaType, source)
+    } else {
+      val providers = SearchAndSubtitlesService.resolveSearchPortals(mediaType)
+      AppDiagnosticsLogger.recordBreadcrumb(
+        context,
+        "SEARCH_TAP",
+        "activePortal=${repository.getActivePortal().id}, source=$source, mediaType=${mediaType ?: "all"}, providers=${providers.joinToString(",") { it.id }}"
+      )
+      AppDiagnosticsLogger.log(
+        "Search",
+        "[SEARCH_TAP] activePortal=${repository.getActivePortal().id}, source=$source, mediaType=${mediaType ?: "all"}"
+      )
+      localSearchInitialQuery = cleanQuery
+      localSearchMediaType = mediaType
+      localSearchNonce += 1
+      localSearchOpen = true
     }
+  }
+
+  if (localSearchOpen && onOpenMovieSearch == null) {
+    MovieSearchScreen(
+      initialQuery = localSearchInitialQuery,
+      initialMediaType = localSearchMediaType,
+      requestNonce = localSearchNonce,
+      activePortal = repository.getActivePortal(),
+      repository = repository,
+      searchService = effectiveSearchService,
+      onLaunchResultWithSources = onLaunchResultWithSources,
+      onCloseSearch = { localSearchOpen = false },
+      modifier = modifier
+    )
+    return
   }
 
   CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
@@ -249,108 +277,20 @@ fun HomeDashboardScreen(
         ),
         verticalArrangement = Arrangement.spacedBy(20.dp)
       ) {
-        // 1. Centered Large Asser TV Search Block (kept as-is & centered, restyled flat teal)
+        // 1. Centered Large Asser TV Search Block (tapping Search ALWAYS navigates to MovieSearchScreen)
         item(key = "home_search_block") {
           HomeCenteredSearchBlock(
             searchQuery = searchQuery,
             onQueryChange = { searchQuery = it },
-            onExecuteSearch = { executeMultiSourceSearch(searchQuery) },
-            onClearSearch = {
-              searchQuery = ""
-              hasSearched = false
-              portalResultsMap = emptyMap()
-            },
+            onExecuteSearch = { openMovieSearch(searchQuery, null, "home_search_submit") },
+            onClearSearch = { searchQuery = "" },
             quickSuggestions = quickSuggestions,
             onSuggestionClick = { suggestion ->
               searchQuery = suggestion
-              executeMultiSourceSearch(suggestion)
+              openMovieSearch(suggestion, null, "home_suggestion")
             },
             focusRequester = searchInputFocusRequester
           )
-        }
-
-        // Search Results (when searching or after search)
-        if (isSearching) {
-          item(key = "home_search_loading") {
-            AppCardContainer {
-              AppStatusState(
-                message = "جاري البحث عن \"$searchQuery\"...",
-                isLoading = true,
-                testTag = "home_search_loading_state"
-              )
-            }
-          }
-        } else if (hasSearched) {
-          item(key = "home_search_header") {
-            Row(
-              modifier = Modifier.fillMaxWidth(),
-              horizontalArrangement = Arrangement.SpaceBetween,
-              verticalAlignment = Alignment.CenterVertically
-            ) {
-              Text(
-                text = "نتائج \"$searchQuery\"",
-                color = AppColors.TextPrimary,
-                fontSize = 17.sp,
-                fontWeight = FontWeight.Bold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f)
-              )
-              AppOutlineButton(
-                text = "إغلاق",
-                icon = AppIcons.Close,
-                onClick = { hasSearched = false }
-              )
-            }
-          }
-
-          StreamingPortal.values().filter { it.isEnabled }.forEach { portal ->
-            val results = portalResultsMap[portal] ?: emptyList()
-            item(key = "portal_results_${portal.name}") {
-              PortalResultsSection(
-                portal = portal,
-                query = searchQuery,
-                results = results,
-                posterWidth = posterWidth,
-                onItemClick = { item ->
-                  onLaunchResultWithSources(
-                    item.url,
-                    portal,
-                    item.title,
-                    searchQuery,
-                    portalResultsMap
-                  )
-                },
-                onItemLongClick = { item ->
-                  activeCardMenu = HomeCardMenuState(
-                    title = item.title,
-                    subtitle = portal.displayNameArabic,
-                    actions = listOf(
-                      AppMenuAction(
-                        label = "إضافة للمفضلة",
-                        icon = AppIcons.Bookmark,
-                        onClick = {
-                          repository.addBookmark(item.title, item.url, portal)
-                          Toast.makeText(context, "تمت الإضافة للمفضلة", Toast.LENGTH_SHORT).show()
-                        }
-                      )
-                    )
-                  )
-                },
-                spellingSuggestion = spellingSuggestion,
-                onSearchSuggestion = { corrected -> executeMultiSourceSearch(corrected) },
-                onLaunchManualUrl = { manualUrl ->
-                  onLaunchResultWithSources(
-                    manualUrl,
-                    portal,
-                    "${portal.displayNameArabic}: $searchQuery",
-                    searchQuery,
-                    portalResultsMap
-                  )
-                }
-              )
-            }
-          }
         }
 
         // 2. "كمّل مشاهدة" Card / Row
@@ -368,7 +308,7 @@ fun HomeDashboardScreen(
                     entry.portal,
                     entry.title,
                     entry.title,
-                    portalResultsMap
+                    emptyMap()
                   )
                 }
               },
@@ -463,16 +403,28 @@ fun HomeDashboardScreen(
                 items = trendingItems.take(20),
                 showRankChip = false,
                 posterWidth = posterWidth,
-                onItemClick = { media -> executeMultiSourceSearch(media.title) },
+                onItemClick = { media ->
+                  openMovieSearch(
+                    query = media.searchTitle.ifBlank { media.title },
+                    mediaType = media.mediaType,
+                    source = "trending"
+                  )
+                },
                 onItemLongClick = { media ->
                   activeCardMenu = HomeCardMenuState(
                     title = media.title,
                     subtitle = media.year,
                     actions = listOf(
                       AppMenuAction(
-                        label = "بحث وتشغيل",
-                        icon = AppIcons.Play,
-                        onClick = { executeMultiSourceSearch(media.title) }
+                        label = "بحث في المصادر",
+                        icon = AppIcons.Search,
+                        onClick = {
+                          openMovieSearch(
+                            query = media.searchTitle.ifBlank { media.title },
+                            mediaType = media.mediaType,
+                            source = "trending_menu"
+                          )
+                        }
                       ),
                       AppMenuAction(
                         label = "إضافة للمفضلة",
@@ -497,16 +449,28 @@ fun HomeDashboardScreen(
                 items = top10Movies.take(10),
                 showRankChip = true,
                 posterWidth = posterWidth,
-                onItemClick = { media -> executeMultiSourceSearch(media.title) },
+                onItemClick = { media ->
+                  openMovieSearch(
+                    query = media.searchTitle.ifBlank { media.title },
+                    mediaType = "movie",
+                    source = "top10_movies"
+                  )
+                },
                 onItemLongClick = { media ->
                   activeCardMenu = HomeCardMenuState(
                     title = media.title,
                     subtitle = media.year,
                     actions = listOf(
                       AppMenuAction(
-                        label = "بحث وتشغيل",
-                        icon = AppIcons.Play,
-                        onClick = { executeMultiSourceSearch(media.title) }
+                        label = "بحث في المصادر",
+                        icon = AppIcons.Search,
+                        onClick = {
+                          openMovieSearch(
+                            query = media.searchTitle.ifBlank { media.title },
+                            mediaType = "movie",
+                            source = "top10_movies_menu"
+                          )
+                        }
                       ),
                       AppMenuAction(
                         label = "إضافة للمفضلة",
@@ -531,16 +495,28 @@ fun HomeDashboardScreen(
                 items = top10TvSeries.take(10),
                 showRankChip = true,
                 posterWidth = posterWidth,
-                onItemClick = { media -> executeMultiSourceSearch(media.title) },
+                onItemClick = { media ->
+                  openMovieSearch(
+                    query = media.searchTitle.ifBlank { media.title },
+                    mediaType = "tv",
+                    source = "top10_tv"
+                  )
+                },
                 onItemLongClick = { media ->
                   activeCardMenu = HomeCardMenuState(
                     title = media.title,
                     subtitle = media.year,
                     actions = listOf(
                       AppMenuAction(
-                        label = "بحث وتشغيل",
-                        icon = AppIcons.Play,
-                        onClick = { executeMultiSourceSearch(media.title) }
+                        label = "بحث في المصادر",
+                        icon = AppIcons.Search,
+                        onClick = {
+                          openMovieSearch(
+                            query = media.searchTitle.ifBlank { media.title },
+                            mediaType = "tv",
+                            source = "top10_tv_menu"
+                          )
+                        }
                       ),
                       AppMenuAction(
                         label = "إضافة للمفضلة",
@@ -561,6 +537,530 @@ fun HomeDashboardScreen(
       }
 
       // Single Long-Press Menu Sheet for any Home card
+      activeCardMenu?.let { menu ->
+        AppLongPressMenuSheet(
+          title = menu.title,
+          subtitle = menu.subtitle,
+          actions = menu.actions,
+          onDismiss = { activeCardMenu = null }
+        )
+      }
+    }
+  }
+}
+
+@Composable
+fun MovieSearchScreen(
+  initialQuery: String,
+  initialMediaType: String?,
+  requestNonce: Int,
+  activePortal: StreamingPortal,
+  repository: TvPreferencesRepository,
+  searchService: SearchAndSubtitlesService,
+  onLaunchResultWithSources: (
+    url: String,
+    portal: StreamingPortal,
+    title: String,
+    searchQuery: String,
+    portalResultsMap: Map<StreamingPortal, List<SearchResultItem>>
+  ) -> Unit,
+  onCloseSearch: () -> Unit,
+  modifier: Modifier = Modifier
+) {
+  BackHandler { onCloseSearch() }
+
+  val context = LocalContext.current
+  val scope = rememberCoroutineScope()
+  val keyboardController = LocalSoftwareKeyboardController.current
+  val focusManager = LocalFocusManager.current
+  val searchInputFocusRequester = remember { FocusRequester() }
+  val resultsListState = rememberLazyListState()
+  val displayMode by repository.displayModeFlow.collectAsState()
+
+  val initialNormalizedType = initialMediaType?.trim()?.lowercase()?.ifBlank { null }
+  val initialCleanQuery = initialQuery.trim()
+
+  var queryInput by remember { mutableStateOf(initialCleanQuery) }
+  var activeMediaType by remember { mutableStateOf<String?>(initialNormalizedType) }
+  var submittedQuery by remember { mutableStateOf(initialCleanQuery) }
+  var searchTriggerNonce by remember { mutableIntStateOf(if (initialCleanQuery.isNotBlank()) 1 else 0) }
+  var lastExternalNonce by remember { mutableIntStateOf(requestNonce) }
+
+  var isSearching by remember { mutableStateOf(false) }
+  var hasSearched by remember { mutableStateOf(false) }
+  var portalResultsMap by remember { mutableStateOf<Map<StreamingPortal, List<SearchResultItem>>>(emptyMap()) }
+  var spellingSuggestion by remember { mutableStateOf<String?>(null) }
+
+  var activeSearchJob by remember { mutableStateOf<Job?>(null) }
+  var inFlightSearchKey by remember { mutableStateOf<String?>(null) }
+  var searchSeq by remember { mutableIntStateOf(0) }
+  var activeCardMenu by remember { mutableStateOf<HomeCardMenuState?>(null) }
+
+  val quickSuggestions = remember {
+    listOf(
+      "Silo",
+      "Squid Game",
+      "The Last of Us",
+      "الحشاشين",
+      "Peaky Blinders",
+      "Breaking Bad",
+      "Dune: Part Two",
+      "Shogun",
+      "From"
+    )
+  }
+
+  LaunchedEffect(Unit) {
+    val usedProviders = SearchAndSubtitlesService.resolveSearchPortals(activeMediaType)
+    val providerIds = usedProviders.joinToString(",") { it.id }
+    AppDiagnosticsLogger.recordBreadcrumb(
+      context,
+      "SEARCH_SCREEN_OPENED",
+      "activePortal=${activePortal.id}, mediaType=${activeMediaType ?: "all"}, providers=$providerIds, initialQuery=$initialCleanQuery"
+    )
+    AppDiagnosticsLogger.log(
+      "Search",
+      "[SEARCH_SCREEN_OPENED] activePortal=${activePortal.id} providers=[$providerIds] mediaType=${activeMediaType ?: "all"}"
+    )
+    if (initialCleanQuery.isBlank()) {
+      try {
+        searchInputFocusRequester.requestFocus()
+      } catch (_: Throwable) {}
+    }
+  }
+
+  LaunchedEffect(requestNonce) {
+    if (requestNonce != lastExternalNonce) {
+      lastExternalNonce = requestNonce
+      val nextClean = initialQuery.trim()
+      val nextType = initialMediaType?.trim()?.lowercase()?.ifBlank { null }
+      queryInput = nextClean
+      activeMediaType = nextType
+      if (nextClean.isNotBlank()) {
+        submittedQuery = nextClean
+        searchTriggerNonce += 1
+      } else {
+        activeSearchJob?.cancel()
+        activeSearchJob = null
+        inFlightSearchKey = null
+        isSearching = false
+        hasSearched = false
+        portalResultsMap = emptyMap()
+      }
+    }
+  }
+
+  DisposableEffect(Unit) {
+    onDispose {
+      activeSearchJob?.cancel()
+      activeSearchJob = null
+      inFlightSearchKey = null
+    }
+  }
+
+  fun submitSearch(rawQuery: String, mediaTypeOverride: String? = activeMediaType) {
+    val clean = rawQuery.trim()
+    if (clean.isBlank()) return
+    val normalizedType = mediaTypeOverride?.trim()?.lowercase()?.ifBlank { null }
+    queryInput = clean
+    activeMediaType = normalizedType
+    keyboardController?.hide()
+    focusManager.clearFocus()
+    val requestKey = "${clean.lowercase()}|${normalizedType ?: "all"}"
+    if (isSearching && inFlightSearchKey == requestKey && activeSearchJob?.isActive == true) {
+      return
+    }
+    submittedQuery = clean
+    searchTriggerNonce += 1
+  }
+
+  fun selectMediaTypeFilter(newType: String?) {
+    val normalized = newType?.trim()?.lowercase()?.ifBlank { null }
+    if (activeMediaType == normalized) return
+    activeMediaType = normalized
+    val clean = queryInput.trim().ifBlank { submittedQuery.trim() }
+    if (clean.isNotBlank()) {
+      submitSearch(clean, normalized)
+    }
+  }
+
+  LaunchedEffect(searchTriggerNonce) {
+    if (searchTriggerNonce <= 0) return@LaunchedEffect
+    val q = submittedQuery.trim()
+    if (q.isBlank()) {
+      isSearching = false
+      return@LaunchedEffect
+    }
+    val normalizedType = activeMediaType?.trim()?.lowercase()?.ifBlank { null }
+    val requestKey = "${q.lowercase()}|${normalizedType ?: "all"}"
+    if (isSearching && inFlightSearchKey == requestKey && activeSearchJob?.isActive == true) {
+      return@LaunchedEffect
+    }
+
+    activeSearchJob?.cancel()
+    val mySeq = searchSeq + 1
+    searchSeq = mySeq
+    inFlightSearchKey = requestKey
+    isSearching = true
+    hasSearched = true
+    spellingSuggestion = getSpellingSuggestion(q)
+
+    val usedProviders = SearchAndSubtitlesService.resolveSearchPortals(normalizedType)
+    AppDiagnosticsLogger.log(
+      "Search",
+      "Single-flight search #$mySeq query='$q' mediaType=${normalizedType ?: "all"} providers=${usedProviders.joinToString(",") { it.id }}"
+    )
+
+    val job = scope.launch {
+      try {
+        val results = searchService.searchAllPortals(q, normalizedType)
+        if (searchSeq == mySeq) {
+          portalResultsMap = results
+        }
+      } catch (ce: CancellationException) {
+        throw ce
+      } catch (_: Exception) {
+        if (searchSeq == mySeq) {
+          portalResultsMap = emptyMap()
+        }
+      } finally {
+        if (searchSeq == mySeq) {
+          isSearching = false
+          if (inFlightSearchKey == requestKey) {
+            inFlightSearchKey = null
+          }
+        }
+      }
+    }
+    activeSearchJob = job
+  }
+
+  val orderedProviders = remember(activeMediaType) {
+    SearchAndSubtitlesService.resolveSearchPortals(activeMediaType)
+  }
+
+  CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+    BoxWithConstraints(
+      modifier = modifier
+        .fillMaxSize()
+        .background(AppColors.Background)
+        .testTag("movie_search_screen")
+    ) {
+      val isCompactMobile = displayMode == AppDisplayMode.MOBILE || maxWidth < 720.dp
+      val posterWidth = if (isCompactMobile) 128.dp else 148.dp
+      val mainDragSlopPx = with(LocalDensity.current) { 8.dp.toPx() }
+
+      Column(modifier = Modifier.fillMaxSize()) {
+        AppFullScreenHeader(
+          title = "البحث في المصادر",
+          subtitle = orderedProviders.joinToString(" • ") { it.displayNameArabic },
+          onBack = onCloseSearch,
+          testTag = "movie_search_header"
+        )
+
+        LazyColumn(
+          state = resultsListState,
+          modifier = Modifier
+            .weight(1f)
+            .fillMaxWidth()
+            .focusGroup()
+            .mouseVerticalDragScroll(
+              listState = resultsListState,
+              scope = scope,
+              dragSlopPx = mainDragSlopPx
+            ),
+          contentPadding = PaddingValues(
+            horizontal = if (isCompactMobile) 14.dp else 20.dp,
+            vertical = 16.dp
+          ),
+          verticalArrangement = Arrangement.spacedBy(16.dp)
+        ) {
+          item(key = "movie_search_controls") {
+            Box(
+              modifier = Modifier.fillMaxWidth(),
+              contentAlignment = Alignment.Center
+            ) {
+              Column(
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .widthIn(max = 720.dp)
+                  .clip(AppRadius.CardShape)
+                  .background(AppColors.Surface)
+                  .border(1.dp, AppColors.Border, AppRadius.CardShape)
+                  .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+              ) {
+                Row(
+                  modifier = Modifier.fillMaxWidth(),
+                  horizontalArrangement = Arrangement.spacedBy(8.dp),
+                  verticalAlignment = Alignment.CenterVertically
+                ) {
+                  OutlinedTextField(
+                    value = queryInput,
+                    onValueChange = { queryInput = it },
+                    textStyle = TextStyle(
+                      color = AppColors.TextPrimary,
+                      fontSize = 15.sp,
+                      fontWeight = FontWeight.Medium
+                    ),
+                    placeholder = {
+                      Text(
+                        text = "ابحث عن فيلم أو مسلسل...",
+                        color = AppColors.TextSecondary,
+                        fontSize = 14.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                      )
+                    },
+                    leadingIcon = {
+                      Icon(
+                        imageVector = AppIcons.Search,
+                        contentDescription = "بحث",
+                        tint = AppColors.Accent,
+                        modifier = Modifier.size(20.dp)
+                      )
+                    },
+                    trailingIcon = {
+                      if (queryInput.isNotEmpty()) {
+                        AppIconButton(
+                          icon = AppIcons.Close,
+                          contentDescription = "مسح البحث",
+                          onClick = {
+                            activeSearchJob?.cancel()
+                            activeSearchJob = null
+                            inFlightSearchKey = null
+                            queryInput = ""
+                            submittedQuery = ""
+                            isSearching = false
+                            hasSearched = false
+                            portalResultsMap = emptyMap()
+                          }
+                        )
+                      }
+                    },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                    keyboardActions = KeyboardActions(onSearch = { submitSearch(queryInput) }),
+                    colors = OutlinedTextFieldDefaults.colors(
+                      focusedContainerColor = AppColors.Background,
+                      unfocusedContainerColor = AppColors.Background,
+                      focusedBorderColor = AppColors.Accent,
+                      unfocusedBorderColor = AppColors.Accent,
+                      focusedTextColor = AppColors.TextPrimary,
+                      unfocusedTextColor = AppColors.TextPrimary,
+                      cursorColor = AppColors.Accent
+                    ),
+                    shape = AppRadius.ButtonShape,
+                    modifier = Modifier
+                      .weight(1f)
+                      .heightIn(min = 52.dp)
+                      .focusRequester(searchInputFocusRequester)
+                      .testTag("movie_search_input")
+                  )
+
+                  AppPrimaryButton(
+                    text = "بحث",
+                    icon = AppIcons.Search,
+                    enabled = queryInput.isNotBlank(),
+                    onClick = { submitSearch(queryInput) },
+                    testTag = "movie_search_submit_btn"
+                  )
+                }
+
+                // Routed media type filter pills: All / Movies (TopCinema + Akwam) / Series (TopCinema + Akwam + WatchSeries)
+                Row(
+                  modifier = Modifier.fillMaxWidth(),
+                  horizontalArrangement = Arrangement.spacedBy(8.dp),
+                  verticalAlignment = Alignment.CenterVertically
+                ) {
+                  val filters = listOf<Pair<String?, String>>(
+                    null to "الكل",
+                    "movie" to "أفلام",
+                    "tv" to "مسلسلات"
+                  )
+                  filters.forEach { (typeValue, label) ->
+                    val isSelected = activeMediaType == typeValue
+                    val chipInteraction = remember { MutableInteractionSource() }
+                    val isFocused by chipInteraction.collectIsFocusedAsState()
+                    Surface(
+                      onClick = { selectMediaTypeFilter(typeValue) },
+                      interactionSource = chipInteraction,
+                      color = if (isSelected) AppColors.Accent else if (isFocused) AppColors.SurfaceAlt else AppColors.Background,
+                      shape = AppRadius.PillShape,
+                      border = BorderStroke(
+                        width = if (isFocused) 2.dp else 1.dp,
+                        color = if (isSelected || isFocused) AppColors.Accent else AppColors.Border
+                      ),
+                      modifier = Modifier
+                        .heightIn(min = 40.dp)
+                        .focusable(interactionSource = chipInteraction)
+                        .testTag("search_filter_${typeValue ?: "all"}")
+                    ) {
+                      Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
+                      ) {
+                        Text(
+                          text = label,
+                          color = if (isSelected) AppColors.OnAccent else AppColors.TextPrimary,
+                          fontSize = 13.sp,
+                          fontWeight = FontWeight.SemiBold,
+                          maxLines = 1,
+                          softWrap = false
+                        )
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+
+          if (isSearching) {
+            item(key = "movie_search_loading") {
+              AppCardContainer {
+                AppStatusState(
+                  message = "جاري البحث عن \"$submittedQuery\"...",
+                  isLoading = true,
+                  testTag = "search_loading_state"
+                )
+              }
+            }
+          } else if (hasSearched) {
+            val totalResults = orderedProviders.sumOf { portalResultsMap[it].orEmpty().size }
+            item(key = "movie_search_summary") {
+              Text(
+                text = if (totalResults > 0) {
+                  "نتائج \"$submittedQuery\" ($totalResults)".toWesternDigits()
+                } else {
+                  "نتائج \"$submittedQuery\"".toWesternDigits()
+                },
+                color = AppColors.TextPrimary,
+                fontSize = 16.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+              )
+            }
+
+            if (totalResults == 0) {
+              item(key = "movie_search_empty") {
+                AppCardContainer {
+                  AppStatusState(
+                    message = "لا توجد نتائج",
+                    icon = AppIcons.Search,
+                    actionLabel = spellingSuggestion?.let { "بحث عن: $it" },
+                    onAction = spellingSuggestion?.let { corrected ->
+                      { submitSearch(corrected, activeMediaType) }
+                    },
+                    testTag = "search_empty_state"
+                  )
+                }
+              }
+            } else {
+              orderedProviders.forEach { portal ->
+                val results = portalResultsMap[portal].orEmpty()
+                item(key = "search_portal_results_${portal.name}") {
+                  PortalResultsSection(
+                    portal = portal,
+                    query = submittedQuery,
+                    results = results,
+                    posterWidth = posterWidth,
+                    onItemClick = { item ->
+                      onLaunchResultWithSources(
+                        item.url,
+                        portal,
+                        item.title,
+                        submittedQuery,
+                        portalResultsMap
+                      )
+                    },
+                    onItemLongClick = { item ->
+                      activeCardMenu = HomeCardMenuState(
+                        title = item.title,
+                        subtitle = portal.displayNameArabic,
+                        actions = listOf(
+                          AppMenuAction(
+                            label = "إضافة للمفضلة",
+                            icon = AppIcons.Bookmark,
+                            onClick = {
+                              repository.addBookmark(item.title, item.url, portal)
+                              Toast.makeText(context, "تمت الإضافة للمفضلة", Toast.LENGTH_SHORT).show()
+                            }
+                          )
+                        )
+                      )
+                    },
+                    spellingSuggestion = spellingSuggestion,
+                    onSearchSuggestion = { corrected -> submitSearch(corrected, activeMediaType) },
+                    onLaunchManualUrl = { manualUrl ->
+                      onLaunchResultWithSources(
+                        manualUrl,
+                        portal,
+                        "${portal.displayNameArabic}: $submittedQuery",
+                        submittedQuery,
+                        portalResultsMap
+                      )
+                    }
+                  )
+                }
+              }
+            }
+          } else {
+            item(key = "movie_search_suggestions") {
+              Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+              ) {
+                Text(
+                  text = "اقتراحات سريعة",
+                  color = AppColors.TextSecondary,
+                  fontSize = 14.sp,
+                  fontWeight = FontWeight.SemiBold
+                )
+                LazyRow(
+                  modifier = Modifier.fillMaxWidth(),
+                  horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                  items(quickSuggestions, key = { it }) { chip ->
+                    val chipInteraction = remember { MutableInteractionSource() }
+                    val isChipFocused by chipInteraction.collectIsFocusedAsState()
+                    Surface(
+                      onClick = { submitSearch(chip, activeMediaType) },
+                      interactionSource = chipInteraction,
+                      color = if (isChipFocused) AppColors.SurfaceAlt else AppColors.Surface,
+                      shape = AppRadius.PillShape,
+                      border = BorderStroke(
+                        width = if (isChipFocused) 2.dp else 1.dp,
+                        color = if (isChipFocused) AppColors.Accent else AppColors.Border
+                      ),
+                      modifier = Modifier
+                        .heightIn(min = 42.dp)
+                        .focusable(interactionSource = chipInteraction)
+                        .testTag("movie_search_suggestion_$chip")
+                    ) {
+                      Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
+                      ) {
+                        Text(
+                          text = chip,
+                          color = if (isChipFocused) AppColors.Accent else AppColors.TextPrimary,
+                          fontSize = 13.5.sp,
+                          fontWeight = FontWeight.Medium,
+                          maxLines = 1,
+                          softWrap = false
+                        )
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+
       activeCardMenu?.let { menu ->
         AppLongPressMenuSheet(
           title = menu.title,

@@ -14,14 +14,8 @@ android {
     applicationId = "com.aistudio.assertv"
     minSdk = 24
     targetSdk = 36
-    val ciRunNumber = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull()
-    val dynamicVersionCode = System.getenv("APP_VERSION_CODE")?.toIntOrNull()
-      ?: ciRunNumber?.plus(100)
-      ?: 100
-    val dynamicVersionName = System.getenv("APP_VERSION_NAME")?.takeIf { it.isNotBlank() }
-      ?: "1.0.$dynamicVersionCode"
-    versionCode = dynamicVersionCode
-    versionName = dynamicVersionName
+    versionCode = 182
+    versionName = "1.0.182"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
