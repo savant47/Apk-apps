@@ -464,17 +464,63 @@ fun MainScreen(
     }
   }
 
+  fun updateLocalWatchedEpisodeState(
+    rawShowTitle: String,
+    seasonNumber: Int,
+    episodeNumber: Int,
+    markWatched: Boolean,
+    extraAliases: List<String> = emptyList()
+  ) {
+    if (episodeNumber <= 0) return
+    val s = seasonNumber.coerceAtLeast(1)
+    val e = episodeNumber.coerceAtLeast(1)
+    val prefixRegex = Regex("^(?:مسلسل|فيلم|برنامج|انمي|أنمي)\\s+")
+    val candidates = buildSet {
+      for (raw in listOf(rawShowTitle) + extraAliases) {
+        val trimmed = raw.trim()
+        if (trimmed.isBlank()) continue
+        add(trimmed)
+        val strippedSuffix = SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix(trimmed).trim()
+        if (strippedSuffix.isNotBlank()) {
+          add(strippedSuffix)
+          val strippedPrefix = strippedSuffix.replace(prefixRegex, "").trim()
+          if (strippedPrefix.isNotBlank()) add(strippedPrefix)
+        }
+        val rawStrippedPrefix = trimmed.replace(prefixRegex, "").trim()
+        if (rawStrippedPrefix.isNotBlank()) add(rawStrippedPrefix)
+      }
+    }
+    for (titleCandidate in candidates) {
+      if (markWatched) {
+        repository.markEpisodeWatched(titleCandidate, s, e)
+      } else {
+        repository.unmarkEpisodeWatched(titleCandidate, s, e)
+      }
+    }
+  }
+
   fun sendPlayerScrobbleToTrakt(
     showTitle: String,
     seasonNumber: Int,
     episodeNumber: Int,
     action: String,
-    progressPercent: Float
+    progressPercent: Float,
+    extraAliases: List<String> = emptyList()
   ) {
     val cleanTitle = SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix(showTitle)
       .ifBlank { showTitle }
       .trim()
-    if (!repository.isTraktConnected() || cleanTitle.isBlank()) return
+    if (cleanTitle.isBlank()) return
+    if (episodeNumber > 0 && progressPercent >= 80f) {
+      updateLocalWatchedEpisodeState(
+        rawShowTitle = cleanTitle,
+        seasonNumber = seasonNumber,
+        episodeNumber = episodeNumber,
+        markWatched = true,
+        extraAliases = extraAliases
+      )
+    }
+    if (!repository.isTraktConnected()) return
 
     val isPauseAction = action.equals("pause", ignoreCase = true)
     val dedupKey = "${cleanTitle.lowercase()}|s${seasonNumber}e${episodeNumber}"
@@ -543,7 +589,8 @@ fun MainScreen(
     episodeNumber: Int,
     markWatched: Boolean,
     useScrobbleStop: Boolean = false,
-    showToast: Boolean = true
+    showToast: Boolean = true,
+    extraAliases: List<String> = emptyList()
   ) {
     val cleanShow = SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix(showTitle)
       .ifBlank { showTitle }
@@ -552,6 +599,15 @@ fun MainScreen(
     val s = seasonNumber.coerceAtLeast(1)
     val e = episodeNumber.coerceAtLeast(1)
     val epLabel = "S%02dE%02d".format(java.util.Locale.US, s, e)
+
+    // Immediately update local watched state so the UI episode card & player badge reflect watched status right away
+    updateLocalWatchedEpisodeState(
+      rawShowTitle = cleanShow,
+      seasonNumber = s,
+      episodeNumber = e,
+      markWatched = markWatched,
+      extraAliases = extraAliases
+    )
 
     if (!repository.isTraktConnected()) {
       val errMsg = "يرجى ربط حساب Trakt أولاً لتحديث سجل المشاهدة ($epLabel)"
@@ -586,13 +642,18 @@ fun MainScreen(
 
       if (synced) {
         repository.setTraktLastSyncError(null)
+        updateLocalWatchedEpisodeState(
+          rawShowTitle = cleanShow,
+          seasonNumber = s,
+          episodeNumber = e,
+          markWatched = markWatched,
+          extraAliases = extraAliases
+        )
         if (markWatched) {
-          repository.markEpisodeWatched(cleanShow, s, e)
           if (showToast) {
             Toast.makeText(context, "تم تسجيل $epLabel كمُشاهد في Trakt ✓", Toast.LENGTH_SHORT).show()
           }
         } else {
-          repository.unmarkEpisodeWatched(cleanShow, s, e)
           if (showToast) {
             Toast.makeText(context, "تم إزالة $epLabel من سجل Trakt ✓", Toast.LENGTH_SHORT).show()
           }
@@ -1234,6 +1295,16 @@ fun MainScreen(
     refererPage: String,
     isGeneralBrowser: Boolean = false
   ) {
+    if (!isGeneralBrowser && (
+        activePortal == StreamingPortal.AKWAM ||
+        StreamingPortal.belongsToPortalDomain(cleanTargetUrl, StreamingPortal.AKWAM) ||
+        StreamingPortal.belongsToPortalDomain(refererPage, StreamingPortal.AKWAM)
+      )
+    ) {
+      hardDestroyWebView("Blocked executeWebViewLoad for Akwam (ExoPlayer-only provider)")
+      webViewStatusBannerMessage = SearchAndSubtitlesService.lastAkwamStatusMessage ?: "المصدر غير متاح حاليا"
+      return
+    }
     try {
       wv.onResume()
       wv.resumeTimers()
@@ -1342,6 +1413,18 @@ fun MainScreen(
     resetNativePlayer: Boolean = true,
     forceReload: Boolean = false
   ) {
+    // Strictly block any WebView creation or load for Akwam (ExoPlayer-only provider)
+    if (activePortal == StreamingPortal.AKWAM ||
+        StreamingPortal.belongsToPortalDomain(targetServerUrl, StreamingPortal.AKWAM) ||
+        StreamingPortal.belongsToPortalDomain(portalRefererPageUrl, StreamingPortal.AKWAM)
+    ) {
+      hardDestroyWebView("Blocked WebView load for Akwam (ExoPlayer-only provider)")
+      val akwamStatus = SearchAndSubtitlesService.lastAkwamStatusMessage ?: "المصدر غير متاح حاليا"
+      webViewStatusBannerMessage = akwamStatus
+      AppDiagnosticsLogger.log("Akwam", "Blocked WebView fallback for Akwam ($targetServerUrl) -> $akwamStatus")
+      return
+    }
+
     val cleanTargetUrl = targetServerUrl
       .replace("topcinema.site", "topcinema.io")
       .replace("video.php?vid=", "play.php?vid=")
@@ -1394,6 +1477,11 @@ fun MainScreen(
     detail: String
   ) {
     if (isHomeActive || isGeneralBrowserSession || playNativeVideoUrl != null) return
+    if (activePortal == StreamingPortal.AKWAM) {
+      hardDestroyWebView("Akwam does not use WebView failover")
+      webViewStatusBannerMessage = SearchAndSubtitlesService.lastAkwamStatusMessage ?: "المصدر غير متاح حاليا"
+      return
+    }
     val activeEmbed = currentUrl.ifBlank { failedUrl }
     if (activeEmbed.isBlank()) return
     val normalizedActive = activeEmbed.trim().lowercase()
@@ -1507,7 +1595,11 @@ fun MainScreen(
     scrapeForceNonce += 1L
 
     isScrapingSeries = true
+    detectedVideoUrl = null
+    playNativeVideoUrl = null
+    detectedVideoHeaders = emptyMap()
     detectedVideoQualities = emptyList()
+    AppDiagnosticsLogger.extractedStreamUrl = ""
     userManuallyDismissedNativePlayer = false
     webViewStatusBannerMessage = null
     failedNativeStreamUrls.clear()
@@ -1575,16 +1667,20 @@ fun MainScreen(
     detectedVideoHeaders = emptyMap()
     detectedVideoQualities = emptyList()
     playNativeVideoUrl = null
-    // Clear previous episode's subtitle file so it never stays stuck on the new episode
+    AppDiagnosticsLogger.extractedStreamUrl = ""
+    // Clear previous episode's subtitle file and stale direct stream URLs so AutoNext / episode switch never replays the previous episode's MP4
     if (!isGeneralBrowser) {
       activeSubtitleItem = null
-      if (selectedEpisodeNum > 0) {
-        seriesStructure = seriesStructure.copy(
-          selectedSeasonNumber = selectedSeasonNum.coerceAtLeast(1),
-          currentSeason = selectedSeasonNum.coerceAtLeast(1),
-          currentEpisodeNumber = selectedEpisodeNum
-        )
-      }
+      seriesStructure = seriesStructure.copy(
+        selectedSeasonNumber = if (selectedEpisodeNum > 0) selectedSeasonNum.coerceAtLeast(1) else seriesStructure.selectedSeasonNumber,
+        currentSeason = if (selectedEpisodeNum > 0) selectedSeasonNum.coerceAtLeast(1) else seriesStructure.currentSeason,
+        currentEpisodeNumber = if (selectedEpisodeNum > 0) selectedEpisodeNum else seriesStructure.currentEpisodeNumber,
+        directStreamUrl = "",
+        directStreamReferer = "",
+        bestCleanPlayerUrl = "",
+        watchServers = emptyList(),
+        detectedQualities = emptyList()
+      )
     }
     if (title != null) pageTitle = title
     if (portal != null) {
@@ -1971,11 +2067,41 @@ fun MainScreen(
         scraped.seasons
       }
 
-      seriesStructure = if (mergedSeasons.size > scraped.seasons.size) {
-        scraped.copy(seasons = mergedSeasons)
+      // Preserve full season episode list when scraping an individual episode page (e.g. Akwam /episode/ pages that only list 2 prev/next neighbor links)
+      val mergedEpisodes = if (
+        isSameShow &&
+        seriesStructure.selectedSeasonNumber == scraped.selectedSeasonNumber &&
+        seriesStructure.episodes.size > scraped.episodes.size
+      ) {
+        val byEpNum = linkedMapOf<Int, ScrapedEpisodeItem>()
+        for (oldEp in seriesStructure.episodes) {
+          if (StreamingPortal.belongsToPortalDomain(oldEp.url, req.portal)) {
+            byEpNum[oldEp.episodeNumber] = oldEp
+          }
+        }
+        for (freshEp in scraped.episodes) {
+          byEpNum[freshEp.episodeNumber] = freshEp
+        }
+        if (byEpNum.size > scraped.episodes.size) {
+          byEpNum.values.sortedBy { it.episodeNumber }
+        } else {
+          scraped.episodes
+        }
       } else {
-        scraped
+        scraped.episodes
       }
+
+      val mergedNextEpisode = if (mergedEpisodes.isNotEmpty() && scraped.currentEpisodeNumber > 0) {
+        mergedEpisodes.firstOrNull { it.episodeNumber == scraped.currentEpisodeNumber + 1 } ?: scraped.nextEpisode
+      } else {
+        scraped.nextEpisode
+      }
+
+      seriesStructure = scraped.copy(
+        seasons = if (mergedSeasons.size > scraped.seasons.size) mergedSeasons else scraped.seasons,
+        episodes = mergedEpisodes,
+        nextEpisode = mergedNextEpisode
+      )
       isScrapingSeries = false
 
       AppDiagnosticsLogger.recordBreadcrumb(
@@ -1988,7 +2114,11 @@ fun MainScreen(
         mergeDetectedQualities(scraped.detectedQualities)
       }
 
-      val resolvedPortalWatchUrl = scraped.watchServers.firstOrNull { !it.isDirectEmbed }?.embedUrl ?: req.targetUrl
+      val resolvedPortalWatchUrl = if (req.portal == StreamingPortal.AKWAM) {
+        scraped.bestCleanPlayerUrl.ifBlank { req.targetUrl }
+      } else {
+        scraped.watchServers.firstOrNull { !it.isDirectEmbed }?.embedUrl ?: req.targetUrl
+      }
       if (!StreamingPortal.isEmbedIframeUrl(resolvedPortalWatchUrl)) {
         activeWatchPageUrl = resolvedPortalWatchUrl
         val canonicalTitle = scraped.seriesTitle.ifBlank {
@@ -2437,9 +2567,10 @@ fun MainScreen(
       modifier = boxModifier
         .background(Color.Black)
     ) {
-      // Strictly mount WebView ONLY when needed (General Browser or WebView fallback/extraction).
+      // Strictly mount WebView ONLY when needed (General Browser or WebView fallback/extraction, NEVER for Akwam).
       // While NativeTvExoPlayer plays, WebView stays completely unmounted & destroyed (0MB Chromium RAM).
-      val shouldMountWebView = isWebViewMounted && (isGeneralBrowserSession || playNativeVideoUrl == null)
+      val shouldMountWebView = isWebViewMounted &&
+        (isGeneralBrowserSession || (activePortal != StreamingPortal.AKWAM && playNativeVideoUrl == null))
       if (shouldMountWebView) {
         key(webViewRecreateKey) {
           DisposableEffect(webViewRecreateKey) {
@@ -4212,7 +4343,8 @@ fun MainScreen(
                 seasonNumber = if (activeEpNumResolved > 0) activeSeasonResolved else 0,
                 episodeNumber = activeEpNumResolved,
                 action = action,
-                progressPercent = progressPct
+                progressPercent = progressPct,
+                extraAliases = listOf(seriesStructure.seriesTitle, standardizedMediaInfo.cleanTitle, lastSearchQuery, pageTitle)
               )
             }
           },
@@ -4224,7 +4356,8 @@ fun MainScreen(
                 episodeNumber = activeEpNumResolved,
                 markWatched = true,
                 useScrobbleStop = true,
-                showToast = true
+                showToast = true,
+                extraAliases = listOf(seriesStructure.seriesTitle, standardizedMediaInfo.cleanTitle, lastSearchQuery, pageTitle)
               )
             } else if (activeEpNumResolved == 0 && activeShowCleanForWatched.isNotBlank()) {
               sendPlayerScrobbleToTrakt(
@@ -4232,7 +4365,8 @@ fun MainScreen(
                 seasonNumber = 0,
                 episodeNumber = 0,
                 action = "stop",
-                progressPercent = 95f
+                progressPercent = 95f,
+                extraAliases = listOf(seriesStructure.seriesTitle, standardizedMediaInfo.cleanTitle, lastSearchQuery, pageTitle)
               )
             }
           },
@@ -4244,7 +4378,8 @@ fun MainScreen(
                 episodeNumber = activeEpNumResolved,
                 markWatched = !isCurrentEpWatchedInPlayer,
                 useScrobbleStop = false,
-                showToast = true
+                showToast = true,
+                extraAliases = listOf(seriesStructure.seriesTitle, standardizedMediaInfo.cleanTitle, lastSearchQuery, pageTitle)
               )
             }
           },
@@ -4257,6 +4392,12 @@ fun MainScreen(
           onDismiss = {
             if (isFullscreenVideo) {
               toggleVideoFullscreen(false)
+            } else if (activePortal == StreamingPortal.AKWAM) {
+              // Strictly NO WebView for Akwam: dismissing the player returns cleanly to Home without creating a WebView
+              playNativeVideoUrl = null
+              detectedVideoUrl = null
+              hardDestroyWebView("Dismissed Akwam ExoPlayer (no WebView allowed)")
+              isHomeActive = true
             } else {
               userManuallyDismissedNativePlayer = true
               preferNativePlayer = false
@@ -4311,7 +4452,11 @@ fun MainScreen(
             }
             if (nextCandidateServer != null && failedServerEmbedUrls.size <= 10) {
               failedServerEmbedUrls.add(nextCandidateServer.embedUrl)
-              activeEmbedRefererUrl = nextCandidateServer.embedUrl
+              activeEmbedRefererUrl = if (activePortal == StreamingPortal.AKWAM) {
+                "${com.example.model.AKWAM_BASE_URL}/"
+              } else {
+                nextCandidateServer.embedUrl
+              }
               activeServerName = nextCandidateServer.name
               AppDiagnosticsLogger.activeServerName = nextCandidateServer.name
               AppDiagnosticsLogger.log(
@@ -4324,7 +4469,11 @@ fun MainScreen(
                 Toast.LENGTH_SHORT
               ).show()
               activeServerSelectionJob?.cancel()
-              val targetWatchReferer = activeWatchPageUrl.ifBlank { activePortal.homeUrl }
+              val targetWatchReferer = if (activePortal == StreamingPortal.AKWAM) {
+                "${com.example.model.AKWAM_BASE_URL}/"
+              } else {
+                activeWatchPageUrl.ifBlank { activePortal.homeUrl }
+              }
               activeServerSelectionJob = scope.launch {
                 val resolution = searchService.extractDirectStreamFromServer(
                   embedUrl = nextCandidateServer.embedUrl,
@@ -4336,9 +4485,14 @@ fun MainScreen(
                 ) {
                   val chosenUrl = selectPreferredDirectStreamUrl(
                     resolution.primaryStreamUrl,
-                    resolution.detectedQualities
+                    resolution.detectedQualities,
+                    activePortal
                   )
-                  activeEmbedRefererUrl = resolution.refererUrl.ifBlank { nextCandidateServer.embedUrl }
+                  activeEmbedRefererUrl = if (activePortal == StreamingPortal.AKWAM) {
+                    "${com.example.model.AKWAM_BASE_URL}/"
+                  } else {
+                    resolution.refererUrl.ifBlank { nextCandidateServer.embedUrl }
+                  }
                   detectedVideoUrl = chosenUrl
                   detectedVideoHeaders = mapOf(
                     "Referer" to activeEmbedRefererUrl,
@@ -4350,6 +4504,11 @@ fun MainScreen(
                   preferNativePlayer = true
                   hardDestroyWebView("Auto-fallback server resolved direct stream")
                   playNativeVideoUrl = chosenUrl
+                } else if (activePortal == StreamingPortal.AKWAM) {
+                  hardDestroyWebView("Akwam direct stream failed - no WebView fallback")
+                  val akwamStatus = SearchAndSubtitlesService.lastAkwamStatusMessage ?: "المصدر غير متاح حاليا"
+                  webViewStatusBannerMessage = akwamStatus
+                  Toast.makeText(context, akwamStatus, Toast.LENGTH_LONG).show()
                 } else {
                   // Keep preferNativePlayer = true so if an SPA embed (Flixer/VidLink/VidSrc) emits an HLS/MP4 stream in WebView, ExoPlayer takes over automatically
                   preferNativePlayer = true
@@ -4366,6 +4525,11 @@ fun MainScreen(
                   )
                 }
               }
+            } else if (activePortal == StreamingPortal.AKWAM) {
+              hardDestroyWebView("Akwam direct stream failed - no WebView fallback")
+              val akwamStatus = SearchAndSubtitlesService.lastAkwamStatusMessage ?: "المصدر غير متاح حاليا"
+              webViewStatusBannerMessage = akwamStatus
+              Toast.makeText(context, akwamStatus, Toast.LENGTH_LONG).show()
             } else {
               preferNativePlayer = false
               val safeWebFallbackServer = seriesStructure.watchServers.firstOrNull { srv ->
@@ -5104,7 +5268,8 @@ fun MainScreen(
                   episodeNumber = eN,
                   markWatched = !already,
                   useScrobbleStop = false,
-                  showToast = true
+                  showToast = true,
+                  extraAliases = listOf(seriesStructure.seriesTitle, standardizedMediaInfo.cleanTitle, lastSearchQuery, pageTitle)
                 )
               }
             },

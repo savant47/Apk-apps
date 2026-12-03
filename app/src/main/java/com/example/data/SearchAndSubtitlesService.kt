@@ -1759,12 +1759,15 @@ class SearchAndSubtitlesService {
 
   private fun parseAkwamEpisodeNumber(text: String, url: String): Int? {
     val decodedUrl = try { java.net.URLDecoder.decode(url, "UTF-8") } catch (_: Exception) { url }
-    val combined = "$text $decodedUrl"
-    Regex("(?:الحلق[ةه]|حلق[ةه]|ep|episode)[\\s\\-:_]*(\\d{1,4})", RegexOption.IGNORE_CASE)
-      .find(combined)?.groupValues?.getOrNull(1)?.toIntOrNull()?.let { return it }
+    // 1. Prioritize explicit episode number in the URL path itself so parent container text never overrides the href's episode
+    Regex("(?:الحلق[ةه]|حلق[ةه]|ep|episode)[\\s\\-:_/]*(\\d{1,4})", RegexOption.IGNORE_CASE)
+      .findAll(decodedUrl).lastOrNull()?.groupValues?.getOrNull(1)?.toIntOrNull()?.let { return it }
     // Akwam URL pattern: /episode/{id}/{slug}/... or trailing episode number in slug
     Regex("/episode/\\d+/[^/]*?(?:الحلقة|حلقة|ح|-|_)(\\d{1,4})(?:/|$)", RegexOption.IGNORE_CASE)
       .find(decodedUrl)?.groupValues?.getOrNull(1)?.toIntOrNull()?.let { return it }
+    // 2. Fall back to anchor/title text
+    Regex("(?:الحلق[ةه]|حلق[ةه]|ep|episode)[\\s\\-:_]*(\\d{1,4})", RegexOption.IGNORE_CASE)
+      .find(text)?.groupValues?.getOrNull(1)?.toIntOrNull()?.let { return it }
     Regex("\\b(\\d{1,3})\\b").findAll(text).lastOrNull()?.groupValues?.getOrNull(1)?.toIntOrNull()?.let { return it }
     return null
   }
@@ -2098,8 +2101,11 @@ class SearchAndSubtitlesService {
 
     var targetContentUrl = pageUrl.trim()
 
-    // 1. If opened from a search URL (/search?q=...), resolve the matching series or movie page first
-    if (targetContentUrl.contains("/search", ignoreCase = true) || !targetContentUrl.startsWith("http")) {
+    // 1. If opened from a search URL (/search?q=...) or stale .mp4 link, resolve the matching series or movie page first
+    if (targetContentUrl.contains("/search", ignoreCase = true) ||
+        targetContentUrl.contains(".mp4", ignoreCase = true) ||
+        !targetContentUrl.startsWith("http")
+    ) {
       val searchHits = searchAkwam(cleanSeriesTitleHint.ifBlank { titleHint })
       if (searchHits.isEmpty()) {
         lastAkwamStatusMessage = "الموسم أو الحلقة غير متوفرة على أكوام"
@@ -2222,15 +2228,20 @@ class SearchAndSubtitlesService {
     var activeEpNumber = if (selectedEpisodeNumber > 0) selectedEpisodeNumber else 1
 
     if (!isMoviePage) {
+      val akwamEpisodePathRegex = Regex("/episode/\\d+", RegexOption.IGNORE_CASE)
+      val akwamSeriesPathRegex = Regex("/series/\\d+", RegexOption.IGNORE_CASE)
       // Parse episodes from /series/{id}/{slug} (or sibling episode links on /episode/ page)
       val seenEpNums = mutableSetOf<Int>()
       val epAnchors = doc.select(
-        "div#series-episodes a[href*='/episode/'], div.widget-body a[href*='/episode/'], h2 a[href*='/episode/'], a[href*='/episode/']"
+        "div#series-episodes a[href*='/episode/'], div.bg-primary2 a[href*='/episode/'], div.widget-body a[href*='/episode/'], h2 a[href*='/episode/'], a[href*='/episode/']"
       )
       for (a in epAnchors) {
         val epUrl = a.absUrl("href").ifBlank { resolveRelativeUrl(finalUrl, a.attr("href")) }.trim()
-        if (!epUrl.startsWith("http") || !epUrl.contains("/episode/")) continue
-        val containerText = a.parent()?.parent()?.text()?.trim().orEmpty()
+        if (!epUrl.startsWith("http") ||
+            !StreamingPortal.belongsToPortalDomain(epUrl, StreamingPortal.AKWAM) ||
+            !akwamEpisodePathRegex.containsMatchIn(epUrl)
+        ) continue
+        val containerText = a.parent()?.text()?.trim().orEmpty()
         val linkText = a.text().trim().ifBlank { containerText }
         val epNum = parseAkwamEpisodeNumber(linkText, epUrl) ?: continue
         if (seenEpNums.add(epNum)) {
@@ -2299,26 +2310,91 @@ class SearchAndSubtitlesService {
         activeEpNumber = requestedEp.episodeNumber
         AppDiagnosticsLogger.log("Akwam", "Selected episode S${pageSeasonNumber}E${activeEpNumber} -> $targetPlayPageUrl")
       } else if (finalUrl.contains("/episode/")) {
-        val currentEpFromUrl = parseAkwamEpisodeNumber(pageTitleText, finalUrl)
-        // If user explicitly asked for a different episode number than the current /episode/ URL
-        if (selectedEpisodeNumber > 0 && currentEpFromUrl != null && currentEpFromUrl != selectedEpisodeNumber) {
+        val currentEpFromUrl = parseAkwamEpisodeNumber("$pageTitleText ${doc.title()}", finalUrl)
+        if (currentEpFromUrl != null) {
+          seenEpNums.add(currentEpFromUrl)
+          val existingIdx = episodes.indexOfFirst { it.episodeNumber == currentEpFromUrl }
+          val currentEpItem = ScrapedEpisodeItem(
+            episodeNumber = currentEpFromUrl,
+            title = "الحلقة $currentEpFromUrl",
+            url = finalUrl,
+            seasonNumber = pageSeasonNumber
+          )
+          if (existingIdx >= 0) {
+            episodes[existingIdx] = currentEpItem
+          } else {
+            episodes.add(currentEpItem)
+          }
+          episodes.sortBy { it.episodeNumber }
+        }
+
+        // Akwam /episode/ pages only expose 2 neighbor links (prev/next).
+        // Always resolve the parent /series/{id}/{slug} link to harvest the full season episode list so AutoNext (E1 -> E2 -> ... -> E6) never loses episodes!
+        val parentSeriesUrl = doc.select("a[href*='/series/']")
+          .map { it.absUrl("href").ifBlank { resolveRelativeUrl(finalUrl, it.attr("href")) }.trim() }
+          .firstOrNull {
+            it.startsWith("http") &&
+              StreamingPortal.belongsToPortalDomain(it, StreamingPortal.AKWAM) &&
+              akwamSeriesPathRegex.containsMatchIn(it)
+          }
+          .orEmpty()
+
+        if (parentSeriesUrl.isNotBlank()) {
+          try {
+            val (sCode, sHtml, sFinalUrl) = executeAkwamGet(parentSeriesUrl, finalUrl)
+            if (sCode in 200..299 && sHtml.isNotBlank()) {
+              val sDoc = Jsoup.parse(sHtml, sFinalUrl)
+              val sEpAnchors = sDoc.select(
+                "div#series-episodes a[href*='/episode/'], div.bg-primary2 a[href*='/episode/'], div.widget-body a[href*='/episode/'], h2 a[href*='/episode/'], a[href*='/episode/']"
+              )
+              for (a in sEpAnchors) {
+                val epUrl = a.absUrl("href").ifBlank { resolveRelativeUrl(sFinalUrl, a.attr("href")) }.trim()
+                if (!epUrl.startsWith("http") ||
+                    !StreamingPortal.belongsToPortalDomain(epUrl, StreamingPortal.AKWAM) ||
+                    !akwamEpisodePathRegex.containsMatchIn(epUrl)
+                ) continue
+                val containerText = a.parent()?.text()?.trim().orEmpty()
+                val linkText = a.text().trim().ifBlank { containerText }
+                val epNum = parseAkwamEpisodeNumber(linkText, epUrl) ?: continue
+                if (seenEpNums.add(epNum)) {
+                  episodes.add(
+                    ScrapedEpisodeItem(
+                      episodeNumber = epNum,
+                      title = "الحلقة $epNum",
+                      url = epUrl,
+                      seasonNumber = pageSeasonNumber
+                    )
+                  )
+                }
+              }
+              episodes.sortBy { it.episodeNumber }
+              if (seasons.size == 1 && seasons.first().url == finalUrl) {
+                seasons[0] = seasons[0].copy(url = sFinalUrl)
+              }
+              AppDiagnosticsLogger.log(
+                "Akwam",
+                "Resolved full season episode list (${episodes.size} episodes) from parent series ${maskUrl(sFinalUrl)}"
+              )
+            }
+          } catch (e: Exception) {
+            AppDiagnosticsLogger.log("Akwam", "Parent series episode list fetch skipped: ${e.message}")
+          }
+        }
+
+        // If user or AutoNext explicitly requested an episode number, ensure we extract from that exact episode's URL
+        if (selectedEpisodeNumber > 0 && (currentEpFromUrl == null || currentEpFromUrl != selectedEpisodeNumber)) {
           val matchingSibling = episodes.firstOrNull { it.episodeNumber == selectedEpisodeNumber }
           if (matchingSibling != null) {
             targetPlayPageUrl = matchingSibling.url
             activeEpNumber = matchingSibling.episodeNumber
-          } else {
-            // Try loading parent /series/ link from breadcrumb to find the requested episode
-            val parentSeriesUrl = doc.selectFirst("a[href*='/series/']")?.let {
-              it.absUrl("href").ifBlank { resolveRelativeUrl(finalUrl, it.attr("href")) }
-            }.orEmpty()
-            if (parentSeriesUrl.startsWith("http")) {
-              return scrapeAkwamSeriesAndWatch(
-                pageUrl = parentSeriesUrl,
-                titleHint = effectiveSeriesTitle,
-                selectedSeasonNumber = selectedSeasonNumber,
-                selectedEpisodeNumber = selectedEpisodeNumber
-              )
-            }
+            AppDiagnosticsLogger.log("Akwam", "Switched target episode page to S${pageSeasonNumber}E${activeEpNumber} -> ${maskUrl(targetPlayPageUrl)}")
+          } else if (parentSeriesUrl.startsWith("http")) {
+            return scrapeAkwamSeriesAndWatch(
+              pageUrl = parentSeriesUrl,
+              titleHint = effectiveSeriesTitle,
+              selectedSeasonNumber = selectedSeasonNumber,
+              selectedEpisodeNumber = selectedEpisodeNumber
+            )
           }
         } else if (currentEpFromUrl != null) {
           activeEpNumber = currentEpFromUrl
