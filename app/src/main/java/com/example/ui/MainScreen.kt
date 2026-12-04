@@ -94,6 +94,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -1542,6 +1546,8 @@ fun MainScreen(
     isWebPageMode = false
     webPlayableVideoDetected = false
     showEmbedNoVideoBar = false
+    isWebPlayerControlsVisible = true
+    webControlsAutoHideNonce += 1
     webViewPageModeRef.set(false)
     webViewHasPlayableVideoRef.set(false)
     webViewActiveUrlRef.set(cleanTargetUrl)
@@ -2873,6 +2879,29 @@ fun MainScreen(
     Box(
       modifier = boxModifier
         .background(Color.Black)
+        .onPreviewKeyEvent { keyEvent ->
+          if (!isGeneralBrowserSession &&
+              keyEvent.nativeKeyEvent.action == KeyEvent.ACTION_DOWN &&
+              keyEvent.nativeKeyEvent.keyCode != KeyEvent.KEYCODE_BACK
+          ) {
+            isWebPlayerControlsVisible = true
+            webControlsAutoHideNonce += 1
+          }
+          false
+        }
+        .pointerInput(isGeneralBrowserSession) {
+          if (!isGeneralBrowserSession) {
+            awaitPointerEventScope {
+              while (true) {
+                val event = awaitPointerEvent(PointerEventPass.Initial)
+                if (event.type == PointerEventType.Press) {
+                  isWebPlayerControlsVisible = true
+                  webControlsAutoHideNonce += 1
+                }
+              }
+            }
+          }
+        }
     ) {
       // Strictly mount WebView ONLY when needed (General Browser or WebView fallback/extraction, NEVER for Akwam).
       // While NativeTvExoPlayer plays, WebView stays completely unmounted & destroyed (0MB Chromium RAM).
@@ -2944,6 +2973,7 @@ fun MainScreen(
               var touchDownX = 0f
               var touchDownY = 0f
               var touchDownTime = 0L
+              var wasControlsVisibleOnDown = false
               setOnTouchListener { _, event ->
                 if (displayMode == AppDisplayMode.TV && controlMode == ControlMode.VIRTUAL_MOUSE) {
                   if (event.action == MotionEvent.ACTION_DOWN) {
@@ -2956,7 +2986,8 @@ fun MainScreen(
                     touchDownX = event.x
                     touchDownY = event.y
                     touchDownTime = System.currentTimeMillis()
-                    if (!isWebPageMode) {
+                    wasControlsVisibleOnDown = isWebPlayerControlsVisible
+                    if (!isGeneralBrowserSession) {
                       isWebPlayerControlsVisible = true
                       webControlsAutoHideNonce += 1
                     }
@@ -2965,14 +2996,22 @@ fun MainScreen(
                     val dx = abs(event.x - touchDownX)
                     val dy = abs(event.y - touchDownY)
                     val dt = System.currentTimeMillis() - touchDownTime
-                    if (isWebPageMode && dx < 28f && dy < 28f && dt < 350L) {
-                      val nextVisible = !isWebPlayerControlsVisible
-                      isWebPlayerControlsVisible = nextVisible
-                      if (!nextVisible) {
-                        showWebVolumePopover = false
-                      }
+                    if (isWebPageMode && wasControlsVisibleOnDown && dx < 28f && dy < 28f && dt < 350L) {
+                      isWebPlayerControlsVisible = false
+                      showWebVolumePopover = false
                     }
                   }
+                }
+                false
+              }
+
+              setOnKeyListener { _, keyCode, event ->
+                if (!isGeneralBrowserSession &&
+                    event?.action == KeyEvent.ACTION_DOWN &&
+                    keyCode != KeyEvent.KEYCODE_BACK
+                ) {
+                  isWebPlayerControlsVisible = true
+                  webControlsAutoHideNonce += 1
                 }
                 false
               }
@@ -3489,11 +3528,28 @@ fun MainScreen(
           }
         }
 
-        // Auto-hide WebView bottom controls after 4.5s of inactivity when the user opted to show the app bar
-        LaunchedEffect(showAppBottomBarInWebView, isWebPlayerControlsVisible, webControlsAutoHideNonce, showWebGearSettingsSheet, showWebVolumePopover) {
-          if (!isWebPageMode && showAppBottomBarInWebView && isWebPlayerControlsVisible && !showWebGearSettingsSheet && !showWebVolumePopover) {
-            kotlinx.coroutines.delay(4_500L)
+        // Auto-hide internal WebView player bar after 4s of inactivity (mouse click, touch, or remote key press)
+        LaunchedEffect(
+          isWebPlayerControlsVisible,
+          webControlsAutoHideNonce,
+          showWebGearSettingsSheet,
+          showWebVolumePopover,
+          isWatchSidePanelOpen,
+          showSubtitlesDialog,
+          showDiagnosticsDialog,
+          isGeneralBrowserSession
+        ) {
+          if (!isGeneralBrowserSession &&
+              isWebPlayerControlsVisible &&
+              !showWebGearSettingsSheet &&
+              !showWebVolumePopover &&
+              !isWatchSidePanelOpen &&
+              !showSubtitlesDialog &&
+              !showDiagnosticsDialog
+          ) {
+            kotlinx.coroutines.delay(4_000L)
             isWebPlayerControlsVisible = false
+            showWebVolumePopover = false
           }
         }
 
@@ -3904,7 +3960,7 @@ fun MainScreen(
             "[PLAYER_BAR] webview_floating rendered buttons=${renderedFloatingButtons.joinToString(", ")}"
           )
         }
-        val showWebFloatingControls = !isWebPageMode || isWebPlayerControlsVisible
+        val showWebFloatingControls = isWebPlayerControlsVisible
         if (showWebFloatingControls) {
           CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
             Row(
@@ -4107,6 +4163,14 @@ fun MainScreen(
                   }
                 }
 
+                // Next Episode button moved to top bar next to Episodes, Volume, Settings Gear, and Clock
+                if (canShowNextEpisodeButton) {
+                  WebNextEpisodeIconButton(
+                    translucent = true,
+                    buttonTestTag = "btn_webview_top_next_episode"
+                  )
+                }
+
                 // Compact Speaker 🔉 + Anchored Floating Volume Popover in top bar
                 WebVolumeIconWithPopover(
                   translucent = true,
@@ -4116,6 +4180,7 @@ fun MainScreen(
                 // Settings Gear (⚙️) button in top bar
                 Surface(
                   onClick = {
+                    webControlsAutoHideNonce += 1
                     showWebVolumePopover = false
                     showWebGearSettingsSheet = true
                   },
@@ -4627,28 +4692,9 @@ fun MainScreen(
               }
             }
           }
-        } else if (showWebFloatingControls) {
-          // Floating bottom bar: only Page Mode action bar ("سيرفر تاني", "خروج") and/or Next Episode;
-          // page_mode_toggle, volume_icon, and settings remain in the top bar only.
-          val showPageModeActionBar = isWebPageMode && showEmbedNoVideoBar
-          val renderedFloatingButtons = remember(canShowNextEpisodeButton, showPageModeActionBar) {
-            buildList {
-              if (canShowNextEpisodeButton) add("next_episode")
-              if (showPageModeActionBar) {
-                add("switch_server")
-                add("exit_player")
-              }
-            }
-          }
-          LaunchedEffect(currentUrl, canShowNextEpisodeButton, showPageModeActionBar) {
-            AppDiagnosticsLogger.log(
-              "PlayerBar",
-              "[PLAYER_BAR] webview_floating rendered buttons=${renderedFloatingButtons.joinToString(", ")}"
-            )
-          }
-
-          if (showPageModeActionBar || canShowNextEpisodeButton) {
-
+        } else if (showPageModeActionBar) {
+          // Page Mode fallback action bar ("سيرفر تاني", "خروج") when no playable <video> is detected;
+          // page_mode_toggle, volume_icon, next_episode, and settings stay in the auto-hiding top bar.
           CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
             Row(
               modifier = Modifier
@@ -4657,112 +4703,102 @@ fun MainScreen(
                 .navigationBarsPadding()
                 .padding(horizontal = 10.dp, vertical = 10.dp),
               verticalAlignment = Alignment.CenterVertically,
-              horizontalArrangement = if (showPageModeActionBar) Arrangement.SpaceBetween else Arrangement.End
+              horizontalArrangement = Arrangement.Start
             ) {
-              if (showPageModeActionBar) {
-                Box(
-                  modifier = Modifier
-                    .weight(1f, fill = false)
-                    .padding(end = 6.dp)
-                ) {
-                  CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
-                    Surface(
-                      color = AppColors.Surface.copy(alpha = 0.92f),
-                      shape = AppRadius.CardShape,
-                      border = BorderStroke(1.dp, AppColors.Border),
-                      modifier = Modifier.testTag("webview_page_mode_action_bar")
+              Box(
+                modifier = Modifier
+                  .weight(1f, fill = false)
+                  .padding(end = 6.dp)
+              ) {
+                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+                  Surface(
+                    color = AppColors.Surface.copy(alpha = 0.92f),
+                    shape = AppRadius.CardShape,
+                    border = BorderStroke(1.dp, AppColors.Border),
+                    modifier = Modifier.testTag("webview_page_mode_action_bar")
+                  ) {
+                    Row(
+                      modifier = Modifier
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 6.dp, vertical = 5.dp),
+                      verticalAlignment = Alignment.CenterVertically,
+                      horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                      Row(
+                      Surface(
+                        onClick = {
+                          showWebVolumePopover = false
+                          val nextSrv = SearchAndSubtitlesService.pickNextHealthyServer(
+                            servers = seriesStructure.watchServers,
+                            currentEmbedUrl = currentUrl.ifBlank { activeEmbedRefererUrl },
+                            triedUrlsInSession = failedServerEmbedUrls
+                          )
+                          if (nextSrv != null) {
+                            handleServerFailureAndAdvance(
+                              failedUrl = currentUrl.ifBlank { activeEmbedRefererUrl },
+                              isHumanCheck = false,
+                              detail = "Manual switch server from Page Mode"
+                            )
+                          } else {
+                            webViewStatusBannerMessage = "المصدر غير متاح حاليا"
+                            Toast.makeText(context, "لا توجد سيرفرات بديلة متاحة حالياً", Toast.LENGTH_SHORT).show()
+                          }
+                        },
+                        color = AppColors.Accent,
+                        shape = AppRadius.ButtonShape,
                         modifier = Modifier
-                          .horizontalScroll(rememberScrollState())
-                          .padding(horizontal = 6.dp, vertical = 5.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                          .heightIn(min = 48.dp)
+                          .testTag("btn_page_mode_switch_server")
                       ) {
-                        Surface(
-                          onClick = {
-                            showWebVolumePopover = false
-                            val nextSrv = SearchAndSubtitlesService.pickNextHealthyServer(
-                              servers = seriesStructure.watchServers,
-                              currentEmbedUrl = currentUrl.ifBlank { activeEmbedRefererUrl },
-                              triedUrlsInSession = failedServerEmbedUrls
-                            )
-                            if (nextSrv != null) {
-                              handleServerFailureAndAdvance(
-                                failedUrl = currentUrl.ifBlank { activeEmbedRefererUrl },
-                                isHumanCheck = false,
-                                detail = "Manual switch server from Page Mode"
-                              )
-                            } else {
-                              webViewStatusBannerMessage = "المصدر غير متاح حاليا"
-                              Toast.makeText(context, "لا توجد سيرفرات بديلة متاحة حالياً", Toast.LENGTH_SHORT).show()
-                            }
-                          },
-                          color = AppColors.Accent,
-                          shape = AppRadius.ButtonShape,
-                          modifier = Modifier
-                            .heightIn(min = 48.dp)
-                            .testTag("btn_page_mode_switch_server")
+                        Box(
+                          modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                          contentAlignment = Alignment.Center
                         ) {
-                          Box(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                            contentAlignment = Alignment.Center
-                          ) {
-                            Text(
-                              text = "سيرفر تاني",
-                              color = Color.Black,
-                              fontSize = 12.sp,
-                              fontWeight = FontWeight.Bold,
-                              maxLines = 1,
-                              softWrap = false
-                            )
-                          }
+                          Text(
+                            text = "سيرفر تاني",
+                            color = Color.Black,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            softWrap = false
+                          )
                         }
+                      }
 
-                        Surface(
-                          onClick = {
-                            showWebVolumePopover = false
-                            showWebGearSettingsSheet = false
-                            playNativeVideoUrl = null
-                            detectedVideoUrl = null
-                            hardDestroyWebView("Exit player from Page Mode")
-                            isHomeActive = true
-                          },
-                          color = AppColors.SurfaceAlt,
-                          shape = AppRadius.ButtonShape,
-                          border = BorderStroke(1.dp, AppColors.Danger.copy(alpha = 0.7f)),
-                          modifier = Modifier
-                            .heightIn(min = 48.dp)
-                            .testTag("btn_page_mode_exit_player")
+                      Surface(
+                        onClick = {
+                          showWebVolumePopover = false
+                          showWebGearSettingsSheet = false
+                          playNativeVideoUrl = null
+                          detectedVideoUrl = null
+                          hardDestroyWebView("Exit player from Page Mode")
+                          isHomeActive = true
+                        },
+                        color = AppColors.SurfaceAlt,
+                        shape = AppRadius.ButtonShape,
+                        border = BorderStroke(1.dp, AppColors.Danger.copy(alpha = 0.7f)),
+                        modifier = Modifier
+                          .heightIn(min = 48.dp)
+                          .testTag("btn_page_mode_exit_player")
+                      ) {
+                        Box(
+                          modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                          contentAlignment = Alignment.Center
                         ) {
-                          Box(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                            contentAlignment = Alignment.Center
-                          ) {
-                            Text(
-                              text = "خروج",
-                              color = AppColors.Danger,
-                              fontSize = 12.sp,
-                              fontWeight = FontWeight.Bold,
-                              maxLines = 1,
-                              softWrap = false
-                            )
-                          }
+                          Text(
+                            text = "خروج",
+                            color = AppColors.Danger,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            softWrap = false
+                          )
                         }
                       }
                     }
                   }
                 }
               }
-
-              if (canShowNextEpisodeButton) {
-                WebNextEpisodeIconButton(
-                  translucent = true,
-                  buttonTestTag = "btn_webview_floating_next_episode"
-                )
-              }
             }
-          }
           }
         }
 

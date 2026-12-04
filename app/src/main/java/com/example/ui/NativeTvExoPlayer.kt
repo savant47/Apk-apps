@@ -104,6 +104,9 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -1446,7 +1449,7 @@ fun NativeTvExoPlayer(
         !isAnyOverlaySheetOrMenuOpen &&
         !showBottomVolumePopover
     ) {
-      delay(3000L)
+      delay(4000L)
       if (!isPlayerReleased &&
           !isAnyOverlaySheetOrMenuOpen &&
           !showBottomVolumePopover &&
@@ -1512,6 +1515,22 @@ fun NativeTvExoPlayer(
     modifier = modifier
       .fillMaxSize()
       .background(Color.Black)
+      .pointerInput(videoUrl) {
+        awaitPointerEventScope {
+          while (true) {
+            val event = awaitPointerEvent(PointerEventPass.Initial)
+            if (event.type == PointerEventType.Press) {
+              controllerAutoHideResetNonce += 1
+              if (!isControllerVisible && videoUrl.isNotBlank()) {
+                try {
+                  playerViewRef?.showController()
+                } catch (_: Throwable) {}
+                isControllerVisible = true
+              }
+            }
+          }
+        }
+      }
       .onPreviewKeyEvent { keyEvent ->
         // Open/close Gear Settings directly via TV Remote Menu or Settings key
         if (keyEvent.key == Key.Menu || keyEvent.key == Key.Settings) {
@@ -1611,7 +1630,7 @@ fun NativeTvExoPlayer(
             clipChildren = true
             clipToPadding = true
             controllerAutoShow = true
-            controllerShowTimeoutMs = 3000
+            controllerShowTimeoutMs = 4000
             layoutParams = FrameLayout.LayoutParams(
               ViewGroup.LayoutParams.MATCH_PARENT,
               ViewGroup.LayoutParams.MATCH_PARENT
