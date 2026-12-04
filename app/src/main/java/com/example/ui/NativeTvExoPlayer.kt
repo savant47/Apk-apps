@@ -1964,6 +1964,9 @@ fun NativeTvExoPlayer(
             }
           }
 
+          LaunchedEffect(Unit) {
+            AppDiagnosticsLogger.log("PlayerBar", "[PLAYER_BAR] clock_pinned=true")
+          }
           PlayerOsClockOverlay(
             modifier = Modifier.testTag("player_os_clock_overlay")
           )
