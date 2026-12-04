@@ -944,10 +944,13 @@ fun MovieSearchScreen(
             }
 
             if (totalResults == 0) {
+              val allAkwamOnlyAndFailed = orderedProviders.size == 1 &&
+                orderedProviders.firstOrNull() == StreamingPortal.AKWAM &&
+                SearchAndSubtitlesService.lastAkwamSearchFetchFailed
               item(key = "movie_search_empty") {
                 AppCardContainer {
                   AppStatusState(
-                    message = "لا توجد نتائج",
+                    message = if (allAkwamOnlyAndFailed) "تعذر الاتصال بالمصدر حاليا" else "لا توجد نتائج",
                     icon = AppIcons.Search,
                     actionLabel = spellingSuggestion?.let { "بحث عن: $it" },
                     onAction = spellingSuggestion?.let { corrected ->
@@ -1697,9 +1700,17 @@ fun PortalResultsSection(
     }
 
     if (results.isEmpty()) {
+      val emptyPortalMessage = if (
+        portal == StreamingPortal.AKWAM &&
+        SearchAndSubtitlesService.lastAkwamSearchFetchFailed
+      ) {
+        "تعذر الاتصال بالمصدر حاليا"
+      } else {
+        "لا توجد نتائج"
+      }
       AppCardContainer {
         AppStatusState(
-          message = "لا توجد نتائج",
+          message = emptyPortalMessage,
           icon = AppIcons.Search,
           actionLabel = if (spellingSuggestion != null && onSearchSuggestion != null) {
             "بحث عن: $spellingSuggestion"

@@ -1131,12 +1131,14 @@ class SearchAndSubtitlesService {
     mediaType: String? = null,
     shouldStop: () -> Boolean = { false }
   ): List<SearchResultItem> {
+    lastAkwamSearchFetchFailed = false
     val cleanQuery = stripEpisodeAndSeasonSuffix(query).ifBlank { query.trim() }
     if (cleanQuery.isBlank() || shouldStop()) return emptyList()
     val encoded = URLEncoder.encode(cleanQuery, "UTF-8")
     val base = akwamBaseUrl()
     val results = mutableListOf<SearchResultItem>()
     val seenUrls = mutableSetOf<String>()
+    var anySuccessful2xxResponse = false
 
     // Strictly singular section query parameter: section=movie for films, section=series for series
     val sections = when (mediaType?.trim()?.lowercase()) {
@@ -1150,32 +1152,64 @@ class SearchAndSubtitlesService {
       val parsed = mutableListOf<SearchResultItem>()
       try {
         val (code, html, finalUrl) = executeAkwamGet(pageUrl, "$base/")
-        if (code !in 200..299 || html.isBlank()) return 0 to emptyList()
+        if (code !in 200..299 || html.isBlank() || isCloudflareOrBlockedHtml(code, html)) {
+          AppDiagnosticsLogger.log(
+            "Akwam",
+            "[AKWAM_PARSE] url=${maskUrl(pageUrl)} httpStatus=$code length=${html.length} entryBoxes=0 container=\"\"",
+            isError = true
+          )
+          return 0 to emptyList()
+        }
+        anySuccessful2xxResponse = true
         val doc = Jsoup.parse(html, finalUrl)
-        // Detect "no results" strictly as zero div.entry-box elements inside the results container
-        val resultsContainer = doc.selectFirst("div.widget-body, div.search-results, div#search-results")
-        val entryBoxes = resultsContainer?.select("div.entry-box") ?: doc.select("div.entry-box")
+        // Select div.entry-box directly across doc so header/filter widget-body blocks never shadow real results
+        val entryBoxes = doc.select("div.entry-box")
+        val resultsContainer = entryBoxes.firstOrNull()?.parent()
+          ?: doc.selectFirst("div.search-results, div#search-results, div.widget-body:has(div.entry-box), div.widget-body")
+          ?: doc.body()
+        val containerPreview = resultsContainer?.text()
+          ?.replace(whitespaceRegex, " ")
+          ?.trim()
+          ?.take(120)
+          .orEmpty()
+        AppDiagnosticsLogger.log(
+          "Akwam",
+          "[AKWAM_PARSE] url=${maskUrl(pageUrl)} httpStatus=$code length=${html.length} entryBoxes=${entryBoxes.size} container=\"$containerPreview\""
+        )
         if (entryBoxes.isEmpty()) {
-          AppDiagnosticsLogger.log("Akwam", "No results (0 div.entry-box) on ${maskUrl(pageUrl)}")
           return 0 to emptyList()
         }
 
         for (el in entryBoxes) {
-          val linkEl = el.selectFirst("a[href*='/series/'], a[href*='/movie/'], a[href*='/episode/'], a[href*='/shows/'], h3.entry-title a, a.box")
+          val titleAnchor = el.selectFirst("h3.entry-title > a")
+            ?: el.selectFirst("h3.entry-title a")
+          val linkEl = titleAnchor
+            ?: el.selectFirst("a[href*='/series/'], a[href*='/movie/'], a[href*='/episode/'], a[href*='/shows/'], a[href*='/show/'], a.box")
             ?: el.selectFirst("a[href]")
             ?: continue
 
           val href = linkEl.absUrl("href").ifBlank { resolveRelativeUrl(finalUrl, linkEl.attr("href")) }.trim()
           if (href.isBlank() || !href.startsWith("http")) continue
-          if (!href.contains("/series/") && !href.contains("/movie/") && !href.contains("/episode/") && !href.contains("/shows/")) {
+          if (titleAnchor == null &&
+            !href.contains("/series/") &&
+            !href.contains("/movie/") &&
+            !href.contains("/episode/") &&
+            !href.contains("/shows/") &&
+            !href.contains("/show/")
+          ) {
             continue
           }
           if (!seenUrls.add(href)) continue
 
-          val rawTitle = el.selectFirst("h3.entry-title, .entry-title, .title, h2, h3")?.text()?.trim()
-            ?.takeIf { it.isNotBlank() }
-            ?: linkEl.attr("title").trim().takeIf { it.isNotBlank() }
-            ?: el.selectFirst("img")?.attr("alt")?.trim().orEmpty()
+          val rawTitle = cleanHtmlEntities(
+            titleAnchor?.text()?.trim()
+              ?.takeIf { it.isNotBlank() }
+              ?: titleAnchor?.attr("title")?.trim()?.takeIf { it.isNotBlank() }
+              ?: el.selectFirst("h3.entry-title, .entry-title, .title, h2, h3")?.text()?.trim()
+                ?.takeIf { it.isNotBlank() }
+              ?: linkEl.attr("title").trim().takeIf { it.isNotBlank() }
+              ?: el.selectFirst("img")?.attr("alt")?.trim().orEmpty()
+          )
           if (rawTitle.isBlank() || rawTitle.length < 2) continue
 
           val imgEl = el.selectFirst("img")
@@ -1197,7 +1231,11 @@ class SearchAndSubtitlesService {
             "${el.text()} $rawTitle"
           )?.value ?: "2025"
 
-          val isSeries = href.contains("/series/") || href.contains("/episode/") || rawTitle.contains("مسلسل")
+          val isSeries = href.contains("/series/") ||
+            href.contains("/episode/") ||
+            href.contains("/shows/") ||
+            href.contains("/show/") ||
+            rawTitle.contains("مسلسل")
           parsed.add(
             SearchResultItem(
               id = "ak_${seenUrls.size}_${href.hashCode()}",
@@ -1214,7 +1252,11 @@ class SearchAndSubtitlesService {
         }
         return entryBoxes.size to parsed
       } catch (e: Exception) {
-        AppDiagnosticsLogger.log("Akwam", "Search error on ${maskUrl(pageUrl)}: ${e.message}", isError = true)
+        AppDiagnosticsLogger.log(
+          "Akwam",
+          "[AKWAM_PARSE] url=${maskUrl(pageUrl)} httpStatus=0 length=0 entryBoxes=0 container=\"\" error=${e.message}",
+          isError = true
+        )
         return 0 to emptyList()
       }
     }
@@ -1245,13 +1287,17 @@ class SearchAndSubtitlesService {
       .sortedWith(compareByDescending<Triple<SearchResultItem, Int, Int>> { it.second }.thenBy { it.third })
       .map { it.first }
 
+    lastAkwamSearchFetchFailed = sortedResults.isEmpty() && !anySuccessful2xxResponse
+
     if (sortedResults.isNotEmpty()) {
       AppDiagnosticsLogger.log(
         "Akwam",
         "Search '$cleanQuery' matched ${sortedResults.size} items (top='${sortedResults.first().title}' -> ${maskUrl(sortedResults.first().url)})"
       )
+    } else if (lastAkwamSearchFetchFailed) {
+      AppDiagnosticsLogger.log("Akwam", "Search '$cleanQuery' failed to fetch results page", isError = true)
     } else {
-      AppDiagnosticsLogger.log("Akwam", "Search '$cleanQuery' returned 0 matches")
+      AppDiagnosticsLogger.log("Akwam", "Search '$cleanQuery' returned 0 matches (verified 0 div.entry-box)")
     }
     return sortedResults
   }
@@ -5112,11 +5158,15 @@ class SearchAndSubtitlesService {
     @Volatile
     var lastAkwamStatusMessage: String? = null
 
+    @Volatile
+    var lastAkwamSearchFetchFailed: Boolean = false
+
     fun resolveSearchPortals(mediaType: String? = null): List<StreamingPortal> {
       return when (mediaType?.trim()?.lowercase()) {
         "movie" -> listOf(
           StreamingPortal.TOP_CINEMA,
-          StreamingPortal.AKWAM
+          StreamingPortal.AKWAM,
+          StreamingPortal.WATCH_SERIES
         )
         "tv", "series" -> listOf(
           StreamingPortal.TOP_CINEMA,

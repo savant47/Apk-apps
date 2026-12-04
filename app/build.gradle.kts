@@ -14,8 +14,8 @@ android {
     applicationId = "com.aistudio.assertv"
     minSdk = 24
     targetSdk = 36
-    versionCode = 183
-    versionName = "1.0.183"
+    versionCode = 184
+    versionName = "1.0.184"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
