@@ -3737,277 +3737,6 @@ fun MainScreen(
           }
         }
 
-        val webOverlayTitle = standardizedMediaInfo.displayTitle.trim()
-        val showWebFloatingControls = !isWebPageMode || isWebPlayerControlsVisible
-        if (showWebFloatingControls) {
-          CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
-            Row(
-              modifier = Modifier
-                .align(Alignment.TopCenter)
-                .fillMaxWidth()
-                .padding(horizontal = 10.dp, vertical = 8.dp),
-              verticalAlignment = Alignment.CenterVertically,
-              horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-              Box(
-                modifier = Modifier.weight(1f),
-                contentAlignment = Alignment.CenterStart
-              ) {
-                if (isFullscreenVideo && webOverlayTitle.isNotBlank() && !webOverlayTitle.equals("Asser TV", ignoreCase = true)) {
-                  Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier
-                      .background(AppColors.Surface.copy(alpha = 0.88f), AppRadius.ButtonShape)
-                      .border(1.dp, AppColors.Border, AppRadius.ButtonShape)
-                      .clickable {
-                        isWebPlayerControlsVisible = !isWebPlayerControlsVisible
-                        webControlsAutoHideNonce += 1
-                      }
-                      .padding(horizontal = 10.dp, vertical = 6.dp)
-                      .testTag("webview_top_left_episode_title_container")
-                  ) {
-                    Box(
-                      modifier = Modifier
-                        .size(7.dp)
-                        .clip(CircleShape)
-                        .background(AppColors.Accent)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(
-                      text = webOverlayTitle.toWesternDigits(),
-                      color = AppColors.TextPrimary,
-                      fontSize = 13.sp,
-                      fontWeight = FontWeight.Bold,
-                      maxLines = 1,
-                      overflow = TextOverflow.Ellipsis
-                    )
-                  }
-                }
-              }
-
-              Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.horizontalScroll(rememberScrollState())
-              ) {
-                // Page Mode <-> Player Mode manual toggle button ("الصفحة" / "المشغل")
-                Surface(
-                  onClick = {
-                    showWebVolumePopover = false
-                    webControlsAutoHideNonce += 1
-                    if (isWebPageMode) {
-                      isWebPageMode = false
-                      webViewPageModeRef.set(false)
-                      showEmbedNoVideoBar = false
-                      isWebPlayerControlsVisible = true
-                      val canUseNative = !detectedVideoUrl.isNullOrBlank() &&
-                        !failedNativeStreamUrls.contains(detectedVideoUrl)
-                      if (canUseNative) {
-                        preferNativePlayer = true
-                        hardDestroyWebView("Switched back to player mode with detected stream")
-                        playNativeVideoUrl = detectedVideoUrl
-                      } else if (webPlayableVideoDetected) {
-                        applyWebViewVideoIsolationCss(webViewRef, webResizeNormalized)
-                      }
-                    } else {
-                      enterWebPageMode(reason = "Manual toggle to Page Mode", noVideoDetected = false)
-                    }
-                  },
-                  color = if (isWebPageMode) AppColors.Accent else AppColors.Surface.copy(alpha = 0.90f),
-                  shape = AppRadius.ButtonShape,
-                  border = BorderStroke(1.dp, if (isWebPageMode) AppColors.Accent else AppColors.Border),
-                  modifier = Modifier
-                    .heightIn(min = 48.dp)
-                    .testTag("btn_webview_page_mode_toggle")
-                ) {
-                  Row(
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                  ) {
-                    Icon(
-                      imageVector = if (isWebPageMode) AppIcons.Play else AppIcons.Globe,
-                      contentDescription = if (isWebPageMode) "المشغل" else "الصفحة",
-                      tint = if (isWebPageMode) Color.Black else AppColors.Accent,
-                      modifier = Modifier.size(17.dp)
-                    )
-                    Text(
-                      text = if (isWebPageMode) "المشغل" else "الصفحة",
-                      color = if (isWebPageMode) Color.Black else AppColors.TextPrimary,
-                      fontSize = 12.sp,
-                      fontWeight = FontWeight.Bold,
-                      maxLines = 1,
-                      softWrap = false
-                    )
-                  }
-                }
-
-                // Aspect Ratio toggle button (ملاءمة / ملء / تكبير)
-                Surface(
-                  onClick = {
-                    isWebPlayerControlsVisible = true
-                    webControlsAutoHideNonce += 1
-                    val nextMode = when (webResizeNormalized) {
-                      TvPreferencesRepository.RESIZE_MODE_FIT -> TvPreferencesRepository.RESIZE_MODE_STRETCH
-                      TvPreferencesRepository.RESIZE_MODE_STRETCH -> TvPreferencesRepository.RESIZE_MODE_FILL
-                      else -> TvPreferencesRepository.RESIZE_MODE_FIT
-                    }
-                    repository.setVideoResizeMode(nextMode)
-                    applyResizeModeToWebViewVideo(nextMode)
-                  },
-                  color = AppColors.Surface.copy(alpha = 0.90f),
-                  shape = AppRadius.ButtonShape,
-                  border = BorderStroke(1.dp, AppColors.Border),
-                  modifier = Modifier
-                    .heightIn(min = 48.dp)
-                    .testTag("btn_webview_aspect_ratio")
-                ) {
-                  Row(
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                  ) {
-                    Icon(
-                      imageVector = AppIcons.AspectRatio,
-                      contentDescription = "أبعاد الصورة: $webResizeShortLabel",
-                      tint = AppColors.Accent,
-                      modifier = Modifier.size(18.dp)
-                    )
-                    Text(
-                      text = webResizeShortLabel,
-                      color = AppColors.TextPrimary,
-                      fontSize = 12.sp,
-                      fontWeight = FontWeight.Bold,
-                      maxLines = 1,
-                      softWrap = false
-                    )
-                  }
-                }
-
-                // Fullscreen toggle button (locks/unlocks landscape rotation)
-                Surface(
-                  onClick = {
-                    isWebPlayerControlsVisible = true
-                    webControlsAutoHideNonce += 1
-                    toggleVideoFullscreen(!isFullscreenVideo)
-                  },
-                  color = AppColors.Surface.copy(alpha = 0.90f),
-                  shape = AppRadius.ButtonShape,
-                  border = BorderStroke(1.dp, AppColors.Border),
-                  modifier = Modifier
-                    .size(48.dp)
-                    .testTag("btn_webview_fullscreen")
-                ) {
-                  Box(contentAlignment = Alignment.Center) {
-                    Icon(
-                      imageVector = if (isFullscreenVideo) AppIcons.Minimize else AppIcons.Maximize,
-                      contentDescription = if (isFullscreenVideo) "إنهاء ملء الشاشة" else "ملء الشاشة",
-                      tint = AppColors.TextPrimary,
-                      modifier = Modifier.size(20.dp)
-                    )
-                  }
-                }
-
-                // الحلقات button cleanly to the left of the clock
-                Surface(
-                  onClick = { isWatchSidePanelOpen = true },
-                  color = AppColors.Surface.copy(alpha = 0.90f),
-                  shape = AppRadius.ButtonShape,
-                  border = BorderStroke(1.dp, AppColors.Border),
-                  modifier = Modifier
-                    .heightIn(min = 48.dp)
-                    .testTag("btn_open_watch_side_panel")
-                ) {
-                  Row(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                  ) {
-                    Icon(
-                      imageVector = AppIcons.ListEpisodes,
-                      contentDescription = "الحلقات والمصادر",
-                      tint = AppColors.Accent,
-                      modifier = Modifier.size(18.dp)
-                    )
-                    Text(
-                      text = "الحلقات",
-                      color = AppColors.TextPrimary,
-                      fontSize = 13.sp,
-                      fontWeight = FontWeight.SemiBold,
-                      maxLines = 1,
-                      softWrap = false
-                    )
-                  }
-                }
-
-                PlayerOsClockOverlay(
-                  modifier = Modifier.testTag("webview_player_os_clock_overlay")
-                )
-              }
-            }
-          }
-        }
-
-        // Honest status message banner when a source asks for a human check or is down
-        webViewStatusBannerMessage?.let { statusMsg ->
-          Surface(
-            color = AppColors.Surface.copy(alpha = 0.94f),
-            shape = AppRadius.CardShape,
-            border = BorderStroke(1.dp, AppColors.Danger),
-            modifier = Modifier
-              .align(Alignment.TopCenter)
-              .padding(top = 62.dp, start = 14.dp, end = 14.dp)
-              .testTag("webview_honest_source_status_banner")
-          ) {
-            Row(
-              modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-              verticalAlignment = Alignment.CenterVertically,
-              horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-              Text(
-                text = statusMsg,
-                color = AppColors.Danger,
-                fontSize = 13.sp,
-                fontWeight = FontWeight.Bold
-              )
-              if (seriesStructure.watchServers.size > 1) {
-                Surface(
-                  onClick = {
-                    handleServerFailureAndAdvance(
-                      failedUrl = currentUrl,
-                      isHumanCheck = statusMsg.contains("human check", ignoreCase = true),
-                      detail = "Manual next server click"
-                    )
-                  },
-                  color = AppColors.Accent,
-                  shape = AppRadius.ButtonShape,
-                  modifier = Modifier.testTag("btn_webview_status_next_server")
-                ) {
-                  Text(
-                    text = "السيرفر التالي",
-                    color = Color.Black,
-                    fontSize = 11.5.sp,
-                    fontWeight = FontWeight.Bold,
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
-                  )
-                }
-              }
-            }
-          }
-        }
-
-        // Live synchronized Subtitle Cue Overlay when using Embedded WebView Player
-        if (activeSubtitleItem != null) {
-          ActiveSubtitleCueOverlay(
-            activeSubtitle = activeSubtitleItem,
-            currentPositionMs = webVideoCurrentTimeMs,
-            subtitleStyle = subtitleStyle,
-            modifier = Modifier
-              .align(Alignment.BottomCenter)
-              .padding(bottom = if (showAppBottomBarInWebView && isWebPlayerControlsVisible) 68.dp else 16.dp)
-          )
-        }
-
         val isSeriesContentForNext = !isGeneralBrowserSession &&
           (seriesStructure.isSeries || seriesStructure.episodes.isNotEmpty() || standardizedMediaInfo.isSeries)
         val canShowNextEpisodeButton = isSeriesContentForNext && nextEpisodeItem != null
@@ -4152,6 +3881,338 @@ fun MainScreen(
             }
           }
         }
+
+        val showPageModeActionBar = isWebPageMode && showEmbedNoVideoBar
+        val renderedFloatingButtons = remember(canShowNextEpisodeButton, showPageModeActionBar) {
+          buildList {
+            if (canShowNextEpisodeButton) add("next_episode")
+            if (showPageModeActionBar) {
+              add("switch_server")
+              add("exit_player")
+            }
+          }
+        }
+        LaunchedEffect(currentUrl, canShowNextEpisodeButton, showPageModeActionBar) {
+          AppDiagnosticsLogger.log(
+            "PlayerBar",
+            "[PLAYER_BAR] webview_floating rendered buttons=${renderedFloatingButtons.joinToString(", ")}"
+          )
+        }
+        val showWebFloatingControls = !isWebPageMode || isWebPlayerControlsVisible
+        if (showWebFloatingControls) {
+          CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+            Row(
+              modifier = Modifier
+                .align(Alignment.TopCenter)
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+              Box(
+                modifier = Modifier.weight(1f),
+                contentAlignment = Alignment.CenterStart
+              ) {
+                val overlayTitle = standardizedMediaInfo.displayTitle.ifBlank { pageTitle.ifBlank { seriesStructure.seriesTitle } }
+                if (isFullscreenVideo && overlayTitle.isNotBlank() && !overlayTitle.equals("Asser TV", ignoreCase = true)) {
+                  Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                      .background(AppColors.Surface.copy(alpha = 0.88f), AppRadius.ButtonShape)
+                      .border(1.dp, AppColors.Border, AppRadius.ButtonShape)
+                      .clickable {
+                        isWebPlayerControlsVisible = !isWebPlayerControlsVisible
+                        webControlsAutoHideNonce += 1
+                      }
+                      .padding(horizontal = 10.dp, vertical = 6.dp)
+                      .testTag("webview_top_left_episode_title_container")
+                  ) {
+                    Box(
+                      modifier = Modifier
+                        .size(7.dp)
+                        .clip(CircleShape)
+                        .background(AppColors.Accent)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                      text = overlayTitle.toWesternDigits(),
+                      color = AppColors.TextPrimary,
+                      fontSize = 13.sp,
+                      fontWeight = FontWeight.Bold,
+                      maxLines = 1,
+                      overflow = TextOverflow.Ellipsis
+                    )
+                  }
+                }
+              }
+
+              Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.horizontalScroll(rememberScrollState())
+              ) {
+                // Page Mode <-> Player Mode manual toggle button ("الصفحة" / "المشغل")
+                Surface(
+                  onClick = {
+                    showWebVolumePopover = false
+                    webControlsAutoHideNonce += 1
+                    if (isWebPageMode) {
+                      isWebPageMode = false
+                      webViewPageModeRef.set(false)
+                      showEmbedNoVideoBar = false
+                      isWebPlayerControlsVisible = true
+                      val canUseNative = !detectedVideoUrl.isNullOrBlank() &&
+                        !failedNativeStreamUrls.contains(detectedVideoUrl)
+                      if (canUseNative) {
+                        preferNativePlayer = true
+                        hardDestroyWebView("Switched back to player mode with detected stream")
+                        playNativeVideoUrl = detectedVideoUrl
+                      } else if (webPlayableVideoDetected) {
+                        applyWebViewVideoIsolationCss(webViewRef, webResizeNormalized)
+                      }
+                    } else {
+                      enterWebPageMode(reason = "Manual toggle to Page Mode", noVideoDetected = false)
+                    }
+                  },
+                  color = if (isWebPageMode) AppColors.Accent else AppColors.Surface.copy(alpha = 0.90f),
+                  shape = AppRadius.ButtonShape,
+                  border = BorderStroke(1.dp, if (isWebPageMode) AppColors.Accent else AppColors.Border),
+                  modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .testTag("btn_webview_page_mode_toggle")
+                ) {
+                  Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                  ) {
+                    Icon(
+                      imageVector = if (isWebPageMode) AppIcons.Play else AppIcons.Globe,
+                      contentDescription = if (isWebPageMode) "المشغل" else "الصفحة",
+                      tint = if (isWebPageMode) Color.Black else AppColors.Accent,
+                      modifier = Modifier.size(17.dp)
+                    )
+                    Text(
+                      text = if (isWebPageMode) "المشغل" else "الصفحة",
+                      color = if (isWebPageMode) Color.Black else AppColors.TextPrimary,
+                      fontSize = 12.sp,
+                      fontWeight = FontWeight.Bold,
+                      maxLines = 1,
+                      softWrap = false
+                    )
+                  }
+                }
+
+                // Aspect Ratio toggle button (ملاءمة / ملء / تكبير)
+                Surface(
+                  onClick = {
+                    isWebPlayerControlsVisible = true
+                    webControlsAutoHideNonce += 1
+                    val nextMode = when (webResizeNormalized) {
+                      TvPreferencesRepository.RESIZE_MODE_FIT -> TvPreferencesRepository.RESIZE_MODE_STRETCH
+                      TvPreferencesRepository.RESIZE_MODE_STRETCH -> TvPreferencesRepository.RESIZE_MODE_FILL
+                      else -> TvPreferencesRepository.RESIZE_MODE_FIT
+                    }
+                    repository.setVideoResizeMode(nextMode)
+                    applyResizeModeToWebViewVideo(nextMode)
+                  },
+                  color = AppColors.Surface.copy(alpha = 0.90f),
+                  shape = AppRadius.ButtonShape,
+                  border = BorderStroke(1.dp, AppColors.Border),
+                  modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .testTag("btn_webview_aspect_ratio")
+                ) {
+                  Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                  ) {
+                    Icon(
+                      imageVector = AppIcons.AspectRatio,
+                      contentDescription = "أبعاد الصورة: $webResizeShortLabel",
+                      tint = AppColors.Accent,
+                      modifier = Modifier.size(18.dp)
+                    )
+                    Text(
+                      text = webResizeShortLabel,
+                      color = AppColors.TextPrimary,
+                      fontSize = 12.sp,
+                      fontWeight = FontWeight.Bold,
+                      maxLines = 1,
+                      softWrap = false
+                    )
+                  }
+                }
+
+                // Fullscreen toggle button (locks/unlocks landscape rotation)
+                Surface(
+                  onClick = {
+                    isWebPlayerControlsVisible = true
+                    webControlsAutoHideNonce += 1
+                    toggleVideoFullscreen(!isFullscreenVideo)
+                  },
+                  color = AppColors.Surface.copy(alpha = 0.90f),
+                  shape = AppRadius.ButtonShape,
+                  border = BorderStroke(1.dp, AppColors.Border),
+                  modifier = Modifier
+                    .size(48.dp)
+                    .testTag("btn_webview_fullscreen")
+                ) {
+                  Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                      imageVector = if (isFullscreenVideo) AppIcons.Minimize else AppIcons.Maximize,
+                      contentDescription = if (isFullscreenVideo) "إنهاء ملء الشاشة" else "ملء الشاشة",
+                      tint = AppColors.TextPrimary,
+                      modifier = Modifier.size(20.dp)
+                    )
+                  }
+                }
+
+                // الحلقات button
+                Surface(
+                  onClick = { isWatchSidePanelOpen = true },
+                  color = AppColors.Surface.copy(alpha = 0.90f),
+                  shape = AppRadius.ButtonShape,
+                  border = BorderStroke(1.dp, AppColors.Border),
+                  modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .testTag("btn_open_watch_side_panel")
+                ) {
+                  Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                  ) {
+                    Icon(
+                      imageVector = AppIcons.ListEpisodes,
+                      contentDescription = "الحلقات والمصادر",
+                      tint = AppColors.Accent,
+                      modifier = Modifier.size(18.dp)
+                    )
+                    Text(
+                      text = "الحلقات",
+                      color = AppColors.TextPrimary,
+                      fontSize = 13.sp,
+                      fontWeight = FontWeight.SemiBold,
+                      maxLines = 1,
+                      softWrap = false
+                    )
+                  }
+                }
+
+                // Compact Speaker 🔉 + Anchored Floating Volume Popover in top bar
+                WebVolumeIconWithPopover(
+                  translucent = true,
+                  buttonTestTag = "btn_webview_top_volume"
+                )
+
+                // Settings Gear (⚙️) button in top bar
+                Surface(
+                  onClick = {
+                    showWebVolumePopover = false
+                    showWebGearSettingsSheet = true
+                  },
+                  color = AppColors.Surface.copy(alpha = 0.90f),
+                  shape = AppRadius.ButtonShape,
+                  border = BorderStroke(1.dp, AppColors.Accent),
+                  modifier = Modifier
+                    .size(48.dp)
+                    .testTag("btn_webview_top_settings_gear")
+                ) {
+                  Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                      imageVector = Icons.Default.Settings,
+                      contentDescription = "إعدادات المشغل والسيرفرات",
+                      tint = AppColors.Accent,
+                      modifier = Modifier.size(20.dp)
+                    )
+                  }
+                }
+
+                PlayerOsClockOverlay(
+                  modifier = Modifier.testTag("webview_player_os_clock_overlay")
+                )
+              }
+            }
+          }
+          val renderedFloatingButtons = remember(canShowNextEpisodeButton, showPageModeActionBar) {
+            buildList {
+              if (canShowNextEpisodeButton) add("next_episode")
+              if (showPageModeActionBar) {
+                add("switch_server")
+                add("exit_player")
+              }
+            }
+          }
+          LaunchedEffect(currentUrl, canShowNextEpisodeButton, showPageModeActionBar) {
+            AppDiagnosticsLogger.log(
+              "PlayerBar",
+              "[PLAYER_BAR] webview_floating rendered buttons=${renderedFloatingButtons.joinToString(", ")}"
+            )
+          }
+        }
+
+        // Honest status message banner when a source asks for a human check or is down
+        webViewStatusBannerMessage?.let { statusMsg ->
+          Surface(
+            color = AppColors.Surface.copy(alpha = 0.94f),
+            shape = AppRadius.CardShape,
+            border = BorderStroke(1.dp, AppColors.Danger),
+            modifier = Modifier
+              .align(Alignment.TopCenter)
+              .padding(top = 62.dp, start = 14.dp, end = 14.dp)
+              .testTag("webview_honest_source_status_banner")
+          ) {
+            Row(
+              modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+              Text(
+                text = statusMsg,
+                color = AppColors.Danger,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Bold
+              )
+              if (seriesStructure.watchServers.size > 1) {
+                Surface(
+                  onClick = {
+                    handleServerFailureAndAdvance(
+                      failedUrl = currentUrl,
+                      isHumanCheck = statusMsg.contains("human check", ignoreCase = true),
+                      detail = "Manual next server click"
+                    )
+                  },
+                  color = AppColors.Accent,
+                  shape = AppRadius.ButtonShape,
+                  modifier = Modifier.testTag("btn_webview_status_next_server")
+                ) {
+                  Text(
+                    text = "السيرفر التالي",
+                    color = Color.Black,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                  )
+                }
+              }
+            }
+          }
+        }
+
+        // Live synchronized Subtitle Cue Overlay when using Embedded WebView Player
+        if (activeSubtitleItem != null) {
+          ActiveSubtitleCueOverlay(
+            activeSubtitle = activeSubtitleItem,
+            currentPositionMs = webVideoCurrentTimeMs,
+            subtitleStyle = subtitleStyle,
+            modifier = Modifier
+              .align(Alignment.BottomCenter)
+              .padding(bottom = if (showAppBottomBarInWebView && isWebPlayerControlsVisible) 68.dp else 16.dp)
+          )
+        }
+
 
         // Unified Bottom Control Bar in WebView Mode (HIDDEN by default so it never covers the website player's own buttons)
         if (showWebFloatingControls && showAppBottomBarInWebView && isWebPlayerControlsVisible && !isWebPageMode) {

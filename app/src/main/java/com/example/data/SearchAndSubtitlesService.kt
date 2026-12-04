@@ -1280,14 +1280,24 @@ class SearchAndSubtitlesService {
     }
 
     val sortedResults = results
+      .distinctBy { it.url.trim().trimEnd('/').lowercase() }
       .mapIndexed { index, item ->
         val relevance = computeAkwamTitleRelevanceScore(item.title, cleanQuery)
         Triple(item, relevance, index)
       }
-      .sortedWith(compareByDescending<Triple<SearchResultItem, Int, Int>> { it.second }.thenBy { it.third })
+      .sortedWith(
+        compareByDescending<Triple<SearchResultItem, Int, Int>> { it.second }
+          .thenBy { it.third } // Newest-first appearance on site as stable tiebreaker
+      )
       .map { it.first }
 
     lastAkwamSearchFetchFailed = sortedResults.isEmpty() && !anySuccessful2xxResponse
+
+    val topTitle = sortedResults.firstOrNull()?.title ?: "none"
+    AppDiagnosticsLogger.log(
+      "Akwam",
+      "[AKWAM_RANK] query='$cleanQuery' top='$topTitle' total=${sortedResults.size}"
+    )
 
     if (sortedResults.isNotEmpty()) {
       AppDiagnosticsLogger.log(
