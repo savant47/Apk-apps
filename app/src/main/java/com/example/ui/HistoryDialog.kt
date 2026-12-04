@@ -36,6 +36,8 @@ import androidx.compose.material3.Text
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import com.example.data.SearchHistoryEntry
 import com.example.model.HistoryEntry
 import com.example.ui.theme.AppColors
@@ -164,17 +166,19 @@ fun SearchHistoryDialog(
   onClearAll: () -> Unit,
   onDismiss: () -> Unit
 ) {
-  BackHandler(onBack = onDismiss)
-
-  CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
-    Box(
-      modifier = Modifier
-        .fillMaxSize()
-        .background(AppColors.Background)
-        .statusBarsPadding()
-        .navigationBarsPadding()
-        .testTag("search_history_screen")
-    ) {
+  Dialog(
+    onDismissRequest = onDismiss,
+    properties = DialogProperties(usePlatformDefaultWidth = false)
+  ) {
+    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+      Box(
+        modifier = Modifier
+          .fillMaxSize()
+          .background(AppColors.Background)
+          .statusBarsPadding()
+          .navigationBarsPadding()
+          .testTag("search_history_screen")
+      ) {
       Column(
         modifier = Modifier
           .fillMaxSize()
@@ -274,6 +278,7 @@ fun SearchHistoryDialog(
           }
         }
       }
+    }
     }
   }
 }

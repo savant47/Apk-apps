@@ -1478,16 +1478,30 @@ class TvPreferencesRepository(context: Context) {
     saveUpNextQueue(emptyList())
   }
 
-  fun addBookmark(title: String, url: String, portal: StreamingPortal): Boolean {
+  fun addBookmark(
+    title: String,
+    url: String,
+    portal: StreamingPortal,
+    preferredServerName: String = ""
+  ): Boolean {
+    val cleanServer = preferredServerName.trim()
     val current = _bookmarksFlow.value.toMutableList()
-    if (current.any { it.url == url }) return false
+    val existingIdx = current.indexOfFirst { it.url == url }
+    if (existingIdx >= 0) {
+      if (cleanServer.isNotBlank() && current[existingIdx].preferredServerName != cleanServer) {
+        current[existingIdx] = current[existingIdx].copy(preferredServerName = cleanServer)
+        saveBookmarks(current)
+      }
+      return false
+    }
 
     val cleanTitle = title.ifBlank { portal.displayNameArabic }
     val newBookmark = Bookmark(
       id = UUID.randomUUID().toString(),
       title = cleanTitle,
       url = url,
-      portal = portal
+      portal = portal,
+      preferredServerName = cleanServer
     )
     current.add(0, newBookmark)
     saveBookmarks(current)
@@ -1636,7 +1650,8 @@ class TvPreferencesRepository(context: Context) {
             title = obj.getString("title"),
             url = obj.getString("url"),
             portal = StreamingPortal.fromId(obj.getString("portal")),
-            timestamp = obj.optLong("timestamp", System.currentTimeMillis())
+            timestamp = obj.optLong("timestamp", System.currentTimeMillis()),
+            preferredServerName = obj.optString("preferredServerName", "")
           )
         )
       }
@@ -1654,6 +1669,9 @@ class TvPreferencesRepository(context: Context) {
         put("url", item.url)
         put("portal", item.portal.id)
         put("timestamp", item.timestamp)
+        if (item.preferredServerName.isNotBlank()) {
+          put("preferredServerName", item.preferredServerName)
+        }
       }
       jsonArray.put(obj)
     }

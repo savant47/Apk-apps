@@ -4895,6 +4895,82 @@ fun MainScreen(
                     }
                   }
 
+                  // Favorite (المفضلة) pinned at top of WebView Settings Gear (with current server)
+                  val webFavTargetUrl = activeWatchPageUrl.ifBlank { currentUrl.ifBlank { activePortal.homeUrl } }
+                  val webFavPinnedServer = activeServerName.trim().ifBlank {
+                    seriesStructure.watchServers.firstOrNull {
+                      it.embedUrl == currentUrl || it.embedUrl == activeEmbedRefererUrl
+                    }?.name.orEmpty()
+                  }
+                  val isWebMediaBookmarked = bookmarks.any { it.url == webFavTargetUrl }
+                  Surface(
+                    onClick = {
+                      if (webFavTargetUrl.isNotBlank()) {
+                        val existing = repository.getBookmarks().firstOrNull { it.url == webFavTargetUrl }
+                        if (existing != null) {
+                          repository.removeBookmark(existing.id)
+                          Toast.makeText(context, "تمت الإزالة من المفضلة", Toast.LENGTH_SHORT).show()
+                        } else {
+                          val favTitle = standardizedMediaInfo.cleanTitle
+                            .ifBlank { seriesStructure.seriesTitle }
+                            .ifBlank { pageTitle }
+                            .ifBlank { lastSearchQuery }
+                            .ifBlank { activePortal.displayNameArabic }
+                          repository.addBookmark(
+                            title = favTitle,
+                            url = webFavTargetUrl,
+                            portal = activePortal,
+                            preferredServerName = webFavPinnedServer
+                          )
+                          if (webFavPinnedServer.isNotBlank()) {
+                            val favShowKey = SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix(favTitle).ifBlank { favTitle }
+                            repository.saveShowPlaybackOverride(favShowKey, serverName = webFavPinnedServer)
+                          }
+                          val favMsg = if (webFavPinnedServer.isNotBlank()) {
+                            "تمت الإضافة إلى المفضلة (سيرفر: $webFavPinnedServer)"
+                          } else {
+                            "تمت الإضافة إلى المفضلة"
+                          }
+                          Toast.makeText(context, favMsg, Toast.LENGTH_SHORT).show()
+                        }
+                      }
+                    },
+                    color = if (isWebMediaBookmarked) AppColors.Accent.copy(alpha = 0.16f) else AppColors.SurfaceAlt,
+                    shape = AppRadius.ButtonShape,
+                    border = BorderStroke(1.dp, if (isWebMediaBookmarked) AppColors.Accent else AppColors.Border),
+                    modifier = Modifier
+                      .fillMaxWidth()
+                      .heightIn(min = 48.dp)
+                      .testTag("btn_webview_gear_favorite")
+                  ) {
+                    Row(
+                      modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                      verticalAlignment = Alignment.CenterVertically,
+                      horizontalArrangement = Arrangement.Center
+                    ) {
+                      Icon(
+                        imageVector = AppIcons.Bookmark,
+                        contentDescription = if (isWebMediaBookmarked) "إزالة من المفضلة" else "إضافة إلى المفضلة",
+                        tint = if (isWebMediaBookmarked) AppColors.Accent else AppColors.TextSecondary,
+                        modifier = Modifier.size(18.dp)
+                      )
+                      Spacer(modifier = Modifier.width(8.dp))
+                      Text(
+                        text = when {
+                          isWebMediaBookmarked && webFavPinnedServer.isNotBlank() ->
+                            "في المفضلة ($webFavPinnedServer) • إزالة"
+                          isWebMediaBookmarked -> "في المفضلة • إزالة"
+                          webFavPinnedServer.isNotBlank() ->
+                            "إضافة إلى المفضلة ($webFavPinnedServer)"
+                          else -> "إضافة إلى المفضلة"
+                        },
+                        color = if (isWebMediaBookmarked) AppColors.Accent else AppColors.TextPrimary,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold
+                      )
+                    }
+                  }
+
                   // 1. Switch Watch Servers directly
                   if (seriesStructure.watchServers.isNotEmpty()) {
                     Text(
@@ -5155,56 +5231,6 @@ fun MainScreen(
                           }
                         }
                       }
-                    }
-                  }
-
-                  // 3.9 Toggle Favorite (المفضلة) inside WebView Settings Gear
-                  val webFavTargetUrl = activeWatchPageUrl.ifBlank { currentUrl.ifBlank { activePortal.homeUrl } }
-                  val isWebMediaBookmarked = bookmarks.any { it.url == webFavTargetUrl }
-                  Surface(
-                    onClick = {
-                      if (webFavTargetUrl.isNotBlank()) {
-                        val existing = repository.getBookmarks().firstOrNull { it.url == webFavTargetUrl }
-                        if (existing != null) {
-                          repository.removeBookmark(existing.id)
-                          Toast.makeText(context, "تمت الإزالة من المفضلة", Toast.LENGTH_SHORT).show()
-                        } else {
-                          val favTitle = standardizedMediaInfo.cleanTitle
-                            .ifBlank { seriesStructure.seriesTitle }
-                            .ifBlank { pageTitle }
-                            .ifBlank { lastSearchQuery }
-                            .ifBlank { activePortal.displayNameArabic }
-                          repository.addBookmark(favTitle, webFavTargetUrl, activePortal)
-                          Toast.makeText(context, "تمت الإضافة إلى المفضلة", Toast.LENGTH_SHORT).show()
-                        }
-                      }
-                    },
-                    color = if (isWebMediaBookmarked) AppColors.Accent.copy(alpha = 0.16f) else AppColors.SurfaceAlt,
-                    shape = AppRadius.ButtonShape,
-                    border = BorderStroke(1.dp, if (isWebMediaBookmarked) AppColors.Accent else AppColors.Border),
-                    modifier = Modifier
-                      .fillMaxWidth()
-                      .heightIn(min = 48.dp)
-                      .testTag("btn_webview_gear_favorite")
-                  ) {
-                    Row(
-                      modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                      verticalAlignment = Alignment.CenterVertically,
-                      horizontalArrangement = Arrangement.Center
-                    ) {
-                      Icon(
-                        imageVector = AppIcons.Bookmark,
-                        contentDescription = if (isWebMediaBookmarked) "إزالة من المفضلة" else "إضافة إلى المفضلة",
-                        tint = if (isWebMediaBookmarked) AppColors.Accent else AppColors.TextSecondary,
-                        modifier = Modifier.size(18.dp)
-                      )
-                      Spacer(modifier = Modifier.width(8.dp))
-                      Text(
-                        text = if (isWebMediaBookmarked) "في المفضلة (إزالة)" else "إضافة إلى المفضلة",
-                        color = if (isWebMediaBookmarked) AppColors.Accent else AppColors.TextPrimary,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Bold
-                      )
                     }
                   }
 
@@ -5605,8 +5631,27 @@ fun MainScreen(
                   .ifBlank { pageTitle }
                   .ifBlank { lastSearchQuery }
                   .ifBlank { activePortal.displayNameArabic }
-                repository.addBookmark(favTitle, favUrl, activePortal)
-                Toast.makeText(context, "تمت الإضافة إلى المفضلة", Toast.LENGTH_SHORT).show()
+                val pinnedServer = activeServerName.trim().ifBlank {
+                  seriesStructure.watchServers.firstOrNull {
+                    it.embedUrl == currentUrl || it.embedUrl == activeEmbedRefererUrl
+                  }?.name.orEmpty()
+                }
+                repository.addBookmark(
+                  title = favTitle,
+                  url = favUrl,
+                  portal = activePortal,
+                  preferredServerName = pinnedServer
+                )
+                if (pinnedServer.isNotBlank()) {
+                  val favShowKey = SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix(favTitle).ifBlank { favTitle }
+                  repository.saveShowPlaybackOverride(favShowKey, serverName = pinnedServer)
+                }
+                val favMsg = if (pinnedServer.isNotBlank()) {
+                  "تمت الإضافة إلى المفضلة (سيرفر: $pinnedServer)"
+                } else {
+                  "تمت الإضافة إلى المفضلة"
+                }
+                Toast.makeText(context, favMsg, Toast.LENGTH_SHORT).show()
               }
             }
           },
@@ -5851,10 +5896,54 @@ fun MainScreen(
 
                   Spacer(modifier = Modifier.width(8.dp))
 
+                  val watchFavTargetUrl = activeWatchPageUrl.ifBlank { currentUrl.ifBlank { activePortal.homeUrl } }
+                  val isWatchBookmarked = bookmarks.any { it.url == watchFavTargetUrl }
                   Row(
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                     verticalAlignment = Alignment.CenterVertically
                   ) {
+                    AppIconButton(
+                      icon = AppIcons.Bookmark,
+                      contentDescription = if (isWatchBookmarked) "إزالة من المفضلة" else "إضافة إلى المفضلة",
+                      isActive = isWatchBookmarked,
+                      onClick = {
+                        if (watchFavTargetUrl.isNotBlank()) {
+                          val existing = repository.getBookmarks().firstOrNull { it.url == watchFavTargetUrl }
+                          if (existing != null) {
+                            repository.removeBookmark(existing.id)
+                            Toast.makeText(context, "تمت الإزالة من المفضلة", Toast.LENGTH_SHORT).show()
+                          } else {
+                            val favTitle = standardizedMediaInfo.cleanTitle
+                              .ifBlank { seriesStructure.seriesTitle }
+                              .ifBlank { pageTitle }
+                              .ifBlank { lastSearchQuery }
+                              .ifBlank { activePortal.displayNameArabic }
+                            val pinnedServer = activeServerName.trim().ifBlank {
+                              seriesStructure.watchServers.firstOrNull {
+                                it.embedUrl == currentUrl || it.embedUrl == activeEmbedRefererUrl
+                              }?.name.orEmpty()
+                            }
+                            repository.addBookmark(
+                              title = favTitle,
+                              url = watchFavTargetUrl,
+                              portal = activePortal,
+                              preferredServerName = pinnedServer
+                            )
+                            if (pinnedServer.isNotBlank()) {
+                              val favShowKey = SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix(favTitle).ifBlank { favTitle }
+                              repository.saveShowPlaybackOverride(favShowKey, serverName = pinnedServer)
+                            }
+                            val favMsg = if (pinnedServer.isNotBlank()) {
+                              "تمت الإضافة إلى المفضلة (سيرفر: $pinnedServer)"
+                            } else {
+                              "تمت الإضافة إلى المفضلة"
+                            }
+                            Toast.makeText(context, favMsg, Toast.LENGTH_SHORT).show()
+                          }
+                        }
+                      },
+                      testTag = "btn_top_watch_favorite"
+                    )
                     AppIconButton(
                       icon = AppIcons.ListEpisodes,
                       contentDescription = "الحلقات والمصادر",
@@ -6544,7 +6633,17 @@ fun MainScreen(
       bookmarks = bookmarks,
       onSelectBookmark = { bookmark ->
         showFavoritesDialog = false
-        navigateTo(bookmark.url, bookmark.portal, bookmark.title, isGeneralBrowser = false)
+        if (bookmark.preferredServerName.isNotBlank()) {
+          val favShowKey = SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix(bookmark.title).ifBlank { bookmark.title }
+          repository.saveShowPlaybackOverride(favShowKey, serverName = bookmark.preferredServerName)
+        }
+        navigateTo(
+          url = bookmark.url,
+          portal = bookmark.portal,
+          title = bookmark.title,
+          isGeneralBrowser = false,
+          autoScrapeAndLoadEmbed = true
+        )
       },
       onRemoveBookmark = { id -> repository.removeBookmark(id) },
       onDismiss = { showFavoritesDialog = false }

@@ -222,7 +222,8 @@ data class Bookmark(
   val title: String,
   val url: String,
   val portal: StreamingPortal,
-  val timestamp: Long = System.currentTimeMillis()
+  val timestamp: Long = System.currentTimeMillis(),
+  val preferredServerName: String = ""
 )
 
 data class HistoryEntry(

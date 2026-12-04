@@ -81,9 +81,14 @@ fun FavoritesDialog(
             verticalArrangement = Arrangement.spacedBy(10.dp)
           ) {
             items(bookmarks, key = { it.id }) { item ->
+              val favMeta = if (item.preferredServerName.isNotBlank()) {
+                "${item.portal.displayNameArabic} • ${item.preferredServerName}"
+              } else {
+                item.portal.displayNameArabic
+              }
               AppPosterListCard(
                 title = item.title,
-                metaLine = item.portal.displayNameArabic,
+                metaLine = favMeta,
                 onClick = {
                   onSelectBookmark(item)
                   onDismiss()

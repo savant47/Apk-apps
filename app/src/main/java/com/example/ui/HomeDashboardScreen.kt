@@ -168,8 +168,10 @@ fun HomeDashboardScreen(
   var catalogRefreshTrigger by remember { mutableIntStateOf(0) }
 
   var activeCardMenu by remember { mutableStateOf<HomeCardMenuState?>(null) }
+  var showHomeSearchHistoryDialog by remember { mutableStateOf(false) }
 
   val history by repository.historyFlow.collectAsState()
+  val homeSearchHistoryList by repository.searchHistoryFlow.collectAsState()
   val upNextQueue by repository.upNextFlow.collectAsState()
   val traktConnected by repository.traktConnectedFlow.collectAsState()
   val displayMode by repository.displayModeFlow.collectAsState()
@@ -296,12 +298,7 @@ fun HomeDashboardScreen(
               openMovieSearch(suggestion, null, "home_suggestion")
             },
             focusRequester = searchInputFocusRequester,
-            repository = repository,
-            onSelectHistoryQuery = { q ->
-              searchQuery = q
-              repository.addSearchHistory(q, portal = null, mediaType = "all")
-              openMovieSearch(q, null, "home_search_history")
-            }
+            onOpenSearchHistory = { showHomeSearchHistoryDialog = true }
           )
         }
 
@@ -555,6 +552,21 @@ fun HomeDashboardScreen(
           subtitle = menu.subtitle,
           actions = menu.actions,
           onDismiss = { activeCardMenu = null }
+        )
+      }
+
+      if (showHomeSearchHistoryDialog) {
+        SearchHistoryDialog(
+          history = homeSearchHistoryList,
+          onSelectQuery = { q ->
+            showHomeSearchHistoryDialog = false
+            searchQuery = q
+            repository.addSearchHistory(q, portal = null, mediaType = "all")
+            openMovieSearch(q, null, "home_search_history")
+          },
+          onDeleteQuery = { q -> repository.deleteSearchHistoryEntry(q) },
+          onClearAll = { repository.clearSearchHistory() },
+          onDismiss = { showHomeSearchHistoryDialog = false }
         )
       }
     }
@@ -1139,11 +1151,8 @@ private fun HomeCenteredSearchBlock(
   quickSuggestions: List<String>,
   onSuggestionClick: (String) -> Unit,
   focusRequester: FocusRequester,
-  repository: TvPreferencesRepository,
-  onSelectHistoryQuery: (String) -> Unit
+  onOpenSearchHistory: () -> Unit
 ) {
-  var showSearchHistoryDialog by remember { mutableStateOf(false) }
-  val searchHistoryList by repository.searchHistoryFlow.collectAsState()
 
   Box(
     modifier = Modifier.fillMaxWidth(),
@@ -1264,7 +1273,7 @@ private fun HomeCenteredSearchBlock(
         }
 
         Surface(
-          onClick = { showSearchHistoryDialog = true },
+          onClick = onOpenSearchHistory,
           color = AppColors.SurfaceAlt,
           shape = AppRadius.ButtonShape,
           border = BorderStroke(1.dp, AppColors.Border),
@@ -1322,19 +1331,6 @@ private fun HomeCenteredSearchBlock(
         }
       }
     }
-  }
-
-  if (showSearchHistoryDialog) {
-    SearchHistoryDialog(
-      history = searchHistoryList,
-      onSelectQuery = { q ->
-        showSearchHistoryDialog = false
-        onSelectHistoryQuery(q)
-      },
-      onDeleteQuery = { q -> repository.deleteSearchHistoryEntry(q) },
-      onClearAll = { repository.clearSearchHistory() },
-      onDismiss = { showSearchHistoryDialog = false }
-    )
   }
 }
 

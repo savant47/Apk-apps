@@ -2446,6 +2446,65 @@ fun NativeTvExoPlayer(
                 )
               }
 
+              // Add / Remove Favorite right at top of Settings Gear (zero scrolling needed)
+              if (onToggleFavorite != null) {
+                val favBtnInteraction = remember { MutableInteractionSource() }
+                val isFavBtnFocused by favBtnInteraction.collectIsFocusedAsState()
+                Surface(
+                  onClick = { onToggleFavorite() },
+                  interactionSource = favBtnInteraction,
+                  color = when {
+                    isFavBtnFocused -> CinemaFocusGlow
+                    isFavorite -> AppColors.Accent.copy(alpha = 0.18f)
+                    else -> AppColors.Surface
+                  },
+                  shape = AppRadius.ButtonShape,
+                  border = BorderStroke(
+                    width = if (isFavBtnFocused) 2.dp else 1.dp,
+                    color = when {
+                      isFavBtnFocused -> Color.White
+                      isFavorite -> AppColors.Accent
+                      else -> AppColors.Border
+                    }
+                  ),
+                  modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .focusable(interactionSource = favBtnInteraction)
+                    .testTag("exo_gear_favorite_button")
+                ) {
+                  Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically
+                  ) {
+                    Icon(
+                      imageVector = AppIcons.Bookmark,
+                      contentDescription = if (isFavorite) "إزالة من المفضلة" else "إضافة إلى المفضلة",
+                      tint = when {
+                        isFavBtnFocused -> Color.Black
+                        isFavorite -> AppColors.Accent
+                        else -> AppColors.TextSecondary
+                      },
+                      modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                      text = if (isFavorite) "في المفضلة (إزالة)" else "إضافة إلى المفضلة",
+                      color = when {
+                        isFavBtnFocused -> Color.Black
+                        isFavorite -> AppColors.Accent
+                        else -> AppColors.TextPrimary
+                      },
+                      fontSize = 14.sp,
+                      fontWeight = FontWeight.Bold,
+                      maxLines = 1,
+                      softWrap = false
+                    )
+                  }
+                }
+              }
+
               // 1. Extracted Video Qualities Section
               Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -3171,65 +3230,6 @@ fun NativeTvExoPlayer(
                       color = if (isWebBtnFocused) Color.Black else Color.White,
                       fontSize = 14.sp,
                       fontWeight = FontWeight.ExtraBold,
-                      maxLines = 1,
-                      softWrap = false
-                    )
-                  }
-                }
-              }
-
-              // Add / Remove Favorite inside Settings Gear
-              if (onToggleFavorite != null) {
-                val favBtnInteraction = remember { MutableInteractionSource() }
-                val isFavBtnFocused by favBtnInteraction.collectIsFocusedAsState()
-                Surface(
-                  onClick = { onToggleFavorite() },
-                  interactionSource = favBtnInteraction,
-                  color = when {
-                    isFavBtnFocused -> CinemaFocusGlow
-                    isFavorite -> AppColors.Accent.copy(alpha = 0.18f)
-                    else -> AppColors.Surface
-                  },
-                  shape = AppRadius.ButtonShape,
-                  border = BorderStroke(
-                    width = if (isFavBtnFocused) 2.dp else 1.dp,
-                    color = when {
-                      isFavBtnFocused -> Color.White
-                      isFavorite -> AppColors.Accent
-                      else -> AppColors.Border
-                    }
-                  ),
-                  modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 48.dp)
-                    .focusable(interactionSource = favBtnInteraction)
-                    .testTag("exo_gear_favorite_button")
-                ) {
-                  Row(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                    horizontalArrangement = Arrangement.Center,
-                    verticalAlignment = Alignment.CenterVertically
-                  ) {
-                    Icon(
-                      imageVector = AppIcons.Bookmark,
-                      contentDescription = if (isFavorite) "إزالة من المفضلة" else "إضافة إلى المفضلة",
-                      tint = when {
-                        isFavBtnFocused -> Color.Black
-                        isFavorite -> AppColors.Accent
-                        else -> AppColors.TextSecondary
-                      },
-                      modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                      text = if (isFavorite) "في المفضلة (إزالة)" else "إضافة إلى المفضلة",
-                      color = when {
-                        isFavBtnFocused -> Color.Black
-                        isFavorite -> AppColors.Accent
-                        else -> AppColors.TextPrimary
-                      },
-                      fontSize = 14.sp,
-                      fontWeight = FontWeight.Bold,
                       maxLines = 1,
                       softWrap = false
                     )
