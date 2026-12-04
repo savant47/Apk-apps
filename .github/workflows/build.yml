@@ -3,7 +3,7 @@ name: Build & Release Asser TV APK
 on:
   workflow_dispatch:
   push:
-    branches: [ "main", "master" ]
+    branches: [ "**" ]
 
 permissions:
   contents: write
@@ -35,11 +35,13 @@ jobs:
             echo "No artifacts found. Storage quota is clean (0 MB used)."
           fi
 
-      - name: Set Release Version (186 / 1.0.186)
+      - name: Read Release Version from app/build.gradle.kts
         id: version
         run: |
-          VERSION_CODE=186
-          VERSION_NAME="1.0.186"
+          VERSION_CODE=$(grep -E '^\s*versionCode\s*=' app/build.gradle.kts | head -n 1 | sed -E 's/.*=\s*([0-9]+).*/\1/')
+          VERSION_NAME=$(grep -E '^\s*versionName\s*=' app/build.gradle.kts | head -n 1 | sed -E 's/.*=\s*"([^"]+)".*/\1/')
+          VERSION_CODE=${VERSION_CODE:-187}
+          VERSION_NAME=${VERSION_NAME:-1.0.187}
           echo "code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
           echo "name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
           echo "Using version: v${VERSION_NAME} (versionCode=${VERSION_CODE})"

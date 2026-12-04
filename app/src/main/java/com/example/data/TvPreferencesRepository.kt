@@ -80,6 +80,9 @@ class TvPreferencesRepository(context: Context) {
   private val _autoPlayNextEpisodeFlow = MutableStateFlow(true)
   val autoPlayNextEpisodeFlow: StateFlow<Boolean> = _autoPlayNextEpisodeFlow.asStateFlow()
 
+  private val _clearSubtitleOnEpisodeChangeFlow = MutableStateFlow(true)
+  val clearSubtitleOnEpisodeChangeFlow: StateFlow<Boolean> = _clearSubtitleOnEpisodeChangeFlow.asStateFlow()
+
   private val _videoResizeModeFlow = MutableStateFlow(RESIZE_MODE_FILL)
   val videoResizeModeFlow: StateFlow<String> = _videoResizeModeFlow.asStateFlow()
 
@@ -156,6 +159,7 @@ class TvPreferencesRepository(context: Context) {
     loadPreferredQuality()
     loadVideoResizeMode()
     _autoPlayNextEpisodeFlow.value = prefs.getBoolean(KEY_AUTO_PLAY_NEXT_EPISODE, true)
+    _clearSubtitleOnEpisodeChangeFlow.value = prefs.getBoolean(KEY_CLEAR_SUBTITLE_ON_EPISODE_CHANGE, true)
     _strictIframeSandboxFlow.value = prefs.getBoolean(KEY_STRICT_IFRAME_SANDBOX, true)
     _blockedAdsCountFlow.value = prefs.getInt(KEY_BLOCKED_ADS_COUNT, 0).coerceAtLeast(0)
     _audioBoostPercentFlow.value = prefs.getInt(KEY_AUDIO_BOOST_PERCENT, 100).coerceIn(0, 400)
@@ -306,6 +310,14 @@ class TvPreferencesRepository(context: Context) {
   fun setAutoPlayNextEpisodeEnabled(enabled: Boolean) {
     _autoPlayNextEpisodeFlow.value = enabled
     prefs.edit().putBoolean(KEY_AUTO_PLAY_NEXT_EPISODE, enabled).apply()
+  }
+
+  fun isClearSubtitleOnEpisodeChangeEnabled(): Boolean = _clearSubtitleOnEpisodeChangeFlow.value
+
+  fun setClearSubtitleOnEpisodeChangeEnabled(enabled: Boolean) {
+    _clearSubtitleOnEpisodeChangeFlow.value = enabled
+    prefs.edit().putBoolean(KEY_CLEAR_SUBTITLE_ON_EPISODE_CHANGE, enabled).commit()
+    AppDiagnosticsLogger.log("Prefs", "Saved clearSubtitleOnEpisodeChange=$enabled")
   }
 
   private fun loadVideoResizeMode() {
@@ -1969,6 +1981,7 @@ class TvPreferencesRepository(context: Context) {
     private const val KEY_SUB_SYNC_OFFSET = "subtitle_sync_offset_ms"
     private const val KEY_PREFERRED_VIDEO_QUALITY = "preferred_video_quality_v1"
     private const val KEY_AUTO_PLAY_NEXT_EPISODE = "auto_play_next_episode_enabled"
+    private const val KEY_CLEAR_SUBTITLE_ON_EPISODE_CHANGE = "clear_subtitle_on_episode_change_v1"
     private const val KEY_VIDEO_RESIZE_MODE = "video_resize_mode_v1"
     private const val KEY_LIGHTWEIGHT_MODE = "lightweight_mode_v1"
     private const val KEY_SHOW_OVERRIDES_JSON = "show_server_quality_overrides_v1"

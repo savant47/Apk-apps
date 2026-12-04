@@ -107,7 +107,9 @@ fun OpenSubtitlesDialog(
   subtitleStyle: SubtitleStyleConfig = SubtitleStyleConfig(),
   onUpdateSubtitleStyle: (SubtitleStyleConfig) -> Unit = {},
   activeSubtitle: SubtitleItem? = null,
-  onClearSubtitle: () -> Unit = {}
+  onClearSubtitle: () -> Unit = {},
+  clearSubtitleOnEpisodeChange: Boolean = true,
+  onToggleClearSubtitleOnEpisodeChange: ((Boolean) -> Unit)? = null
 ) {
   val context = LocalContext.current
   val scope = rememberCoroutineScope()
@@ -298,6 +300,27 @@ fun OpenSubtitlesDialog(
           }
 
           if (selectedDialogTab == 1) {
+            if (onToggleClearSubtitleOnEpisodeChange != null) {
+              item(key = "subtitles_episode_clear_option") {
+                AppCardContainer(
+                  borderColor = if (clearSubtitleOnEpisodeChange) AppColors.Accent else AppColors.Border
+                ) {
+                  AppListRow(
+                    icon = AppIcons.Subtitles,
+                    title = "إلغاء الترجمة عند الانتقال للحلقة التالية",
+                    subtitle = if (clearSubtitleOnEpisodeChange) {
+                      "تُمسح ترجمة الحلقة السابقة تلقائياً لاختيار ترجمة جديدة يدوياً"
+                    } else {
+                      "تبقى الترجمة المحمّلة نشطة عند الانتقال للحلقة التالية"
+                    },
+                    checked = clearSubtitleOnEpisodeChange,
+                    onCheckedChange = onToggleClearSubtitleOnEpisodeChange,
+                    showDivider = false,
+                    testTag = "subtitles_toggle_clear_on_episode_change"
+                  )
+                }
+              }
+            }
             item(key = "subtitles_appearance_settings") {
               SubtitleAppearanceSettingsContent(
                 style = subtitleStyle,

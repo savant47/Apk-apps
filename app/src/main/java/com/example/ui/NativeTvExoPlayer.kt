@@ -200,6 +200,8 @@ fun NativeTvExoPlayer(
   nextEpisodeTitle: String? = null,
   isAutoPlayNextEnabled: Boolean = true,
   onToggleAutoPlayNext: (Boolean) -> Unit = {},
+  isClearSubtitleOnEpisodeChange: Boolean = true,
+  onToggleClearSubtitleOnEpisodeChange: (Boolean) -> Unit = {},
   onPlayNextEpisode: () -> Unit = {},
   contentKey: String = "",
   savedResumePositionMs: Long = 0L,
@@ -2677,6 +2679,72 @@ fun NativeTvExoPlayer(
                     Text(
                       text = if (isAutoPlayNextEnabled) "مفعّل" else "متوقف",
                       color = if (isAutoPlayNextEnabled) Color.Black else Color.LightGray,
+                      fontSize = 12.5.sp,
+                      fontWeight = FontWeight.ExtraBold,
+                      modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
+                    )
+                  }
+                }
+              }
+
+              // 2.6 Clear Previous Subtitle on Episode Change Toggle (inside Gear Settings)
+              Surface(
+                onClick = { onToggleClearSubtitleOnEpisodeChange(!isClearSubtitleOnEpisodeChange) },
+                color = if (isClearSubtitleOnEpisodeChange) CinemaSuccess.copy(alpha = 0.16f) else CinemaSurface,
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(
+                  1.dp,
+                  if (isClearSubtitleOnEpisodeChange) CinemaSuccess else CinemaBorder
+                ),
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .testTag("exo_gear_toggle_clear_sub_on_ep_change")
+              ) {
+                Row(
+                  modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 9.dp),
+                  horizontalArrangement = Arrangement.SpaceBetween,
+                  verticalAlignment = Alignment.CenterVertically
+                ) {
+                  Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f)
+                  ) {
+                    Icon(
+                      imageVector = Icons.Default.Subtitles,
+                      contentDescription = null,
+                      tint = if (isClearSubtitleOnEpisodeChange) CinemaSuccess else Color.Gray,
+                      modifier = Modifier.size(18.dp)
+                    )
+                    Column {
+                      Text(
+                        text = "إلغاء الترجمة عند تغيير الحلقة",
+                        color = Color.White,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.ExtraBold
+                      )
+                      Text(
+                        text = if (isClearSubtitleOnEpisodeChange) {
+                          "مسح ترجمة الحلقة السابقة لاختيار الجديدة يدوياً"
+                        } else {
+                          "الاحتفاظ بالترجمة الحالية للحلقة التالية"
+                        },
+                        color = if (isClearSubtitleOnEpisodeChange) CinemaSuccess else Color.Gray,
+                        fontSize = 12.5.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                      )
+                    }
+                  }
+                  Surface(
+                    color = if (isClearSubtitleOnEpisodeChange) CinemaSuccess else CinemaSurfaceVariant,
+                    shape = RoundedCornerShape(50)
+                  ) {
+                    Text(
+                      text = if (isClearSubtitleOnEpisodeChange) "مفعّل" else "متوقف",
+                      color = if (isClearSubtitleOnEpisodeChange) Color.Black else Color.LightGray,
                       fontSize = 12.5.sp,
                       fontWeight = FontWeight.ExtraBold,
                       modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)

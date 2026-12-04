@@ -854,6 +854,7 @@ fun MainScreen(
   var activeSubtitleItem by remember { mutableStateOf<SubtitleItem?>(null) }
   val subtitleStyle by repository.subtitleStyleFlow.collectAsState()
   val autoPlayNextEpisode by repository.autoPlayNextEpisodeFlow.collectAsState()
+  val clearSubtitleOnEpisodeChange by repository.clearSubtitleOnEpisodeChangeFlow.collectAsState()
   val audioBoostPercent by repository.audioBoostPercentFlow.collectAsState()
   val watchedEpisodes by repository.watchedEpisodesFlow.collectAsState()
   var webVideoCurrentTimeMs by remember { mutableStateOf(0L) }
@@ -1788,6 +1789,7 @@ fun MainScreen(
     if (!isGeneralBrowser) {
       if (!preserveSubtitle) {
         activeSubtitleItem = null
+        searchService.clearCachedEmbedSubtitles()
       }
       seriesStructure = seriesStructure.copy(
         selectedSeasonNumber = if (selectedEpisodeNum > 0) selectedSeasonNum.coerceAtLeast(1) else seriesStructure.selectedSeasonNumber,
@@ -2573,7 +2575,7 @@ fun MainScreen(
       autoScrapeAndLoadEmbed = true,
       selectedSeasonNum = nextEp.seasonNumber,
       selectedEpisodeNum = nextEp.episodeNumber,
-      preserveSubtitle = true
+      preserveSubtitle = !clearSubtitleOnEpisodeChange
     )
   }
 
@@ -5341,6 +5343,47 @@ fun MainScreen(
                       )
                     }
                   }
+
+                  // 4.7 Toggle to clear previous episode's subtitle on next episode change
+                  Surface(
+                    onClick = {
+                      val nextVal = !clearSubtitleOnEpisodeChange
+                      repository.setClearSubtitleOnEpisodeChangeEnabled(nextVal)
+                    },
+                    color = if (clearSubtitleOnEpisodeChange) AppColors.Accent.copy(alpha = 0.16f) else AppColors.SurfaceAlt,
+                    shape = AppRadius.ButtonShape,
+                    border = BorderStroke(1.dp, if (clearSubtitleOnEpisodeChange) AppColors.Accent else AppColors.Border),
+                    modifier = Modifier
+                      .fillMaxWidth()
+                      .heightIn(min = 48.dp)
+                      .testTag("btn_toggle_clear_subtitle_on_episode_change")
+                  ) {
+                    Row(
+                      modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                      verticalAlignment = Alignment.CenterVertically,
+                      horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                      Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                          text = "إلغاء الترجمة عند تغيير الحلقة",
+                          color = AppColors.TextPrimary,
+                          fontSize = 13.sp,
+                          fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                          text = if (clearSubtitleOnEpisodeChange) "تُمسح ترجمة الحلقة السابقة لاختيار الجديدة يدوياً" else "تبقى الترجمة الحالية نشطة عند الانتقال للحلقة التالية",
+                          color = AppColors.TextSecondary,
+                          fontSize = 11.sp
+                        )
+                      }
+                      Text(
+                        text = if (clearSubtitleOnEpisodeChange) "مفعّل" else "متوقف",
+                        color = AppColors.Accent,
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.ExtraBold
+                      )
+                    }
+                  }
                 }
               }
             }
@@ -5453,6 +5496,10 @@ fun MainScreen(
           isAutoPlayNextEnabled = autoPlayNextEpisode,
           onToggleAutoPlayNext = { enabled ->
             repository.setAutoPlayNextEpisodeEnabled(enabled)
+          },
+          isClearSubtitleOnEpisodeChange = clearSubtitleOnEpisodeChange,
+          onToggleClearSubtitleOnEpisodeChange = { enabled ->
+            repository.setClearSubtitleOnEpisodeChangeEnabled(enabled)
           },
           onPlayNextEpisode = {
             nextEpisodeItem?.let { playNextEpisodeAutomatically(it) }
@@ -6342,7 +6389,7 @@ fun MainScreen(
                 autoScrapeAndLoadEmbed = true,
                 selectedSeasonNum = episode.seasonNumber,
                 selectedEpisodeNum = episode.episodeNumber,
-                preserveSubtitle = true
+                preserveSubtitle = !clearSubtitleOnEpisodeChange
               )
             },
             onRescrapePage = {
@@ -6413,6 +6460,10 @@ fun MainScreen(
       subtitleStyle = subtitleStyle,
       onUpdateSubtitleStyle = { newStyle ->
         repository.setSubtitleStyle(newStyle)
+      },
+      clearSubtitleOnEpisodeChange = clearSubtitleOnEpisodeChange,
+      onToggleClearSubtitleOnEpisodeChange = { enabled ->
+        repository.setClearSubtitleOnEpisodeChangeEnabled(enabled)
       },
       onClearSubtitle = {
         activeSubtitleItem = null
