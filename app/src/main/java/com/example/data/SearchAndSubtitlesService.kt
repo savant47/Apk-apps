@@ -1060,12 +1060,13 @@ class SearchAndSubtitlesService {
             "HTTP $code | GET ${maskUrl(url)} -> ${maskUrl(finalUrl)} (${body.length} chars) attempt=$attempt",
             isError = code >= 400
           )
-          if (code in 200..299 || attempt == 2) {
+          if ((code in 200..299 && body.isNotBlank()) || attempt == 2) {
             return Triple(code, body, finalUrl)
           }
+          val retryReason = if (code !in 200..299) "non-2xx HTTP $code" else "empty body"
           AppDiagnosticsLogger.log(
             "Akwam",
-            "Retrying GET ${maskUrl(url)} after non-2xx HTTP $code"
+            "Retrying GET ${maskUrl(url)} after $retryReason"
           )
         }
       } catch (e: Exception) {
@@ -1285,7 +1286,21 @@ class SearchAndSubtitlesService {
       }
     }
 
-    // Step 1: Fetch page 1 of EVERY section first so movie results never starve series results
+    fun rankCombinedResults(items: List<SearchResultItem>): List<SearchResultItem> {
+      return items
+        .distinctBy { it.url.trim().trimEnd('/').lowercase() }
+        .mapIndexed { index, item ->
+          val relevance = computeAkwamTitleRelevanceScore(item.title, cleanQuery)
+          Triple(item, relevance, index)
+        }
+        .sortedWith(
+          compareByDescending<Triple<SearchResultItem, Int, Int>> { it.second }
+            .thenBy { it.third } // Newest-first appearance on site as stable tiebreaker
+        )
+        .map { it.first }
+    }
+
+    // Pass 1: Fetch page 1 for EVERY section first and rank the combined list
     val page1BySection = LinkedHashMap<String, List<SearchResultItem>>()
     for (section in sections) {
       if (shouldStop() || Thread.currentThread().isInterrupted) break
@@ -1294,45 +1309,28 @@ class SearchAndSubtitlesService {
       page1BySection[section] = page1Items
       results.addAll(page1Items)
     }
+    var sortedResults = rankCombinedResults(results)
 
-    // Step 2: Rank page 1 results first; only then fetch page 2 for sections whose page 1 had no strong match (score >= 6000)
-    val rankedPage1 = results
-      .distinctBy { it.url.trim().trimEnd('/').lowercase() }
-      .mapIndexed { index, item ->
-        Triple(item, computeAkwamTitleRelevanceScore(item.title, cleanQuery), index)
+    // Pass 2: Only for a section whose page 1 had no strong match (score >= 6000), fetch page 2, add results, and re-rank once
+    var addedPage2Items = false
+    for (section in sections) {
+      if (shouldStop() || Thread.currentThread().isInterrupted) break
+      val page1Items = page1BySection[section].orEmpty()
+      val hasStrongMatchInSection = page1Items.any {
+        computeAkwamTitleRelevanceScore(it.title, cleanQuery) >= 6_000
       }
-      .sortedWith(
-        compareByDescending<Triple<SearchResultItem, Int, Int>> { it.second }
-          .thenBy { it.third }
-      )
-    val hasStrongMatchOverallOnPage1 = rankedPage1.any { it.second >= 6_000 }
-
-    if (!hasStrongMatchOverallOnPage1) {
-      for (section in sections) {
-        if (shouldStop() || Thread.currentThread().isInterrupted) break
-        val page1Items = page1BySection[section].orEmpty()
-        val hasStrongMatchInSection = page1Items.any {
-          computeAkwamTitleRelevanceScore(it.title, cleanQuery) >= 6_000
-        }
-        if (!hasStrongMatchInSection && page1Items.isNotEmpty()) {
-          val page2Url = "$base/search?q=$encoded&section=$section&page=2"
-          val (_, page2Items) = fetchAndParseAkwamPage(page2Url)
+      if (!hasStrongMatchInSection && page1Items.isNotEmpty()) {
+        val page2Url = "$base/search?q=$encoded&section=$section&page=2"
+        val (_, page2Items) = fetchAndParseAkwamPage(page2Url)
+        if (page2Items.isNotEmpty()) {
           results.addAll(page2Items)
+          addedPage2Items = true
         }
       }
     }
-
-    val sortedResults = results
-      .distinctBy { it.url.trim().trimEnd('/').lowercase() }
-      .mapIndexed { index, item ->
-        val relevance = computeAkwamTitleRelevanceScore(item.title, cleanQuery)
-        Triple(item, relevance, index)
-      }
-      .sortedWith(
-        compareByDescending<Triple<SearchResultItem, Int, Int>> { it.second }
-          .thenBy { it.third } // Newest-first appearance on site as stable tiebreaker
-      )
-      .map { it.first }
+    if (addedPage2Items) {
+      sortedResults = rankCombinedResults(results)
+    }
 
     lastAkwamSearchFetchFailed = sortedResults.isEmpty() && !anySuccessful2xxResponse
 
