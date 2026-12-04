@@ -33,6 +33,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -53,6 +54,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.AppDisplayMode
+import com.example.data.SearchHistoryEntry
+import com.example.data.TvPreferencesRepository
 import com.example.model.SmartOmniboxResolver
 import com.example.model.StreamingPortal
 import com.example.ui.theme.AppColors
@@ -84,9 +87,16 @@ fun TvTopBar(
   onOpenQuality: () -> Unit = {},
   onOpenUpdate: () -> Unit = {},
   onToggleBarVisibility: () -> Unit,
+  repository: TvPreferencesRepository? = null,
   modifier: Modifier = Modifier
 ) {
   var searchQuery by remember { mutableStateOf("") }
+  var showSearchHistoryDialog by remember { mutableStateOf(false) }
+  val searchHistoryList: List<SearchHistoryEntry> = if (repository != null) {
+    repository.searchHistoryFlow.collectAsState().value
+  } else {
+    emptyList()
+  }
 
   val keyboardController = LocalSoftwareKeyboardController.current
   val focusManager = LocalFocusManager.current
@@ -106,6 +116,9 @@ fun TvTopBar(
     val q = searchQuery.trim()
     keyboardController?.hide()
     focusManager.clearFocus()
+    if (q.isNotBlank()) {
+      repository?.addSearchHistory(q, portal = "google", mediaType = null)
+    }
     val resolvedUrl = SmartOmniboxResolver.resolveInputToUrl(q)
     val title = if (q.isBlank()) "Google" else "بحث: $q"
     onOmniboxNavigate(resolvedUrl, title)
@@ -115,6 +128,9 @@ fun TvTopBar(
     val q = searchQuery.trim().ifBlank { "Silo" }
     keyboardController?.hide()
     focusManager.clearFocus()
+    if (searchQuery.trim().isNotBlank()) {
+      repository?.addSearchHistory(searchQuery.trim(), portal = portal.id, mediaType = null)
+    }
     onSearchDirect(portal, q)
   }
 
@@ -245,6 +261,27 @@ fun TvTopBar(
             )
           }
 
+          if (repository != null) {
+            Surface(
+              onClick = { showSearchHistoryDialog = true },
+              color = AppColors.SurfaceAlt,
+              shape = AppRadius.ButtonShape,
+              border = BorderStroke(1.dp, AppColors.Border),
+              modifier = Modifier
+                .size(44.dp)
+                .testTag("topbar_btn_search_history")
+            ) {
+              Box(contentAlignment = Alignment.Center) {
+                Icon(
+                  imageVector = AppIcons.History,
+                  contentDescription = "سجل البحث",
+                  tint = AppColors.Accent,
+                  modifier = Modifier.size(18.dp)
+                )
+              }
+            }
+          }
+
           AppIconButton(
             icon = AppIcons.Bookmark,
             contentDescription = "إضافة للمفضلة",
@@ -362,6 +399,21 @@ fun TvTopBar(
         )
       }
     }
+  }
+
+  if (showSearchHistoryDialog && repository != null) {
+    SearchHistoryDialog(
+      history = searchHistoryList,
+      onSelectQuery = { q ->
+        showSearchHistoryDialog = false
+        searchQuery = q
+        if (isGeneralBrowserMode) executeGoogleOrUrlOmnibox()
+        else executePortalSearch(activePortal)
+      },
+      onDeleteQuery = { q -> repository.deleteSearchHistoryEntry(q) },
+      onClearAll = { repository.clearSearchHistory() },
+      onDismiss = { showSearchHistoryDialog = false }
+    )
   }
 }
 

@@ -35,11 +35,11 @@ jobs:
             echo "No artifacts found. Storage quota is clean (0 MB used)."
           fi
 
-      - name: Set Release Version (185 / 1.0.185)
+      - name: Set Release Version (186 / 1.0.186)
         id: version
         run: |
-          VERSION_CODE=185
-          VERSION_NAME="1.0.185"
+          VERSION_CODE=186
+          VERSION_NAME="1.0.186"
           echo "code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
           echo "name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
           echo "Using version: v${VERSION_NAME} (versionCode=${VERSION_CODE})"

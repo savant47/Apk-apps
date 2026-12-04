@@ -1199,4 +1199,24 @@ object AppIcons {
       }
     }
   }
+
+  val History: ImageVector by lazy {
+    lucide("History") {
+      stroke {
+        moveTo(3f, 12f)
+        arcTo(9f, 9f, 0f, true, true, 6f, 19.3f)
+      }
+      stroke {
+        moveTo(3f, 22f)
+        verticalLineTo(16f)
+        horizontalLineTo(9f)
+      }
+      stroke {
+        moveTo(12f, 7f)
+        verticalLineTo(12f)
+        lineTo(15f, 15f)
+      }
+    }
+  }
 }
+

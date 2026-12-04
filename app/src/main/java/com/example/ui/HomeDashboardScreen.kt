@@ -282,14 +282,26 @@ fun HomeDashboardScreen(
           HomeCenteredSearchBlock(
             searchQuery = searchQuery,
             onQueryChange = { searchQuery = it },
-            onExecuteSearch = { openMovieSearch(searchQuery, null, "home_search_submit") },
+            onExecuteSearch = {
+              if (searchQuery.isNotBlank()) {
+                repository.addSearchHistory(searchQuery, portal = null, mediaType = "all")
+              }
+              openMovieSearch(searchQuery, null, "home_search_submit")
+            },
             onClearSearch = { searchQuery = "" },
             quickSuggestions = quickSuggestions,
             onSuggestionClick = { suggestion ->
               searchQuery = suggestion
+              repository.addSearchHistory(suggestion, portal = null, mediaType = "all")
               openMovieSearch(suggestion, null, "home_suggestion")
             },
-            focusRequester = searchInputFocusRequester
+            focusRequester = searchInputFocusRequester,
+            repository = repository,
+            onSelectHistoryQuery = { q ->
+              searchQuery = q
+              repository.addSearchHistory(q, portal = null, mediaType = "all")
+              openMovieSearch(q, null, "home_search_history")
+            }
           )
         }
 
@@ -595,6 +607,8 @@ fun MovieSearchScreen(
   var inFlightSearchKey by remember { mutableStateOf<String?>(null) }
   var searchSeq by remember { mutableIntStateOf(0) }
   var activeCardMenu by remember { mutableStateOf<HomeCardMenuState?>(null) }
+  var showSearchHistoryDialog by remember { mutableStateOf(false) }
+  val searchHistoryList by repository.searchHistoryFlow.collectAsState()
 
   val quickSuggestions = remember {
     listOf(
@@ -662,6 +676,7 @@ fun MovieSearchScreen(
     val clean = rawQuery.trim()
     if (clean.isBlank()) return
     val normalizedType = mediaTypeOverride?.trim()?.lowercase()?.ifBlank { null }
+    repository.addSearchHistory(clean, portal = null, mediaType = normalizedType)
     queryInput = clean
     activeMediaType = normalizedType
     keyboardController?.hide()
@@ -865,6 +880,25 @@ fun MovieSearchScreen(
                     onClick = { submitSearch(queryInput) },
                     testTag = "movie_search_submit_btn"
                   )
+
+                  Surface(
+                    onClick = { showSearchHistoryDialog = true },
+                    color = AppColors.SurfaceAlt,
+                    shape = AppRadius.ButtonShape,
+                    border = BorderStroke(1.dp, AppColors.Border),
+                    modifier = Modifier
+                      .size(48.dp)
+                      .testTag("btn_movie_search_history")
+                  ) {
+                    Box(contentAlignment = Alignment.Center) {
+                      Icon(
+                        imageVector = AppIcons.History,
+                        contentDescription = "سجل البحث",
+                        tint = AppColors.Accent,
+                        modifier = Modifier.size(20.dp)
+                      )
+                    }
+                  }
                 }
 
                 // Routed media type filter pills: All / Movies (TopCinema + Akwam) / Series (TopCinema + Akwam + WatchSeries)
@@ -1072,6 +1106,20 @@ fun MovieSearchScreen(
           onDismiss = { activeCardMenu = null }
         )
       }
+
+      if (showSearchHistoryDialog) {
+        SearchHistoryDialog(
+          history = searchHistoryList,
+          onSelectQuery = { q ->
+            showSearchHistoryDialog = false
+            queryInput = q
+            submitSearch(q)
+          },
+          onDeleteQuery = { q -> repository.deleteSearchHistoryEntry(q) },
+          onClearAll = { repository.clearSearchHistory() },
+          onDismiss = { showSearchHistoryDialog = false }
+        )
+      }
     }
   }
 }
@@ -1090,8 +1138,13 @@ private fun HomeCenteredSearchBlock(
   onClearSearch: () -> Unit,
   quickSuggestions: List<String>,
   onSuggestionClick: (String) -> Unit,
-  focusRequester: FocusRequester
+  focusRequester: FocusRequester,
+  repository: TvPreferencesRepository,
+  onSelectHistoryQuery: (String) -> Unit
 ) {
+  var showSearchHistoryDialog by remember { mutableStateOf(false) }
+  val searchHistoryList by repository.searchHistoryFlow.collectAsState()
+
   Box(
     modifier = Modifier.fillMaxWidth(),
     contentAlignment = Alignment.Center
@@ -1170,39 +1223,64 @@ private fun HomeCenteredSearchBlock(
           .testTag("home_search_input")
       )
 
-      // Full-width 46dp accent search button below it
-      val btnInteraction = remember { MutableInteractionSource() }
-      val isBtnFocused by btnInteraction.collectIsFocusedAsState()
-      Button(
-        onClick = onExecuteSearch,
-        interactionSource = btnInteraction,
-        colors = ButtonDefaults.buttonColors(
-          containerColor = AppColors.Accent,
-          contentColor = AppColors.OnAccent
-        ),
-        shape = AppRadius.ButtonShape,
-        border = if (isBtnFocused) BorderStroke(2.dp, AppColors.TextPrimary) else null,
-        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
-        modifier = Modifier
-          .fillMaxWidth()
-          .heightIn(min = 46.dp)
-          .testTag("home_search_submit_btn")
+      // Row: 46dp accent search button + History icon button
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
       ) {
-        Icon(
-          imageVector = AppIcons.Search,
-          contentDescription = null,
-          tint = AppColors.OnAccent,
-          modifier = Modifier.size(18.dp)
-        )
-        Spacer(modifier = Modifier.width(8.dp))
-        Text(
-          text = "بحث في جميع المصادر",
-          color = AppColors.OnAccent,
-          fontSize = 15.sp,
-          fontWeight = FontWeight.Bold,
-          maxLines = 1,
-          softWrap = false
-        )
+        val btnInteraction = remember { MutableInteractionSource() }
+        val isBtnFocused by btnInteraction.collectIsFocusedAsState()
+        Button(
+          onClick = onExecuteSearch,
+          interactionSource = btnInteraction,
+          colors = ButtonDefaults.buttonColors(
+            containerColor = AppColors.Accent,
+            contentColor = AppColors.OnAccent
+          ),
+          shape = AppRadius.ButtonShape,
+          border = if (isBtnFocused) BorderStroke(2.dp, AppColors.TextPrimary) else null,
+          contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+          modifier = Modifier
+            .weight(1f)
+            .heightIn(min = 46.dp)
+            .testTag("home_search_submit_btn")
+        ) {
+          Icon(
+            imageVector = AppIcons.Search,
+            contentDescription = null,
+            tint = AppColors.OnAccent,
+            modifier = Modifier.size(18.dp)
+          )
+          Spacer(modifier = Modifier.width(8.dp))
+          Text(
+            text = "بحث في جميع المصادر",
+            color = AppColors.OnAccent,
+            fontSize = 15.sp,
+            fontWeight = FontWeight.Bold,
+            maxLines = 1,
+            softWrap = false
+          )
+        }
+
+        Surface(
+          onClick = { showSearchHistoryDialog = true },
+          color = AppColors.SurfaceAlt,
+          shape = AppRadius.ButtonShape,
+          border = BorderStroke(1.dp, AppColors.Border),
+          modifier = Modifier
+            .size(46.dp)
+            .testTag("home_btn_search_history")
+        ) {
+          Box(contentAlignment = Alignment.Center) {
+            Icon(
+              imageVector = AppIcons.History,
+              contentDescription = "سجل البحث",
+              tint = AppColors.Accent,
+              modifier = Modifier.size(20.dp)
+            )
+          }
+        }
       }
 
       // Suggestion chips as flat outlined pills
@@ -1244,6 +1322,19 @@ private fun HomeCenteredSearchBlock(
         }
       }
     }
+  }
+
+  if (showSearchHistoryDialog) {
+    SearchHistoryDialog(
+      history = searchHistoryList,
+      onSelectQuery = { q ->
+        showSearchHistoryDialog = false
+        onSelectHistoryQuery(q)
+      },
+      onDeleteQuery = { q -> repository.deleteSearchHistoryEntry(q) },
+      onClearAll = { repository.clearSearchHistory() },
+      onDismiss = { showSearchHistoryDialog = false }
+    )
   }
 }
 

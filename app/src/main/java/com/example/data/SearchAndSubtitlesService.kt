@@ -1047,17 +1047,41 @@ class SearchAndSubtitlesService {
       .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
       .header("Accept-Language", "ar,en-US;q=0.9,en;q=0.8")
       .build()
-    akwamHttpClient.newCall(req).execute().use { resp ->
-      val code = resp.code
-      val finalUrl = resp.request.url.toString().ifBlank { url }
-      val body = resp.body?.string().orEmpty()
-      AppDiagnosticsLogger.log(
-        "Akwam",
-        "HTTP $code | GET ${maskUrl(url)} -> ${maskUrl(finalUrl)} (${body.length} chars)",
-        isError = code >= 400
-      )
-      return Triple(code, body, finalUrl)
+    var lastException: Exception? = null
+    for (attempt in 1..2) {
+      if (Thread.currentThread().isInterrupted) break
+      try {
+        akwamHttpClient.newCall(req).execute().use { resp ->
+          val code = resp.code
+          val finalUrl = resp.request.url.toString().ifBlank { url }
+          val body = resp.body?.string().orEmpty()
+          AppDiagnosticsLogger.log(
+            "Akwam",
+            "HTTP $code | GET ${maskUrl(url)} -> ${maskUrl(finalUrl)} (${body.length} chars) attempt=$attempt",
+            isError = code >= 400
+          )
+          if (code in 200..299 || attempt == 2) {
+            return Triple(code, body, finalUrl)
+          }
+          AppDiagnosticsLogger.log(
+            "Akwam",
+            "Retrying GET ${maskUrl(url)} after non-2xx HTTP $code"
+          )
+        }
+      } catch (e: Exception) {
+        if (e is kotlinx.coroutines.CancellationException) throw e
+        lastException = e
+        if (attempt == 1 && !Thread.currentThread().isInterrupted) {
+          AppDiagnosticsLogger.log(
+            "Akwam",
+            "Retrying GET ${maskUrl(url)} after error=${e.message ?: e::class.java.simpleName}"
+          )
+        } else {
+          throw e
+        }
+      }
     }
+    throw (lastException ?: java.io.IOException("Akwam GET failed for ${maskUrl(url)}"))
   }
 
   private fun normalizeAkwamTitleForMatch(raw: String): String {
@@ -1261,22 +1285,41 @@ class SearchAndSubtitlesService {
       }
     }
 
+    // Step 1: Fetch page 1 of EVERY section first so movie results never starve series results
+    val page1BySection = LinkedHashMap<String, List<SearchResultItem>>()
     for (section in sections) {
       if (shouldStop() || Thread.currentThread().isInterrupted) break
       val page1Url = "$base/search?q=$encoded&section=$section"
       val (_, page1Items) = fetchAndParseAkwamPage(page1Url)
+      page1BySection[section] = page1Items
       results.addAll(page1Items)
+    }
 
-      val hasStrongMatchOnPage1 = page1Items.any {
-        computeAkwamTitleRelevanceScore(it.title, cleanQuery) >= 6_000
+    // Step 2: Rank page 1 results first; only then fetch page 2 for sections whose page 1 had no strong match (score >= 6000)
+    val rankedPage1 = results
+      .distinctBy { it.url.trim().trimEnd('/').lowercase() }
+      .mapIndexed { index, item ->
+        Triple(item, computeAkwamTitleRelevanceScore(item.title, cleanQuery), index)
       }
-      // Follow at most one extra results page (&page=2) before reporting a title missing
-      if (!hasStrongMatchOnPage1 && !shouldStop() && !Thread.currentThread().isInterrupted) {
-        val page2Url = "$base/search?q=$encoded&section=$section&page=2"
-        val (_, page2Items) = fetchAndParseAkwamPage(page2Url)
-        results.addAll(page2Items)
+      .sortedWith(
+        compareByDescending<Triple<SearchResultItem, Int, Int>> { it.second }
+          .thenBy { it.third }
+      )
+    val hasStrongMatchOverallOnPage1 = rankedPage1.any { it.second >= 6_000 }
+
+    if (!hasStrongMatchOverallOnPage1) {
+      for (section in sections) {
+        if (shouldStop() || Thread.currentThread().isInterrupted) break
+        val page1Items = page1BySection[section].orEmpty()
+        val hasStrongMatchInSection = page1Items.any {
+          computeAkwamTitleRelevanceScore(it.title, cleanQuery) >= 6_000
+        }
+        if (!hasStrongMatchInSection && page1Items.isNotEmpty()) {
+          val page2Url = "$base/search?q=$encoded&section=$section&page=2"
+          val (_, page2Items) = fetchAndParseAkwamPage(page2Url)
+          results.addAll(page2Items)
+        }
       }
-      if (results.size >= 36) break
     }
 
     val sortedResults = results

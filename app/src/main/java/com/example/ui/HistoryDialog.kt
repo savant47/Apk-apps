@@ -24,8 +24,22 @@ import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.sp
+import com.example.data.SearchHistoryEntry
 import com.example.model.HistoryEntry
 import com.example.ui.theme.AppColors
+import com.example.ui.theme.AppRadius
 import com.example.ui.theme.toWesternDigits
 
 @Composable
@@ -141,3 +155,126 @@ fun HistoryDialog(
     }
   }
 }
+
+@Composable
+fun SearchHistoryDialog(
+  history: List<SearchHistoryEntry>,
+  onSelectQuery: (String) -> Unit,
+  onDeleteQuery: (String) -> Unit,
+  onClearAll: () -> Unit,
+  onDismiss: () -> Unit
+) {
+  BackHandler(onBack = onDismiss)
+
+  CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+    Box(
+      modifier = Modifier
+        .fillMaxSize()
+        .background(AppColors.Background)
+        .statusBarsPadding()
+        .navigationBarsPadding()
+        .testTag("search_history_screen")
+    ) {
+      Column(
+        modifier = Modifier
+          .fillMaxSize()
+          .widthIn(max = 680.dp)
+          .align(Alignment.TopCenter)
+      ) {
+        AppFullScreenHeader(
+          title = "سجل البحث",
+          subtitle = "${history.size} بحث سابق".toWesternDigits(),
+          onBack = onDismiss,
+          trailingAction = if (history.isNotEmpty()) {
+            {
+              AppOutlineButton(
+                text = "مسح الكل",
+                icon = AppIcons.Trash,
+                borderColor = AppColors.Danger,
+                contentColor = AppColors.Danger,
+                onClick = onClearAll,
+                testTag = "clear_search_history_btn"
+              )
+            }
+          } else null,
+          testTag = "search_history_header"
+        )
+
+        if (history.isEmpty()) {
+          Box(
+            modifier = Modifier.fillMaxSize(),
+            contentAlignment = Alignment.Center
+          ) {
+            AppStatusState(
+              message = "لا توجد عمليات بحث سابقة",
+              icon = AppIcons.History,
+              testTag = "search_history_empty_state"
+            )
+          }
+        } else {
+          LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+          ) {
+            items(history, key = { it.query }) { item ->
+              Surface(
+                onClick = { onSelectQuery(item.query) },
+                color = AppColors.SurfaceAlt,
+                shape = AppRadius.CardShape,
+                border = BorderStroke(1.dp, AppColors.Border),
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .testTag("search_history_item_${item.query.hashCode()}")
+              ) {
+                Row(
+                  modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                  Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                  ) {
+                    Icon(
+                      imageVector = AppIcons.Search,
+                      contentDescription = null,
+                      tint = AppColors.Accent,
+                      modifier = Modifier.size(18.dp)
+                    )
+                    Text(
+                      text = item.query,
+                      color = AppColors.TextPrimary,
+                      fontSize = 14.5.sp,
+                      fontWeight = FontWeight.Medium,
+                      maxLines = 1,
+                      overflow = TextOverflow.Ellipsis
+                    )
+                  }
+
+                  IconButton(
+                    onClick = { onDeleteQuery(item.query) },
+                    modifier = Modifier
+                      .size(36.dp)
+                      .testTag("btn_delete_search_history_${item.query.hashCode()}")
+                  ) {
+                    Icon(
+                      imageVector = AppIcons.Close,
+                      contentDescription = "حذف من السجل",
+                      tint = AppColors.TextSecondary,
+                      modifier = Modifier.size(16.dp)
+                    )
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+

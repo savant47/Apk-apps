@@ -1406,7 +1406,13 @@ fun MainScreen(
     wv.settings.userAgentString = resolveWebViewUserAgent(cleanTargetUrl, displayMode, isGeneralBrowser)
 
     if (isGeneralBrowser) {
-      wv.loadUrl(cleanTargetUrl, mapOf("Referer" to refererPage))
+      if (refererPage.isNotBlank()) {
+        val mutableBrowserHeaders = java.util.HashMap<String, String>()
+        mutableBrowserHeaders["Referer"] = refererPage
+        wv.loadUrl(cleanTargetUrl, mutableBrowserHeaders)
+      } else {
+        wv.loadUrl(cleanTargetUrl)
+      }
       return
     }
 
@@ -4136,21 +4142,6 @@ fun MainScreen(
               }
             }
           }
-          val renderedFloatingButtons = remember(canShowNextEpisodeButton, showPageModeActionBar) {
-            buildList {
-              if (canShowNextEpisodeButton) add("next_episode")
-              if (showPageModeActionBar) {
-                add("switch_server")
-                add("exit_player")
-              }
-            }
-          }
-          LaunchedEffect(currentUrl, canShowNextEpisodeButton, showPageModeActionBar) {
-            AppDiagnosticsLogger.log(
-              "PlayerBar",
-              "[PLAYER_BAR] webview_floating rendered buttons=${renderedFloatingButtons.joinToString(", ")}"
-            )
-          }
         }
 
         // Honest status message banner when a source asks for a human check or is down
@@ -4637,15 +4628,12 @@ fun MainScreen(
             }
           }
         } else if (showWebFloatingControls) {
-          // Floating bottom bar: when in Page Mode with fallback action bar, place both groups cleanly in one non-overlapping row;
-          // otherwise render compact bottom-right corner cluster [Speaker] + [Next Episode] + [Settings Gear].
+          // Floating bottom bar: only Page Mode action bar ("سيرفر تاني", "خروج") and/or Next Episode;
+          // page_mode_toggle, volume_icon, and settings remain in the top bar only.
           val showPageModeActionBar = isWebPageMode && showEmbedNoVideoBar
           val renderedFloatingButtons = remember(canShowNextEpisodeButton, showPageModeActionBar) {
             buildList {
-              add("page_mode_toggle")
-              add("volume_icon")
               if (canShowNextEpisodeButton) add("next_episode")
-              add("settings")
               if (showPageModeActionBar) {
                 add("switch_server")
                 add("exit_player")
@@ -4658,6 +4646,8 @@ fun MainScreen(
               "[PLAYER_BAR] webview_floating rendered buttons=${renderedFloatingButtons.joinToString(", ")}"
             )
           }
+
+          if (showPageModeActionBar || canShowNextEpisodeButton) {
 
           CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
             Row(
@@ -4765,45 +4755,14 @@ fun MainScreen(
                 }
               }
 
-              Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-              ) {
-                WebVolumeIconWithPopover(
+              if (canShowNextEpisodeButton) {
+                WebNextEpisodeIconButton(
                   translucent = true,
-                  buttonTestTag = "btn_webview_floating_volume"
+                  buttonTestTag = "btn_webview_floating_next_episode"
                 )
-
-                if (canShowNextEpisodeButton) {
-                  WebNextEpisodeIconButton(
-                    translucent = true,
-                    buttonTestTag = "btn_webview_floating_next_episode"
-                  )
-                }
-
-                Surface(
-                  onClick = {
-                    showWebVolumePopover = false
-                    showWebGearSettingsSheet = true
-                  },
-                  color = AppColors.Surface.copy(alpha = 0.62f),
-                  shape = AppRadius.ButtonShape,
-                  border = BorderStroke(1.dp, AppColors.Border.copy(alpha = 0.65f)),
-                  modifier = Modifier
-                    .size(48.dp)
-                    .testTag("btn_webview_floating_gear_settings")
-                ) {
-                  Box(contentAlignment = Alignment.Center) {
-                    Icon(
-                      imageVector = Icons.Default.Settings,
-                      contentDescription = "إعدادات المشغل والسيرفرات",
-                      tint = AppColors.Accent,
-                      modifier = Modifier.size(20.dp)
-                    )
-                  }
-                }
               }
             }
+          }
           }
         }
 
@@ -5148,6 +5107,56 @@ fun MainScreen(
                     }
                   }
 
+                  // 3.9 Toggle Favorite (المفضلة) inside WebView Settings Gear
+                  val webFavTargetUrl = activeWatchPageUrl.ifBlank { currentUrl.ifBlank { activePortal.homeUrl } }
+                  val isWebMediaBookmarked = bookmarks.any { it.url == webFavTargetUrl }
+                  Surface(
+                    onClick = {
+                      if (webFavTargetUrl.isNotBlank()) {
+                        val existing = repository.getBookmarks().firstOrNull { it.url == webFavTargetUrl }
+                        if (existing != null) {
+                          repository.removeBookmark(existing.id)
+                          Toast.makeText(context, "تمت الإزالة من المفضلة", Toast.LENGTH_SHORT).show()
+                        } else {
+                          val favTitle = standardizedMediaInfo.cleanTitle
+                            .ifBlank { seriesStructure.seriesTitle }
+                            .ifBlank { pageTitle }
+                            .ifBlank { lastSearchQuery }
+                            .ifBlank { activePortal.displayNameArabic }
+                          repository.addBookmark(favTitle, webFavTargetUrl, activePortal)
+                          Toast.makeText(context, "تمت الإضافة إلى المفضلة", Toast.LENGTH_SHORT).show()
+                        }
+                      }
+                    },
+                    color = if (isWebMediaBookmarked) AppColors.Accent.copy(alpha = 0.16f) else AppColors.SurfaceAlt,
+                    shape = AppRadius.ButtonShape,
+                    border = BorderStroke(1.dp, if (isWebMediaBookmarked) AppColors.Accent else AppColors.Border),
+                    modifier = Modifier
+                      .fillMaxWidth()
+                      .heightIn(min = 48.dp)
+                      .testTag("btn_webview_gear_favorite")
+                  ) {
+                    Row(
+                      modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                      verticalAlignment = Alignment.CenterVertically,
+                      horizontalArrangement = Arrangement.Center
+                    ) {
+                      Icon(
+                        imageVector = AppIcons.Bookmark,
+                        contentDescription = if (isWebMediaBookmarked) "إزالة من المفضلة" else "إضافة إلى المفضلة",
+                        tint = if (isWebMediaBookmarked) AppColors.Accent else AppColors.TextSecondary,
+                        modifier = Modifier.size(18.dp)
+                      )
+                      Spacer(modifier = Modifier.width(8.dp))
+                      Text(
+                        text = if (isWebMediaBookmarked) "في المفضلة (إزالة)" else "إضافة إلى المفضلة",
+                        color = if (isWebMediaBookmarked) AppColors.Accent else AppColors.TextPrimary,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold
+                      )
+                    }
+                  }
+
                   // 4. Open Full Episodes & Sources Sheet
                   Surface(
                     onClick = {
@@ -5483,6 +5492,28 @@ fun MainScreen(
           externalPause = showSubtitlesDialog,
           isExternalOverlayOpen = isWatchSidePanelOpen || showDiagnosticsDialog || showSubtitlesDialog,
           onOpenEpisodesSheet = { isWatchSidePanelOpen = true },
+          isFavorite = bookmarks.any {
+            val favUrl = activeWatchPageUrl.ifBlank { currentUrl.ifBlank { activePortal.homeUrl } }
+            it.url == favUrl
+          },
+          onToggleFavorite = {
+            val favUrl = activeWatchPageUrl.ifBlank { currentUrl.ifBlank { activePortal.homeUrl } }
+            if (favUrl.isNotBlank()) {
+              val existing = repository.getBookmarks().firstOrNull { it.url == favUrl }
+              if (existing != null) {
+                repository.removeBookmark(existing.id)
+                Toast.makeText(context, "تمت الإزالة من المفضلة", Toast.LENGTH_SHORT).show()
+              } else {
+                val favTitle = standardizedMediaInfo.cleanTitle
+                  .ifBlank { seriesStructure.seriesTitle }
+                  .ifBlank { pageTitle }
+                  .ifBlank { lastSearchQuery }
+                  .ifBlank { activePortal.displayNameArabic }
+                repository.addBookmark(favTitle, favUrl, activePortal)
+                Toast.makeText(context, "تمت الإضافة إلى المفضلة", Toast.LENGTH_SHORT).show()
+              }
+            }
+          },
           onQualitiesDetected = { exoQualities ->
             mergeDetectedQualities(exoQualities)
           },
@@ -5644,6 +5675,7 @@ fun MainScreen(
             onOpenQuality = { showQualityDialog = true },
             onOpenUpdate = { showUpdateDialog = true },
             onToggleBarVisibility = { isBarVisible = !isBarVisible },
+            repository = repository,
             modifier = if (displayMode == AppDisplayMode.MOBILE) Modifier.statusBarsPadding() else Modifier
           )
         } else {

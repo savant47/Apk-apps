@@ -47,6 +47,13 @@ data class ResolvedResumeHint(
   val updatedAtMs: Long = 0L
 )
 
+data class SearchHistoryEntry(
+  val query: String,
+  val ts: Long,
+  val portal: String = "",
+  val mediaType: String = ""
+)
+
 class TvPreferencesRepository(context: Context) {
 
   private val prefs: SharedPreferences =
@@ -57,6 +64,9 @@ class TvPreferencesRepository(context: Context) {
 
   private val _historyFlow = MutableStateFlow<List<HistoryEntry>>(emptyList())
   val historyFlow: StateFlow<List<HistoryEntry>> = _historyFlow.asStateFlow()
+
+  private val _searchHistoryFlow = MutableStateFlow<List<SearchHistoryEntry>>(emptyList())
+  val searchHistoryFlow: StateFlow<List<SearchHistoryEntry>> = _searchHistoryFlow.asStateFlow()
 
   private val _displayModeFlow = MutableStateFlow<AppDisplayMode>(AppDisplayMode.MOBILE)
   val displayModeFlow: StateFlow<AppDisplayMode> = _displayModeFlow.asStateFlow()
@@ -158,6 +168,7 @@ class TvPreferencesRepository(context: Context) {
     loadTraktExcludedShows()
     loadTraktPlaybackProgress()
     loadWatchedEpisodes()
+    loadSearchHistory()
     // Throw away any legacy locally stored Next to Watch data on deploy
     if (prefs.contains(LEGACY_KEY_UP_NEXT_JSON)) {
       prefs.edit().remove(LEGACY_KEY_UP_NEXT_JSON).putLong(KEY_TRAKT_LAST_SYNC_MS, 0L).apply()
@@ -1731,6 +1742,80 @@ class TvPreferencesRepository(context: Context) {
     prefs.edit().putString(KEY_HISTORY_JSON, jsonArray.toString()).apply()
   }
 
+  fun loadSearchHistory(): List<SearchHistoryEntry> {
+    val rawJson = prefs.getString(KEY_SEARCH_HISTORY_JSON, "[]") ?: "[]"
+    val list = mutableListOf<SearchHistoryEntry>()
+    try {
+      val arr = JSONArray(rawJson)
+      for (i in 0 until arr.length()) {
+        val obj = arr.optJSONObject(i) ?: continue
+        val q = obj.optString("query", "").trim()
+        val ts = obj.optLong("ts", 0L)
+        val portal = obj.optString("portal", "")
+        val mediaType = obj.optString("mediaType", "")
+        if (q.isNotBlank()) {
+          list.add(SearchHistoryEntry(query = q, ts = ts, portal = portal, mediaType = mediaType))
+        }
+      }
+    } catch (_: Exception) {}
+    val sorted = list.sortedByDescending { it.ts }
+    _searchHistoryFlow.value = sorted
+    AppDiagnosticsLogger.log(
+      "SearchHistory",
+      "[SEARCH_HISTORY] size=${sorted.size} top='${sorted.firstOrNull()?.query ?: "none"}'"
+    )
+    return sorted
+  }
+
+  fun getSearchHistory(): List<SearchHistoryEntry> = _searchHistoryFlow.value
+
+  private fun saveSearchHistoryInternal(items: List<SearchHistoryEntry>) {
+    val arr = JSONArray()
+    for (item in items) {
+      val obj = JSONObject()
+      obj.put("query", item.query)
+      obj.put("ts", item.ts)
+      obj.put("portal", item.portal)
+      obj.put("mediaType", item.mediaType)
+      arr.put(obj)
+    }
+    prefs.edit().putString(KEY_SEARCH_HISTORY_JSON, arr.toString()).apply()
+    _searchHistoryFlow.value = items
+    AppDiagnosticsLogger.log(
+      "SearchHistory",
+      "[SEARCH_HISTORY] size=${items.size} top='${items.firstOrNull()?.query ?: "none"}'"
+    )
+  }
+
+  fun addSearchHistory(query: String, portal: String? = null, mediaType: String? = null) {
+    val clean = query.trim()
+    if (clean.isBlank()) return
+    val current = loadSearchHistory().toMutableList()
+    current.removeAll { it.query.equals(clean, ignoreCase = true) }
+    current.add(
+      0,
+      SearchHistoryEntry(
+        query = clean,
+        ts = System.currentTimeMillis(),
+        portal = portal.orEmpty(),
+        mediaType = mediaType.orEmpty()
+      )
+    )
+    val capped = current.take(50)
+    saveSearchHistoryInternal(capped)
+  }
+
+  fun deleteSearchHistoryEntry(query: String) {
+    val clean = query.trim()
+    val current = loadSearchHistory().toMutableList()
+    current.removeAll { it.query.equals(clean, ignoreCase = true) }
+    saveSearchHistoryInternal(current)
+  }
+
+  fun clearSearchHistory() {
+    saveSearchHistoryInternal(emptyList())
+  }
+
   fun getGitHubRepo(): String {
     val saved = prefs.getString(KEY_GITHUB_REPO, DEFAULT_GITHUB_REPO) ?: DEFAULT_GITHUB_REPO
     return if (saved.equals("Savant47/cinema-tv", ignoreCase = true) || saved.isBlank()) {
@@ -1779,6 +1864,7 @@ class TvPreferencesRepository(context: Context) {
     root.put("audio_boost_percent", getAudioBoostPercent())
     root.put("strict_iframe_sandbox", isStrictIframeSandboxEnabled())
     root.put("blocked_ads_count", _blockedAdsCountFlow.value)
+    root.put("search_history", prefs.getString(KEY_SEARCH_HISTORY_JSON, "[]"))
     return root.toString(2)
   }
 
@@ -1808,9 +1894,11 @@ class TvPreferencesRepository(context: Context) {
       if (root.has("audio_boost_percent")) editor.putInt(KEY_AUDIO_BOOST_PERCENT, root.getInt("audio_boost_percent").coerceIn(0, 400))
       if (root.has("strict_iframe_sandbox")) editor.putBoolean(KEY_STRICT_IFRAME_SANDBOX, root.getBoolean("strict_iframe_sandbox"))
       if (root.has("blocked_ads_count")) editor.putInt(KEY_BLOCKED_ADS_COUNT, root.getInt("blocked_ads_count").coerceAtLeast(0))
+      if (root.has("search_history")) editor.putString(KEY_SEARCH_HISTORY_JSON, root.getString("search_history"))
       editor.commit()
       loadBookmarks()
       loadHistory()
+      loadSearchHistory()
       loadDisplayMode()
       loadSubtitleStyle()
       loadPreferredQuality()
@@ -1845,6 +1933,7 @@ class TvPreferencesRepository(context: Context) {
 
     private const val KEY_BOOKMARKS_JSON = "bookmarks_json"
     private const val KEY_HISTORY_JSON = "history_json"
+    private const val KEY_SEARCH_HISTORY_JSON = "search_history_json_v1"
     private const val KEY_PLAYBACK_PROGRESS_JSON = "playback_progress_json_v1"
     private const val KEY_DISPLAY_MODE = "display_mode"
     private const val KEY_HAS_SELECTED_MODE = "has_selected_asser_browser_mode_v2"
