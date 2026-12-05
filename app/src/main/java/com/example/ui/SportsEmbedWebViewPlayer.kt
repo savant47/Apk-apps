@@ -18,6 +18,7 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -27,11 +28,11 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
@@ -341,19 +342,14 @@ fun SportsEmbedWebViewPlayer(
       )
     }
 
-    // Permanent top-right OSD clock overlay
-    PlayerOsClockOverlay(
-      modifier = Modifier
-        .align(Alignment.TopEnd)
-        .testTag("sports_embed_os_clock_overlay")
-    )
-
     if (!controlsVisible) {
-      Box(
+      Row(
         modifier = Modifier
           .align(Alignment.TopEnd)
           .then(if (!isFullscreen) Modifier.statusBarsPadding() else Modifier)
-          .padding(top = 12.dp, end = 130.dp, start = 12.dp, bottom = 12.dp)
+          .padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
       ) {
         Surface(
           color = AppColors.Background.copy(alpha = 0.85f),
@@ -370,6 +366,10 @@ fun SportsEmbedWebViewPlayer(
             testTag = "btn_show_sports_embed_controls"
           )
         }
+
+        PlayerOsClockOverlay(
+          modifier = Modifier.testTag("sports_embed_os_clock_overlay")
+        )
       }
     }
 
@@ -428,150 +428,157 @@ fun SportsEmbedWebViewPlayer(
     }
 
     if (controlsVisible) {
-      // Top locked-down header bar
-      Surface(
-        color = AppColors.Background.copy(alpha = 0.92f),
-        border = BorderStroke(1.dp, AppColors.Border),
+      // Unified Top Controls Column (header + playback controls all at the TOP, zero buttons at bottom)
+      Column(
         modifier = Modifier
           .align(Alignment.TopCenter)
           .fillMaxWidth()
           .then(if (!isFullscreen) Modifier.statusBarsPadding() else Modifier)
       ) {
-        Row(
-          modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 12.dp, vertical = 8.dp),
-          verticalAlignment = Alignment.CenterVertically,
-          horizontalArrangement = Arrangement.spacedBy(8.dp)
+        // Top locked-down header bar
+        Surface(
+          color = AppColors.Background.copy(alpha = 0.92f),
+          border = BorderStroke(1.dp, AppColors.Border),
+          modifier = Modifier.fillMaxWidth()
         ) {
-          AppOutlineButton(
-            text = "رجوع",
-            icon = AppIcons.ArrowRight,
-            onClick = onBack,
-            testTag = "btn_sports_embed_back"
-          )
-
-          Column(modifier = Modifier.weight(1f)) {
-            Text(
-              text = matchTitle.toWesternDigits(),
-              color = AppColors.TextPrimary,
-              fontSize = 14.sp,
-              fontWeight = FontWeight.Bold,
-              maxLines = 1,
-              overflow = TextOverflow.Ellipsis
+          Row(
+            modifier = Modifier
+              .fillMaxWidth()
+              .padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+          ) {
+            AppOutlineButton(
+              text = "رجوع",
+              icon = AppIcons.ArrowRight,
+              onClick = onBack,
+              testTag = "btn_sports_embed_back"
             )
-            Text(
-              text = "$serverLabel • حماية الإعلانات: ${if (adBlockEnabled) "مفعّلة" else "متوقفة"}${if (blockedOnThisStream > 0) " (تم حجب $blockedOnThisStream)" else ""}".toWesternDigits(),
-              color = if (adBlockEnabled) AppColors.Success else AppColors.TextSecondary,
-              fontSize = 11.5.sp,
-              maxLines = 1,
-              overflow = TextOverflow.Ellipsis
+
+            Column(modifier = Modifier.weight(1f)) {
+              Text(
+                text = matchTitle.toWesternDigits(),
+                color = AppColors.TextPrimary,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+              )
+              Text(
+                text = "$serverLabel • حماية الإعلانات: ${if (adBlockEnabled) "مفعّلة" else "متوقفة"}${if (blockedOnThisStream > 0) " (تم حجب $blockedOnThisStream)" else ""}".toWesternDigits(),
+                color = if (adBlockEnabled) AppColors.Success else AppColors.TextSecondary,
+                fontSize = 11.5.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+              )
+            }
+
+            AppOutlineButton(
+              text = webResizeLabel,
+              icon = AppIcons.AspectRatio,
+              onClick = {
+                controlsInteractionNonce++
+                webResizeMode = when (webResizeMode) {
+                  "fit" -> "stretch"
+                  "stretch" -> "fill"
+                  else -> "fit"
+                }
+                applyWebVideoAspectRatio(webResizeMode)
+              },
+              testTag = "btn_sports_embed_aspect_ratio"
+            )
+
+            AppIconButton(
+              icon = AppIcons.EyeOff,
+              contentDescription = "إخفاء عناصر التحكم",
+              onClick = {
+                controlsVisible = false
+                controlsInteractionNonce++
+              },
+              testTag = "btn_hide_sports_embed_controls"
+            )
+
+            AppIconButton(
+              icon = if (isFullscreen) AppIcons.Minimize else AppIcons.Maximize,
+              contentDescription = if (isFullscreen) "إنهاء ملء الشاشة" else "ملء الشاشة",
+              onClick = {
+                controlsInteractionNonce++
+                onToggleFullscreen()
+              },
+              testTag = "btn_sports_embed_fullscreen"
+            )
+
+            PlayerOsClockOverlay(
+              modifier = Modifier.testTag("sports_embed_os_clock_overlay")
             )
           }
-
-          AppOutlineButton(
-            text = webResizeLabel,
-            icon = AppIcons.AspectRatio,
-            onClick = {
-              controlsInteractionNonce++
-              webResizeMode = when (webResizeMode) {
-                "fit" -> "stretch"
-                "stretch" -> "fill"
-                else -> "fit"
-              }
-              applyWebVideoAspectRatio(webResizeMode)
-            },
-            testTag = "btn_sports_embed_aspect_ratio"
-          )
-
-          AppIconButton(
-            icon = AppIcons.EyeOff,
-            contentDescription = "إخفاء عناصر التحكم",
-            onClick = {
-              controlsVisible = false
-              controlsInteractionNonce++
-            },
-            testTag = "btn_hide_sports_embed_controls"
-          )
-
-          AppIconButton(
-            icon = if (isFullscreen) AppIcons.Minimize else AppIcons.Maximize,
-            contentDescription = if (isFullscreen) "إنهاء ملء الشاشة" else "ملء الشاشة",
-            onClick = {
-              controlsInteractionNonce++
-              onToggleFullscreen()
-            },
-            testTag = "btn_sports_embed_fullscreen"
-          )
         }
-      }
 
-      // Bottom safe playback controls (direct JS bridge to <video>, zero risk of ad clicks)
-      Surface(
-        color = AppColors.Background.copy(alpha = 0.92f),
-        border = BorderStroke(1.dp, AppColors.Border),
-        modifier = Modifier
-          .align(Alignment.BottomCenter)
-          .fillMaxWidth()
-          .then(if (!isFullscreen) Modifier.navigationBarsPadding() else Modifier)
-      ) {
-        Row(
-          modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 12.dp, vertical = 10.dp),
-          horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
-          verticalAlignment = Alignment.CenterVertically
+        // Top safe playback controls (moved from bottom to top; direct JS bridge to <video>)
+        Surface(
+          color = AppColors.Background.copy(alpha = 0.90f),
+          border = BorderStroke(1.dp, AppColors.Border),
+          modifier = Modifier.fillMaxWidth()
         ) {
-          AppPrimaryButton(
-            text = "تشغيل / إيقاف",
-            icon = AppIcons.Play,
-            onClick = {
-              controlsInteractionNonce++
-              webViewRef?.evaluateJavascript(SportsAdBlockPolicy.buildToggleVideoPlayPauseJs(), null)
-            },
-            testTag = "btn_sports_embed_play_pause"
-          )
+          Row(
+            modifier = Modifier
+              .fillMaxWidth()
+              .horizontalScroll(rememberScrollState())
+              .padding(horizontal = 12.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+            verticalAlignment = Alignment.CenterVertically
+          ) {
+            AppPrimaryButton(
+              text = "تشغيل / إيقاف",
+              icon = AppIcons.Play,
+              onClick = {
+                controlsInteractionNonce++
+                webViewRef?.evaluateJavascript(SportsAdBlockPolicy.buildToggleVideoPlayPauseJs(), null)
+              },
+              testTag = "btn_sports_embed_play_pause"
+            )
 
-          AppOutlineButton(
-            text = "-10s",
-            onClick = {
-              controlsInteractionNonce++
-              webViewRef?.evaluateJavascript(SportsAdBlockPolicy.buildSeekRelativeJs(-10), null)
-            },
-            testTag = "btn_sports_embed_seek_back"
-          )
+            AppOutlineButton(
+              text = "-10s",
+              onClick = {
+                controlsInteractionNonce++
+                webViewRef?.evaluateJavascript(SportsAdBlockPolicy.buildSeekRelativeJs(-10), null)
+              },
+              testTag = "btn_sports_embed_seek_back"
+            )
 
-          AppOutlineButton(
-            text = "+10s",
-            onClick = {
-              controlsInteractionNonce++
-              webViewRef?.evaluateJavascript(SportsAdBlockPolicy.buildSeekRelativeJs(10), null)
-            },
-            testTag = "btn_sports_embed_seek_fwd"
-          )
+            AppOutlineButton(
+              text = "+10s",
+              onClick = {
+                controlsInteractionNonce++
+                webViewRef?.evaluateJavascript(SportsAdBlockPolicy.buildSeekRelativeJs(10), null)
+              },
+              testTag = "btn_sports_embed_seek_fwd"
+            )
 
-          AppIconButton(
-            icon = if (isMuted) AppIcons.VolumeOff else AppIcons.VolumeOn,
-            contentDescription = if (isMuted) "تشغيل الصوت" else "كتم الصوت",
-            isActive = !isMuted,
-            onClick = {
-              controlsInteractionNonce++
-              isMuted = !isMuted
-              webViewRef?.evaluateJavascript(SportsAdBlockPolicy.buildToggleMuteJs(), null)
-            },
-            testTag = "btn_sports_embed_mute"
-          )
+            AppIconButton(
+              icon = if (isMuted) AppIcons.VolumeOff else AppIcons.VolumeOn,
+              contentDescription = if (isMuted) "تشغيل الصوت" else "كتم الصوت",
+              isActive = !isMuted,
+              onClick = {
+                controlsInteractionNonce++
+                isMuted = !isMuted
+                webViewRef?.evaluateJavascript(SportsAdBlockPolicy.buildToggleMuteJs(), null)
+              },
+              testTag = "btn_sports_embed_mute"
+            )
 
-          AppIconButton(
-            icon = AppIcons.Refresh,
-            contentDescription = "إعادة تحميل البث",
-            onClick = {
-              controlsInteractionNonce++
-              isPageLoading = true
-              webViewRef?.reload()
-            },
-            testTag = "btn_sports_embed_reload"
-          )
+            AppIconButton(
+              icon = AppIcons.Refresh,
+              contentDescription = "إعادة تحميل البث",
+              onClick = {
+                controlsInteractionNonce++
+                isPageLoading = true
+                webViewRef?.reload()
+              },
+              testTag = "btn_sports_embed_reload"
+            )
+          }
         }
       }
     }

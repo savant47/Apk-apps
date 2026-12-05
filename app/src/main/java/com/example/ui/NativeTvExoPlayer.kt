@@ -1468,10 +1468,17 @@ fun NativeTvExoPlayer(
 
   fun hookPlayerViewGearButton(playerView: PlayerView) {
     try {
-      // Hide Media3's built-in bottom-end gear button so our Compose bottom-end bar
-      // ([volume + slider] [gear] [fullscreen]) renders cleanly without duplicates or overlap.
-      val settingsBtn = playerView.findViewById<View>(androidx.media3.ui.R.id.exo_settings)
-      settingsBtn?.visibility = View.GONE
+      // Hide Media3's built-in bottom-end buttons so our Compose top bar
+      // renders cleanly without duplicates or bottom-right button clutter.
+      val idsToHide = listOf(
+        androidx.media3.ui.R.id.exo_settings,
+        androidx.media3.ui.R.id.exo_fullscreen,
+        androidx.media3.ui.R.id.exo_minimal_fullscreen,
+        androidx.media3.ui.R.id.exo_subtitle
+      )
+      for (resId in idsToHide) {
+        playerView.findViewById<View>(resId)?.visibility = View.GONE
+      }
     } catch (_: Exception) {
     }
   }
@@ -1861,107 +1868,454 @@ fun NativeTvExoPlayer(
       }
     }
 
-    // Coordinated Top Overlay Bar: Left = Episode/Movie Title Pill (weight 1f with Ellipsis), Right = [الحلقات] + [Clock] with 8.dp spacing (never overlaps!)
+    // Coordinated Top Overlay Bar:
+    // Left = Title Pill (when wide/fullscreen or loading), Right = [Aspect Ratio] [Fullscreen] [الحلقات] [Next Episode] [Volume 🔊 + Popover] [Settings Gear ⚙️] [Clock]
     val cleanDisplayTitle = title.trim().takeIf {
       it.isNotBlank() && !it.equals("Asser TV", ignoreCase = true)
     } ?: ""
+    val showTopControlsBar = videoUrl.isNotBlank() && (isControllerVisible || isPlayerPaused) && !isAnyOverlaySheetOrMenuOpen
     val showTopTitlePill = cleanDisplayTitle.isNotBlank() &&
       (isControllerVisible || isPlayerPaused || videoUrl.isBlank()) &&
       !isAnyOverlaySheetOrMenuOpen
-    val showTopEpisodesButton = onOpenEpisodesSheet != null &&
-      videoUrl.isNotBlank() &&
-      (isControllerVisible || isPlayerPaused) &&
-      !isAnyOverlaySheetOrMenuOpen
+    val showTopEpisodesButton = onOpenEpisodesSheet != null && showTopControlsBar
+    val isBoostActive = currentAudioBoostPercent > 100
+    val isMutedBoost = currentAudioBoostPercent == 0
+    val hasNextEpisode = !nextEpisodeTitle.isNullOrBlank()
+    val volumeIconInteraction = remember { MutableInteractionSource() }
+    val isVolumeIconFocused by volumeIconInteraction.collectIsFocusedAsState()
+    val volumeSliderInteraction = remember { MutableInteractionSource() }
+    val isVolumeSliderFocused by volumeSliderInteraction.collectIsFocusedAsState()
+    val aspectBtnInteraction = remember { MutableInteractionSource() }
+    val isAspectBtnFocused by aspectBtnInteraction.collectIsFocusedAsState()
+    val nextEpBtnInteraction = remember { MutableInteractionSource() }
+    val isNextEpBtnFocused by nextEpBtnInteraction.collectIsFocusedAsState()
+    val gearBtnInteraction = remember { MutableInteractionSource() }
+    val isGearBtnFocused by gearBtnInteraction.collectIsFocusedAsState()
+    val fullscreenBtnInteraction = remember { MutableInteractionSource() }
+    val isFullscreenBtnFocused by fullscreenBtnInteraction.collectIsFocusedAsState()
 
-    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
-      Row(
-        modifier = Modifier
-          .align(Alignment.TopCenter)
-          .fillMaxWidth()
-          .padding(
-            horizontal = if (isFullscreen) 16.dp else 10.dp,
-            vertical = if (isFullscreen) 10.dp else 6.dp
-          ),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp)
-      ) {
-        Box(
-          modifier = Modifier.weight(1f),
-          contentAlignment = Alignment.CenterStart
-        ) {
-          if (showTopTitlePill) {
-            Row(
-              verticalAlignment = Alignment.CenterVertically,
-              modifier = Modifier
-                .background(AppColors.Surface.copy(alpha = 0.88f), AppRadius.ButtonShape)
-                .border(1.dp, AppColors.Border, AppRadius.ButtonShape)
-                .padding(horizontal = 12.dp, vertical = 7.dp)
-                .testTag("exo_top_left_episode_title_container")
-            ) {
-              Box(
-                modifier = Modifier
-                  .size(7.dp)
-                  .clip(CircleShape)
-                  .background(if (isPlayerPaused) AppColors.TextSecondary else AppColors.Accent)
-              )
-              Spacer(modifier = Modifier.width(8.dp))
-              Text(
-                text = cleanDisplayTitle.toWesternDigits(),
-                color = AppColors.TextPrimary,
-                fontSize = if (isFullscreen) 15.sp else 13.5.sp,
-                fontWeight = FontWeight.Bold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.testTag("exo_top_left_episode_title")
-              )
-            }
+    val volumePopoverPositionProvider = remember {
+      object : PopupPositionProvider {
+        override fun calculatePosition(
+          anchorBounds: IntRect,
+          windowSize: IntSize,
+          layoutDirection: LayoutDirection,
+          popupContentSize: IntSize
+        ): IntOffset {
+          val marginPx = 12
+          val x = (anchorBounds.left + (anchorBounds.width - popupContentSize.width) / 2)
+            .coerceIn(marginPx, (windowSize.width - popupContentSize.width - marginPx).coerceAtLeast(marginPx))
+          val spaceBelow = windowSize.height - anchorBounds.bottom - marginPx
+          val y = if (spaceBelow >= popupContentSize.height) {
+            anchorBounds.bottom + marginPx
+          } else {
+            (anchorBounds.top - popupContentSize.height - marginPx).coerceAtLeast(marginPx)
           }
+          return IntOffset(x, y)
         }
+      }
+    }
 
+    fun updateBoostPercent(newPercent: Int) {
+      val clamped = CleanAudioBoostMath.clampBoostPercent(newPercent)
+      currentAudioBoostPercent = clamped
+      if (clamped > 0) {
+        preMuteAudioBoostPercent = clamped
+      }
+      onAudioBoostChanged(clamped)
+      controllerAutoHideResetNonce += 1
+    }
+
+    val renderedTopButtons = remember(hasNextEpisode, onOpenEpisodesSheet != null) {
+      buildList {
+        add("aspect_ratio")
+        add("fullscreen")
+        if (onOpenEpisodesSheet != null) add("episodes")
+        if (hasNextEpisode) add("next_episode")
+        add("volume_icon")
+        add("settings")
+      }
+    }
+    LaunchedEffect(videoUrl, hasNextEpisode, onOpenEpisodesSheet != null) {
+      AppDiagnosticsLogger.log(
+        "PlayerBar",
+        "[PLAYER_BAR] exo_top rendered buttons=${renderedTopButtons.joinToString(", ")}"
+      )
+    }
+
+    BoxWithConstraints(
+      modifier = Modifier
+        .align(Alignment.TopCenter)
+        .fillMaxWidth()
+    ) {
+      val canFitTitleAlongsideControls = isFullscreen || videoUrl.isBlank() || maxWidth >= 560.dp
+
+      CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
         Row(
+          modifier = Modifier
+            .fillMaxWidth()
+            .padding(
+              horizontal = if (isFullscreen) 16.dp else 10.dp,
+              vertical = if (isFullscreen) 10.dp else 6.dp
+            ),
           verticalAlignment = Alignment.CenterVertically,
           horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-          if (showTopEpisodesButton && onOpenEpisodesSheet != null) {
-            val sheetInteraction = remember { MutableInteractionSource() }
-            val isSheetFocused by sheetInteraction.collectIsFocusedAsState()
-            Surface(
-              onClick = {
-                showGearSettingsMenu = false
-                showQuickAudioPanel = false
-                onOpenEpisodesSheet()
-              },
-              interactionSource = sheetInteraction,
-              color = if (isSheetFocused) AppColors.SurfaceAlt else AppColors.Surface.copy(alpha = 0.88f),
-              shape = AppRadius.ButtonShape,
-              border = BorderStroke(
-                width = if (isSheetFocused) 2.dp else 1.dp,
-                color = if (isSheetFocused) AppColors.Accent else AppColors.Border
-              ),
-              modifier = Modifier
-                .heightIn(min = 48.dp)
-                .focusable(interactionSource = sheetInteraction)
-                .testTag("btn_player_open_episodes_sheet")
-            ) {
-              Row(
-                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+          Row(
+            modifier = Modifier.weight(1f),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+          ) {
+            if (canFitTitleAlongsideControls && showTopTitlePill) {
+              Box(
+                modifier = Modifier.weight(1f),
+                contentAlignment = Alignment.CenterStart
               ) {
-                Icon(
-                  imageVector = AppIcons.ListEpisodes,
-                  contentDescription = "الحلقات والمصادر",
-                  tint = if (isSheetFocused) AppColors.Accent else AppColors.TextPrimary,
-                  modifier = Modifier.size(20.dp)
-                )
-                Text(
-                  text = "الحلقات",
-                  color = if (isSheetFocused) AppColors.Accent else AppColors.TextPrimary,
-                  fontSize = 13.sp,
-                  fontWeight = FontWeight.SemiBold,
-                  maxLines = 1,
-                  softWrap = false
-                )
+                Row(
+                  verticalAlignment = Alignment.CenterVertically,
+                  modifier = Modifier
+                    .background(AppColors.Surface.copy(alpha = 0.88f), AppRadius.ButtonShape)
+                    .border(1.dp, AppColors.Border, AppRadius.ButtonShape)
+                    .padding(horizontal = 12.dp, vertical = 7.dp)
+                    .testTag("exo_top_left_episode_title_container")
+                ) {
+                  Box(
+                    modifier = Modifier
+                      .size(7.dp)
+                      .clip(CircleShape)
+                      .background(if (isPlayerPaused) AppColors.TextSecondary else AppColors.Accent)
+                  )
+                  Spacer(modifier = Modifier.width(8.dp))
+                  Text(
+                    text = cleanDisplayTitle.toWesternDigits(),
+                    color = AppColors.TextPrimary,
+                    fontSize = if (isFullscreen) 15.sp else 13.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.testTag("exo_top_left_episode_title")
+                  )
+                }
+              }
+            } else if (!showTopControlsBar) {
+              Spacer(modifier = Modifier.weight(1f))
+            }
+
+            if (showTopControlsBar) {
+              Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.End),
+                modifier = Modifier
+                  .then(if (!canFitTitleAlongsideControls) Modifier.weight(1f) else Modifier)
+                  .horizontalScroll(rememberScrollState())
+                  .testTag("exo_top_end_controls")
+              ) {
+                // 1. Aspect Ratio toggle button (ملاءمة / ملء / تكبير)
+                Surface(
+                  onClick = {
+                    controllerAutoHideResetNonce += 1
+                    showBottomVolumePopover = false
+                    cycleResizeMode()
+                  },
+                  interactionSource = aspectBtnInteraction,
+                  color = if (isAspectBtnFocused) AppColors.SurfaceAlt else AppColors.Surface.copy(alpha = 0.90f),
+                  shape = AppRadius.ButtonShape,
+                  border = BorderStroke(
+                    width = if (isAspectBtnFocused) 2.dp else 1.dp,
+                    color = if (isAspectBtnFocused) AppColors.Accent else AppColors.Border
+                  ),
+                  modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .focusable(interactionSource = aspectBtnInteraction)
+                    .testTag("btn_player_top_aspect_ratio")
+                ) {
+                  Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                  ) {
+                    Icon(
+                      imageVector = AppIcons.AspectRatio,
+                      contentDescription = "أبعاد الصورة: ${resizeModeShortLabel(activeResizeMode)}",
+                      tint = AppColors.Accent,
+                      modifier = Modifier.size(18.dp)
+                    )
+                    Text(
+                      text = resizeModeShortLabel(activeResizeMode),
+                      color = if (isAspectBtnFocused) AppColors.Accent else AppColors.TextPrimary,
+                      fontSize = 12.sp,
+                      fontWeight = FontWeight.Bold,
+                      maxLines = 1,
+                      softWrap = false
+                    )
+                  }
+                }
+
+                // 2. Fullscreen toggle button
+                Surface(
+                  onClick = {
+                    controllerAutoHideResetNonce += 1
+                    showBottomVolumePopover = false
+                    onToggleFullscreen()
+                  },
+                  interactionSource = fullscreenBtnInteraction,
+                  color = if (isFullscreenBtnFocused) AppColors.SurfaceAlt else AppColors.Surface.copy(alpha = 0.90f),
+                  shape = AppRadius.ButtonShape,
+                  border = BorderStroke(
+                    width = if (isFullscreenBtnFocused) 2.dp else 1.dp,
+                    color = if (isFullscreenBtnFocused) AppColors.Accent else AppColors.Border
+                  ),
+                  modifier = Modifier
+                    .size(48.dp)
+                    .focusable(interactionSource = fullscreenBtnInteraction)
+                    .testTag("btn_player_top_fullscreen")
+                ) {
+                  Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                      imageVector = if (isFullscreen) AppIcons.Minimize else AppIcons.Maximize,
+                      contentDescription = if (isFullscreen) "تصغير الشاشة" else "ملء الشاشة",
+                      tint = if (isFullscreenBtnFocused) AppColors.Accent else AppColors.TextPrimary,
+                      modifier = Modifier.size(20.dp)
+                    )
+                  }
+                }
+
+                // 3. الحلقات button
+                if (showTopEpisodesButton && onOpenEpisodesSheet != null) {
+                  val sheetInteraction = remember { MutableInteractionSource() }
+                  val isSheetFocused by sheetInteraction.collectIsFocusedAsState()
+                  Surface(
+                    onClick = {
+                      showBottomVolumePopover = false
+                      showGearSettingsMenu = false
+                      showQuickAudioPanel = false
+                      onOpenEpisodesSheet()
+                    },
+                    interactionSource = sheetInteraction,
+                    color = if (isSheetFocused) AppColors.SurfaceAlt else AppColors.Surface.copy(alpha = 0.90f),
+                    shape = AppRadius.ButtonShape,
+                    border = BorderStroke(
+                      width = if (isSheetFocused) 2.dp else 1.dp,
+                      color = if (isSheetFocused) AppColors.Accent else AppColors.Border
+                    ),
+                    modifier = Modifier
+                      .heightIn(min = 48.dp)
+                      .focusable(interactionSource = sheetInteraction)
+                      .testTag("btn_player_open_episodes_sheet")
+                  ) {
+                    Row(
+                      modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                      verticalAlignment = Alignment.CenterVertically,
+                      horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                      Icon(
+                        imageVector = AppIcons.ListEpisodes,
+                        contentDescription = "الحلقات والمصادر",
+                        tint = AppColors.Accent,
+                        modifier = Modifier.size(18.dp)
+                      )
+                      Text(
+                        text = "الحلقات",
+                        color = if (isSheetFocused) AppColors.Accent else AppColors.TextPrimary,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        softWrap = false
+                      )
+                    }
+                  }
+                }
+
+                // 4. Next Episode button (hidden for movies or when no next episode exists)
+                if (hasNextEpisode) {
+                  Surface(
+                    onClick = {
+                      controllerAutoHideResetNonce += 1
+                      showBottomVolumePopover = false
+                      showQuickAudioPanel = false
+                      showGearSettingsMenu = false
+                      onPlayNextEpisode()
+                    },
+                    interactionSource = nextEpBtnInteraction,
+                    color = if (isNextEpBtnFocused) AppColors.SurfaceAlt else AppColors.Surface.copy(alpha = 0.90f),
+                    shape = AppRadius.ButtonShape,
+                    border = BorderStroke(
+                      width = if (isNextEpBtnFocused) 2.dp else 1.dp,
+                      color = if (isNextEpBtnFocused) AppColors.Accent else AppColors.Border
+                    ),
+                    modifier = Modifier
+                      .size(48.dp)
+                      .focusable(interactionSource = nextEpBtnInteraction)
+                      .testTag("btn_player_top_next_episode")
+                  ) {
+                    Box(contentAlignment = Alignment.Center) {
+                      Icon(
+                        imageVector = Icons.Default.SkipNext,
+                        contentDescription = "الحلقة التالية",
+                        tint = AppColors.Accent,
+                        modifier = Modifier.size(21.dp)
+                      )
+                    }
+                  }
+                }
+
+                // 5. Compact Speaker Icon Button + Anchored Floating Volume Popover (0%-400%)
+                Box(modifier = Modifier.testTag("player_top_volume_cluster")) {
+                  Surface(
+                    onClick = {
+                      controllerAutoHideResetNonce += 1
+                      showBottomVolumePopover = !showBottomVolumePopover
+                    },
+                    interactionSource = volumeIconInteraction,
+                    color = if (isVolumeIconFocused) AppColors.SurfaceAlt else AppColors.Surface.copy(alpha = 0.90f),
+                    shape = AppRadius.ButtonShape,
+                    border = BorderStroke(
+                      width = if (isVolumeIconFocused || showBottomVolumePopover) 2.dp else 1.dp,
+                      color = when {
+                        isVolumeIconFocused || showBottomVolumePopover -> AppColors.Accent
+                        isMutedBoost -> AppColors.Danger
+                        isBoostActive -> AppColors.Accent
+                        else -> AppColors.Border
+                      }
+                    ),
+                    modifier = Modifier
+                      .size(48.dp)
+                      .focusable(interactionSource = volumeIconInteraction)
+                      .testTag("btn_player_top_volume")
+                  ) {
+                    Box(contentAlignment = Alignment.Center) {
+                      Icon(
+                        imageVector = if (isMutedBoost) Icons.Default.VolumeMute else Icons.Default.VolumeUp,
+                        contentDescription = "التحكم في الصوت (${currentAudioBoostPercent}%)",
+                        tint = when {
+                          isMutedBoost -> AppColors.Danger
+                          isBoostActive || isVolumeIconFocused || showBottomVolumePopover -> AppColors.Accent
+                          else -> AppColors.TextPrimary
+                        },
+                        modifier = Modifier.size(21.dp)
+                      )
+                    }
+                  }
+
+                  if (showBottomVolumePopover) {
+                    Popup(
+                      popupPositionProvider = volumePopoverPositionProvider,
+                      onDismissRequest = { showBottomVolumePopover = false },
+                      properties = PopupProperties(focusable = true)
+                    ) {
+                      CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                        Surface(
+                          color = AppColors.Surface.copy(alpha = 0.96f),
+                          shape = AppRadius.CardShape,
+                          border = BorderStroke(1.dp, AppColors.Accent.copy(alpha = 0.78f)),
+                          modifier = Modifier
+                            .width(224.dp)
+                            .testTag("player_top_volume_popover")
+                        ) {
+                          Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                          ) {
+                            Box(
+                              contentAlignment = Alignment.Center,
+                              modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 44.dp)
+                                .clip(AppRadius.ButtonShape)
+                                .background(if (isVolumeSliderFocused) AppColors.SurfaceAlt else Color.Transparent)
+                                .onPreviewKeyEvent { keyEvent ->
+                                  if (keyEvent.nativeKeyEvent.action == android.view.KeyEvent.ACTION_DOWN) {
+                                    when (keyEvent.key) {
+                                      Key.DirectionLeft -> {
+                                        updateBoostPercent(currentAudioBoostPercent - 5)
+                                        return@onPreviewKeyEvent true
+                                      }
+                                      Key.DirectionRight -> {
+                                        updateBoostPercent(currentAudioBoostPercent + 5)
+                                        return@onPreviewKeyEvent true
+                                      }
+                                      Key.Back -> {
+                                        showBottomVolumePopover = false
+                                        return@onPreviewKeyEvent true
+                                      }
+                                      else -> Unit
+                                    }
+                                  }
+                                  false
+                                }
+                                .focusable(interactionSource = volumeSliderInteraction)
+                                .testTag("slider_player_top_volume_focus_box")
+                            ) {
+                              Slider(
+                                value = currentAudioBoostPercent.toFloat(),
+                                onValueChange = { v ->
+                                  val stepped = ((v / 5f).roundToInt() * 5).coerceIn(0, 400)
+                                  updateBoostPercent(stepped)
+                                },
+                                valueRange = 0f..400f,
+                                colors = SliderDefaults.colors(
+                                  thumbColor = if (isMutedBoost) AppColors.Danger else AppColors.Accent,
+                                  activeTrackColor = if (isMutedBoost) AppColors.Danger else AppColors.Accent,
+                                  inactiveTrackColor = AppColors.Border
+                                ),
+                                modifier = Modifier
+                                  .fillMaxWidth()
+                                  .testTag("slider_player_top_volume")
+                              )
+                            }
+
+                            Text(
+                              text = "$currentAudioBoostPercent%".toWesternDigits(),
+                              color = when {
+                                isMutedBoost -> AppColors.Danger
+                                isBoostActive || isVolumeSliderFocused -> AppColors.Accent
+                                else -> AppColors.TextPrimary
+                              },
+                              fontSize = 12.5.sp,
+                              fontWeight = FontWeight.Bold,
+                              maxLines = 1,
+                              softWrap = false,
+                              modifier = Modifier.testTag("txt_player_top_volume_percent")
+                            )
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+
+                // 6. Settings Gear button
+                Surface(
+                  onClick = {
+                    showBottomVolumePopover = false
+                    showQuickAudioPanel = false
+                    showGearSettingsMenu = true
+                    try {
+                      playerViewRef?.hideController()
+                    } catch (_: Throwable) {}
+                  },
+                  interactionSource = gearBtnInteraction,
+                  color = if (isGearBtnFocused) AppColors.SurfaceAlt else AppColors.Surface.copy(alpha = 0.90f),
+                  shape = AppRadius.ButtonShape,
+                  border = BorderStroke(
+                    width = if (isGearBtnFocused) 2.dp else 1.dp,
+                    color = AppColors.Accent
+                  ),
+                  modifier = Modifier
+                    .size(48.dp)
+                    .focusable(interactionSource = gearBtnInteraction)
+                    .testTag("btn_player_top_settings")
+                ) {
+                  Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                      imageVector = AppIcons.Settings,
+                      contentDescription = "إعدادات المشغل",
+                      tint = AppColors.Accent,
+                      modifier = Modifier.size(20.dp)
+                    )
+                  }
+                }
               }
             }
           }
@@ -1972,348 +2326,6 @@ fun NativeTvExoPlayer(
           PlayerOsClockOverlay(
             modifier = Modifier.testTag("player_os_clock_overlay")
           )
-        }
-      }
-    }
-
-    // Bottom-End Player Controls Row: [speaker + floating volume popover] [aspect ratio] [next episode] [settings gear] [fullscreen]
-    AnimatedVisibility(
-      visible = videoUrl.isNotBlank() && (isControllerVisible || isPlayerPaused) && !isAnyOverlaySheetOrMenuOpen,
-      enter = if (isLightweightMode) EnterTransition.None else fadeIn(),
-      exit = if (isLightweightMode) ExitTransition.None else fadeOut(),
-      modifier = Modifier
-        .align(Alignment.BottomEnd)
-        .padding(
-          end = if (isFullscreen) 14.dp else 6.dp,
-          bottom = if (isFullscreen) 8.dp else 6.dp
-        )
-    ) {
-      CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
-        val isBoostActive = currentAudioBoostPercent > 100
-        val isMutedBoost = currentAudioBoostPercent == 0
-        val hasNextEpisode = !nextEpisodeTitle.isNullOrBlank()
-        val volumeIconInteraction = remember { MutableInteractionSource() }
-        val isVolumeIconFocused by volumeIconInteraction.collectIsFocusedAsState()
-        val volumeSliderInteraction = remember { MutableInteractionSource() }
-        val isVolumeSliderFocused by volumeSliderInteraction.collectIsFocusedAsState()
-        val nextEpBtnInteraction = remember { MutableInteractionSource() }
-        val isNextEpBtnFocused by nextEpBtnInteraction.collectIsFocusedAsState()
-        val gearBtnInteraction = remember { MutableInteractionSource() }
-        val isGearBtnFocused by gearBtnInteraction.collectIsFocusedAsState()
-        val fullscreenBtnInteraction = remember { MutableInteractionSource() }
-        val isFullscreenBtnFocused by fullscreenBtnInteraction.collectIsFocusedAsState()
-
-        val volumePopoverPositionProvider = remember {
-          object : PopupPositionProvider {
-            override fun calculatePosition(
-              anchorBounds: IntRect,
-              windowSize: IntSize,
-              layoutDirection: LayoutDirection,
-              popupContentSize: IntSize
-            ): IntOffset {
-              val marginPx = 12
-              val x = (anchorBounds.left + (anchorBounds.width - popupContentSize.width) / 2)
-                .coerceIn(marginPx, (windowSize.width - popupContentSize.width - marginPx).coerceAtLeast(marginPx))
-              val y = (anchorBounds.top - popupContentSize.height - marginPx)
-                .coerceAtLeast(marginPx)
-              return IntOffset(x, y)
-            }
-          }
-        }
-
-        fun updateBoostPercent(newPercent: Int) {
-          val clamped = CleanAudioBoostMath.clampBoostPercent(newPercent)
-          currentAudioBoostPercent = clamped
-          if (clamped > 0) {
-            preMuteAudioBoostPercent = clamped
-          }
-          onAudioBoostChanged(clamped)
-          controllerAutoHideResetNonce += 1
-        }
-
-        val renderedBarButtons = remember(hasNextEpisode) {
-          buildList {
-            add("volume_icon")
-            add("aspect_ratio")
-            if (hasNextEpisode) add("next_episode")
-            add("settings")
-            add("fullscreen")
-          }
-        }
-        LaunchedEffect(videoUrl, hasNextEpisode) {
-          AppDiagnosticsLogger.log(
-            "PlayerBar",
-            "[PLAYER_BAR] exo rendered buttons=${renderedBarButtons.joinToString(", ")}"
-          )
-        }
-
-        Row(
-          verticalAlignment = Alignment.CenterVertically,
-          horizontalArrangement = Arrangement.spacedBy(6.dp),
-          modifier = Modifier.testTag("exo_bottom_end_controls")
-        ) {
-          // 1. Compact Speaker Icon Button + Anchored Floating Volume Popover (0%-400%)
-          Box(modifier = Modifier.testTag("player_bottom_volume_cluster")) {
-            Surface(
-              onClick = {
-                controllerAutoHideResetNonce += 1
-                showBottomVolumePopover = !showBottomVolumePopover
-              },
-              interactionSource = volumeIconInteraction,
-              color = if (isVolumeIconFocused) AppColors.SurfaceAlt else AppColors.Surface.copy(alpha = 0.90f),
-              shape = AppRadius.ButtonShape,
-              border = BorderStroke(
-                width = if (isVolumeIconFocused || showBottomVolumePopover) 2.dp else 1.dp,
-                color = when {
-                  isVolumeIconFocused || showBottomVolumePopover -> AppColors.Accent
-                  isMutedBoost -> AppColors.Danger
-                  isBoostActive -> AppColors.Accent
-                  else -> AppColors.Border
-                }
-              ),
-              modifier = Modifier
-                .size(48.dp)
-                .focusable(interactionSource = volumeIconInteraction)
-                .testTag("btn_player_bottom_volume")
-            ) {
-              Box(contentAlignment = Alignment.Center) {
-                Icon(
-                  imageVector = if (isMutedBoost) Icons.Default.VolumeMute else Icons.Default.VolumeUp,
-                  contentDescription = "التحكم في الصوت (${currentAudioBoostPercent}%)",
-                  tint = when {
-                    isMutedBoost -> AppColors.Danger
-                    isBoostActive || isVolumeIconFocused || showBottomVolumePopover -> AppColors.Accent
-                    else -> AppColors.TextPrimary
-                  },
-                  modifier = Modifier.size(21.dp)
-                )
-              }
-            }
-
-            if (showBottomVolumePopover) {
-              Popup(
-                popupPositionProvider = volumePopoverPositionProvider,
-                onDismissRequest = { showBottomVolumePopover = false },
-                properties = PopupProperties(focusable = true)
-              ) {
-                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
-                  Surface(
-                    color = AppColors.Surface.copy(alpha = 0.96f),
-                    shape = AppRadius.CardShape,
-                    border = BorderStroke(1.dp, AppColors.Accent.copy(alpha = 0.78f)),
-                    modifier = Modifier
-                      .width(224.dp)
-                      .testTag("player_bottom_volume_popover")
-                  ) {
-                    Row(
-                      verticalAlignment = Alignment.CenterVertically,
-                      horizontalArrangement = Arrangement.spacedBy(8.dp),
-                      modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
-                    ) {
-                      Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier
-                          .weight(1f)
-                          .heightIn(min = 44.dp)
-                          .clip(AppRadius.ButtonShape)
-                          .background(if (isVolumeSliderFocused) AppColors.SurfaceAlt else Color.Transparent)
-                          .onPreviewKeyEvent { keyEvent ->
-                            if (keyEvent.nativeKeyEvent.action == android.view.KeyEvent.ACTION_DOWN) {
-                              when (keyEvent.key) {
-                                Key.DirectionLeft -> {
-                                  updateBoostPercent(currentAudioBoostPercent - 5)
-                                  return@onPreviewKeyEvent true
-                                }
-                                Key.DirectionRight -> {
-                                  updateBoostPercent(currentAudioBoostPercent + 5)
-                                  return@onPreviewKeyEvent true
-                                }
-                                Key.Back -> {
-                                  showBottomVolumePopover = false
-                                  return@onPreviewKeyEvent true
-                                }
-                                else -> Unit
-                              }
-                            }
-                            false
-                          }
-                          .focusable(interactionSource = volumeSliderInteraction)
-                          .testTag("slider_player_bottom_volume_focus_box")
-                      ) {
-                        Slider(
-                          value = currentAudioBoostPercent.toFloat(),
-                          onValueChange = { v ->
-                            val stepped = ((v / 5f).roundToInt() * 5).coerceIn(0, 400)
-                            updateBoostPercent(stepped)
-                          },
-                          valueRange = 0f..400f,
-                          colors = SliderDefaults.colors(
-                            thumbColor = if (isMutedBoost) AppColors.Danger else AppColors.Accent,
-                            activeTrackColor = if (isMutedBoost) AppColors.Danger else AppColors.Accent,
-                            inactiveTrackColor = AppColors.Border
-                          ),
-                          modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("slider_player_bottom_volume")
-                        )
-                      }
-
-                      Text(
-                        text = "$currentAudioBoostPercent%".toWesternDigits(),
-                        color = when {
-                          isMutedBoost -> AppColors.Danger
-                          isBoostActive || isVolumeSliderFocused -> AppColors.Accent
-                          else -> AppColors.TextPrimary
-                        },
-                        fontSize = 12.5.sp,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        softWrap = false,
-                        modifier = Modifier.testTag("txt_player_bottom_volume_percent")
-                      )
-                    }
-                  }
-                }
-              }
-            }
-          }
-
-          // 2. Visible Aspect Ratio toggle button (ملاءمة / ملء / تكبير)
-          val aspectBtnInteraction = remember { MutableInteractionSource() }
-          val isAspectBtnFocused by aspectBtnInteraction.collectIsFocusedAsState()
-          Surface(
-            onClick = {
-              controllerAutoHideResetNonce += 1
-              showBottomVolumePopover = false
-              cycleResizeMode()
-            },
-            interactionSource = aspectBtnInteraction,
-            color = if (isAspectBtnFocused) AppColors.SurfaceAlt else AppColors.Surface.copy(alpha = 0.90f),
-            shape = AppRadius.ButtonShape,
-            border = BorderStroke(
-              width = if (isAspectBtnFocused) 2.dp else 1.dp,
-              color = if (isAspectBtnFocused) AppColors.Accent else AppColors.Border
-            ),
-            modifier = Modifier
-              .heightIn(min = 48.dp)
-              .focusable(interactionSource = aspectBtnInteraction)
-              .testTag("btn_player_bottom_aspect_ratio")
-          ) {
-            Row(
-              modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-              verticalAlignment = Alignment.CenterVertically,
-              horizontalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-              Icon(
-                imageVector = AppIcons.AspectRatio,
-                contentDescription = "أبعاد الصورة: ${resizeModeShortLabel(activeResizeMode)}",
-                tint = if (isAspectBtnFocused) AppColors.Accent else AppColors.TextPrimary,
-                modifier = Modifier.size(18.dp)
-              )
-              Text(
-                text = resizeModeShortLabel(activeResizeMode),
-                color = if (isAspectBtnFocused) AppColors.Accent else AppColors.TextPrimary,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Bold,
-                maxLines = 1,
-                softWrap = false
-              )
-            }
-          }
-
-          // 3. Fixed Next Episode button directly next to Settings Gear (hidden for movies or when no next episode exists)
-          if (hasNextEpisode) {
-            Surface(
-              onClick = {
-                controllerAutoHideResetNonce += 1
-                showBottomVolumePopover = false
-                showQuickAudioPanel = false
-                showGearSettingsMenu = false
-                onPlayNextEpisode()
-              },
-              interactionSource = nextEpBtnInteraction,
-              color = if (isNextEpBtnFocused) AppColors.SurfaceAlt else AppColors.Surface.copy(alpha = 0.90f),
-              shape = AppRadius.ButtonShape,
-              border = BorderStroke(
-                width = if (isNextEpBtnFocused) 2.dp else 1.dp,
-                color = if (isNextEpBtnFocused) AppColors.Accent else AppColors.Border
-              ),
-              modifier = Modifier
-                .size(48.dp)
-                .focusable(interactionSource = nextEpBtnInteraction)
-                .testTag("btn_player_bottom_next_episode")
-            ) {
-              Box(contentAlignment = Alignment.Center) {
-                Icon(
-                  imageVector = Icons.Default.SkipNext,
-                  contentDescription = "الحلقة التالية",
-                  tint = AppColors.Accent,
-                  modifier = Modifier.size(22.dp)
-                )
-              }
-            }
-          }
-
-          // 4. Settings Gear button
-          Surface(
-            onClick = {
-              showBottomVolumePopover = false
-              showQuickAudioPanel = false
-              showGearSettingsMenu = true
-              try {
-                playerViewRef?.hideController()
-              } catch (_: Throwable) {}
-            },
-            interactionSource = gearBtnInteraction,
-            color = if (isGearBtnFocused) AppColors.SurfaceAlt else AppColors.Surface.copy(alpha = 0.90f),
-            shape = AppRadius.ButtonShape,
-            border = BorderStroke(
-              width = if (isGearBtnFocused) 2.dp else 1.dp,
-              color = if (isGearBtnFocused) AppColors.Accent else AppColors.Border
-            ),
-            modifier = Modifier
-              .size(48.dp)
-              .focusable(interactionSource = gearBtnInteraction)
-              .testTag("btn_player_bottom_settings")
-          ) {
-            Box(contentAlignment = Alignment.Center) {
-              Icon(
-                imageVector = AppIcons.Settings,
-                contentDescription = "إعدادات المشغل",
-                tint = if (isGearBtnFocused) AppColors.Accent else AppColors.TextPrimary,
-                modifier = Modifier.size(21.dp)
-              )
-            }
-          }
-
-          // 5. Fullscreen toggle button
-          Surface(
-            onClick = {
-              controllerAutoHideResetNonce += 1
-              showBottomVolumePopover = false
-              onToggleFullscreen()
-            },
-            interactionSource = fullscreenBtnInteraction,
-            color = if (isFullscreenBtnFocused) AppColors.SurfaceAlt else AppColors.Surface.copy(alpha = 0.90f),
-            shape = AppRadius.ButtonShape,
-            border = BorderStroke(
-              width = if (isFullscreenBtnFocused) 2.dp else 1.dp,
-              color = if (isFullscreenBtnFocused) AppColors.Accent else AppColors.Border
-            ),
-            modifier = Modifier
-              .size(48.dp)
-              .focusable(interactionSource = fullscreenBtnInteraction)
-              .testTag("btn_player_bottom_fullscreen")
-          ) {
-            Box(contentAlignment = Alignment.Center) {
-              Icon(
-                imageVector = if (isFullscreen) AppIcons.Minimize else AppIcons.Maximize,
-                contentDescription = if (isFullscreen) "تصغير الشاشة" else "ملء الشاشة",
-                tint = if (isFullscreenBtnFocused) AppColors.Accent else AppColors.TextPrimary,
-                modifier = Modifier.size(21.dp)
-              )
-            }
-          }
         }
       }
     }
