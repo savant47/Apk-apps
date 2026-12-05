@@ -943,7 +943,7 @@ fun MainScreen(
   // CRITICAL FOR 1GB RAM TV STICKS (SDK 28): NEVER call WebSettings.getDefaultUserAgent(context)
   // on startup — it synchronously boots the entire Chromium WebView engine (~180MB RAM + 15-60s freeze)!
   val cleanAndroidChromeUa = remember {
-    "Mozilla/5.0 (Linux; Android ${Build.VERSION.RELEASE ?: "13"}; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Mobile Safari/537.36"
+    "Mozilla/5.0 (Linux; Android ${Build.VERSION.RELEASE ?: "13"}; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Mobile Safari/537.36"
   }
   var resolvedAndroidWebViewUa by remember { mutableStateOf(cleanAndroidChromeUa) }
   val desktopChromeUa =
@@ -3078,11 +3078,7 @@ fun MainScreen(
               }
 
               val nativeUa = try {
-                WebSettings.getDefaultUserAgent(ctx)
-                  .replace("; wv)", ")")
-                  .replace("Version/4.0 ", "")
-                  .takeIf { it.isNotBlank() }
-                  ?: cleanAndroidChromeUa
+                SearchAndSubtitlesService.resolveSharedChromeUserAgent(ctx)
               } catch (_: Throwable) {
                 cleanAndroidChromeUa
               }
@@ -3400,7 +3396,18 @@ fun MainScreen(
                     combined.contains("mapple") ||
                     combined.contains("cloudflare") ||
                     combined.contains("challenges.cloudflare.com") ||
+                    combined.contains("faselhdcdn") ||
                     combined.contains("gstatic")
+                }
+
+                private fun isFaselOrCloudflareNativeBypass(uri: Uri?): Boolean {
+                  val urlLower = uri?.toString()?.lowercase().orEmpty()
+                  val host = uri?.host?.lowercase().orEmpty()
+                  return urlLower.contains("/cdn-cgi/") ||
+                    host.contains("challenges.cloudflare.com") ||
+                    host.contains("cloudflare") ||
+                    host.contains("faselhdcdn.com") ||
+                    urlLower.contains("turnstile")
                 }
 
                 override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean =
@@ -3454,6 +3461,9 @@ fun MainScreen(
                   baseTvWebClient.onRenderProcessGone(view, detail)
 
                 override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
+                  if (isFaselOrCloudflareNativeBypass(request?.url)) {
+                    return null
+                  }
                   if (shouldBypassHeavyAssetBlocker(request?.url)) {
                     return null
                   }
@@ -3463,6 +3473,9 @@ fun MainScreen(
                 @Deprecated("Deprecated in Java")
                 override fun shouldInterceptRequest(view: WebView?, url: String?): WebResourceResponse? {
                   val parsedUri = try { if (!url.isNullOrBlank()) Uri.parse(url) else null } catch (_: Exception) { null }
+                  if (isFaselOrCloudflareNativeBypass(parsedUri)) {
+                    return null
+                  }
                   if (shouldBypassHeavyAssetBlocker(parsedUri)) {
                     return null
                   }

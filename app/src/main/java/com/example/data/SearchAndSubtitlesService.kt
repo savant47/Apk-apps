@@ -150,27 +150,9 @@ class SearchAndSubtitlesService {
     }
   }
 
-  @Volatile
-  private var cachedWebViewCleanUa: String? = null
-
   private fun resolveFaselHdUserAgent(
     context: Context? = com.example.AppRuntimeMemoryGuard.appContext
-  ): String {
-    cachedWebViewCleanUa?.let { return it }
-    if (context != null) {
-      try {
-        val nativeUa = android.webkit.WebSettings.getDefaultUserAgent(context)
-          .replace("; wv)", ")")
-          .replace("Version/4.0 ", "")
-          .trim()
-        if (nativeUa.isNotBlank()) {
-          cachedWebViewCleanUa = nativeUa
-          return nativeUa
-        }
-      } catch (_: Throwable) {}
-    }
-    return desktopUserAgent
-  }
+  ): String = resolveSharedChromeUserAgent(context)
 
   private val headlessWebViewMutex = kotlinx.coroutines.sync.Mutex()
 
@@ -178,23 +160,74 @@ class SearchAndSubtitlesService {
   private var sharedHeadlessWebView: android.webkit.WebView? = null
 
   @Volatile
+  private var sharedHeadlessContainer: android.widget.FrameLayout? = null
+
+  @Volatile
   private var headlessTrimRegistered: Boolean = false
 
   private fun destroySharedHeadlessWebViewSafely() {
-    val wv = sharedHeadlessWebView ?: return
+    val wv = sharedHeadlessWebView
+    val container = sharedHeadlessContainer
     sharedHeadlessWebView = null
+    sharedHeadlessContainer = null
     try {
-      wv.webChromeClient = null
-      wv.webViewClient = com.example.tv.SafeTeardownWebViewClient
-      wv.stopLoading()
-      wv.onPause()
-      wv.removeAllViews()
-      wv.post {
-        try {
-          wv.destroy()
-        } catch (_: Throwable) {}
+      if (wv != null) {
+        wv.webChromeClient = null
+        wv.webViewClient = com.example.tv.SafeTeardownWebViewClient
+        wv.stopLoading()
+        wv.onPause()
+        (wv.parent as? android.view.ViewGroup)?.removeView(wv)
+        wv.removeAllViews()
+        wv.post {
+          try {
+            wv.destroy()
+          } catch (_: Throwable) {}
+        }
+      }
+      if (container != null) {
+        (container.parent as? android.view.ViewGroup)?.removeView(container)
+        container.removeAllViews()
       }
     } catch (_: Throwable) {}
+  }
+
+  private fun attachHeadlessWebViewOffscreen(appCtx: Context, wv: android.webkit.WebView) {
+    com.example.AppRuntimeMemoryGuard.onBeforeActivityDestroy = {
+      destroySharedHeadlessWebViewSafely()
+    }
+    val decorView = com.example.AppRuntimeMemoryGuard.getForegroundActivity()
+      ?.window
+      ?.decorView as? android.view.ViewGroup
+    if (decorView != null) {
+      val container = (sharedHeadlessContainer ?: android.widget.FrameLayout(appCtx).also {
+        sharedHeadlessContainer = it
+      }).apply {
+        visibility = android.view.View.VISIBLE
+        alpha = 0.01f
+        translationX = -10_000f
+        isFocusable = false
+        isFocusableInTouchMode = false
+        isClickable = false
+        descendantFocusability = android.view.ViewGroup.FOCUS_BLOCK_DESCENDANTS
+        importantForAccessibility = android.view.View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+      }
+      wv.visibility = android.view.View.VISIBLE
+      wv.isFocusable = false
+      wv.isFocusableInTouchMode = false
+      if (wv.parent !== container) {
+        (wv.parent as? android.view.ViewGroup)?.removeView(wv)
+        container.addView(wv, android.widget.FrameLayout.LayoutParams(1280, 720))
+      }
+      if (container.parent !== decorView) {
+        (container.parent as? android.view.ViewGroup)?.removeView(container)
+        decorView.addView(container, android.view.ViewGroup.LayoutParams(1280, 720))
+      }
+    } else {
+      val wSpec = android.view.View.MeasureSpec.makeMeasureSpec(1280, android.view.View.MeasureSpec.EXACTLY)
+      val hSpec = android.view.View.MeasureSpec.makeMeasureSpec(720, android.view.View.MeasureSpec.EXACTLY)
+      wv.measure(wSpec, hSpec)
+      wv.layout(0, 0, 1280, 720)
+    }
   }
 
   private fun ensureHeadlessMemoryTrimObserver() {
@@ -213,6 +246,15 @@ class SearchAndSubtitlesService {
         }
       }
     } catch (_: Throwable) {}
+  }
+
+  private fun isFaselOrCloudflareChallengeResource(urlLower: String, host: String): Boolean {
+    return urlLower.contains("/cdn-cgi/") ||
+      host.contains("challenges.cloudflare.com") ||
+      host.contains("cloudflare") ||
+      host.contains("faselhdcdn.com") ||
+      urlLower.contains("turnstile") ||
+      urlLower.contains("challenge")
   }
 
   private suspend fun fetchRenderedHtmlViaHeadlessWebView(
@@ -236,12 +278,6 @@ class SearchAndSubtitlesService {
               created.setRendererPriorityPolicy(android.webkit.WebView.RENDERER_PRIORITY_IMPORTANT, false)
             } catch (_: Throwable) {}
           }
-          try {
-            val wSpec = android.view.View.MeasureSpec.makeMeasureSpec(1280, android.view.View.MeasureSpec.EXACTLY)
-            val hSpec = android.view.View.MeasureSpec.makeMeasureSpec(720, android.view.View.MeasureSpec.EXACTLY)
-            created.measure(wSpec, hSpec)
-            created.layout(0, 0, 1280, 720)
-          } catch (_: Throwable) {}
 
           created.settings.apply {
             javaScriptEnabled = true
@@ -258,11 +294,6 @@ class SearchAndSubtitlesService {
             mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
             cacheMode = android.webkit.WebSettings.LOAD_DEFAULT
           }
-          try {
-            val cm = android.webkit.CookieManager.getInstance()
-            cm.setAcceptCookie(true)
-            cm.setAcceptThirdPartyCookies(created, true)
-          } catch (_: Throwable) {}
 
           created.webChromeClient = object : android.webkit.WebChromeClient() {
             override fun onCreateWindow(
@@ -276,42 +307,67 @@ class SearchAndSubtitlesService {
         }
 
         try {
+          if (wv.settings.userAgentString != webViewUa) {
+            wv.settings.userAgentString = webViewUa
+          }
+          val cm = android.webkit.CookieManager.getInstance()
+          cm.setAcceptCookie(true)
+          cm.setAcceptThirdPartyCookies(wv, true)
+        } catch (_: Throwable) {}
+
+        try {
+          attachHeadlessWebViewOffscreen(appCtx, wv)
+        } catch (_: Throwable) {}
+
+        try {
           wv.stopLoading()
           wv.onResume()
         } catch (_: Throwable) {}
 
         wv.webViewClient = object : android.webkit.WebViewClient() {
+          private fun interceptIfNeeded(urlLower: String, host: String): android.webkit.WebResourceResponse? {
+            if (isFaselOrCloudflareChallengeResource(urlLower, host)) {
+              return null
+            }
+            val pathOnly = urlLower.substringBefore('?').substringBefore('#')
+            if (pathOnly.endsWith(".mp4") ||
+                pathOnly.endsWith(".m3u8") ||
+                pathOnly.endsWith(".ts") ||
+                host.contains("doubleclick") ||
+                host.contains("googlesyndication") ||
+                host.contains("adsterra") ||
+                host.contains("popads") ||
+                host.contains("propeller") ||
+                host.contains("histats") ||
+                host.contains("yandex")
+            ) {
+              return android.webkit.WebResourceResponse(
+                "text/plain",
+                "UTF-8",
+                java.io.ByteArrayInputStream(ByteArray(0))
+              )
+            }
+            return null
+          }
+
+          @Deprecated("Deprecated in Java")
+          override fun shouldInterceptRequest(
+            view: android.webkit.WebView?,
+            url: String?
+          ): android.webkit.WebResourceResponse? {
+            val reqUrl = url?.lowercase() ?: return null
+            val host = try { Uri.parse(url).host?.lowercase().orEmpty() } catch (_: Throwable) { "" }
+            return interceptIfNeeded(reqUrl, host)
+          }
+
           override fun shouldInterceptRequest(
             view: android.webkit.WebView?,
             request: android.webkit.WebResourceRequest?
           ): android.webkit.WebResourceResponse? {
-            val reqUrl = request?.url?.toString()?.lowercase() ?: return null
-            val host = request.url?.host?.lowercase().orEmpty()
-            val isCfOrTurnstile = host.contains("cloudflare") ||
-              reqUrl.contains("/cdn-cgi/") ||
-              reqUrl.contains("turnstile") ||
-              reqUrl.contains("challenge")
-            if (!isCfOrTurnstile) {
-              val pathOnly = reqUrl.substringBefore('?').substringBefore('#')
-              if (pathOnly.endsWith(".mp4") ||
-                  pathOnly.endsWith(".m3u8") ||
-                  pathOnly.endsWith(".ts") ||
-                  host.contains("doubleclick") ||
-                  host.contains("googlesyndication") ||
-                  host.contains("adsterra") ||
-                  host.contains("popads") ||
-                  host.contains("propeller") ||
-                  host.contains("histats") ||
-                  host.contains("yandex")
-              ) {
-                return android.webkit.WebResourceResponse(
-                  "text/plain",
-                  "UTF-8",
-                  java.io.ByteArrayInputStream(ByteArray(0))
-                )
-              }
-            }
-            return super.shouldInterceptRequest(view, request)
+            val uri = request?.url ?: return null
+            val reqUrl = uri.toString().lowercase()
+            val host = uri.host?.lowercase().orEmpty()
+            return interceptIfNeeded(reqUrl, host)
           }
 
           override fun onPageStarted(
@@ -324,6 +380,9 @@ class SearchAndSubtitlesService {
 
           override fun onPageFinished(view: android.webkit.WebView?, url: String?) {
             pageFinished = true
+            try {
+              android.webkit.CookieManager.getInstance().flush()
+            } catch (_: Throwable) {}
           }
 
           override fun onReceivedSslError(
@@ -348,11 +407,16 @@ class SearchAndSubtitlesService {
             if (sharedHeadlessWebView === view) {
               sharedHeadlessWebView = null
             }
+            val container = sharedHeadlessContainer
+            sharedHeadlessContainer = null
             try {
               view?.webChromeClient = null
               view?.webViewClient = com.example.tv.SafeTeardownWebViewClient
+              (view?.parent as? android.view.ViewGroup)?.removeView(view)
               view?.removeAllViews()
               view?.destroy()
+              (container?.parent as? android.view.ViewGroup)?.removeView(container)
+              container?.removeAllViews()
             } catch (_: Throwable) {}
             return true
           }
@@ -1217,10 +1281,10 @@ class SearchAndSubtitlesService {
     val requestUrl = normalizeHttpUrlForFetch(targetUrl)
     val baseOrigin = extractOrigin(requestUrl, "https://www.faselhd.cc")
     val effectiveReferer = normalizeHttpUrlForFetch(refererUrl.ifBlank { "$baseOrigin/" })
-    val httpUa = if (com.example.AppRuntimeMemoryGuard.hasWebViewBeenCreated) {
+    val httpUa = if (cachedWebViewCleanUa != null || com.example.AppRuntimeMemoryGuard.hasWebViewBeenCreated) {
       resolveFaselHdUserAgent()
     } else {
-      desktopUserAgent
+      modernMobileChromeUa
     }
     var needsWebViewFallback = false
 
@@ -1410,7 +1474,7 @@ class SearchAndSubtitlesService {
 
       AppDiagnosticsLogger.log(
         "FaselHD",
-        "Search '$cleanQuery' returned ${results.size} result(s)"
+        "Search '$cleanQuery' (${maskUrl(searchUrl)}) returned ${results.size} result(s)"
       )
     } catch (e: Exception) {
       AppDiagnosticsLogger.log("FaselHD", "Search failed for '$cleanQuery': ${e.message}", isError = true)
@@ -1493,8 +1557,10 @@ class SearchAndSubtitlesService {
       val query = uri.query.orEmpty()
       val maskedPath = if (path.length > 40) path.substring(0, 40) + "...[MASKED]" else path
       val queryPart = if (query.isNotBlank()) {
-        val qVal = query.substringAfter("q=").substringBefore("&")
-        if (qVal.isNotBlank()) "?q=$qVal" else ""
+        val params = query.split("&").filter { it.isNotBlank() }
+        val primaryParam = params.firstOrNull { it.startsWith("q=") }
+          ?: params.firstOrNull { it.startsWith("s=") }
+        if (primaryParam != null) "?$primaryParam" else ""
       } else ""
       "$scheme://$host$maskedPath$queryPart"
     } catch (_: Exception) {
@@ -5616,6 +5682,40 @@ class SearchAndSubtitlesService {
   companion object {
     @Volatile
     private var sslInstalled = false
+
+    @Volatile
+    private var cachedWebViewCleanUa: String? = null
+
+    private val modernMobileChromeUa: String
+      get() = "Mozilla/5.0 (Linux; Android ${android.os.Build.VERSION.RELEASE ?: "13"}; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Mobile Safari/537.36"
+
+    fun resolveSharedChromeUserAgent(context: Context? = com.example.AppRuntimeMemoryGuard.appContext): String {
+      cachedWebViewCleanUa?.let { return it }
+      if (context != null) {
+        try {
+          val rawUa = android.webkit.WebSettings.getDefaultUserAgent(context)
+          val chromeMajor = Regex("Chrome/(\\d+)")
+            .find(rawUa)
+            ?.groupValues
+            ?.getOrNull(1)
+            ?.toIntOrNull()
+            ?: 0
+          val cleanNative = rawUa
+            .replace("; wv)", ")")
+            .replace("Version/4.0 ", "")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+          val chosen = if (chromeMajor >= 110 && cleanNative.isNotBlank()) {
+            cleanNative
+          } else {
+            modernMobileChromeUa
+          }
+          cachedWebViewCleanUa = chosen
+          return chosen
+        } catch (_: Throwable) {}
+      }
+      return modernMobileChromeUa
+    }
 
     private const val CIRCUIT_BREAKER_FAILURE_THRESHOLD = 2
     private const val CIRCUIT_BREAKER_COOLDOWN_MS = 10L * 60_000L

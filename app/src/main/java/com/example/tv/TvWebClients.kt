@@ -244,7 +244,8 @@ class TvWebViewClient(
       urlLower.contains("turnstile") ||
       urlLower.contains("/cdn-cgi/") ||
       host.contains("cloudflare") ||
-      host.contains("challenges.cloudflare.com")
+      host.contains("challenges.cloudflare.com") ||
+      host.contains("faselhdcdn.com")
     ) {
       return false
     }
@@ -585,12 +586,23 @@ class TvWebViewClient(
     return true
   }
 
+  private fun isFaselOrCloudflareNativeBypass(urlLower: String, host: String): Boolean {
+    return urlLower.contains("/cdn-cgi/") ||
+      host.contains("challenges.cloudflare.com") ||
+      host.contains("cloudflare") ||
+      host.contains("faselhdcdn.com") ||
+      urlLower.contains("turnstile")
+  }
+
   // Android 7 (Nougat API 24/25) legacy iframe shouldInterceptRequest overload
   @Deprecated("Deprecated in Java")
   override fun shouldInterceptRequest(view: WebView?, url: String?): WebResourceResponse? {
     if (url.isNullOrBlank()) return null
     val urlLower = url.lowercase()
     val host = try { Uri.parse(url).host?.lowercase() ?: "" } catch (_: Exception) { "" }
+    if (isFaselOrCloudflareNativeBypass(urlLower, host)) {
+      return null
+    }
     val pathOnly = urlLower.substringBefore('?').substringBefore('#')
     val isWrapperHtmlPage = pathOnly.contains("/video-embed-page") || pathOnly.endsWith(".html") || pathOnly.endsWith(".php")
     if (!isWrapperHtmlPage && (pathOnly.endsWith(".m3u8") || pathOnly.endsWith(".mp4") || urlLower.contains("videoplayback") || pathOnly.contains("/m3u8")) && !pathOnly.endsWith(".ts")) {
@@ -620,7 +632,7 @@ class TvWebViewClient(
         }
       }
     }
-    return super.shouldInterceptRequest(view, url)
+    return null
   }
 
   override fun shouldInterceptRequest(
@@ -632,6 +644,9 @@ class TvWebViewClient(
     val host = uri.host?.lowercase() ?: ""
 
     val urlLower = urlStr.lowercase()
+    if (isFaselOrCloudflareNativeBypass(urlLower, host)) {
+      return null
+    }
     val pathOnly = urlLower.substringBefore('?').substringBefore('#')
     val isWrapperHtmlPage = pathOnly.contains("/video-embed-page") || pathOnly.endsWith(".html") || pathOnly.endsWith(".php")
     if (!isWrapperHtmlPage && (pathOnly.endsWith(".m3u8") || pathOnly.endsWith(".mp4") || pathOnly.endsWith(".mpd") || urlLower.contains("videoplayback") || pathOnly.contains("/m3u8")) && !pathOnly.endsWith(".ts")) {
@@ -706,7 +721,7 @@ class TvWebViewClient(
       }
     }
 
-    return super.shouldInterceptRequest(view, request)
+    return null
   }
 
   override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
@@ -724,12 +739,14 @@ class TvWebViewClient(
     isCurrentlyOnLoginPage = urlLower.contains("/account/login") ||
       urlLower.contains("wp-login.php") ||
       urlLower.contains("/login/")
-    // Do not tamper with window.open/alert/confirm on Google Search, reCAPTCHA, or Cloudflare verification pages
+    // Do not tamper with window.open/fetch/XHR/CSP on Google Search, reCAPTCHA, Cloudflare verification, or FaselHD portal pages
     if (urlLower.contains("google.") ||
         urlLower.contains("gstatic.") ||
         urlLower.contains("recaptcha") ||
         urlLower.contains("hcaptcha") ||
         urlLower.contains("cloudflare") ||
+        urlLower.contains("turnstile") ||
+        (urlLower.contains("faselhd") && !urlLower.contains("video_player")) ||
         urlLower.contains("/sorry/")
     ) {
       return

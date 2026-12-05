@@ -31,6 +31,32 @@ object AppRuntimeMemoryGuard {
   @Volatile
   var appContext: android.content.Context? = null
 
+  @Volatile
+  private var foregroundActivityRef: java.lang.ref.WeakReference<android.app.Activity>? = null
+
+  @Volatile
+  var onBeforeActivityDestroy: (() -> Unit)? = null
+
+  fun setForegroundActivity(activity: android.app.Activity?) {
+    foregroundActivityRef = if (activity != null) java.lang.ref.WeakReference(activity) else null
+  }
+
+  fun clearForegroundActivity(activity: android.app.Activity) {
+    val current = foregroundActivityRef?.get()
+    if (current === activity) {
+      foregroundActivityRef = null
+    }
+  }
+
+  fun getForegroundActivity(): android.app.Activity? {
+    val act = foregroundActivityRef?.get() ?: return null
+    if (act.isFinishing || act.isDestroyed) {
+      foregroundActivityRef = null
+      return null
+    }
+    return act
+  }
+
   private val _memoryTrimEvents = MutableSharedFlow<Int>(extraBufferCapacity = 4)
   val memoryTrimEvents: SharedFlow<Int> = _memoryTrimEvents.asSharedFlow()
 

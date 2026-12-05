@@ -209,8 +209,23 @@ class TvPreferencesRepository(context: Context) {
         portal.displayNameArabic = savedAr
         portal.displayNameEnglish = savedEn
       }
-      portal.homeUrl = prefs.getString("${prefix}_home_url", portal.homeUrl) ?: portal.homeUrl
-      portal.searchBaseUrl = prefs.getString("${prefix}_search_url", portal.searchBaseUrl) ?: portal.searchBaseUrl
+      val loadedHomeUrl = prefs.getString("${prefix}_home_url", portal.homeUrl) ?: portal.homeUrl
+      val loadedSearchUrl = prefs.getString("${prefix}_search_url", portal.searchBaseUrl) ?: portal.searchBaseUrl
+      if (portal == StreamingPortal.FASEL_HD) {
+        val cleanHome = loadedHomeUrl.substringBefore("?").substringBefore("/main").trimEnd('/').ifBlank { "https://www.faselhd.cc" } + "/"
+        val cleanSearch = "${cleanHome.trimEnd('/')}/?s="
+        portal.homeUrl = cleanHome
+        portal.searchBaseUrl = cleanSearch
+        if (loadedHomeUrl != cleanHome || loadedSearchUrl != cleanSearch) {
+          prefs.edit()
+            .putString("${prefix}_home_url", cleanHome)
+            .putString("${prefix}_search_url", cleanSearch)
+            .apply()
+        }
+      } else {
+        portal.homeUrl = loadedHomeUrl
+        portal.searchBaseUrl = loadedSearchUrl
+      }
       portal.isEnabled = prefs.getBoolean("${prefix}_enabled", portal.isEnabled)
     }
   }

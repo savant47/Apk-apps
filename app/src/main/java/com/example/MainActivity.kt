@@ -90,11 +90,13 @@ class MainActivity : ComponentActivity(), KeyEventProvider {
         }
       }
     }
+    AppRuntimeMemoryGuard.setForegroundActivity(this)
     com.example.ui.installAndroid7AccessibilityCrashShield(window?.decorView)
   }
 
   override fun onResume() {
     super.onResume()
+    AppRuntimeMemoryGuard.setForegroundActivity(this)
     com.example.ui.installAndroid7AccessibilityCrashShield(window?.decorView)
     if (::repository.isInitialized) {
       applyDisplayMode(repository.getDisplayMode())
@@ -197,6 +199,10 @@ class MainActivity : ComponentActivity(), KeyEventProvider {
   }
 
   private fun releaseAllActiveGraphicsAndWebViews(root: View?) {
+    try {
+      AppRuntimeMemoryGuard.clearForegroundActivity(this)
+      AppRuntimeMemoryGuard.onBeforeActivityDestroy?.invoke()
+    } catch (_: Throwable) {}
     if (root == null) return
     val webViews = mutableListOf<WebView>()
     val playerViews = mutableListOf<PlayerView>()
@@ -260,6 +266,7 @@ class MainActivity : ComponentActivity(), KeyEventProvider {
     exitHandler.removeCallbacksAndMessages(null)
     keyEventCallback = null
     try {
+      AppRuntimeMemoryGuard.clearForegroundActivity(this)
       releaseAllActiveGraphicsAndWebViews(window?.decorView)
       System.gc()
     } catch (_: Throwable) {}
