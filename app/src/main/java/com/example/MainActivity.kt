@@ -245,7 +245,7 @@ class MainActivity : ComponentActivity(), KeyEventProvider {
       try {
         wv.stopLoading()
         wv.webChromeClient = null
-        wv.webViewClient = android.webkit.WebViewClient()
+        wv.webViewClient = com.example.tv.SafeTeardownWebViewClient
         wv.removeJavascriptInterface("AndroidTvBridge")
         wv.onPause()
         wv.visibility = View.GONE

@@ -54,6 +54,18 @@ object YacineHiddenWebViewScraper {
     try {
       var pageFinished = false
       webView = WebView(context.applicationContext).apply {
+        setLayerType(android.view.View.LAYER_TYPE_SOFTWARE, null)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+          try {
+            setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
+          } catch (_: Throwable) {}
+        }
+        try {
+          val wSpec = android.view.View.MeasureSpec.makeMeasureSpec(1280, android.view.View.MeasureSpec.EXACTLY)
+          val hSpec = android.view.View.MeasureSpec.makeMeasureSpec(720, android.view.View.MeasureSpec.EXACTLY)
+          measure(wSpec, hSpec)
+          layout(0, 0, 1280, 720)
+        } catch (_: Throwable) {}
         settings.apply {
           javaScriptEnabled = true
           domStorageEnabled = true
@@ -107,7 +119,7 @@ object YacineHiddenWebViewScraper {
             )
             try {
               view?.webChromeClient = null
-              view?.webViewClient = WebViewClient()
+              view?.webViewClient = com.example.tv.SafeTeardownWebViewClient
               view?.removeAllViews()
               view?.destroy()
             } catch (_: Throwable) {
@@ -162,7 +174,7 @@ object YacineHiddenWebViewScraper {
       if (wv != null) {
         try {
           wv.webChromeClient = null
-          wv.webViewClient = WebViewClient()
+          wv.webViewClient = com.example.tv.SafeTeardownWebViewClient
           wv.stopLoading()
           wv.onPause()
           wv.removeAllViews()

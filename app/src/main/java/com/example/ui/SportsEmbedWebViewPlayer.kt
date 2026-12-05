@@ -146,7 +146,7 @@ fun SportsEmbedWebViewPlayer(
       if (wv != null) {
         try {
           wv.webChromeClient = null
-          wv.webViewClient = WebViewClient()
+          wv.webViewClient = com.example.tv.SafeTeardownWebViewClient
           wv.stopLoading()
           wv.onPause()
           (wv.parent as? ViewGroup)?.removeView(wv)
@@ -178,6 +178,11 @@ fun SportsEmbedWebViewPlayer(
               ViewGroup.LayoutParams.MATCH_PARENT
             )
             setBackgroundColor(AndroidColor.BLACK)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+              try {
+                setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
+              } catch (_: Throwable) {}
+            }
 
             settings.apply {
               javaScriptEnabled = true
@@ -315,7 +320,7 @@ fun SportsEmbedWebViewPlayer(
                 )
                 try {
                   view?.webChromeClient = null
-                  view?.webViewClient = WebViewClient()
+                  view?.webViewClient = com.example.tv.SafeTeardownWebViewClient
                   val parent = view?.parent as? ViewGroup
                   parent?.removeView(view)
                   view?.removeAllViews()

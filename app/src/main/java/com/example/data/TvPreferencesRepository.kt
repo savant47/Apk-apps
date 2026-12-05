@@ -196,8 +196,19 @@ class TvPreferencesRepository(context: Context) {
   fun loadPortals() {
     for (portal in StreamingPortal.values()) {
       val prefix = "portal_${portal.id}"
-      portal.displayNameArabic = prefs.getString("${prefix}_name_ar", portal.displayNameArabic) ?: portal.displayNameArabic
-      portal.displayNameEnglish = prefs.getString("${prefix}_name_en", portal.displayNameEnglish) ?: portal.displayNameEnglish
+      val savedAr = prefs.getString("${prefix}_name_ar", portal.displayNameArabic) ?: portal.displayNameArabic
+      val savedEn = prefs.getString("${prefix}_name_en", portal.displayNameEnglish) ?: portal.displayNameEnglish
+      if (portal == StreamingPortal.FASEL_HD && savedAr == "فاصل إعلاني") {
+        portal.displayNameArabic = "Fasel hd"
+        portal.displayNameEnglish = "Fasel hd"
+        prefs.edit()
+          .putString("${prefix}_name_ar", "Fasel hd")
+          .putString("${prefix}_name_en", "Fasel hd")
+          .apply()
+      } else {
+        portal.displayNameArabic = savedAr
+        portal.displayNameEnglish = savedEn
+      }
       portal.homeUrl = prefs.getString("${prefix}_home_url", portal.homeUrl) ?: portal.homeUrl
       portal.searchBaseUrl = prefs.getString("${prefix}_search_url", portal.searchBaseUrl) ?: portal.searchBaseUrl
       portal.isEnabled = prefs.getBoolean("${prefix}_enabled", portal.isEnabled)

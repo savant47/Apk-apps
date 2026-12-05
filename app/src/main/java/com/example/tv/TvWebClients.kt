@@ -25,6 +25,23 @@ import java.net.URL
 import android.util.Log
 import com.example.data.AppDiagnosticsLogger
 
+/**
+ * Teardown-safe WebViewClient installed before WebView.destroy() so any late
+ * onRenderProcessGone callback during teardown returns true and never crashes the app.
+ */
+object SafeTeardownWebViewClient : WebViewClient() {
+  override fun onRenderProcessGone(
+    view: WebView?,
+    detail: android.webkit.RenderProcessGoneDetail?
+  ): Boolean {
+    try {
+      (view?.parent as? ViewGroup)?.removeView(view)
+      view?.removeAllViews()
+    } catch (_: Throwable) {}
+    return true
+  }
+}
+
 class TvWebChromeClient(
   private val fullscreenContainer: FrameLayout,
   private val onFullscreenChanged: (Boolean) -> Unit,
@@ -201,6 +218,10 @@ class TvWebViewClient(
   @Volatile
   private var isCurrentlyOnLoginPage: Boolean = false
 
+  private var faselCfWaitGeneration: Int = 0
+  private var faselCfWaitStartMs: Long = 0L
+  private var faselCfLoggedCleared: Boolean = false
+
   /**
    * In Extractor WebView mode (not General Browser mode), block images, stylesheets,
    * fonts, and analytics so only lightweight HTML/JS player scripts run (~80% less RAM/CPU).
@@ -314,6 +335,7 @@ class TvWebViewClient(
       val currentPageUrl = (view?.url ?: "").lowercase()
       val isCurrentlyOnStreamingPortal = currentPageUrl.contains("topcinema") ||
         currentPageUrl.contains("watchseries") ||
+        currentPageUrl.contains("faselhd") ||
         currentPageUrl.contains("laroza") ||
         currentPageUrl.contains("spacepowerfan") ||
         currentPageUrl.contains("flixer") ||
@@ -357,6 +379,8 @@ class TvWebViewClient(
     val clean = host.lowercase()
     return clean.contains("watchseries") ||
       clean.contains("topcinema") ||
+      clean.contains("faselhd") ||
+      clean.contains("scdns.io") ||
       clean.contains("fmovie") ||
       clean.contains("spacepowerfan") ||
       clean.contains("flixer") ||
@@ -539,7 +563,7 @@ class TvWebViewClient(
     view?.let { webView ->
       try {
         webView.webChromeClient = null
-        webView.webViewClient = WebViewClient()
+        webView.webViewClient = SafeTeardownWebViewClient
         webView.removeJavascriptInterface("AndroidTvBridge")
         webView.visibility = View.GONE
         val parent = webView.parent as? ViewGroup
@@ -624,6 +648,8 @@ class TvWebViewClient(
               map["Referer"] = "https://flixer.gd/"
             } else if (urlStr.contains("fmovie") || currentViewUrl.contains("fmovie")) {
               map["Referer"] = "https://ww.fmoviess.org/"
+            } else if (urlStr.contains("scdns.io") || urlStr.contains("faselhd") || currentViewUrl.contains("faselhd")) {
+              map["Referer"] = "https://www.faselhd.cc/"
             }
           }
           map.toMap()
@@ -686,6 +712,15 @@ class TvWebViewClient(
   override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
     super.onPageStarted(view, url, favicon)
     val urlLower = (url ?: "").lowercase()
+    if (urlLower.isNotBlank() &&
+      !urlLower.contains("faselhd") &&
+      !urlLower.contains("cloudflare") &&
+      !urlLower.contains("turnstile")
+    ) {
+      faselCfWaitGeneration++
+      faselCfWaitStartMs = 0L
+      faselCfLoggedCleared = false
+    }
     isCurrentlyOnLoginPage = urlLower.contains("/account/login") ||
       urlLower.contains("wp-login.php") ||
       urlLower.contains("/login/")
@@ -1057,9 +1092,29 @@ class TvWebViewClient(
       urlLower.contains("wp-login.php") ||
       urlLower.contains("/login/")
 
-    // Lightweight read-only human-check / down-page detector (never attempts to bypass or auto-solve any bot check)
-    if (!isGeneralBrowserMode() && !isCurrentlyOnLoginPage) {
-      val detectIssueJs = """
+    val isFaselHdPage = urlLower.contains("faselhd")
+
+    fun buildDetectIssueJs(suppressHumanCheckBridgeReport: Boolean): String {
+      val bridgeCallBlock = if (suppressHumanCheckBridgeReport) {
+        """
+            if (res && res !== 'HUMAN_CHECK' && window.AndroidTvBridge && typeof window.AndroidTvBridge.onServerIssueDetected === 'function') {
+              if (window.__asserLastIssueReported !== res + ':' + window.location.href) {
+                window.__asserLastIssueReported = res + ':' + window.location.href;
+                window.AndroidTvBridge.onServerIssueDetected(window.location.href, false, res);
+              }
+            }
+        """.trimIndent()
+      } else {
+        """
+            if (res && window.AndroidTvBridge && typeof window.AndroidTvBridge.onServerIssueDetected === 'function') {
+              if (window.__asserLastIssueReported !== res + ':' + window.location.href) {
+                window.__asserLastIssueReported = res + ':' + window.location.href;
+                window.AndroidTvBridge.onServerIssueDetected(window.location.href, res === 'HUMAN_CHECK', res);
+              }
+            }
+        """.trimIndent()
+      }
+      return """
         (function() {
           try {
             var checkDoc = function(doc) {
@@ -1104,26 +1159,11 @@ class TvWebViewClient(
                 } catch(e) {}
               }
             }
-            if (res && window.AndroidTvBridge && typeof window.AndroidTvBridge.onServerIssueDetected === 'function') {
-              if (window.__asserLastIssueReported !== res + ':' + window.location.href) {
-                window.__asserLastIssueReported = res + ':' + window.location.href;
-                window.AndroidTvBridge.onServerIssueDetected(window.location.href, res === 'HUMAN_CHECK', res);
-              }
-            }
+            $bridgeCallBlock
             return res;
           } catch(e) { return ''; }
         })();
       """.trimIndent()
-      try {
-        view?.evaluateJavascript(detectIssueJs) { rawResult ->
-          val clean = rawResult?.trim()?.removeSurrounding("\"") ?: ""
-          if (clean == "HUMAN_CHECK") {
-            onServerLoadIssueCallback?.invoke(url, true, "Cloudflare human verification required")
-          } else if (clean == "SOURCE_DOWN") {
-            onServerLoadIssueCallback?.invoke(url, false, "Server returned down/gateway error page")
-          }
-        }
-      } catch (_: Exception) {}
     }
 
     val isGoogleOrCaptchaOrGeneralWeb = urlLower.contains("google.") ||
@@ -1137,11 +1177,115 @@ class TvWebViewClient(
       isCurrentlyOnLoginPage ||
       isGeneralBrowserMode()
 
+    // Lightweight read-only human-check / down-page detector (never attempts to bypass or auto-solve any bot check)
+    if (!isGeneralBrowserMode() && !isCurrentlyOnLoginPage) {
+      val detectIssueJs = buildDetectIssueJs(suppressHumanCheckBridgeReport = isFaselHdPage)
+      try {
+        view?.evaluateJavascript(detectIssueJs) { rawResult ->
+          val clean = rawResult?.trim()?.removeSurrounding("\"") ?: ""
+          if (clean == "SOURCE_DOWN") {
+            if (isFaselHdPage) {
+              faselCfWaitGeneration++
+              faselCfWaitStartMs = 0L
+              faselCfLoggedCleared = false
+            }
+            onServerLoadIssueCallback?.invoke(url, false, "Server returned down/gateway error page")
+          } else if (clean == "HUMAN_CHECK" && isFaselHdPage) {
+            // Wait and re-check for up to 25 seconds instead of reporting a failure on FaselHD
+            if (faselCfWaitStartMs == 0L) {
+              faselCfWaitStartMs = System.currentTimeMillis()
+              faselCfLoggedCleared = false
+            }
+            faselCfWaitGeneration++
+            val activeGeneration = faselCfWaitGeneration
+            val recheckRunnable = object : Runnable {
+              override fun run() {
+                if (faselCfWaitGeneration != activeGeneration) return
+                val activeView = view ?: return
+                val currentViewUrl = activeView.url ?: url
+                if (!currentViewUrl.lowercase().contains("faselhd")) {
+                  faselCfWaitStartMs = 0L
+                  return
+                }
+                try {
+                  activeView.evaluateJavascript(buildDetectIssueJs(suppressHumanCheckBridgeReport = true)) { rawRecheck ->
+                    if (faselCfWaitGeneration != activeGeneration) return@evaluateJavascript
+                    val recheck = rawRecheck?.trim()?.removeSurrounding("\"") ?: ""
+                    when (recheck) {
+                      "" -> {
+                        if (!faselCfLoggedCleared) {
+                          faselCfLoggedCleared = true
+                          AppDiagnosticsLogger.log("FaselHD", "Cloudflare interstitial cleared on faselhd page")
+                        }
+                        faselCfWaitStartMs = 0L
+                        try {
+                          android.webkit.CookieManager.getInstance().flush()
+                        } catch (_: Exception) {}
+                        injectPlayerEnhancementsAndFinish(activeView, currentViewUrl)
+                      }
+                      "SOURCE_DOWN" -> {
+                        faselCfWaitStartMs = 0L
+                        onServerLoadIssueCallback?.invoke(currentViewUrl, false, "Server returned down/gateway error page")
+                      }
+                      else -> {
+                        val elapsed = System.currentTimeMillis() - faselCfWaitStartMs
+                        if (elapsed >= 25_000L) {
+                          faselCfWaitStartMs = 0L
+                          onServerLoadIssueCallback?.invoke(
+                            currentViewUrl,
+                            true,
+                            "Cloudflare human verification required (timed out after 25s)"
+                          )
+                        } else {
+                          activeView.postDelayed(this, 2_000L)
+                        }
+                      }
+                    }
+                  }
+                } catch (_: Exception) {
+                  faselCfWaitStartMs = 0L
+                }
+              }
+            }
+            view.postDelayed(recheckRunnable, 2_000L)
+          } else if (clean == "HUMAN_CHECK") {
+            onServerLoadIssueCallback?.invoke(url, true, "Cloudflare human verification required")
+          } else if (isFaselHdPage) {
+            if (faselCfWaitStartMs > 0L) {
+              faselCfWaitGeneration++
+              faselCfWaitStartMs = 0L
+              if (!faselCfLoggedCleared) {
+                faselCfLoggedCleared = true
+                AppDiagnosticsLogger.log("FaselHD", "Cloudflare interstitial cleared on faselhd page")
+              }
+            }
+            if (isGoogleOrCaptchaOrGeneralWeb) {
+              onPageFinishedCallback(url)
+            } else {
+              injectPlayerEnhancementsAndFinish(view, url)
+            }
+          }
+        }
+      } catch (_: Exception) {
+        if (isFaselHdPage) {
+          onPageFinishedCallback(url)
+        }
+      }
+    }
+
+    if (isFaselHdPage && !isGeneralBrowserMode() && !isCurrentlyOnLoginPage) {
+      return
+    }
+
     if (isGoogleOrCaptchaOrGeneralWeb) {
       onPageFinishedCallback(url)
       return
     }
 
+    injectPlayerEnhancementsAndFinish(view, url)
+  }
+
+  private fun injectPlayerEnhancementsAndFinish(view: WebView?, url: String) {
     val enhancePlayerJs = """
       (function() {
         if (window.__asserPlayerEnhanced) return;

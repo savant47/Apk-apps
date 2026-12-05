@@ -838,6 +838,7 @@ fun MainScreen(
   val inFlightScrapeKeyRef = remember { AtomicReference<String?>(null) }
   val lastResolvedScrapeKeyRef = remember { AtomicReference<String?>(null) }
   val lastWebViewLoadedKeyRef = remember { AtomicReference<String?>(null) }
+  val faselVisibleRescrapeUrlRef = remember { AtomicReference<String?>(null) }
   var activeEpisodeScrapeRequest by remember { mutableStateOf<EpisodeScrapeRequest?>(null) }
   var scrapeForceNonce by remember { mutableLongStateOf(0L) }
   var activeServerSelectionJob by remember { mutableStateOf<Job?>(null) }
@@ -967,6 +968,8 @@ fun MainScreen(
       lower.contains("vidrock") ||
       lower.contains("smashystream") ||
       lower.contains("mapple") ||
+      lower.contains("faselhd") ||
+      lower.contains("scdns") ||
       lower.contains("cloudflare") ||
       lower.contains("google.")
     return if (needsNativeAndroidUa) resolvedAndroidWebViewUa else desktopChromeUa
@@ -1060,13 +1063,17 @@ fun MainScreen(
     try {
       wv.stopLoading()
       wv.webChromeClient = null
-      wv.webViewClient = android.webkit.WebViewClient()
+      wv.webViewClient = com.example.tv.SafeTeardownWebViewClient
       wv.removeJavascriptInterface("AndroidTvBridge")
       wv.onPause()
       wv.visibility = View.GONE
       (wv.parent as? ViewGroup)?.removeView(wv)
       wv.removeAllViews()
-      wv.destroy()
+      wv.post {
+        try {
+          wv.destroy()
+        } catch (_: Throwable) {}
+      }
     } catch (_: Throwable) {}
   }
 
@@ -1441,7 +1448,8 @@ fun MainScreen(
         lowerTarget.contains("autoembed.") ||
         lowerTarget.contains("2embed.") ||
         lowerTarget.contains("multiembed.") ||
-        lowerTarget.contains("superembed.")
+        lowerTarget.contains("superembed.") ||
+        (lowerTarget.contains("faselhd") && lowerTarget.contains("video_player"))
 
     if (isDirectEmbed && !isStandaloneGlobalEmbed) {
       val cleanIframeHtml = """
@@ -1501,7 +1509,11 @@ fun MainScreen(
       )
     } else {
       val mutableHeaders = java.util.HashMap<String, String>()
-      mutableHeaders["Referer"] = refererOrigin
+      mutableHeaders["Referer"] = if (lowerTarget.contains("faselhd") && refererPage.startsWith("http")) {
+        refererPage
+      } else {
+        refererOrigin
+      }
       wv.loadUrl(cleanTargetUrl, mutableHeaders)
     }
   }
@@ -1779,6 +1791,7 @@ fun MainScreen(
     webViewStatusBannerMessage = null
     failedNativeStreamUrls.clear()
     failedServerEmbedUrls.clear()
+    faselVisibleRescrapeUrlRef.set(null)
     detectedVideoUrl = null
     detectedVideoHeaders = emptyMap()
     detectedVideoQualities = emptyList()
@@ -1910,7 +1923,7 @@ fun MainScreen(
     activeBackgroundPortalSearchJob?.cancel()
     activeBackgroundPortalSearchJob = scope.launch {
       isScrapingSeries = true
-      val allResults = withTimeoutOrNull(18_000L) {
+      val allResults = withTimeoutOrNull(24_000L) {
         searchService.searchAllPortals(cleanShow, mediaType = if (isMovie) "movie" else "tv")
       } ?: emptyMap()
       lastSearchQuery = cleanShow
@@ -1920,11 +1933,12 @@ fun MainScreen(
 
       val normalizedExcluded = excludeUrl.trim().trimEnd('/').lowercase()
       val isLegacyAndroidWebView = Build.VERSION.SDK_INT <= Build.VERSION_CODES.N_MR1
-      // Keep TopCinema #1 and Akwam #2 directly below TopCinema across portal ordering.
+      // Keep TopCinema #1, Akwam #2, and Fasel hd #3 directly under Akwam across portal ordering.
       val portalOrder = if (isLegacyAndroidWebView) {
         listOf(
           StreamingPortal.TOP_CINEMA,
           StreamingPortal.AKWAM,
+          StreamingPortal.FASEL_HD,
           StreamingPortal.LAROZA,
           preferredPortal,
           StreamingPortal.WATCH_SERIES
@@ -1933,6 +1947,7 @@ fun MainScreen(
         listOf(
           StreamingPortal.TOP_CINEMA,
           StreamingPortal.AKWAM,
+          StreamingPortal.FASEL_HD,
           preferredPortal,
           StreamingPortal.WATCH_SERIES,
           StreamingPortal.LAROZA
@@ -2108,8 +2123,9 @@ fun MainScreen(
 
     AppDiagnosticsLogger.recordBreadcrumb(context, "SCRAPE_START", "${req.portal.id}: ${req.targetUrl}")
     try {
-      // Hard 18s ceiling prevents infinite black-screen hangs on dead/rotated links (especially on Android 7 1GB RAM)
-      val scraped = withTimeoutOrNull(18_000L) {
+      // Allow slightly longer ceiling for FaselHD Cloudflare headless clearance while still bounded
+      val scrapeCeilingMs = if (req.portal == StreamingPortal.FASEL_HD) 30_000L else 24_000L
+      val scraped = withTimeoutOrNull(scrapeCeilingMs) {
         searchService.scrapeSeasonsAndEpisodes(
           pageUrl = req.targetUrl,
           portal = req.portal,
@@ -2152,12 +2168,28 @@ fun MainScreen(
       if (scraped == null) {
         AppDiagnosticsLogger.recordBreadcrumb(context, "SCRAPE_TIMEOUT", "${req.portal.id}: ${req.targetUrl}")
         isScrapingSeries = false
-        webViewStatusBannerMessage = "المصدر غير متاح حاليا"
-        Toast.makeText(
-          context,
-          "المصدر غير متاح حاليا",
-          Toast.LENGTH_LONG
-        ).show()
+        if (req.portal == StreamingPortal.FASEL_HD &&
+          req.autoLoadBestEmbed &&
+          req.targetUrl.startsWith("http") &&
+          !req.targetUrl.contains("?s=")
+        ) {
+          AppDiagnosticsLogger.log("FaselHD", "Headless scrape timed out - opening page in visible WebView fallback")
+          webViewStatusBannerMessage = "جاري التحقق من صفحة Fasel hd..."
+          loadServerIntoWebView(
+            targetWebView = webViewRef,
+            targetServerUrl = req.targetUrl,
+            isDirectEmbed = false,
+            portalRefererPageUrl = req.portal.homeUrl,
+            resetNativePlayer = true
+          )
+        } else {
+          webViewStatusBannerMessage = "المصدر غير متاح حاليا"
+          Toast.makeText(
+            context,
+            "المصدر غير متاح حاليا",
+            Toast.LENGTH_LONG
+          ).show()
+        }
         return@LaunchedEffect
       }
 
@@ -2351,8 +2383,24 @@ fun MainScreen(
         scraped.watchServers.isEmpty() &&
         scraped.bestCleanPlayerUrl.isBlank()
       ) {
-        webViewStatusBannerMessage = "المصدر غير متاح حاليا"
-        Toast.makeText(context, "المصدر غير متاح حاليا", Toast.LENGTH_LONG).show()
+        if (req.portal == StreamingPortal.FASEL_HD &&
+          req.autoLoadBestEmbed &&
+          req.targetUrl.startsWith("http") &&
+          !req.targetUrl.contains("?s=")
+        ) {
+          AppDiagnosticsLogger.log("FaselHD", "Headless scrape returned empty servers - opening page in visible WebView fallback")
+          webViewStatusBannerMessage = "جاري التحقق من صفحة Fasel hd..."
+          loadServerIntoWebView(
+            targetWebView = webViewRef,
+            targetServerUrl = req.targetUrl,
+            isDirectEmbed = false,
+            portalRefererPageUrl = req.portal.homeUrl,
+            resetNativePlayer = true
+          )
+        } else {
+          webViewStatusBannerMessage = "المصدر غير متاح حاليا"
+          Toast.makeText(context, "المصدر غير متاح حاليا", Toast.LENGTH_LONG).show()
+        }
       }
     } catch (t: Throwable) {
       if (isRequestStillCurrent()) {
@@ -2962,7 +3010,7 @@ fun MainScreen(
               setLayerType(View.LAYER_TYPE_NONE, null)
               if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 try {
-                  setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, true)
+                  setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
                 } catch (_: Throwable) {}
               }
 
@@ -3195,6 +3243,24 @@ fun MainScreen(
                         activeWatchPageUrl = StreamingPortal.sanitizePortalWatchUrl(url, detected)
                         val title = pageTitle.ifBlank { url }
                         repository.addHistory(title, activeWatchPageUrl, detected)
+                        if (detected == StreamingPortal.FASEL_HD &&
+                          seriesStructure.watchServers.isEmpty() &&
+                          !isScrapingSeries &&
+                          url.startsWith("http") &&
+                          !url.contains("?s=") &&
+                          faselVisibleRescrapeUrlRef.getAndSet(url) != url
+                        ) {
+                          AppDiagnosticsLogger.log("FaselHD", "Visible WebView loaded page - re-scraping seasons/episodes/servers")
+                          refreshSeriesSeasonsAndEpisodes(
+                            targetUrl = url,
+                            portal = StreamingPortal.FASEL_HD,
+                            titleHint = pageTitle,
+                            selectedSeasonNum = seriesStructure.selectedSeasonNumber.coerceAtLeast(1),
+                            selectedEpisodeNum = seriesStructure.currentEpisodeNumber,
+                            autoLoadBestEmbed = true,
+                            force = true
+                          )
+                        }
                       }
                     }
                     if (isWebPageMode || !webPlayableVideoDetected) {

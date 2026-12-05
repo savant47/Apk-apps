@@ -20,6 +20,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -95,15 +96,124 @@ class SearchAndSubtitlesService {
   @Volatile
   private var cachedCatalogTimestampMs: Long = 0L
 
+  private fun normalizeHttpUrlForFetch(rawUrl: String): String {
+    val trimmed = rawUrl.trim()
+    if (trimmed.isBlank()) return trimmed
+    var hasUnsafeChar = false
+    for (ch in trimmed) {
+      if (ch.code > 0x7F || ch == ' ') {
+        hasUnsafeChar = true
+        break
+      }
+    }
+    if (!hasUnsafeChar) return trimmed
+    return try {
+      val sb = StringBuilder(trimmed.length + 32)
+      for (ch in trimmed) {
+        when {
+          ch == ' ' -> sb.append("%20")
+          ch.code <= 0x7F -> sb.append(ch)
+          else -> {
+            val bytes = ch.toString().toByteArray(Charsets.UTF_8)
+            for (b in bytes) {
+              sb.append('%')
+              sb.append(String.format(java.util.Locale.US, "%02X", b.toInt() and 0xFF))
+            }
+          }
+        }
+      }
+      sb.toString()
+    } catch (_: Exception) {
+      trimmed
+    }
+  }
+
+  private fun extractHtmlTitleLower(html: String): String {
+    if (html.isBlank()) return ""
+    val m = Regex("<title[^>]*>(.*?)</title>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)).find(html)
+    return m?.groupValues?.getOrNull(1)
+      ?.replace(Regex("\\s+"), " ")
+      ?.trim()
+      ?.lowercase()
+      .orEmpty()
+  }
+
   private fun safeGetWebViewCookie(url: String): String {
     return try {
-      android.webkit.CookieManager.getInstance()?.getCookie(url).orEmpty()
+      val cm = android.webkit.CookieManager.getInstance() ?: return ""
+      val direct = cm.getCookie(url).orEmpty().trim()
+      if (direct.isNotBlank()) return direct
+      val origin = extractOrigin(url, "")
+      if (origin.isNotBlank()) cm.getCookie("$origin/").orEmpty().trim() else ""
     } catch (_: Throwable) {
       ""
     }
   }
 
+  @Volatile
+  private var cachedWebViewCleanUa: String? = null
+
+  private fun resolveFaselHdUserAgent(
+    context: Context? = com.example.AppRuntimeMemoryGuard.appContext
+  ): String {
+    cachedWebViewCleanUa?.let { return it }
+    if (context != null) {
+      try {
+        val nativeUa = android.webkit.WebSettings.getDefaultUserAgent(context)
+          .replace("; wv)", ")")
+          .replace("Version/4.0 ", "")
+          .trim()
+        if (nativeUa.isNotBlank()) {
+          cachedWebViewCleanUa = nativeUa
+          return nativeUa
+        }
+      } catch (_: Throwable) {}
+    }
+    return desktopUserAgent
+  }
+
   private val headlessWebViewMutex = kotlinx.coroutines.sync.Mutex()
+
+  @Volatile
+  private var sharedHeadlessWebView: android.webkit.WebView? = null
+
+  @Volatile
+  private var headlessTrimRegistered: Boolean = false
+
+  private fun destroySharedHeadlessWebViewSafely() {
+    val wv = sharedHeadlessWebView ?: return
+    sharedHeadlessWebView = null
+    try {
+      wv.webChromeClient = null
+      wv.webViewClient = com.example.tv.SafeTeardownWebViewClient
+      wv.stopLoading()
+      wv.onPause()
+      wv.removeAllViews()
+      wv.post {
+        try {
+          wv.destroy()
+        } catch (_: Throwable) {}
+      }
+    } catch (_: Throwable) {}
+  }
+
+  private fun ensureHeadlessMemoryTrimObserver() {
+    if (headlessTrimRegistered) return
+    headlessTrimRegistered = true
+    try {
+      kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + Dispatchers.Main.immediate).launch {
+        com.example.AppRuntimeMemoryGuard.memoryTrimEvents.collect { level ->
+          if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
+              level >= android.content.ComponentCallbacks2.TRIM_MEMORY_COMPLETE
+          ) {
+            if (!headlessWebViewMutex.isLocked) {
+              destroySharedHeadlessWebViewSafely()
+            }
+          }
+        }
+      }
+    } catch (_: Throwable) {}
+  }
 
   private suspend fun fetchRenderedHtmlViaHeadlessWebView(
     targetUrl: String,
@@ -112,28 +222,62 @@ class SearchAndSubtitlesService {
   ): String = headlessWebViewMutex.withLock {
     withContext(Dispatchers.Main) {
       val appCtx = com.example.AppRuntimeMemoryGuard.appContext ?: return@withContext ""
-      var webView: android.webkit.WebView? = null
+      ensureHeadlessMemoryTrimObserver()
       var pageFinished = false
+      var rendererGone = false
       var latestHtml = ""
       try {
         com.example.AppRuntimeMemoryGuard.hasWebViewBeenCreated = true
-        val wv = android.webkit.WebView(appCtx)
-        webView = wv
-        wv.setLayerType(android.view.View.LAYER_TYPE_SOFTWARE, null)
-        wv.settings.apply {
-          javaScriptEnabled = true
-          domStorageEnabled = true
-          loadsImagesAutomatically = true
-          blockNetworkImage = false
-          mediaPlaybackRequiresUserGesture = true
-          userAgentString = desktopUserAgent
-          mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
-          cacheMode = android.webkit.WebSettings.LOAD_NO_CACHE
+        val webViewUa = resolveFaselHdUserAgent(appCtx)
+        val wv = sharedHeadlessWebView ?: android.webkit.WebView(appCtx).also { created ->
+          created.setLayerType(android.view.View.LAYER_TYPE_SOFTWARE, null)
+          if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+            try {
+              created.setRendererPriorityPolicy(android.webkit.WebView.RENDERER_PRIORITY_IMPORTANT, false)
+            } catch (_: Throwable) {}
+          }
+          try {
+            val wSpec = android.view.View.MeasureSpec.makeMeasureSpec(1280, android.view.View.MeasureSpec.EXACTLY)
+            val hSpec = android.view.View.MeasureSpec.makeMeasureSpec(720, android.view.View.MeasureSpec.EXACTLY)
+            created.measure(wSpec, hSpec)
+            created.layout(0, 0, 1280, 720)
+          } catch (_: Throwable) {}
+
+          created.settings.apply {
+            javaScriptEnabled = true
+            domStorageEnabled = true
+            databaseEnabled = true
+            loadsImagesAutomatically = true
+            blockNetworkImage = false
+            useWideViewPort = true
+            loadWithOverviewMode = true
+            mediaPlaybackRequiresUserGesture = true
+            setSupportMultipleWindows(false)
+            javaScriptCanOpenWindowsAutomatically = false
+            userAgentString = webViewUa
+            mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+            cacheMode = android.webkit.WebSettings.LOAD_DEFAULT
+          }
+          try {
+            val cm = android.webkit.CookieManager.getInstance()
+            cm.setAcceptCookie(true)
+            cm.setAcceptThirdPartyCookies(created, true)
+          } catch (_: Throwable) {}
+
+          created.webChromeClient = object : android.webkit.WebChromeClient() {
+            override fun onCreateWindow(
+              view: android.webkit.WebView?,
+              isDialog: Boolean,
+              isUserGesture: Boolean,
+              resultMsg: android.os.Message?
+            ): Boolean = false
+          }
+          sharedHeadlessWebView = created
         }
+
         try {
-          val cm = android.webkit.CookieManager.getInstance()
-          cm.setAcceptCookie(true)
-          cm.setAcceptThirdPartyCookies(wv, true)
+          wv.stopLoading()
+          wv.onResume()
         } catch (_: Throwable) {}
 
         wv.webViewClient = object : android.webkit.WebViewClient() {
@@ -149,16 +293,9 @@ class SearchAndSubtitlesService {
               reqUrl.contains("challenge")
             if (!isCfOrTurnstile) {
               val pathOnly = reqUrl.substringBefore('?').substringBefore('#')
-              if (pathOnly.endsWith(".jpg") ||
-                  pathOnly.endsWith(".jpeg") ||
-                  pathOnly.endsWith(".png") ||
-                  pathOnly.endsWith(".webp") ||
-                  pathOnly.endsWith(".gif") ||
-                  pathOnly.endsWith(".woff") ||
-                  pathOnly.endsWith(".woff2") ||
-                  pathOnly.endsWith(".ttf") ||
-                  pathOnly.endsWith(".mp4") ||
+              if (pathOnly.endsWith(".mp4") ||
                   pathOnly.endsWith(".m3u8") ||
+                  pathOnly.endsWith(".ts") ||
                   host.contains("doubleclick") ||
                   host.contains("googlesyndication") ||
                   host.contains("adsterra") ||
@@ -177,6 +314,14 @@ class SearchAndSubtitlesService {
             return super.shouldInterceptRequest(view, request)
           }
 
+          override fun onPageStarted(
+            view: android.webkit.WebView?,
+            url: String?,
+            favicon: android.graphics.Bitmap?
+          ) {
+            pageFinished = false
+          }
+
           override fun onPageFinished(view: android.webkit.WebView?, url: String?) {
             pageFinished = true
           }
@@ -193,29 +338,40 @@ class SearchAndSubtitlesService {
             view: android.webkit.WebView?,
             detail: android.webkit.RenderProcessGoneDetail?
           ): Boolean {
+            rendererGone = true
             pageFinished = true
+            AppDiagnosticsLogger.log(
+              "HeadlessWebView",
+              "Renderer process gone during headless fetch for ${maskUrl(targetUrl)}",
+              isError = true
+            )
+            if (sharedHeadlessWebView === view) {
+              sharedHeadlessWebView = null
+            }
             try {
+              view?.webChromeClient = null
+              view?.webViewClient = com.example.tv.SafeTeardownWebViewClient
+              view?.removeAllViews()
               view?.destroy()
             } catch (_: Throwable) {}
-            if (webView === view) {
-              webView = null
-            }
             return true
           }
         }
 
+        val normalizedTargetUrl = normalizeHttpUrlForFetch(targetUrl)
         val headers = mutableMapOf(
           "Accept-Language" to "ar,en-US;q=0.9,en;q=0.8"
         )
         if (refererUrl.isNotBlank()) {
-          headers["Referer"] = refererUrl
+          headers["Referer"] = normalizeHttpUrlForFetch(refererUrl)
         }
-        wv.loadUrl(targetUrl, headers)
+        wv.loadUrl(normalizedTargetUrl, headers)
 
         val startMs = System.currentTimeMillis()
-        while (System.currentTimeMillis() - startMs < timeoutMs) {
+        while (System.currentTimeMillis() - startMs < timeoutMs && !rendererGone) {
           kotlinx.coroutines.delay(500L)
-          val activeWv = webView ?: break
+          if (rendererGone) break
+          val activeWv = sharedHeadlessWebView ?: break
           val snapshot = kotlinx.coroutines.suspendCancellableCoroutine<String> { cont ->
             try {
               activeWv.evaluateJavascript(
@@ -238,19 +394,45 @@ class SearchAndSubtitlesService {
             if (htmlBody.isNotBlank()) {
               latestHtml = htmlBody
               val lower = htmlBody.lowercase()
-              val hasCards = lower.contains("/film/") ||
+              val hasFaselMarkers = lower.contains("postdiv") ||
+                lower.contains("player_iframe") ||
+                lower.contains("seasondiv") ||
+                lower.contains("epall") ||
+                lower.contains("video_player")
+              val hasContentMarkers = hasFaselMarkers ||
+                lower.contains("wp-content") ||
+                lower.contains("wp-includes") ||
+                lower.contains("/film/") ||
                 lower.contains("/serie/") ||
                 lower.contains("/season/") ||
+                lower.contains("/seasons/") ||
                 lower.contains("/episode/") ||
+                lower.contains("/episodes/") ||
+                lower.contains("/movies/") ||
+                lower.contains("/series/") ||
                 lower.contains("movieitem") ||
                 lower.contains("blockitem")
-              val isCfChallenge = pageTitle.contains("just a moment") ||
-                pageTitle.contains("cloudflare") ||
+              val hasChallengeTitle = pageTitle.contains("just a moment") ||
                 pageTitle.contains("attention required") ||
-                lower.contains("just a moment...") ||
+                pageTitle.contains("cloudflare") ||
+                pageTitle.contains("access denied")
+              val hasActiveChallengeDom = lower.contains("id=\"challenge-running\"") ||
+                lower.contains("id='challenge-running'") ||
+                lower.contains("id=\"challenge-form\"") ||
+                lower.contains("id='challenge-form'") ||
+                lower.contains("id=\"cf-challenge-running\"") ||
+                lower.contains("id='cf-challenge-running'") ||
+                lower.contains("window._cf_chl_opt") ||
                 lower.contains("cf-browser-verification") ||
-                lower.contains("/cdn-cgi/challenge-platform")
-              if ((!isCfChallenge && hasCards) || (pageFinished && !isCfChallenge && htmlBody.length > 1800)) {
+                lower.contains("checking your browser before accessing") ||
+                lower.contains("checking if the site connection is secure") ||
+                lower.contains("verify you are human")
+              val isCfChallenge = hasChallengeTitle ||
+                hasActiveChallengeDom ||
+                ((lower.contains("/cdn-cgi/challenge-platform") || lower.contains("cf-turnstile")) && !hasContentMarkers)
+              if ((!isCfChallenge && (hasFaselMarkers || (pageFinished && (hasContentMarkers || htmlBody.length > 4000)))) ||
+                (pageFinished && !isCfChallenge && htmlBody.length > 1800)
+              ) {
                 break
               }
             }
@@ -261,17 +443,14 @@ class SearchAndSubtitlesService {
         } catch (_: Throwable) {}
         latestHtml
       } catch (e: Throwable) {
-        AppDiagnosticsLogger.log("HeadlessWebView", "Headless fetch failed for $targetUrl: ${e.message}")
+        AppDiagnosticsLogger.log("HeadlessWebView", "Headless fetch failed for ${maskUrl(targetUrl)}: ${e.message}")
         latestHtml
       } finally {
-        try {
-          webView?.stopLoading()
-          webView?.loadUrl("about:blank")
-          webView?.clearHistory()
-          webView?.removeAllViews()
-          webView?.destroy()
-        } catch (_: Throwable) {}
-        webView = null
+        if (!rendererGone) {
+          try {
+            sharedHeadlessWebView?.stopLoading()
+          } catch (_: Throwable) {}
+        }
       }
     }
   }
@@ -650,6 +829,9 @@ class SearchAndSubtitlesService {
           StreamingPortal.WATCH_SERIES -> {
             try { searchWatchSeries(cleanQuery, normalizedMediaType) } catch (_: Exception) { emptyList() }
           }
+          StreamingPortal.FASEL_HD -> {
+            try { searchFaselHd(cleanQuery, normalizedMediaType) } catch (_: Exception) { emptyList() }
+          }
           StreamingPortal.LAROZA, StreamingPortal.PORTAL_5 -> emptyList()
         }
       }
@@ -967,6 +1149,288 @@ class SearchAndSubtitlesService {
     }
 
     results
+  }
+
+  private fun isFaselHdChallengeHtml(httpCode: Int, html: String): Boolean {
+    if (httpCode !in 200..299 || html.isBlank()) return true
+    val lower = html.lowercase()
+    val titleLower = extractHtmlTitleLower(html)
+
+    val hasFaselContent = lower.contains("postdiv") ||
+      lower.contains("player_iframe") ||
+      lower.contains("seasondiv") ||
+      lower.contains("epall") ||
+      lower.contains("video_player") ||
+      lower.contains("faselhd")
+    val hasWordPressOrPortalDom = hasFaselContent ||
+      lower.contains("wp-content") ||
+      lower.contains("wp-includes") ||
+      lower.contains("/episodes/") ||
+      lower.contains("/seasons/") ||
+      lower.contains("/movies/") ||
+      lower.contains("/series/") ||
+      lower.contains("<h1")
+
+    val hasChallengeTitle = titleLower.contains("just a moment") ||
+      titleLower.contains("attention required") ||
+      titleLower.contains("cloudflare") ||
+      titleLower.contains("access denied") ||
+      titleLower.contains("ddos-guard")
+    val hasActiveChallengeDom = lower.contains("id=\"challenge-running\"") ||
+      lower.contains("id='challenge-running'") ||
+      lower.contains("id=\"challenge-form\"") ||
+      lower.contains("id='challenge-form'") ||
+      lower.contains("id=\"cf-challenge-running\"") ||
+      lower.contains("id='cf-challenge-running'") ||
+      lower.contains("window._cf_chl_opt") ||
+      lower.contains("cf-browser-verification") ||
+      lower.contains("checking your browser before accessing") ||
+      lower.contains("checking if the site connection is secure")
+
+    if (hasChallengeTitle || hasActiveChallengeDom) {
+      // Only treat as real page if strong FaselHD DOM markers exist AND title isn't a challenge title
+      return !(hasFaselContent && !hasChallengeTitle && !lower.contains("id=\"challenge-form\""))
+    }
+
+    if (!hasWordPressOrPortalDom && (
+        lower.contains("/cdn-cgi/challenge-platform") ||
+          lower.contains("cf-turnstile") ||
+          lower.contains("just a moment") ||
+          lower.contains("attention required")
+      )
+    ) {
+      return true
+    }
+
+    if (hasWordPressOrPortalDom && html.length >= 4000) {
+      return false
+    }
+
+    return isCloudflareOrBlockedHtml(httpCode, html)
+  }
+
+  private suspend fun fetchFaselHdHtmlWithFallback(
+    targetUrl: String,
+    refererUrl: String = "https://www.faselhd.cc/"
+  ): Pair<String, String> {
+    if (!targetUrl.startsWith("http")) return "" to targetUrl
+    val requestUrl = normalizeHttpUrlForFetch(targetUrl)
+    val baseOrigin = extractOrigin(requestUrl, "https://www.faselhd.cc")
+    val effectiveReferer = normalizeHttpUrlForFetch(refererUrl.ifBlank { "$baseOrigin/" })
+    val httpUa = if (com.example.AppRuntimeMemoryGuard.hasWebViewBeenCreated) {
+      resolveFaselHdUserAgent()
+    } else {
+      desktopUserAgent
+    }
+    var needsWebViewFallback = false
+
+    try {
+      val cookieHeader = safeGetWebViewCookie(requestUrl)
+        .ifBlank { safeGetWebViewCookie(targetUrl) }
+        .ifBlank { safeGetWebViewCookie("$baseOrigin/") }
+      val reqBuilder = Request.Builder()
+        .url(requestUrl)
+        .header("User-Agent", httpUa)
+        .header("Referer", effectiveReferer)
+        .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8")
+        .header("Accept-Language", "ar,en-US;q=0.9,en;q=0.8")
+        .header("Upgrade-Insecure-Requests", "1")
+        .header("Sec-Fetch-Dest", "document")
+        .header("Sec-Fetch-Mode", "navigate")
+        .header("Sec-Fetch-Site", "same-origin")
+        .header("Sec-Fetch-User", "?1")
+      if (cookieHeader.isNotBlank()) {
+        reqBuilder.header("Cookie", cookieHeader)
+      }
+      fastScraperClient.newCall(reqBuilder.build()).execute().use { resp ->
+        val finalUrl = resp.request.url.toString().ifBlank { requestUrl }
+        val bodyStr = resp.body?.string().orEmpty()
+        if (!isFaselHdChallengeHtml(resp.code, bodyStr)) {
+          return bodyStr to finalUrl
+        }
+        needsWebViewFallback = true
+        AppDiagnosticsLogger.log(
+          "FaselHD",
+          "Plain HTTP blocked/challenged (HTTP ${resp.code}, cookie=${cookieHeader.isNotBlank()}) on ${maskUrl(targetUrl)} - falling back to headless WebView"
+        )
+      }
+    } catch (e: Exception) {
+      needsWebViewFallback = true
+      AppDiagnosticsLogger.log(
+        "FaselHD",
+        "Plain HTTP error on ${maskUrl(targetUrl)} (${e.message}) - falling back to headless WebView"
+      )
+    }
+
+    if (needsWebViewFallback) {
+      val renderedHtml = fetchRenderedHtmlViaHeadlessWebView(
+        targetUrl = requestUrl,
+        refererUrl = effectiveReferer,
+        timeoutMs = 22_000L
+      )
+      if (renderedHtml.isNotBlank() && !isFaselHdChallengeHtml(200, renderedHtml)) {
+        return renderedHtml to requestUrl
+      }
+      val renderedTitle = extractHtmlTitleLower(renderedHtml).take(60)
+      val lowerRendered = renderedHtml.lowercase()
+      val hasWp = lowerRendered.contains("wp-content") || lowerRendered.contains("faselhd")
+      val hasChl = lowerRendered.contains("cf-turnstile") || lowerRendered.contains("challenge-form") || lowerRendered.contains("just a moment")
+      AppDiagnosticsLogger.log(
+        "FaselHD",
+        "Headless WebView did not clear challenge for ${maskUrl(targetUrl)} (len=${renderedHtml.length}, title='$renderedTitle', wp=$hasWp, chl=$hasChl)",
+        isError = true
+      )
+    }
+    return "" to requestUrl
+  }
+
+  private fun buildFaselHdFallbackQueries(query: String): List<String> {
+    val clean = query.trim().replace("’", "'").replace("‘", "'")
+    val variants = mutableListOf<String>()
+    // WordPress title search splits on apostrophes (e.g. "The Devil’s Hour" has "Devil" + "s", not "devils")
+    val withoutPossessive = clean
+      .replace(Regex("'s\\b", RegexOption.IGNORE_CASE), "")
+      .replace(Regex("\\b([a-zA-Z]{4,})s\\b"), "$1")
+      .replace(whitespaceRegex, " ")
+      .trim()
+    if (withoutPossessive.isNotBlank() && !withoutPossessive.equals(clean, ignoreCase = true)) {
+      variants.add(withoutPossessive)
+    }
+    val withoutLeadingThe = withoutPossessive.replace(Regex("^the\\s+", RegexOption.IGNORE_CASE), "").trim()
+    if (withoutLeadingThe.isNotBlank() && !withoutLeadingThe.equals(withoutPossessive, ignoreCase = true)) {
+      variants.add(withoutLeadingThe)
+    }
+    return variants.distinct()
+  }
+
+  private suspend fun searchFaselHd(query: String, mediaType: String? = null): List<SearchResultItem> = withContext(Dispatchers.IO) {
+    val cleanQuery = query.trim()
+    if (cleanQuery.isBlank()) return@withContext emptyList()
+
+    val baseOrigin = StreamingPortal.FASEL_HD.homeUrl
+      .substringBefore("?")
+      .substringBefore("/main")
+      .trimEnd('/')
+      .ifBlank { "https://www.faselhd.cc" }
+    val results = mutableListOf<SearchResultItem>()
+    val seenUrls = mutableSetOf<String>()
+
+    fun parseCardsFromHtml(html: String, resolvedUrl: String) {
+      val doc = Jsoup.parse(html, resolvedUrl)
+      val liveOrigin = extractOrigin(resolvedUrl, baseOrigin)
+      val cards = doc.select("div.postDiv, div[class*='postDiv']")
+
+      for (el in cards) {
+        if (results.size >= 24) break
+        val anchor = el.selectFirst("a[href]") ?: el.closest("a[href]") ?: continue
+        val rawHref = anchor.attr("href").trim()
+        if (rawHref.isBlank() || rawHref.startsWith("#") || rawHref.startsWith("javascript:")) continue
+
+        val absHref = anchor.absUrl("href")
+          .ifBlank { resolveRelativeUrl(liveOrigin, rawHref) }
+          .trim()
+        if (!absHref.startsWith("http") || !seenUrls.add(absHref)) continue
+
+        val title = cleanHtmlEntities(
+          el.selectFirst("div.h1, .h1, h1, h2, h3, .title")?.text()?.replace(whitespaceRegex, " ")?.trim().orEmpty()
+            .ifBlank { anchor.attr("title").trim() }
+            .ifBlank { el.selectFirst("img")?.attr("alt")?.trim().orEmpty() }
+        )
+        if (title.isBlank()) continue
+
+        val imgEl = el.selectFirst("img")
+        val rawPoster = imgEl?.attr("data-src")?.trim().orEmpty()
+          .ifBlank { imgEl?.attr("data-lazy-src")?.trim().orEmpty() }
+          .ifBlank { imgEl?.attr("src")?.trim().orEmpty() }
+        val absPoster = when {
+          rawPoster.startsWith("http") -> rawPoster
+          rawPoster.startsWith("//") -> "https:$rawPoster"
+          rawPoster.startsWith("/") -> resolveRelativeUrl(liveOrigin, rawPoster)
+          rawPoster.isNotBlank() -> resolveRelativeUrl(liveOrigin, rawPoster)
+          else -> "https://images.unsplash.com/photo-1489599849927-2ee91cede3ba?w=400&q=80"
+        }
+
+        val qualityText = cleanHtmlEntities(
+          el.selectFirst("span.quality")?.text()?.replace(whitespaceRegex, " ")?.trim().orEmpty()
+        )
+        val genresText = cleanHtmlEntities(
+          el.selectFirst("span.cat")?.text()?.replace(whitespaceRegex, " ")?.trim().orEmpty()
+        )
+        val rawImdb = cleanHtmlEntities(
+          el.selectFirst("span.pImdb")?.text()?.replace(whitespaceRegex, " ")?.trim().orEmpty()
+        )
+        val rating = Regex("([0-9]+(?:\\.[0-9]+)?)").find(rawImdb)?.groupValues?.get(1).orEmpty()
+
+        val decodedHref = try { java.net.URLDecoder.decode(absHref, "UTF-8") } catch (_: Exception) { absHref }
+        val lowerHref = decodedHref.lowercase()
+        val isSeries = lowerHref.contains("/seasons/") ||
+          lowerHref.contains("/series/") ||
+          lowerHref.contains("/episodes/") ||
+          qualityText.contains("موسم") ||
+          qualityText.contains("مواسم") ||
+          title.contains("مسلسل") ||
+          title.contains("الموسم")
+
+        val year = Regex("\\b(19|20)\\d{2}\\b").find(title)?.value.orEmpty()
+
+        results.add(
+          SearchResultItem(
+            id = "fasel_${seenUrls.size}_${absHref.hashCode()}",
+            title = title,
+            url = absHref,
+            portal = StreamingPortal.FASEL_HD,
+            posterUrl = absPoster,
+            type = if (isSeries) "مسلسل (Fasel hd)" else "فيلم (Fasel hd)",
+            year = year,
+            quality = qualityText.ifBlank { if (isSeries) "مسلسل" else "HD" },
+            description = genresText,
+            rating = rating.ifBlank { "8.2" }
+          )
+        )
+      }
+    }
+
+    try {
+      val searchUrl = StreamingPortal.FASEL_HD.buildSearchUrl(cleanQuery)
+      val (html, resolvedUrl) = fetchFaselHdHtmlWithFallback(searchUrl, "$baseOrigin/")
+      if (html.isBlank()) return@withContext emptyList()
+      parseCardsFromHtml(html, resolvedUrl)
+
+      // If Cloudflare succeeded and returned valid HTML with 0 matches (e.g. apostrophe mismatch like "devils hour" vs "The Devil’s Hour"), retry once with normalized query
+      if (results.isEmpty()) {
+        for (altQuery in buildFaselHdFallbackQueries(cleanQuery).take(1)) {
+          val altUrl = StreamingPortal.FASEL_HD.buildSearchUrl(altQuery)
+          val (altHtml, altResolved) = fetchFaselHdHtmlWithFallback(altUrl, resolvedUrl)
+          if (altHtml.isNotBlank()) {
+            parseCardsFromHtml(altHtml, altResolved)
+          }
+          if (results.isNotEmpty()) break
+        }
+      }
+
+      AppDiagnosticsLogger.log(
+        "FaselHD",
+        "Search '$cleanQuery' returned ${results.size} result(s)"
+      )
+    } catch (e: Exception) {
+      AppDiagnosticsLogger.log("FaselHD", "Search failed for '$cleanQuery': ${e.message}", isError = true)
+    }
+
+    when {
+      mediaType.equals("movie", ignoreCase = true) -> {
+        results.filter {
+          val l = it.url.lowercase()
+          l.contains("/movies/") || (!l.contains("/seasons/") && !l.contains("/series/") && !l.contains("/episodes/") && !it.type.contains("مسلسل"))
+        }
+      }
+      mediaType.equals("tv", ignoreCase = true) || mediaType.equals("series", ignoreCase = true) -> {
+        results.filter {
+          val l = it.url.lowercase()
+          l.contains("/seasons/") || l.contains("/series/") || l.contains("/episodes/") || it.type.contains("مسلسل")
+        }
+      }
+      else -> results
+    }
   }
 
   private fun fallbackTopCinemaResults(query: String): List<SearchResultItem> {
@@ -2128,6 +2592,325 @@ class SearchAndSubtitlesService {
     }
   }
 
+  private suspend fun scrapeFaselHdStructure(
+    pageUrl: String,
+    titleHint: String = "",
+    selectedSeasonNumber: Int = 1,
+    selectedEpisodeNumber: Int = 0
+  ): ScrapedSeriesStructure {
+    val cleanTitleHint = stripEpisodeAndSeasonSuffix(titleHint).ifBlank { titleHint.trim() }
+    val trimmedUrl = pageUrl.trim()
+    val baseOrigin = extractOrigin(trimmedUrl, "https://www.faselhd.cc")
+
+    // Never store or scrape /video_player?player_token=... as an HTML page; return it directly as embed
+    if (StreamingPortal.isEmbedIframeUrl(trimmedUrl)) {
+      return ScrapedSeriesStructure(
+        isSeries = false,
+        seriesTitle = cleanTitleHint,
+        currentSeason = selectedSeasonNumber.coerceAtLeast(1),
+        selectedSeasonNumber = selectedSeasonNumber.coerceAtLeast(1),
+        currentEpisodeNumber = selectedEpisodeNumber.coerceAtLeast(1),
+        watchServers = listOf(
+          ScrapedWatchServer(
+            id = "srv_1",
+            name = "سيرفر المشاهدة #01",
+            embedUrl = trimmedUrl,
+            qualityLabel = "Auto HD",
+            isDirectEmbed = true
+          )
+        ),
+        bestCleanPlayerUrl = trimmedUrl,
+        directStreamUrl = "",
+        directStreamReferer = "",
+        detectedQualities = emptyList()
+      )
+    }
+
+    val seasons = mutableListOf<ScrapedSeasonItem>()
+    val seenSeasonNums = mutableSetOf<Int>()
+    val episodes = mutableListOf<ScrapedEpisodeItem>()
+    val seenEpNums = mutableSetOf<Int>()
+    val watchServers = mutableListOf<ScrapedWatchServer>()
+    val seenServerUrls = mutableSetOf<String>()
+
+    var activeUrl = trimmedUrl
+    var (html, resolvedUrl) = fetchFaselHdHtmlWithFallback(activeUrl, "$baseOrigin/")
+    if (html.isBlank()) {
+      return ScrapedSeriesStructure(
+        isSeries = activeUrl.contains("/seasons/", true) || activeUrl.contains("/series/", true) || activeUrl.contains("/episodes/", true),
+        seriesTitle = cleanTitleHint,
+        currentSeason = selectedSeasonNumber.coerceAtLeast(1),
+        selectedSeasonNumber = selectedSeasonNumber.coerceAtLeast(1),
+        currentEpisodeNumber = selectedEpisodeNumber.coerceAtLeast(1)
+      )
+    }
+
+    var doc = Jsoup.parse(html, resolvedUrl)
+    activeUrl = resolvedUrl
+
+    // If a search URL (?s=...) was opened directly, pick the best matching postDiv item first
+    if (isArabicPortalSearchUrl(activeUrl)) {
+      val showTokens = extractNormalizedShowTokens(cleanTitleHint.ifBlank { activeUrl })
+      var bestItemUrl: String? = null
+      for (card in doc.select("div.postDiv")) {
+        val a = card.selectFirst("a[href]") ?: continue
+        val href = a.absUrl("href").ifBlank { resolveRelativeUrl(activeUrl, a.attr("href")) }.trim()
+        if (!href.startsWith("http")) continue
+        val cardTitle = card.selectFirst("div.h1")?.text()?.trim().orEmpty().ifBlank { a.attr("title").trim() }
+        if (bestItemUrl == null) bestItemUrl = href
+        if (showTokens.isEmpty() || matchesShowTokens("$cardTitle $href", showTokens)) {
+          bestItemUrl = href
+          break
+        }
+      }
+      if (!bestItemUrl.isNullOrBlank() && !isArabicPortalSearchUrl(bestItemUrl)) {
+        val (itemHtml, itemFinalUrl) = fetchFaselHdHtmlWithFallback(bestItemUrl, activeUrl)
+        if (itemHtml.isNotBlank()) {
+          activeUrl = itemFinalUrl
+          doc = Jsoup.parse(itemHtml, itemFinalUrl)
+        }
+      }
+    }
+
+    val onclickLocationRegex = Regex("""(?:window\.)?location(?:\.href)?\s*=\s*['"]([^'"]+)['"]""", RegexOption.IGNORE_CASE)
+    val quotedUrlRegex = Regex("""['"]((?:https?:)?//[^'"]+|/[^'"]*)['"]""")
+    fun sameNormalizedUrl(a: String, b: String): Boolean {
+      val na = try { java.net.URLDecoder.decode(a, "UTF-8") } catch (_: Exception) { a }
+      val nb = try { java.net.URLDecoder.decode(b, "UTF-8") } catch (_: Exception) { b }
+      return na.trim().trimEnd('/').equals(nb.trim().trimEnd('/'), ignoreCase = true)
+    }
+
+    var activeSeasonDivNumber: Int? = null
+    fun parseSeasonsFromDoc(sourceDoc: org.jsoup.nodes.Document, baseForDoc: String) {
+      for (seasonEl in sourceDoc.select("div.seasonDiv")) {
+        val onclickAttr = seasonEl.attr("onclick").trim()
+        val rawSeasonHref = onclickLocationRegex.find(onclickAttr)?.groupValues?.get(1)?.trim()
+          ?: quotedUrlRegex.find(onclickAttr)?.groupValues?.get(1)?.trim()
+          ?: seasonEl.selectFirst("a[href]")?.attr("href")?.trim().orEmpty()
+        if (rawSeasonHref.isBlank()) continue
+        val absSeasonUrl = resolveRelativeUrl(baseForDoc, rawSeasonHref).trim()
+        if (!absSeasonUrl.startsWith("http")) continue
+
+        val seasonLabel = cleanHtmlEntities(
+          seasonEl.selectFirst("div.title")?.text()?.replace(whitespaceRegex, " ")?.trim().orEmpty()
+            .ifBlank { seasonEl.text().replace(whitespaceRegex, " ").trim() }
+        )
+        val sNum = extractSeasonNumberFromText("$seasonLabel $absSeasonUrl")
+          ?: Regex("\\b([0-9]{1,2})\\b").find(seasonLabel)?.groupValues?.get(1)?.toIntOrNull()
+          ?: (seasons.size + 1)
+
+        if (seasonEl.hasClass("active") || sameNormalizedUrl(absSeasonUrl, baseForDoc)) {
+          activeSeasonDivNumber = sNum
+        }
+        if (seenSeasonNums.add(sNum)) {
+          seasons.add(
+            ScrapedSeasonItem(
+              seasonNumber = sNum,
+              title = seasonLabel.ifBlank { "الموسم $sNum" },
+              url = absSeasonUrl
+            )
+          )
+        }
+      }
+    }
+
+    parseSeasonsFromDoc(doc, activeUrl)
+
+    val initialH1 = cleanHtmlEntities(
+      doc.selectFirst("h1.title, h1[class*=title], .singleTitle h1, .h1, h1")?.text()?.replace(whitespaceRegex, " ")?.trim().orEmpty()
+    )
+    val decodedActiveUrl = try { java.net.URLDecoder.decode(activeUrl, "UTF-8") } catch (_: Exception) { activeUrl }
+    var effectiveSeasonNumber = when {
+      selectedSeasonNumber > 1 -> selectedSeasonNumber
+      activeSeasonDivNumber != null -> activeSeasonDivNumber!!
+      else -> extractSeasonNumberFromText("$decodedActiveUrl $initialH1") ?: 1
+    }
+
+    // If caller requested a specific season (e.g. Season 2+) and the loaded page is a different season, fetch that season first
+    val pageActualSeason = activeSeasonDivNumber ?: extractSeasonNumberFromText("$decodedActiveUrl $initialH1") ?: 1
+    if (selectedSeasonNumber > 1 && selectedSeasonNumber != pageActualSeason) {
+      val requestedSeasonItem = seasons.firstOrNull { it.seasonNumber == selectedSeasonNumber }
+      if (requestedSeasonItem != null && !sameNormalizedUrl(requestedSeasonItem.url, activeUrl)) {
+        val (sHtml, sFinalUrl) = fetchFaselHdHtmlWithFallback(requestedSeasonItem.url, activeUrl)
+        if (sHtml.isNotBlank()) {
+          activeUrl = sFinalUrl
+          doc = Jsoup.parse(sHtml, sFinalUrl)
+          parseSeasonsFromDoc(doc, activeUrl)
+          effectiveSeasonNumber = selectedSeasonNumber
+        }
+      }
+    }
+
+    fun parseEpisodesFromDoc(sourceDoc: org.jsoup.nodes.Document, baseForDoc: String) {
+      val epAnchors = sourceDoc.select("#epAll a[href*=/episodes/]")
+        .ifEmpty { sourceDoc.select("#epAll a[href], .epAll a[href*=/episodes/], .epAll a[href*=/episode/]") }
+        .ifEmpty { sourceDoc.select("div.epAll a[href], div[class*=ep] a[href*=/episodes/]") }
+      for ((idx, anchor) in epAnchors.withIndex()) {
+        val rawEpHref = anchor.attr("href").trim()
+        if (rawEpHref.isBlank() || rawEpHref.startsWith("#") || rawEpHref.startsWith("javascript:")) continue
+        val absEpUrl = anchor.absUrl("href").ifBlank { resolveRelativeUrl(baseForDoc, rawEpHref) }.trim()
+        if (!absEpUrl.startsWith("http")) continue
+        val epLabel = cleanHtmlEntities(anchor.text().replace(whitespaceRegex, " ").trim())
+        val epNum = extractEpisodeNumberFromText("$epLabel $absEpUrl")
+          ?: Regex("\\b([0-9]{1,4})\\b").find(epLabel)?.groupValues?.get(1)?.toIntOrNull()
+          ?: (idx + 1)
+        if (seenEpNums.add(epNum)) {
+          episodes.add(
+            ScrapedEpisodeItem(
+              episodeNumber = epNum,
+              title = epLabel.ifBlank { "الحلقة $epNum" },
+              url = absEpUrl,
+              seasonNumber = effectiveSeasonNumber
+            )
+          )
+        }
+      }
+    }
+
+    parseEpisodesFromDoc(doc, activeUrl)
+
+    // If we landed on /seasons/ or /series/ overview or a different episode than requested, navigate to the target episode page
+    if (episodes.isNotEmpty()) {
+      val decodedNow = try { java.net.URLDecoder.decode(activeUrl, "UTF-8") } catch (_: Exception) { activeUrl }
+      val currentPageEp = extractEpisodeNumberFromText(decodedNow)
+      val hasServersOnCurrentPage = doc.select("li[onclick*=player_iframe], li[onclick*=video_player]").isNotEmpty()
+      val targetEp = when {
+        selectedEpisodeNumber > 0 -> episodes.firstOrNull { it.episodeNumber == selectedEpisodeNumber }
+        !hasServersOnCurrentPage -> episodes.firstOrNull()
+        else -> null
+      }
+      if (targetEp != null &&
+        !sameNormalizedUrl(targetEp.url, activeUrl) &&
+        (!hasServersOnCurrentPage || (selectedEpisodeNumber > 0 && currentPageEp != selectedEpisodeNumber))
+      ) {
+        val (epHtml, epFinalUrl) = fetchFaselHdHtmlWithFallback(targetEp.url, activeUrl)
+        if (epHtml.isNotBlank()) {
+          activeUrl = epFinalUrl
+          doc = Jsoup.parse(epHtml, epFinalUrl)
+          if (seasons.isEmpty()) parseSeasonsFromDoc(doc, activeUrl)
+          if (episodes.isEmpty()) parseEpisodesFromDoc(doc, activeUrl)
+        }
+      }
+    }
+
+    // Parse watch servers from li[onclick*=player_iframe]
+    for (serverEl in doc.select("li[onclick*=player_iframe], li[onclick*=video_player]")) {
+      val onclickAttr = serverEl.attr("onclick").trim()
+      val rawEmbed = quotedUrlRegex.find(onclickAttr)?.groupValues?.get(1)?.trim().orEmpty()
+      if (rawEmbed.isBlank()) continue
+      val absEmbed = when {
+        rawEmbed.startsWith("http") -> rawEmbed
+        rawEmbed.startsWith("//") -> "https:$rawEmbed"
+        else -> resolveRelativeUrl(activeUrl, rawEmbed)
+      }.trim()
+      if (!absEmbed.startsWith("http")) continue
+      if (seenServerUrls.add(absEmbed)) {
+        val label = cleanHtmlEntities(serverEl.text().replace(whitespaceRegex, " ").trim())
+          .ifBlank { "سيرفر المشاهدة #${watchServers.size + 1}" }
+        watchServers.add(
+          ScrapedWatchServer(
+            id = "srv_${watchServers.size + 1}",
+            name = label,
+            embedUrl = absEmbed,
+            qualityLabel = "Auto HD",
+            isDirectEmbed = true
+          )
+        )
+      }
+    }
+
+    // Fallback if page exposes <iframe name="player_iframe"> without clickable <li> items
+    if (watchServers.isEmpty()) {
+      val iframeEl = doc.selectFirst("iframe[name=player_iframe], iframe#player_iframe, iframe[src*=video_player], iframe[data-src*=video_player]")
+      val iframeSrc = iframeEl?.attr("src")?.trim().orEmpty()
+        .ifBlank { iframeEl?.attr("data-src")?.trim().orEmpty() }
+      if (iframeSrc.isNotBlank()) {
+        val absIframe = if (iframeSrc.startsWith("//")) "https:$iframeSrc" else resolveRelativeUrl(activeUrl, iframeSrc)
+        if (absIframe.startsWith("http") && seenServerUrls.add(absIframe)) {
+          watchServers.add(
+            ScrapedWatchServer(
+              id = "srv_1",
+              name = "سيرفر المشاهدة #01",
+              embedUrl = absIframe,
+              qualityLabel = "Auto HD",
+              isDirectEmbed = true
+            )
+          )
+        }
+      }
+    }
+
+    val firstDirectEmbedUrl = watchServers.firstOrNull { it.isDirectEmbed }?.embedUrl.orEmpty()
+
+    // Keep original episode/movie page URL last as non-direct fallback (and for Watch History)
+    if (!isArabicPortalSearchUrl(activeUrl) && !StreamingPortal.isEmbedIframeUrl(activeUrl)) {
+      watchServers.add(
+        ScrapedWatchServer(
+          id = "srv_${watchServers.size + 1}",
+          name = "سيرفر موقع ${StreamingPortal.FASEL_HD.displayNameArabic} الأصلي",
+          embedUrl = activeUrl,
+          qualityLabel = "المشغل الأصلي",
+          isDirectEmbed = false
+        )
+      )
+    }
+
+    val finalH1 = cleanHtmlEntities(
+      doc.selectFirst("h1.title, h1[class*=title], .singleTitle h1, .h1, h1")?.text()?.replace(whitespaceRegex, " ")?.trim().orEmpty()
+    ).ifBlank { initialH1 }
+    val resolvedSeriesTitle = stripEpisodeAndSeasonSuffix(finalH1)
+      .ifBlank { cleanTitleHint }
+      .ifBlank { finalH1 }
+
+    val decodedFinalUrl = try { java.net.URLDecoder.decode(activeUrl, "UTF-8") } catch (_: Exception) { activeUrl }
+    val detectedEpisodeNum = extractEpisodeNumberFromText(decodedFinalUrl)
+      ?: extractEpisodeNumberFromText(finalH1)
+    val effectiveEpisodeNumber = when {
+      selectedEpisodeNumber > 0 -> selectedEpisodeNumber
+      detectedEpisodeNum != null && detectedEpisodeNum > 0 -> detectedEpisodeNum
+      else -> episodes.firstOrNull()?.episodeNumber ?: 1
+    }
+
+    val currentEpIndex = episodes.indexOfFirst { it.episodeNumber == effectiveEpisodeNumber }
+    val nextEpisode = if (currentEpIndex >= 0 && currentEpIndex + 1 < episodes.size) {
+      episodes[currentEpIndex + 1]
+    } else {
+      episodes.firstOrNull { it.episodeNumber == effectiveEpisodeNumber + 1 }
+    }
+
+    if ((episodes.isNotEmpty() || seasons.isNotEmpty()) && seasons.none { it.seasonNumber == effectiveSeasonNumber }) {
+      seasons.add(ScrapedSeasonItem(seasonNumber = effectiveSeasonNumber, title = "الموسم $effectiveSeasonNumber", url = activeUrl))
+    }
+
+    AppDiagnosticsLogger.log(
+      "FaselHD",
+      "Scraped ${seasons.size} seasons, ${episodes.size} episodes, ${watchServers.count { it.isDirectEmbed }} embed servers from ${maskUrl(activeUrl)}"
+    )
+
+    // Leave directStreamUrl / directStreamReferer / detectedQualities empty so WebView + stream interceptor resolve HLS
+    return ScrapedSeriesStructure(
+      isSeries = episodes.isNotEmpty() ||
+        seasons.isNotEmpty() ||
+        activeUrl.contains("/seasons/", true) ||
+        activeUrl.contains("/series/", true) ||
+        activeUrl.contains("/episodes/", true),
+      seriesTitle = resolvedSeriesTitle,
+      currentSeason = effectiveSeasonNumber,
+      selectedSeasonNumber = effectiveSeasonNumber,
+      currentEpisodeNumber = effectiveEpisodeNumber,
+      seasons = seasons.distinctBy { it.seasonNumber }.sortedBy { it.seasonNumber },
+      episodes = episodes,
+      nextEpisode = nextEpisode,
+      watchServers = watchServers,
+      bestCleanPlayerUrl = firstDirectEmbedUrl.ifBlank {
+        if (!isArabicPortalSearchUrl(activeUrl)) activeUrl else ""
+      },
+      directStreamUrl = "",
+      directStreamReferer = "",
+      detectedQualities = emptyList()
+    )
+  }
+
   suspend fun scrapeSeasonsAndEpisodes(
     pageUrl: String,
     portal: StreamingPortal,
@@ -2148,6 +2931,16 @@ class SearchAndSubtitlesService {
     // Akwam is a strictly direct-link ExoPlayer provider (plain OkHttp + Jsoup, NO WebView)
     if (portal == StreamingPortal.AKWAM || StreamingPortal.belongsToPortalDomain(normalizedWatchUrl, StreamingPortal.AKWAM)) {
       return@withContext scrapeAkwamSeriesAndWatch(
+        pageUrl = normalizedWatchUrl,
+        titleHint = titleHint,
+        selectedSeasonNumber = selectedSeasonNumber,
+        selectedEpisodeNumber = selectedEpisodeNumber
+      )
+    }
+
+    // FaselHD resolves /video_player?player_token=... via WebView + stream interceptor (leave direct stream fields empty)
+    if (portal == StreamingPortal.FASEL_HD || StreamingPortal.belongsToPortalDomain(normalizedWatchUrl, StreamingPortal.FASEL_HD)) {
+      return@withContext scrapeFaselHdStructure(
         pageUrl = normalizedWatchUrl,
         titleHint = titleHint,
         selectedSeasonNumber = selectedSeasonNumber,
@@ -3462,7 +4255,10 @@ class SearchAndSubtitlesService {
       )
     }
 
-    if (isDynamicSpaEmbed(resolvedEmbedUrl)) {
+    if (resolvedEmbedUrl.contains("faselhd", ignoreCase = true) ||
+        resolvedEmbedUrl.contains("player_token=", ignoreCase = true) ||
+        isDynamicSpaEmbed(resolvedEmbedUrl)
+    ) {
       return@withContext DirectStreamResolution(refererUrl = resolvedEmbedUrl)
     }
     val res = resolveDirectStreamFromEmbed(resolvedEmbedUrl, refererUrl, userAgentOverride)
@@ -5221,16 +6017,19 @@ class SearchAndSubtitlesService {
         "movie" -> listOf(
           StreamingPortal.TOP_CINEMA,
           StreamingPortal.AKWAM,
+          StreamingPortal.FASEL_HD,
           StreamingPortal.WATCH_SERIES
         )
         "tv", "series" -> listOf(
           StreamingPortal.TOP_CINEMA,
           StreamingPortal.AKWAM,
+          StreamingPortal.FASEL_HD,
           StreamingPortal.WATCH_SERIES
         )
         else -> listOf(
           StreamingPortal.TOP_CINEMA,
           StreamingPortal.AKWAM,
+          StreamingPortal.FASEL_HD,
           StreamingPortal.WATCH_SERIES
         )
       }

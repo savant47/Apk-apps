@@ -31,6 +31,14 @@ enum class StreamingPortal(
     description = "مكتبة أكوام للأفلام والمسلسلات العربية والأجنبية بروابط مباشرة سريعة",
     isEnabled = true
   ),
+  FASEL_HD(
+    id = "faselhd",
+    displayNameArabic = "Fasel hd",
+    displayNameEnglish = "Fasel hd",
+    homeUrl = "https://www.faselhd.cc/",
+    searchBaseUrl = "https://www.faselhd.cc/?s=",
+    description = "أفلام ومسلسلات وأنمي مترجمة بجودة عالية وسيرفرات مشاهدة مباشرة"
+  ),
   WATCH_SERIES(
     id = "watchseries",
     displayNameArabic = "ووتش سيريز",
@@ -83,6 +91,10 @@ enum class StreamingPortal(
         val base = homeUrl.substringBefore("/home")
         "$base/search/$encoded?q=$encoded"
       }
+      FASEL_HD -> {
+        val base = homeUrl.substringBefore("?").substringBefore("/main").trimEnd('/').ifBlank { "https://www.faselhd.cc" }
+        "$base/?s=$encoded"
+      }
       LAROZA -> {
         "${homeUrl.substringBefore("/home")}/search.php?keywords=$encoded"
       }
@@ -101,6 +113,8 @@ enum class StreamingPortal(
       val lower = url.lowercase()
       return if (lower.contains("watchseries") || lower.contains("fmovie") || lower.contains("spacepowerfan") || lower.contains("flixer")) {
         WATCH_SERIES
+      } else if (lower.contains("faselhd") || lower.contains("fasel-hd")) {
+        FASEL_HD
       } else if (lower.contains("laroza") || lower.contains("llaroza") || lower.contains("roza")) {
         LAROZA
       } else if (lower.contains("akwam") || lower.contains("ak.sv")) {
@@ -115,6 +129,7 @@ enum class StreamingPortal(
     fun fromId(id: String): StreamingPortal {
       return when (id.lowercase()) {
         "watchseries", "fmovies", "flixer", "spacepowerfan" -> WATCH_SERIES
+        "faselhd", "fasel-hd", "fasel_hd" -> FASEL_HD
         "laroza" -> LAROZA
         "akwam", "akwam.ss", "ak.sv" -> AKWAM
         "portal5" -> PORTAL_5
@@ -132,7 +147,7 @@ enum class StreamingPortal(
       "megamax.", "firestream.", "updown.", "byse.", "cdn-video.", "hakunaymatata.",
       "flooderrr.", "smashystream.", "apiplayer.", "yapgrid.", "peachify.", "xpass.",
       "ok.ru", "odnoklassniki.", "dailymotion.", "dai.ly", "vidmoly.",
-      "mega.nz", "gofile.io", "4shared.", "vk.com"
+      "mega.nz", "gofile.io", "4shared.", "vk.com", "scdns."
     )
 
     /**
@@ -145,7 +160,13 @@ enum class StreamingPortal(
       val lower = trimmed.lowercase()
       if (lower.startsWith("topcinema-ajax://")) return true
       val pathOnly = lower.substringBefore('?').substringBefore('#')
-      if (pathOnly.endsWith(".m3u8") || pathOnly.endsWith(".mp4") || pathOnly.endsWith(".mpd") || lower.contains("/video-embed-page")) return true
+      if (pathOnly.endsWith(".m3u8") ||
+        pathOnly.endsWith(".mp4") ||
+        pathOnly.endsWith(".mpd") ||
+        lower.contains("/video-embed-page") ||
+        lower.contains("/video_player") ||
+        lower.contains("player_token=")
+      ) return true
       val host = try {
         java.net.URI(trimmed).host?.lowercase() ?: ""
       } catch (_: Exception) {
@@ -175,6 +196,7 @@ enum class StreamingPortal(
         TOP_CINEMA -> host.contains("topcinema")
         AKWAM -> host.contains("akwam") || host.contains("ak.sv")
         WATCH_SERIES -> host.contains("watchseries")
+        FASEL_HD -> host.contains("faselhd") || host.contains("fasel-hd")
         LAROZA -> host.contains("laroza") || host.contains("llaroza") || host.contains("larooza")
         PORTAL_5 -> {
           val customHost = portal.homeUrl.substringAfter("://").substringBefore("/").lowercase()
