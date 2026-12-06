@@ -3256,7 +3256,6 @@ fun MainScreen(
                 isAdBlockEnabled = { repository.isAdBlockEnabled() },
                 isStrictIframeSandboxEnabled = { repository.isStrictIframeSandboxEnabled() },
                 isGeneralBrowserMode = { webViewGeneralBrowserRef.get() },
-                preferredQualityProvider = { repository.getPreferredQuality() },
                 onPageFinishedCallback = { url ->
                   val isEmbed = StreamingPortal.isEmbedIframeUrl(url)
                   if (isGeneralBrowserSession) {
