@@ -164,8 +164,22 @@ object AppDiagnosticsLogger {
     if (isError) {
       lastPlayerError = "[$now] $tag: $safeMessage"
     }
-    val updated = (_logsFlow.value + entry).takeLast(140)
+    val updated = (_logsFlow.value + entry).takeLast(60)
     _logsFlow.value = updated
+  }
+
+  @Synchronized
+  fun trimInMemoryLogs(maxEntries: Int = 30) {
+    val safeLimit = maxEntries.coerceIn(10, 60)
+    val current = _logsFlow.value
+    if (current.size > safeLimit) {
+      _logsFlow.value = current.takeLast(safeLimit)
+    }
+  }
+
+  @Synchronized
+  fun clearPlayerError() {
+    lastPlayerError = "لا توجد أخطاء"
   }
 
   @Synchronized

@@ -1125,10 +1125,34 @@ fun MainScreen(
     }
   }
 
+  fun performWebViewMemoryRelief(reason: String, triggerMseTrim: Boolean = true) {
+    try {
+      webViewRef?.clearCache(false)
+    } catch (_: Throwable) {}
+    try {
+      coil.Coil.imageLoader(context).memoryCache?.clear()
+    } catch (_: Throwable) {}
+    AppDiagnosticsLogger.trimInMemoryLogs(30)
+    if (triggerMseTrim && !isHomeActive && playNativeVideoUrl == null) {
+      try {
+        webViewRef?.evaluateJavascript(
+          "if(window.__asserTrimMseBuffers)window.__asserTrimMseBuffers();",
+          null
+        )
+      } catch (_: Throwable) {}
+    }
+    AppDiagnosticsLogger.log("LowRamGuard", reason)
+  }
+
   // React to OS onLowMemory() / onTrimMemory() / Activity onStop() safely without crash loops
   LaunchedEffect(Unit) {
     com.example.AppRuntimeMemoryGuard.memoryTrimEvents.collect { trimLevel ->
       try {
+        try {
+          coil.Coil.imageLoader(context).memoryCache?.clear()
+        } catch (_: Throwable) {}
+        AppDiagnosticsLogger.trimInMemoryLogs(30)
+
         if (isHomeActive || trimLevel >= android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
           activeServerSelectionJob?.cancel()
           activeServerSelectionJob = null
@@ -1139,8 +1163,20 @@ fun MainScreen(
         }
         if (isHomeActive || playNativeVideoUrl != null) {
           hardDestroyWebView("OS memory trim (level=$trimLevel)")
+        } else if (isWebViewMounted) {
+          performWebViewMemoryRelief("OS memory trim during WebView playback (level=$trimLevel)")
         }
       } catch (_: Throwable) {}
+    }
+  }
+
+  // Periodic 5-minute memory relief during active WebView playback (clear WebView disk cache keeping cookies, Coil cache, log buffer, and MSE buffer)
+  LaunchedEffect(isWebViewMounted, isHomeActive, playNativeVideoUrl) {
+    while (isWebViewMounted && !isHomeActive && playNativeVideoUrl == null) {
+      kotlinx.coroutines.delay(5 * 60_000L)
+      if (isWebViewMounted && !isHomeActive && playNativeVideoUrl == null) {
+        performWebViewMemoryRelief("Periodic 5-minute WebView memory relief")
+      }
     }
   }
 
@@ -3220,6 +3256,7 @@ fun MainScreen(
                 isAdBlockEnabled = { repository.isAdBlockEnabled() },
                 isStrictIframeSandboxEnabled = { repository.isStrictIframeSandboxEnabled() },
                 isGeneralBrowserMode = { webViewGeneralBrowserRef.get() },
+                preferredQualityProvider = { repository.getPreferredQuality() },
                 onPageFinishedCallback = { url ->
                   val isEmbed = StreamingPortal.isEmbedIframeUrl(url)
                   if (isGeneralBrowserSession) {
@@ -3660,66 +3697,102 @@ fun MainScreen(
           }
         }
 
-        // 1-second live sync with <video> inside WebView (detect real src/blob:, duration, paused, resume seek, progress save, and CSS isolation)
+        // Keep WebView JS quality target synced with user preference updates
+        LaunchedEffect(currentVideoQuality, isWebViewMounted, showPrimaryNativePlayer, isGeneralBrowserSession, currentUrl) {
+          if (isWebViewMounted && !showPrimaryNativePlayer && !isGeneralBrowserSession) {
+            val normalizedQ = TvPreferencesRepository.normalizeQualityId(currentVideoQuality)
+            try {
+              webViewRef?.evaluateJavascript(
+                "if(window.setCinemaVideoQuality){window.setCinemaVideoQuality('$normalizedQ');}else{window.__asserTargetQuality='$normalizedQ';}",
+                null
+              )
+            } catch (_: Throwable) {}
+          }
+        }
+
+        // Live sync with <video> inside WebView: runs DOM discovery until video.currentTime > 1s, then switches to minimal heartbeat checks
         LaunchedEffect(isWebViewMounted, showPrimaryNativePlayer, isGeneralBrowserSession, currentUrl, isWebPageMode) {
           var lastWebProgressSavedAtMs = 0L
+          var videoAdvancingHeartbeatOnly = false
+          val jsDiscoveryPoll = """
+            (function() {
+              try {
+                var findVid = function(doc) {
+                  if (!doc) return null;
+                  var v = doc.querySelector('video');
+                  if (v) return v;
+                  var ifs = doc.querySelectorAll('iframe');
+                  for (var i = 0; i < ifs.length; i++) {
+                    try {
+                      var sub = ifs[i].contentDocument || (ifs[i].contentWindow && ifs[i].contentWindow.document);
+                      if (sub) {
+                        var sv = sub.querySelector('video');
+                        if (sv) return sv;
+                      }
+                    } catch(e) {}
+                  }
+                  return null;
+                };
+                var vid = findVid(document);
+                if (!vid) return '';
+                window.__asserActiveVideo = vid;
+                if (!vid.__asserEndedHooked) {
+                  vid.__asserEndedHooked = true;
+                  vid.addEventListener('ended', function() {
+                    try {
+                      if (window.AndroidTvBridge && typeof window.AndroidTvBridge.onVideoFinished === 'function') {
+                        window.AndroidTvBridge.onVideoFinished();
+                      }
+                    } catch(ee) {}
+                  });
+                }
+                var src = (vid.currentSrc || vid.src || '').trim();
+                if (!src) {
+                  var sourceEl = vid.querySelector('source[src]');
+                  if (sourceEl) src = (sourceEl.getAttribute('src') || '').trim();
+                }
+                if (src && src.indexOf('http') === 0 && (src.indexOf('.m3u8') !== -1 || src.indexOf('.mp4') !== -1)) {
+                  if (window.AndroidTvBridge && typeof window.AndroidTvBridge.onVideoDetected === 'function' && window.__asserLastVideoBridgeSrc !== src) {
+                    window.__asserLastVideoBridgeSrc = src;
+                    window.AndroidTvBridge.onVideoDetected(src);
+                  }
+                }
+                var ct = isFinite(vid.currentTime) ? vid.currentTime : 0;
+                var dur = (isFinite(vid.duration) && vid.duration > 0) ? vid.duration : 0;
+                var p = vid.paused ? '1' : '0';
+                var validSrc = src.indexOf('http://') === 0 || src.indexOf('https://') === 0 || src.indexOf('blob:') === 0;
+                var hasPlayable = (validSrc || vid.readyState >= 2 || dur > 0 || (vid.videoWidth && vid.videoWidth > 0)) ? '1' : '0';
+                return ct + '|' + dur + '|' + p + '|' + hasPlayable;
+              } catch(e) { return ''; }
+            })();
+          """.trimIndent()
+          val jsMinimalHeartbeat = """
+            (function() {
+              try {
+                if (typeof window.__asserStopDiscoveryPolling === 'function') {
+                  window.__asserStopDiscoveryPolling();
+                }
+                var vid = (typeof window.__asserFindActiveVideo === 'function')
+                  ? window.__asserFindActiveVideo()
+                  : ((window.__asserActiveVideo && window.__asserActiveVideo.isConnected) ? window.__asserActiveVideo : document.querySelector('video'));
+                if (!vid) return 'LOST';
+                var ct = isFinite(vid.currentTime) ? vid.currentTime : 0;
+                var dur = (isFinite(vid.duration) && vid.duration > 0) ? vid.duration : 0;
+                var p = vid.paused ? '1' : '0';
+                return ct + '|' + dur + '|' + p + '|1';
+              } catch(e) { return ''; }
+            })();
+          """.trimIndent()
+
           while (isWebViewMounted && !showPrimaryNativePlayer && !isGeneralBrowserSession) {
             try {
-              val jsPoll = """
-                (function() {
-                  try {
-                    var findVid = function(doc) {
-                      if (!doc) return null;
-                      var v = doc.querySelector('video');
-                      if (v) return v;
-                      var ifs = doc.querySelectorAll('iframe');
-                      for (var i = 0; i < ifs.length; i++) {
-                        try {
-                          var sub = ifs[i].contentDocument || (ifs[i].contentWindow && ifs[i].contentWindow.document);
-                          if (sub) {
-                            var sv = sub.querySelector('video');
-                            if (sv) return sv;
-                          }
-                        } catch(e) {}
-                      }
-                      return null;
-                    };
-                    var vid = findVid(document);
-                    if (!vid) return '';
-                    if (!vid.__asserEndedHooked) {
-                      vid.__asserEndedHooked = true;
-                      vid.addEventListener('ended', function() {
-                        try {
-                          if (window.AndroidTvBridge && typeof window.AndroidTvBridge.onVideoFinished === 'function') {
-                            window.AndroidTvBridge.onVideoFinished();
-                          }
-                        } catch(ee) {}
-                      });
-                    }
-                    var src = (vid.currentSrc || vid.src || '').trim();
-                    if (!src) {
-                      var sourceEl = vid.querySelector('source[src]');
-                      if (sourceEl) src = (sourceEl.getAttribute('src') || '').trim();
-                    }
-                    if (src && src.indexOf('http') === 0 && (src.indexOf('.m3u8') !== -1 || src.indexOf('.mp4') !== -1)) {
-                      if (window.AndroidTvBridge && typeof window.AndroidTvBridge.onVideoDetected === 'function' && window.__asserLastVideoBridgeSrc !== src) {
-                        window.__asserLastVideoBridgeSrc = src;
-                        window.AndroidTvBridge.onVideoDetected(src);
-                      }
-                    }
-                    var ct = isFinite(vid.currentTime) ? vid.currentTime : 0;
-                    var dur = (isFinite(vid.duration) && vid.duration > 0) ? vid.duration : 0;
-                    var p = vid.paused ? '1' : '0';
-                    var validSrc = src.indexOf('http://') === 0 || src.indexOf('https://') === 0 || src.indexOf('blob:') === 0;
-                    var hasPlayable = (validSrc || vid.readyState >= 2 || dur > 0 || (vid.videoWidth && vid.videoWidth > 0)) ? '1' : '0';
-                    return ct + '|' + dur + '|' + p + '|' + hasPlayable;
-                  } catch(e) { return ''; }
-                })();
-              """.trimIndent()
-              webViewRef?.evaluateJavascript(jsPoll) { rawResult ->
+              val scriptToRun = if (videoAdvancingHeartbeatOnly) jsMinimalHeartbeat else jsDiscoveryPoll
+              webViewRef?.evaluateJavascript(scriptToRun) { rawResult ->
                 try {
                   val clean = rawResult?.trim()?.removeSurrounding("\"") ?: ""
-                  if (clean.contains("|")) {
+                  if (clean == "LOST") {
+                    videoAdvancingHeartbeatOnly = false
+                  } else if (clean.contains("|")) {
                     val parts = clean.split("|")
                     if (parts.size >= 3) {
                       val curSec = parts[0].toDoubleOrNull() ?: 0.0
@@ -3728,6 +3801,15 @@ fun MainScreen(
                       val hasPlayable = (parts.getOrNull(3) == "1") || !detectedVideoUrl.isNullOrBlank()
                       val posMs = (curSec * 1000.0).toLong().coerceAtLeast(0L)
                       webVideoCurrentTimeMs = posMs
+                      if (hasPlayable && curSec > 1.0 && !videoAdvancingHeartbeatOnly) {
+                        videoAdvancingHeartbeatOnly = true
+                        try {
+                          webViewRef?.evaluateJavascript(
+                            "if(window.__asserEnforceQuality)window.__asserEnforceQuality();if(window.__asserStopDiscoveryPolling)window.__asserStopDiscoveryPolling();",
+                            null
+                          )
+                        } catch (_: Throwable) {}
+                      }
                       if (durSec > 0.0) {
                         val durMs = (durSec * 1000.0).toLong().coerceAtLeast(0L)
                         webVideoDurationMs = durMs
@@ -3798,7 +3880,11 @@ fun MainScreen(
                 } catch (_: Throwable) {}
               }
             } catch (_: Throwable) {}
-            kotlinx.coroutines.delay(1_000L)
+            kotlinx.coroutines.delay(
+              if (!videoAdvancingHeartbeatOnly) 1_000L
+              else if (isWebPlayerControlsVisible) 1_500L
+              else 2_500L
+            )
           }
         }
 
@@ -6290,7 +6376,9 @@ fun MainScreen(
 
                         for (candidate in candidateQueue) {
                           try {
-                            val resolved = sportsViewModel.resolvePlayableStream(candidate)
+                            val resolved = kotlinx.coroutines.withTimeoutOrNull(4500L) {
+                              sportsViewModel.resolvePlayableStream(candidate)
+                            } ?: continue
                             if (resolved.isDirectMedia && resolved.playbackUrl.isNotBlank()) {
                               selectedCandidate = candidate
                               selectedResolved = resolved
@@ -6302,14 +6390,18 @@ fun MainScreen(
                           } catch (e: Throwable) {
                             AppDiagnosticsLogger.log(
                               tag = "Matches",
-                              message = "Server resolution failed for [${candidate.sourceName} • ${candidate.serverName}]: ${e.message}",
-                              isError = true
+                              message = "Server probe fallback for [${candidate.sourceName} • ${candidate.serverName}]: ${e.message}",
+                              isError = false
                             )
                           }
                         }
 
                         val finalStream = selectedCandidate ?: firstFallbackCandidate ?: chosenStream
                         val finalResolved = selectedResolved ?: firstFallbackResolved ?: sportsViewModel.resolvePlayableStream(chosenStream)
+
+                        if (finalResolved.playbackUrl.isNotBlank()) {
+                          AppDiagnosticsLogger.clearPlayerError()
+                        }
 
                         if (finalStream.id != chosenStream.id) {
                           Toast.makeText(
@@ -6328,6 +6420,7 @@ fun MainScreen(
                           headers = finalResolved.headers,
                           allStreams = allStreams
                         )
+                        AppDiagnosticsLogger.clearPlayerError()
                       } catch (t: Throwable) {
                         AppDiagnosticsLogger.log(
                           tag = "Matches",
@@ -6927,6 +7020,7 @@ fun MainScreen(
                         isDirectMedia = nextResolved.isDirectMedia,
                         headers = nextResolved.headers
                       )
+                      AppDiagnosticsLogger.clearPlayerError()
                       switched = true
                       break
                     }
@@ -6940,6 +7034,7 @@ fun MainScreen(
                       playbackUrl = embedFallback,
                       isDirectMedia = false
                     )
+                    AppDiagnosticsLogger.clearPlayerError()
                   } else {
                     Toast.makeText(context, "المصدر مش شغال، جرب سيرفر آخر", Toast.LENGTH_SHORT).show()
                     closeSportsPlayback()

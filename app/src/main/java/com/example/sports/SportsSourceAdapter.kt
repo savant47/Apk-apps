@@ -17,7 +17,10 @@ import okhttp3.Request
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import java.io.IOException
+import java.net.ConnectException
+import java.net.SocketTimeoutException
 import java.net.URI
+import java.net.UnknownHostException
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
@@ -92,13 +95,15 @@ object SportsHtmlToolkit {
   private val httpClientsByTimeoutSec = ConcurrentHashMap<Int, OkHttpClient>()
 
   private fun clientForTimeout(timeoutSeconds: Int): OkHttpClient {
-    val safeSec = timeoutSeconds.coerceIn(5, 30)
-    return httpClientsByTimeoutSec.getOrPut(safeSec) {
+    val safeSec = timeoutSeconds.coerceIn(4, 30)
+    val connectSec = minOf(safeSec, 4)
+    val key = safeSec * 100 + connectSec
+    return httpClientsByTimeoutSec.getOrPut(key) {
       baseSportsHttpClient.newBuilder()
-        .connectTimeout(safeSec.toLong(), TimeUnit.SECONDS)
+        .connectTimeout(connectSec.toLong(), TimeUnit.SECONDS)
         .readTimeout(safeSec.toLong(), TimeUnit.SECONDS)
         .writeTimeout(safeSec.toLong(), TimeUnit.SECONDS)
-        .callTimeout((safeSec + 3).toLong(), TimeUnit.SECONDS)
+        .callTimeout((safeSec + connectSec + 2).toLong(), TimeUnit.SECONDS)
         .build()
     }
   }
@@ -106,13 +111,15 @@ object SportsHtmlToolkit {
   /**
    * Fetches an HTML page with configurable per-source [timeoutSeconds] and [retries].
    * Always rethrows [CancellationException] immediately so lifecycle cancellation is never logged as a failure.
+   * When [isProbeOnly] is true, connection/fetch failures log at isError = false so they don't taint lastPlayerError.
    */
   suspend fun fetchHtmlDetailed(
     url: String,
     sourceName: String,
     referer: String = "",
     retries: Int = 1,
-    timeoutSeconds: Int = 12
+    timeoutSeconds: Int = 12,
+    isProbeOnly: Boolean = false
   ): SportsHttpFetchResult = withContext(Dispatchers.IO) {
     val startedAt = System.currentTimeMillis()
     val totalAttempts = (retries + 1).coerceAtLeast(1)
@@ -149,6 +156,14 @@ object SportsHtmlToolkit {
         throw ce
       } catch (t: Throwable) {
         lastError = t
+        // If it's a connection timeout, connect refused, or unreachable host, never retry against the same blocked server
+        if (t is SocketTimeoutException && (t.message?.contains("connect", ignoreCase = true) == true ||
+            t.message?.contains("failed to connect", ignoreCase = true) == true)) {
+          break
+        }
+        if (t is ConnectException || t is UnknownHostException) {
+          break
+        }
         if (attempt < totalAttempts) {
           delay(400L * attempt)
         }
@@ -158,7 +173,7 @@ object SportsHtmlToolkit {
     AppDiagnosticsLogger.log(
       tag = "Matches",
       message = "[$sourceName] HTTP=$lastStatus cards=0 duration=${elapsed}ms url=$url error=${lastError?.javaClass?.simpleName}: ${lastError?.message}",
-      isError = true
+      isError = !isProbeOnly
     )
     throw lastError ?: IOException("Failed to fetch $url (HTTP $lastStatus)")
   }
@@ -168,13 +183,15 @@ object SportsHtmlToolkit {
     sourceName: String,
     referer: String = "",
     retries: Int = 1,
-    timeoutSeconds: Int = 12
+    timeoutSeconds: Int = 12,
+    isProbeOnly: Boolean = false
   ): String = fetchHtmlDetailed(
     url = url,
     sourceName = sourceName,
     referer = referer,
     retries = retries,
-    timeoutSeconds = timeoutSeconds
+    timeoutSeconds = timeoutSeconds,
+    isProbeOnly = isProbeOnly
   ).html
 
   /**
@@ -548,8 +565,9 @@ object SportsHtmlToolkit {
         url = cleanUrl,
         sourceName = sourceName,
         referer = refererUrl,
-        retries = 1,
-        timeoutSeconds = 10
+        retries = 0,
+        timeoutSeconds = 4,
+        isProbeOnly = true
       )
       val direct = findDirectMediaUrlInHtml(html, cleanUrl)
       if (direct.isNotBlank()) {
@@ -577,7 +595,7 @@ object SportsHtmlToolkit {
         )
       }
 
-      if (depth < 3) {
+      if (depth < 2) {
         val doc = withContext(Dispatchers.Default) { Jsoup.parse(html, cleanUrl) }
         val nestedIframes = doc.select("iframe[src], iframe[data-src]")
           .mapNotNull { el ->
@@ -598,7 +616,7 @@ object SportsHtmlToolkit {
               else -> 1
             }
           }
-          .take(3)
+          .take(2)
 
         for (nestedIframe in nestedIframes) {
           val nestedResult = extractDirectStreamFromEmbed(

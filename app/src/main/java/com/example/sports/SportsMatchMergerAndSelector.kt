@@ -1004,9 +1004,22 @@ object SportsMatchMergerAndSelector {
       }
       .ifEmpty { streams }
 
+    fun sourceReliabilityRank(sourceId: String): Int = when {
+      sourceId.contains("koora", ignoreCase = true) -> 0
+      sourceId.contains("yalla_shoot", ignoreCase = true) -> 1
+      sourceId.contains("livestv", ignoreCase = true) -> 2
+      sourceId.contains("yacine", ignoreCase = true) -> 3
+      sourceId.contains("egylive", ignoreCase = true) -> 4
+      sourceId.contains("livehd", ignoreCase = true) -> 5
+      else -> 6
+    }
+
     val exactMatches = langPool.filter { it.qualityHeight == targetQuality }
     if (exactMatches.isNotEmpty()) {
-      return exactMatches.sortedByDescending { it.isDirectMedia }.first()
+      return exactMatches.sortedWith(
+        compareByDescending<SportsStreamOption> { it.isDirectMedia }
+          .thenBy { sourceReliabilityRank(it.sourceId) }
+      ).first()
     }
 
     val lowerMatches = langPool.filter { it.qualityHeight in 1 until targetQuality }
@@ -1014,6 +1027,7 @@ object SportsMatchMergerAndSelector {
       return lowerMatches.sortedWith(
         compareBy<SportsStreamOption> { targetQuality - it.qualityHeight }
           .thenByDescending { it.isDirectMedia }
+          .thenBy { sourceReliabilityRank(it.sourceId) }
       ).first()
     }
 
@@ -1022,9 +1036,13 @@ object SportsMatchMergerAndSelector {
       return higherMatches.sortedWith(
         compareBy<SportsStreamOption> { it.qualityHeight - targetQuality }
           .thenByDescending { it.isDirectMedia }
+          .thenBy { sourceReliabilityRank(it.sourceId) }
       ).first()
     }
 
-    return langPool.sortedByDescending { it.isDirectMedia }.first()
+    return langPool.sortedWith(
+      compareByDescending<SportsStreamOption> { it.isDirectMedia }
+        .thenBy { sourceReliabilityRank(it.sourceId) }
+    ).first()
   }
 }

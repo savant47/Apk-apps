@@ -62,7 +62,7 @@ enum class SportsAdapterType(
         lower.contains("kooralive") -> KOORA_LIVE
         lower.contains("yalla-shoot") || lower.contains("yallashoot") -> YALLA_SHOOT
         lower.contains("egylive") || lower.contains("egy-live") -> EGY_LIVE
-        lower.contains("livehdfutball") || lower.contains("livehd") -> LIVE_HD
+        lower.contains("livehdkoratv") || lower.contains("livehdfutball") || lower.contains("livehd") -> LIVE_HD
         lower.contains("yacinews") || lower.contains("yacine") -> YACINE
         lower.contains("prof-match") || lower.contains("profmatch") -> PROF_MATCH
         lower.contains("goal.com") -> GOAL
@@ -140,7 +140,7 @@ data class SportsSourceConfig(
       SportsSourceConfig(
         id = "sports_livehd",
         name = "LiveHD",
-        baseUrl = "https://livehdfutball.live/",
+        baseUrl = "https://livehdkoratv.live/",
         enabled = true,
         adapterType = SportsAdapterType.LIVE_HD,
         sourceRole = SportsSourceRole.STREAMS,

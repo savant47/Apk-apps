@@ -901,6 +901,7 @@ fun NativeTvExoPlayer(
       override fun onPlaybackStateChanged(playbackState: Int) {
         playerPlaybackState = playbackState
         if (playbackState == Player.STATE_READY) {
+          AppDiagnosticsLogger.clearPlayerError()
           val playingNow = try { player.isPlaying } catch (_: Throwable) { false }
           isPlayerActivelyPlaying = playingNow
           isPlayerPaused = !playingNow
