@@ -14,8 +14,10 @@ android {
     applicationId = "com.aistudio.assertv"
     minSdk = 24
     targetSdk = 36
-    versionCode = 190
-    versionName = "1.0.190"
+    val envVersionCode = System.getenv("APP_VERSION_CODE")?.trim()?.toIntOrNull()
+    val envVersionName = System.getenv("APP_VERSION_NAME")?.trim()?.takeIf { it.isNotBlank() }
+    versionCode = envVersionCode ?: 191
+    versionName = envVersionName ?: "1.0.191"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }

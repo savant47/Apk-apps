@@ -35,16 +35,53 @@ jobs:
             echo "No artifacts found. Storage quota is clean (0 MB used)."
           fi
 
-      - name: Read Release Version from app/build.gradle.kts
+      - name: Resolve Next Release Version Automatically
         id: version
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          VERSION_CODE=$(grep -E '^\s*versionCode\s*=' app/build.gradle.kts | head -n 1 | sed -E 's/.*=\s*([0-9]+).*/\1/')
-          VERSION_NAME=$(grep -E '^\s*versionName\s*=' app/build.gradle.kts | head -n 1 | sed -E 's/.*=\s*"([^"]+)".*/\1/')
-          VERSION_CODE=${VERSION_CODE:-190}
-          VERSION_NAME=${VERSION_NAME:-1.0.190}
+          BASE_CODE=$(grep -E '^\s*versionCode\s*=' app/build.gradle.kts | head -n 1 | grep -oE '[0-9]+' | tail -n 1 || true)
+          BASE_NAME=$(grep -E '^\s*versionName\s*=' app/build.gradle.kts | head -n 1 | grep -oE '"[^"]+"' | tail -n 1 | tr -d '"' || true)
+          BASE_CODE=${BASE_CODE:-191}
+          BASE_NAME=${BASE_NAME:-1.0.191}
+
+          MAJOR_MINOR=$(echo "$BASE_NAME" | sed -E 's/^([0-9]+\.[0-9]+)\..*/\1/')
+          if [ -z "$MAJOR_MINOR" ] || [ "$MAJOR_MINOR" = "$BASE_NAME" ]; then
+            MAJOR_MINOR="1.0"
+          fi
+
+          # Collect highest already-published versionCode from recent GitHub Releases and all Git tags
+          RELEASE_TAGS=$(gh release list --limit 100 --json tagName -q '.[].tagName' 2>/dev/null || true)
+          GIT_TAGS=$(git ls-remote --tags origin 2>/dev/null | awk '{print $2}' | sed -E 's#^refs/tags/##; s#\^\{\}$##' || true)
+
+          MAX_PUBLISHED=0
+          for tag in $RELEASE_TAGS $GIT_TAGS; do
+            clean="${tag#v}"
+            if echo "$clean" | grep -qE "^${MAJOR_MINOR}\.[0-9]+$"; then
+              num="${clean##*.}"
+              if [ "$num" -gt "$MAX_PUBLISHED" ] 2>/dev/null; then
+                MAX_PUBLISHED="$num"
+              fi
+            fi
+          done
+
+          NEXT_CODE=$((MAX_PUBLISHED + 1))
+          if [ "$BASE_CODE" -gt "$NEXT_CODE" ]; then
+            VERSION_CODE="$BASE_CODE"
+          else
+            VERSION_CODE="$NEXT_CODE"
+          fi
+          VERSION_NAME="${MAJOR_MINOR}.${VERSION_CODE}"
+
+          # Ensure uniqueness if a release or tag already exists for VERSION_NAME
+          while gh release view "v${VERSION_NAME}" >/dev/null 2>&1 || git ls-remote --exit-code --tags origin "refs/tags/v${VERSION_NAME}" >/dev/null 2>&1; do
+            VERSION_CODE=$((VERSION_CODE + 1))
+            VERSION_NAME="${MAJOR_MINOR}.${VERSION_CODE}"
+          done
+
           echo "code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
           echo "name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
-          echo "Using version: v${VERSION_NAME} (versionCode=${VERSION_CODE})"
+          echo "Baseline gradle: ${BASE_NAME} (${BASE_CODE}) | Max published: ${MAX_PUBLISHED} -> Using: v${VERSION_NAME} (versionCode=${VERSION_CODE})"
 
       - name: Set up JDK 17 (No Cache to Save Storage Quota)
         uses: actions/setup-java@v4
