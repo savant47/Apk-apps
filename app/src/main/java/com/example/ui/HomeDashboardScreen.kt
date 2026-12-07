@@ -41,6 +41,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedTextField
@@ -105,8 +106,10 @@ import com.example.ui.theme.formatWestern
 import com.example.ui.theme.toWesternDigits
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlin.math.abs
 
 private data class HomeCardMenuState(
@@ -302,11 +305,12 @@ fun HomeDashboardScreen(
           )
         }
 
-        // 2. "كمّل مشاهدة" Card / Row
-        if (history.isNotEmpty()) {
+        // 2. "كمّل مشاهدة" Card / Row (strictly local playable watchUrl records only)
+        val resumableHistory = history.filter { it.url.isNotBlank() }
+        if (resumableHistory.isNotEmpty()) {
           item(key = "home_continue_watching") {
             ContinueWatchingSection(
-              history = history.take(15),
+              history = resumableHistory.take(15),
               repository = repository,
               onResumeItem = { entry ->
                 if (onResumeHistory != null) {
@@ -614,6 +618,7 @@ fun MovieSearchScreen(
   var isSearching by remember { mutableStateOf(false) }
   var hasSearched by remember { mutableStateOf(false) }
   var portalResultsMap by remember { mutableStateOf<Map<StreamingPortal, List<SearchResultItem>>>(emptyMap()) }
+  var searchingPortals by remember { mutableStateOf<Set<StreamingPortal>>(emptySet()) }
   var spellingSuggestion by remember { mutableStateOf<String?>(null) }
 
   var activeSearchJob by remember { mutableStateOf<Job?>(null) }
@@ -672,6 +677,7 @@ fun MovieSearchScreen(
         inFlightSearchKey = null
         isSearching = false
         hasSearched = false
+        searchingPortals = emptySet()
         portalResultsMap = emptyMap()
       }
     }
@@ -734,28 +740,44 @@ fun MovieSearchScreen(
     spellingSuggestion = getSpellingSuggestion(q)
 
     val usedProviders = SearchAndSubtitlesService.resolveSearchPortals(normalizedType)
+    searchingPortals = usedProviders.toSet()
+    portalResultsMap = emptyMap()
     AppDiagnosticsLogger.log(
       "Search",
-      "Single-flight search #$mySeq query='$q' mediaType=${normalizedType ?: "all"} providers=${usedProviders.joinToString(",") { it.id }}"
+      "Progressive parallel search #$mySeq query='$q' mediaType=${normalizedType ?: "all"} providers=${usedProviders.joinToString(",") { it.id }}"
     )
 
-    val job = scope.launch {
+    val job = scope.launch(Dispatchers.IO) {
       try {
-        val results = searchService.searchAllPortals(q, normalizedType)
-        if (searchSeq == mySeq) {
-          portalResultsMap = results
+        searchService.searchAllPortalsProgressive(q, normalizedType) { portal, items ->
+          withContext(Dispatchers.Main) {
+            if (searchSeq == mySeq) {
+              val updated = portalResultsMap.toMutableMap()
+              updated[portal] = items
+              portalResultsMap = updated
+              searchingPortals = searchingPortals - portal
+              if (items.isNotEmpty() || searchingPortals.isEmpty()) {
+                isSearching = false
+              }
+            }
+          }
         }
       } catch (ce: CancellationException) {
         throw ce
       } catch (_: Exception) {
-        if (searchSeq == mySeq) {
-          portalResultsMap = emptyMap()
+        withContext(Dispatchers.Main) {
+          if (searchSeq == mySeq && portalResultsMap.isEmpty()) {
+            portalResultsMap = emptyMap()
+          }
         }
       } finally {
-        if (searchSeq == mySeq) {
-          isSearching = false
-          if (inFlightSearchKey == requestKey) {
-            inFlightSearchKey = null
+        withContext(Dispatchers.Main) {
+          if (searchSeq == mySeq) {
+            isSearching = false
+            searchingPortals = emptySet()
+            if (inFlightSearchKey == requestKey) {
+              inFlightSearchKey = null
+            }
           }
         }
       }
@@ -861,6 +883,7 @@ fun MovieSearchScreen(
                             submittedQuery = ""
                             isSearching = false
                             hasSearched = false
+                            searchingPortals = emptySet()
                             portalResultsMap = emptyMap()
                           }
                         )
@@ -1004,22 +1027,48 @@ fun MovieSearchScreen(
             }
           } else if (hasSearched) {
             val totalResults = orderedProviders.sumOf { portalResultsMap[it].orEmpty().size }
+            val stillSearchingAny = searchingPortals.isNotEmpty()
             item(key = "movie_search_summary") {
-              Text(
-                text = if (totalResults > 0) {
-                  "نتائج \"$submittedQuery\" ($totalResults)".toWesternDigits()
-                } else {
-                  "نتائج \"$submittedQuery\"".toWesternDigits()
-                },
-                color = AppColors.TextPrimary,
-                fontSize = 16.sp,
-                fontWeight = FontWeight.Bold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-              )
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+              ) {
+                Text(
+                  text = if (totalResults > 0) {
+                    "نتائج \"$submittedQuery\" ($totalResults)".toWesternDigits()
+                  } else {
+                    "نتائج \"$submittedQuery\"".toWesternDigits()
+                  },
+                  color = AppColors.TextPrimary,
+                  fontSize = 16.sp,
+                  fontWeight = FontWeight.Bold,
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis,
+                  modifier = Modifier.weight(1f)
+                )
+                if (stillSearchingAny) {
+                  Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                  ) {
+                    CircularProgressIndicator(
+                      color = AppColors.Accent,
+                      strokeWidth = 2.dp,
+                      modifier = Modifier.size(14.dp)
+                    )
+                    Text(
+                      text = "جاري استكمال باقي المصادر...",
+                      color = AppColors.TextSecondary,
+                      fontSize = 12.sp,
+                      fontWeight = FontWeight.Medium
+                    )
+                  }
+                }
+              }
             }
 
-            if (totalResults == 0) {
+            if (totalResults == 0 && !stillSearchingAny) {
               val allAkwamOnlyAndFailed = orderedProviders.size == 1 &&
                 orderedProviders.firstOrNull() == StreamingPortal.AKWAM &&
                 SearchAndSubtitlesService.lastAkwamSearchFetchFailed
@@ -1039,11 +1088,13 @@ fun MovieSearchScreen(
             } else {
               orderedProviders.forEach { portal ->
                 val results = portalResultsMap[portal].orEmpty()
+                val portalStillSearching = portal in searchingPortals
                 item(key = "search_portal_results_${portal.name}") {
                   PortalResultsSection(
                     portal = portal,
                     query = submittedQuery,
                     results = results,
+                    isPortalSearching = portalStillSearching,
                     posterWidth = posterWidth,
                     onItemClick = { item ->
                       onLaunchResultWithSources(
@@ -1408,7 +1459,7 @@ fun ContinueWatchingSection(
           dragSlopPx = dragSlopPx
         )
     ) {
-      items(history, key = { it.id }) { entry ->
+      items(history.filter { it.url.isNotBlank() }, key = { it.id }) { entry ->
         val interactionSource = remember { MutableInteractionSource() }
         val isFocused by interactionSource.collectIsFocusedAsState()
         val isSeries = entry.isSeries || entry.seasonNumber > 0 || entry.episodeNumber > 0
@@ -1418,18 +1469,29 @@ fun ContinueWatchingSection(
           formatWestern("E%02d", entry.episodeNumber)
         } else ""
 
-        val contentKey = remember(entry.title, entry.seasonNumber, entry.episodeNumber, isSeries) {
-          TvPreferencesRepository.buildNormalizedContentKey(
+        val cleanDisplayTitle = remember(entry.title, entry.url) {
+          TvPreferencesRepository.sanitizeRealMediaTitle(
             rawTitle = entry.title,
+            watchUrl = entry.url
+          )
+        }
+
+        val contentKey = remember(cleanDisplayTitle, entry.seasonNumber, entry.episodeNumber, isSeries) {
+          TvPreferencesRepository.buildNormalizedContentKey(
+            rawTitle = cleanDisplayTitle,
             seasonNumber = if (entry.seasonNumber > 0) entry.seasonNumber else null,
             episodeNumber = if (entry.episodeNumber > 0) entry.episodeNumber else null,
             isSeries = isSeries
           )
         }
-        val resumeHint = remember(contentKey, entry.traktProgressPercent, entry.timestamp) {
+        val resumeHint = remember(contentKey, entry.traktProgressPercent, entry.timestamp, entry.positionMs) {
           repository?.getBestResumeHint(contentKey)
         }
+        val directEntryProgress = if (entry.durationMs > 0L && entry.positionMs > 0L) {
+          (entry.positionMs.toFloat() / entry.durationMs.toFloat()) * 100f
+        } else 0f
         val progressFraction = when {
+          directEntryProgress > 0f -> (directEntryProgress / 100f).coerceIn(0.02f, 1f)
           resumeHint != null && resumeHint.progressPercent > 0f -> (resumeHint.progressPercent / 100f).coerceIn(0.02f, 1f)
           entry.traktProgressPercent > 0f -> (entry.traktProgressPercent / 100f).coerceIn(0.02f, 1f)
           else -> 0.15f
@@ -1440,9 +1502,9 @@ fun ContinueWatchingSection(
             if (isNotEmpty()) append(" · ")
             append(entry.portal.displayNameArabic)
           }
-          if (entry.fromTraktSync) {
+          if (entry.serverName.isNotBlank()) {
             if (isNotEmpty()) append(" · ")
-            append("Trakt")
+            append(entry.serverName)
           }
         }
 
@@ -1483,7 +1545,7 @@ fun ContinueWatchingSection(
                 modifier = Modifier.size(18.dp)
               )
               Text(
-                text = entry.title.toWesternDigits(),
+                text = cleanDisplayTitle.toWesternDigits(),
                 color = if (isFocused) AppColors.Accent else AppColors.TextPrimary,
                 fontSize = 14.5.sp,
                 fontWeight = FontWeight.Bold,
@@ -1781,6 +1843,7 @@ fun PortalResultsSection(
   portal: StreamingPortal,
   query: String,
   results: List<SearchResultItem>,
+  isPortalSearching: Boolean = false,
   posterWidth: Dp = 136.dp,
   onItemClick: (SearchResultItem) -> Unit,
   onItemLongClick: ((SearchResultItem) -> Unit)? = null,
@@ -1797,18 +1860,36 @@ fun PortalResultsSection(
       horizontalArrangement = Arrangement.SpaceBetween,
       verticalAlignment = Alignment.CenterVertically
     ) {
+      Row(
+        modifier = Modifier.weight(1f),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+      ) {
+        Text(
+          text = portal.displayNameArabic,
+          color = AppColors.TextPrimary,
+          fontSize = 16.sp,
+          fontWeight = FontWeight.Bold,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis
+        )
+        if (isPortalSearching) {
+          CircularProgressIndicator(
+            color = AppColors.Accent,
+            strokeWidth = 2.dp,
+            modifier = Modifier
+              .size(14.dp)
+              .testTag("portal_searching_indicator_${portal.id}")
+          )
+        }
+      }
       Text(
-        text = portal.displayNameArabic,
-        color = AppColors.TextPrimary,
-        fontSize = 16.sp,
-        fontWeight = FontWeight.Bold,
-        maxLines = 1,
-        overflow = TextOverflow.Ellipsis,
-        modifier = Modifier.weight(1f)
-      )
-      Text(
-        text = "${results.size} نتيجة".toWesternDigits(),
-        color = AppColors.TextSecondary,
+        text = if (isPortalSearching && results.isEmpty()) {
+          "جاري البحث..."
+        } else {
+          "${results.size} نتيجة".toWesternDigits()
+        },
+        color = if (isPortalSearching && results.isEmpty()) AppColors.Accent else AppColors.TextSecondary,
         fontSize = 12.5.sp,
         fontWeight = FontWeight.Medium,
         maxLines = 1,
@@ -1816,7 +1897,15 @@ fun PortalResultsSection(
       )
     }
 
-    if (results.isEmpty()) {
+    if (isPortalSearching && results.isEmpty()) {
+      AppCardContainer {
+        AppStatusState(
+          message = "جاري البحث في ${portal.displayNameArabic}...",
+          isLoading = true,
+          testTag = "portal_loading_${portal.id}"
+        )
+      }
+    } else if (results.isEmpty()) {
       val emptyPortalMessage = if (
         portal == StreamingPortal.AKWAM &&
         SearchAndSubtitlesService.lastAkwamSearchFetchFailed

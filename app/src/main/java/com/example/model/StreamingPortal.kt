@@ -257,11 +257,21 @@ data class HistoryEntry(
   val seasonNumber: Int = 0,
   val episodeNumber: Int = 0,
   val isSeries: Boolean = false,
+  val serverName: String = "",
+  val serverIndex: Int = -1,
+  val serverEmbedUrl: String = "",
+  val positionMs: Long = 0L,
+  val durationMs: Long = 0L,
   val fromTraktSync: Boolean = false,
   val traktPlaybackId: Long = 0L,
   val traktProgressPercent: Float = 0f,
   val traktRuntimeMinutes: Int = 0
-)
+) {
+  val portalId: String get() = portal.id
+  val watchUrl: String get() = url
+  val season: Int get() = seasonNumber
+  val episode: Int get() = episodeNumber
+}
 
 enum class ControlMode {
   DPAD_NAV,

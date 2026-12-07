@@ -217,7 +217,10 @@ private data class EpisodeScrapeRequest(
   val autoLoadBestEmbed: Boolean,
   val nonce: Long,
   val allowAutoPortalRecovery: Boolean = false,
-  val isMovieHint: Boolean = false
+  val isMovieHint: Boolean = false,
+  val preferredServerName: String = "",
+  val preferredServerIndex: Int = -1,
+  val preferredServerEmbedUrl: String = ""
 )
 
 private data class PendingWebViewLoad(
@@ -974,6 +977,9 @@ fun MainScreen(
 
   fun resolveWebViewUserAgent(targetUrl: String, mode: AppDisplayMode, isGeneral: Boolean): String {
     val lower = targetUrl.lowercase()
+    if (lower.contains("faselhd")) {
+      return SearchAndSubtitlesService.FASEL_HD_FIXED_USER_AGENT
+    }
     val needsNativeAndroidUa = isGeneral ||
       mode == AppDisplayMode.MOBILE ||
       isWebPageMode ||
@@ -991,7 +997,6 @@ fun MainScreen(
       lower.contains("vidrock") ||
       lower.contains("smashystream") ||
       lower.contains("mapple") ||
-      lower.contains("faselhd") ||
       lower.contains("scdns") ||
       lower.contains("cloudflare") ||
       lower.contains("google.")
@@ -1699,7 +1704,21 @@ fun MainScreen(
       ).show()
       activeServerName = nextServer.name
       AppDiagnosticsLogger.activeServerName = nextServer.name
+      val nextIdx = seriesStructure.watchServers.indexOfFirst {
+        it.embedUrl == nextServer.embedUrl && it.name == nextServer.name
+      }
       val refererPage = activeWatchPageUrl.ifBlank { activePortal.homeUrl }
+      repository.updateHistoryPlaybackMemory(
+        watchUrl = activeWatchPageUrl.ifBlank { currentUrl },
+        portal = activePortal,
+        title = seriesStructure.seriesTitle.ifBlank { pageTitle.ifBlank { lastSearchQuery } },
+        seasonNumber = if (seriesStructure.isSeries) seriesStructure.selectedSeasonNumber else null,
+        episodeNumber = if (seriesStructure.isSeries) seriesStructure.currentEpisodeNumber else null,
+        isSeries = seriesStructure.isSeries,
+        serverName = nextServer.name,
+        serverIndex = nextIdx,
+        serverEmbedUrl = nextServer.embedUrl
+      )
       if (nextServer.embedUrl.startsWith("topcinema-ajax://")) {
         activeServerSelectionJob?.cancel()
         activeServerSelectionJob = scope.launch {
@@ -1762,7 +1781,10 @@ fun MainScreen(
     autoLoadBestEmbed: Boolean = false,
     force: Boolean = false,
     allowAutoPortalRecovery: Boolean = false,
-    isMovieHint: Boolean = false
+    isMovieHint: Boolean = false,
+    preferredServerName: String = "",
+    preferredServerIndex: Int = -1,
+    preferredServerEmbedUrl: String = ""
   ) {
     val normalizedKey = "${portal.id}|${targetUrl.trim().trimEnd('/').lowercase()}|s${selectedSeasonNum}e${selectedEpisodeNum}"
     if (!force && (inFlightScrapeKeyRef.get() == normalizedKey || lastResolvedScrapeKeyRef.get() == normalizedKey)) {
@@ -1802,7 +1824,10 @@ fun MainScreen(
       autoLoadBestEmbed = autoLoadBestEmbed,
       nonce = scrapeForceNonce,
       allowAutoPortalRecovery = allowAutoPortalRecovery,
-      isMovieHint = isMovieHint
+      isMovieHint = isMovieHint,
+      preferredServerName = preferredServerName,
+      preferredServerIndex = preferredServerIndex,
+      preferredServerEmbedUrl = preferredServerEmbedUrl
     )
   }
 
@@ -1817,7 +1842,10 @@ fun MainScreen(
     allowAutoPortalRecovery: Boolean = false,
     isMovieHint: Boolean = false,
     preserveSubtitle: Boolean = false,
-    resumeSeekMs: Long = 0L
+    resumeSeekMs: Long = 0L,
+    preferredServerName: String = "",
+    preferredServerIndex: Int = -1,
+    preferredServerEmbedUrl: String = ""
   ) {
     val targetPortal = portal ?: activePortal
     val cleanUrl = if (isGeneralBrowser) {
@@ -1877,19 +1905,35 @@ fun MainScreen(
         detectedQualities = emptyList()
       )
     }
-    if (title != null) pageTitle = title
+    if (title != null) {
+      val sanitizedNavTitle = TvPreferencesRepository.sanitizeRealMediaTitle(
+        rawTitle = title,
+        watchUrl = cleanUrl,
+        fallbackTitle = lastSearchQuery
+      )
+      pageTitle = sanitizedNavTitle
+    }
     if (portal != null) {
       activePortal = portal
       repository.setActivePortal(portal)
     }
     if (!isGeneralBrowser && !isEmbedTarget && cleanUrl.startsWith("http")) {
+      val cleanHistoryTitle = TvPreferencesRepository.sanitizeRealMediaTitle(
+        rawTitle = (title ?: pageTitle),
+        watchUrl = cleanUrl,
+        fallbackTitle = lastSearchQuery
+      )
       repository.addHistory(
-        title = (title ?: pageTitle).ifBlank { targetPortal.displayNameArabic },
+        title = cleanHistoryTitle,
         url = cleanUrl,
         portal = targetPortal,
         seasonNumber = if (selectedEpisodeNum > 0 || selectedSeasonNum > 1) selectedSeasonNum else 0,
         episodeNumber = selectedEpisodeNum,
-        isSeries = !isMovieHint && (selectedEpisodeNum > 0 || selectedSeasonNum > 1)
+        isSeries = !isMovieHint && (selectedEpisodeNum > 0 || selectedSeasonNum > 1),
+        serverName = preferredServerName,
+        serverIndex = preferredServerIndex,
+        serverEmbedUrl = preferredServerEmbedUrl,
+        positionMs = resumeSeekMs
       )
     }
     isHomeActive = false
@@ -1919,7 +1963,11 @@ fun MainScreen(
       inFlightScrapeKeyRef.set(null)
       lastResolvedScrapeKeyRef.set(null)
       val pureTitleHint = SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix(
-        title ?: seriesStructure.seriesTitle.ifBlank { lastSearchQuery }
+        TvPreferencesRepository.sanitizeRealMediaTitle(
+          rawTitle = title ?: seriesStructure.seriesTitle.ifBlank { lastSearchQuery },
+          watchUrl = cleanUrl,
+          fallbackTitle = lastSearchQuery
+        )
       ).ifBlank { title ?: lastSearchQuery }
       refreshSeriesSeasonsAndEpisodes(
         targetUrl = cleanUrl,
@@ -1930,7 +1978,10 @@ fun MainScreen(
         autoLoadBestEmbed = autoScrapeAndLoadEmbed,
         force = true,
         allowAutoPortalRecovery = allowAutoPortalRecovery,
-        isMovieHint = isMovieHint
+        isMovieHint = isMovieHint,
+        preferredServerName = preferredServerName,
+        preferredServerIndex = preferredServerIndex,
+        preferredServerEmbedUrl = preferredServerEmbedUrl
       )
     }
   }
@@ -1971,69 +2022,76 @@ fun MainScreen(
   }
 
   fun resumeHistoryEntry(entry: HistoryEntry) {
-    val cleanShowTitle = SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix(entry.title)
-      .ifBlank { entry.title }
+    val targetWatchUrl = entry.url.trim().ifBlank { entry.serverEmbedUrl.trim() }
+    val realEntryTitle = TvPreferencesRepository.sanitizeRealMediaTitle(
+      rawTitle = entry.title,
+      watchUrl = targetWatchUrl,
+      fallbackTitle = lastSearchQuery
+    )
+    val cleanShowTitle = SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix(realEntryTitle)
+      .ifBlank { realEntryTitle }
       .trim()
     val isSeriesEntry = entry.isSeries || entry.seasonNumber > 0 || entry.episodeNumber > 0
     val targetSeason = if (isSeriesEntry) entry.seasonNumber.coerceAtLeast(1) else 1
     val targetEpisode = if (isSeriesEntry) entry.episodeNumber.coerceAtLeast(1) else 0
-    val usableDirectUrl = ContinueWatchingHelper.isDirectlyUsableWatchUrl(
-      url = entry.url,
-      portal = entry.portal,
-      isSeries = isSeriesEntry
-    )
     val resumeContentKey = TvPreferencesRepository.buildNormalizedContentKey(
-      rawTitle = cleanShowTitle.ifBlank { entry.title },
+      rawTitle = cleanShowTitle.ifBlank { realEntryTitle },
       seasonNumber = if (isSeriesEntry) targetSeason else null,
       episodeNumber = if (isSeriesEntry) targetEpisode else null,
       isSeries = isSeriesEntry
     )
     val resumeHint = repository.getBestResumeHint(resumeContentKey)
-    val resumeSeekMs = if (resumeHint.positionMs > 15_000L && resumeHint.progressPercent < 92f) {
+    val directEntryPosMs = if (
+      entry.positionMs > 15_000L &&
+      (entry.durationMs <= 0L || (entry.positionMs.toFloat() / entry.durationMs.toFloat()) < 0.94f)
+    ) {
+      entry.positionMs
+    } else {
+      0L
+    }
+    val hintPosMs = if (resumeHint.positionMs > 15_000L && resumeHint.progressPercent < 94f) {
       resumeHint.positionMs
     } else {
       0L
     }
+    val resumeSeekMs = maxOf(directEntryPosMs, hintPosMs)
+    val loggedServerName = entry.serverName.ifBlank { "auto" }
 
     AppDiagnosticsLogger.log(
       "Resume",
-      "[RESUME_TAP] portal=${entry.portal.id} season=${if (isSeriesEntry) targetSeason else 0} episode=$targetEpisode positionMs=${resumeHint.positionMs} progressPct=${resumeHint.progressPercent} url=${entry.url}"
+      "[RESUME_TAP] portal=${entry.portal.id} server=$loggedServerName S${if (isSeriesEntry) targetSeason else 0}E$targetEpisode posMs=$resumeSeekMs url=$targetWatchUrl"
     )
     AppDiagnosticsLogger.recordBreadcrumb(
       context,
       "RESUME_TAP",
-      "portal=${entry.portal.id}, S${if (isSeriesEntry) targetSeason else 0}E$targetEpisode, posMs=${resumeHint.positionMs}"
+      "portal=${entry.portal.id}, server=$loggedServerName, S${if (isSeriesEntry) targetSeason else 0}E$targetEpisode, posMs=$resumeSeekMs"
     )
 
     isMovieSearchScreenOpen = false
     lastSearchQuery = cleanShowTitle
     isWatchSidePanelOpen = false
 
-    if (!usableDirectUrl) {
-      // Cross-device Trakt entry with no saved watch URL or invalid search URL: fall back cleanly to resolver
-      resolveAndLaunchShowEpisode(
-        showTitle = cleanShowTitle,
-        seasonNumber = if (isSeriesEntry) targetSeason else null,
-        episodeNumber = if (isSeriesEntry) targetEpisode else null,
-        isMovie = !isSeriesEntry,
-        preferredPortal = entry.portal,
-        directWatchUrl = "",
-        resumeSeekMs = resumeSeekMs
-      )
+    if (targetWatchUrl.isBlank()) {
+      Toast.makeText(context, "لا يوجد رابط تشغيل محفوظ لهذا العنصر", Toast.LENGTH_SHORT).show()
       return
     }
 
+    // Open the player DIRECTLY with full playback memory (portalId, watchUrl, season, episode, serverName/serverIndex, positionMs)
+    // and strictly NEVER redirect to the search screen (allowAutoPortalRecovery = false).
     navigateTo(
-      url = entry.url,
+      url = targetWatchUrl,
       portal = entry.portal,
-      title = entry.title,
+      title = realEntryTitle,
       isGeneralBrowser = false,
       autoScrapeAndLoadEmbed = true,
       selectedSeasonNum = targetSeason,
       selectedEpisodeNum = targetEpisode,
-      allowAutoPortalRecovery = true,
+      allowAutoPortalRecovery = false,
       isMovieHint = !isSeriesEntry,
-      resumeSeekMs = resumeSeekMs
+      resumeSeekMs = resumeSeekMs,
+      preferredServerName = entry.serverName,
+      preferredServerIndex = entry.serverIndex,
+      preferredServerEmbedUrl = entry.serverEmbedUrl
     )
   }
 
@@ -2102,7 +2160,17 @@ fun MainScreen(
       if (scraped == null) {
         AppDiagnosticsLogger.recordBreadcrumb(context, "SCRAPE_TIMEOUT", "${req.portal.id}: ${req.targetUrl}")
         isScrapingSeries = false
-        if (req.portal == StreamingPortal.FASEL_HD &&
+        if (req.portal != StreamingPortal.AKWAM && req.preferredServerEmbedUrl.startsWith("http")) {
+          activeServerName = req.preferredServerName.ifBlank { "سيرفر محفوظ" }
+          AppDiagnosticsLogger.activeServerName = activeServerName
+          loadServerIntoWebView(
+            targetWebView = webViewRef,
+            targetServerUrl = req.preferredServerEmbedUrl,
+            isDirectEmbed = true,
+            portalRefererPageUrl = req.targetUrl.ifBlank { req.portal.homeUrl },
+            resetNativePlayer = true
+          )
+        } else if (req.portal == StreamingPortal.FASEL_HD &&
           req.autoLoadBestEmbed &&
           req.targetUrl.startsWith("http") &&
           !req.targetUrl.contains("?s=")
@@ -2217,29 +2285,48 @@ fun MainScreen(
       } else {
         scraped.watchServers.firstOrNull { !it.isDirectEmbed }?.embedUrl ?: req.targetUrl
       }
+      val canonicalTitle = TvPreferencesRepository.sanitizeRealMediaTitle(
+        rawTitle = scraped.seriesTitle.ifBlank { req.titleHint.ifBlank { pageTitle } },
+        watchUrl = resolvedPortalWatchUrl,
+        fallbackTitle = req.titleHint.ifBlank { lastSearchQuery }
+      )
+      if (canonicalTitle.isNotBlank() && !TvPreferencesRepository.isGenericPortalOrAppTitle(canonicalTitle)) {
+        pageTitle = canonicalTitle
+      }
       if (!StreamingPortal.isEmbedIframeUrl(resolvedPortalWatchUrl)) {
         activeWatchPageUrl = resolvedPortalWatchUrl
-        val canonicalTitle = scraped.seriesTitle.ifBlank {
-          req.titleHint.ifBlank { pageTitle.ifBlank { req.portal.displayNameArabic } }
-        }
         repository.addHistory(
           title = canonicalTitle,
           url = resolvedPortalWatchUrl,
           portal = req.portal,
           seasonNumber = if (scraped.isSeries) scraped.selectedSeasonNumber else 0,
           episodeNumber = if (scraped.isSeries) scraped.currentEpisodeNumber else 0,
-          isSeries = scraped.isSeries
+          isSeries = scraped.isSeries,
+          serverName = req.preferredServerName,
+          serverIndex = req.preferredServerIndex,
+          serverEmbedUrl = req.preferredServerEmbedUrl,
+          positionMs = pendingWebResumeSeekMs
         )
       }
 
       val rememberedShowKey = SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix(
-        scraped.seriesTitle.ifBlank { req.titleHint.ifBlank { pageTitle } }
-      ).ifBlank { scraped.seriesTitle.ifBlank { req.titleHint } }
+        canonicalTitle.ifBlank { req.titleHint.ifBlank { pageTitle } }
+      ).ifBlank { canonicalTitle.ifBlank { req.titleHint } }
       val savedShowQualityId = if (rememberedShowKey.isNotBlank()) repository.getShowPreferredQuality(rememberedShowKey) else null
-      val savedShowServerName = if (rememberedShowKey.isNotBlank()) repository.getShowPreferredServer(rememberedShowKey) else null
+      val savedShowServerName = req.preferredServerName.ifBlank {
+        if (rememberedShowKey.isNotBlank()) repository.getShowPreferredServer(rememberedShowKey).orEmpty() else ""
+      }
       val preferredQualityStreamUrl = savedShowQualityId?.let { qId ->
         scraped.detectedQualities.firstOrNull { it.id.equals(qId, ignoreCase = true) }?.streamUrl
       }?.takeIf { it.isNotBlank() }
+
+      // Match saved server by name, embedUrl, or index from Continue Watching memory
+      val preferredMemoryServer = scraped.watchServers.firstOrNull { srv ->
+        (req.preferredServerEmbedUrl.isNotBlank() && srv.embedUrl.equals(req.preferredServerEmbedUrl, ignoreCase = true)) ||
+          (savedShowServerName.isNotBlank() && srv.name.equals(savedShowServerName, ignoreCase = true))
+      } ?: req.preferredServerIndex.takeIf { it in scraped.watchServers.indices }?.let { idx ->
+        scraped.watchServers[idx]
+      }
 
       // If the scraper resolved a direct .m3u8 / .mp4 stream URL, kill any WebView and launch NativeTvExoPlayer!
       if (scraped.directStreamUrl.isNotBlank()) {
@@ -2252,10 +2339,14 @@ fun MainScreen(
             scraped.bestCleanPlayerUrl.ifBlank { resolvedPortalWatchUrl }
           }
         }
-        val bestServer = scraped.watchServers.firstOrNull { it.embedUrl == chosenDirectUrl || it.embedUrl == scraped.bestCleanPlayerUrl }
+        val bestServer = preferredMemoryServer
+          ?: scraped.watchServers.firstOrNull { it.embedUrl == chosenDirectUrl || it.embedUrl == scraped.bestCleanPlayerUrl }
           ?: scraped.watchServers.firstOrNull()
-        activeServerName = bestServer?.name ?: activeServerName.ifBlank {
-          if (req.portal == StreamingPortal.AKWAM) "أكوام مباشر • 720p" else "سيرفر مباشر"
+        val bestServerIdx = if (bestServer != null) scraped.watchServers.indexOf(bestServer) else req.preferredServerIndex
+        activeServerName = bestServer?.name ?: req.preferredServerName.ifBlank {
+          activeServerName.ifBlank {
+            if (req.portal == StreamingPortal.AKWAM) "أكوام مباشر • 720p" else "سيرفر مباشر"
+          }
         }
         AppDiagnosticsLogger.activeServerName = activeServerName
         activeEmbedRefererUrl = streamReferer
@@ -2263,6 +2354,18 @@ fun MainScreen(
         detectedVideoHeaders = mapOf(
           "Referer" to streamReferer,
           "User-Agent" to desktopChromeUa
+        )
+        repository.updateHistoryPlaybackMemory(
+          watchUrl = resolvedPortalWatchUrl,
+          portal = req.portal,
+          title = canonicalTitle,
+          seasonNumber = if (scraped.isSeries) scraped.selectedSeasonNumber else 0,
+          episodeNumber = if (scraped.isSeries) scraped.currentEpisodeNumber else 0,
+          isSeries = scraped.isSeries,
+          serverName = activeServerName,
+          serverIndex = bestServerIdx,
+          serverEmbedUrl = bestServer?.embedUrl ?: chosenDirectUrl,
+          positionMs = pendingWebResumeSeekMs
         )
         if (preferNativePlayer || req.portal == StreamingPortal.AKWAM) {
           hardDestroyWebView("Direct stream resolved by scraper")
@@ -2282,12 +2385,14 @@ fun MainScreen(
       }
 
       // Only mount & load the embed server into WebView if the scraper did NOT resolve a direct stream (and NEVER for Akwam)!
-      if (req.portal != StreamingPortal.AKWAM && req.autoLoadBestEmbed && scraped.bestCleanPlayerUrl.isNotBlank()) {
+      if (req.portal != StreamingPortal.AKWAM && req.autoLoadBestEmbed && (scraped.bestCleanPlayerUrl.isNotBlank() || preferredMemoryServer != null)) {
         val healthyServers = scraped.watchServers.filterNot {
           SearchAndSubtitlesService.isServerCircuitOpen(it.embedUrl, it.name)
         }
         val candidatePool = healthyServers.ifEmpty { scraped.watchServers }
-        val rememberedServer = savedShowServerName?.let { savedName ->
+        val rememberedServer = preferredMemoryServer?.takeIf {
+          it.embedUrl.isNotBlank() && !SearchAndSubtitlesService.isServerCircuitOpen(it.embedUrl, it.name)
+        } ?: savedShowServerName.takeIf { it.isNotBlank() }?.let { savedName ->
           candidatePool.firstOrNull { it.name.equals(savedName, ignoreCase = true) && it.embedUrl.isNotBlank() }
         }
         val bestServer = rememberedServer
@@ -2295,19 +2400,66 @@ fun MainScreen(
           ?: candidatePool.firstOrNull { it.embedUrl.isNotBlank() }
           ?: scraped.watchServers.firstOrNull { it.embedUrl == scraped.bestCleanPlayerUrl }
         val chosenServerUrl = bestServer?.embedUrl?.takeIf { it.isNotBlank() } ?: scraped.bestCleanPlayerUrl
+        val chosenServerIdx = if (bestServer != null) scraped.watchServers.indexOf(bestServer) else req.preferredServerIndex
         val isDirect = bestServer?.isDirectEmbed ?: (chosenServerUrl != resolvedPortalWatchUrl)
-        val resolvedName = bestServer?.name ?: "تلقائي"
+        val resolvedName = bestServer?.name ?: req.preferredServerName.ifBlank { "تلقائي" }
         activeServerName = resolvedName
         AppDiagnosticsLogger.activeServerName = resolvedName
+        repository.updateHistoryPlaybackMemory(
+          watchUrl = resolvedPortalWatchUrl,
+          portal = req.portal,
+          title = canonicalTitle,
+          seasonNumber = if (scraped.isSeries) scraped.selectedSeasonNumber else 0,
+          episodeNumber = if (scraped.isSeries) scraped.currentEpisodeNumber else 0,
+          isSeries = scraped.isSeries,
+          serverName = resolvedName,
+          serverIndex = chosenServerIdx,
+          serverEmbedUrl = chosenServerUrl,
+          positionMs = pendingWebResumeSeekMs
+        )
         if (scraped.directStreamUrl.isBlank()) {
-          webViewStatusBannerMessage = null
-          loadServerIntoWebView(
-            targetWebView = webViewRef,
-            targetServerUrl = chosenServerUrl,
-            isDirectEmbed = isDirect,
-            portalRefererPageUrl = resolvedPortalWatchUrl,
-            resetNativePlayer = true
-          )
+          if (chosenServerUrl.startsWith("topcinema-ajax://")) {
+            val resolution = searchService.extractDirectStreamFromServer(
+              embedUrl = chosenServerUrl,
+              refererUrl = resolvedPortalWatchUrl
+            )
+            if (resolution.primaryStreamUrl.isNotBlank() && preferNativePlayer) {
+              val chosenDirect = selectPreferredDirectStreamUrl(resolution.primaryStreamUrl, resolution.detectedQualities, req.portal)
+              activeEmbedRefererUrl = resolution.refererUrl.ifBlank { chosenServerUrl }
+              detectedVideoUrl = chosenDirect
+              detectedVideoHeaders = mapOf(
+                "Referer" to activeEmbedRefererUrl,
+                "User-Agent" to desktopChromeUa
+              )
+              if (resolution.detectedQualities.isNotEmpty()) {
+                mergeDetectedQualities(resolution.detectedQualities)
+              }
+              webViewStatusBannerMessage = null
+              hardDestroyWebView("Saved TopCinema server resolved direct stream")
+              playNativeVideoUrl = chosenDirect
+            } else {
+              val fallbackEmbed = resolution.refererUrl.takeIf { it.startsWith("http") }
+                ?: candidatePool.firstOrNull { it.embedUrl != chosenServerUrl && it.embedUrl.startsWith("http") }?.embedUrl
+                ?: resolvedPortalWatchUrl
+              webViewStatusBannerMessage = null
+              loadServerIntoWebView(
+                targetWebView = webViewRef,
+                targetServerUrl = fallbackEmbed,
+                isDirectEmbed = isDirect,
+                portalRefererPageUrl = resolvedPortalWatchUrl,
+                resetNativePlayer = true
+              )
+            }
+          } else {
+            webViewStatusBannerMessage = null
+            loadServerIntoWebView(
+              targetWebView = webViewRef,
+              targetServerUrl = chosenServerUrl,
+              isDirectEmbed = isDirect,
+              portalRefererPageUrl = resolvedPortalWatchUrl,
+              resetNativePlayer = true
+            )
+          }
         } else {
           currentUrl = chosenServerUrl
           isCurrentUrlDirectEmbed = isDirect
@@ -2317,7 +2469,17 @@ fun MainScreen(
         scraped.watchServers.isEmpty() &&
         scraped.bestCleanPlayerUrl.isBlank()
       ) {
-        if (req.portal == StreamingPortal.FASEL_HD &&
+        if (req.preferredServerEmbedUrl.startsWith("http")) {
+          activeServerName = req.preferredServerName.ifBlank { "سيرفر محفوظ" }
+          AppDiagnosticsLogger.activeServerName = activeServerName
+          loadServerIntoWebView(
+            targetWebView = webViewRef,
+            targetServerUrl = req.preferredServerEmbedUrl,
+            isDirectEmbed = true,
+            portalRefererPageUrl = resolvedPortalWatchUrl,
+            resetNativePlayer = true
+          )
+        } else if (req.portal == StreamingPortal.FASEL_HD &&
           req.autoLoadBestEmbed &&
           req.targetUrl.startsWith("http") &&
           !req.targetUrl.contains("?s=")
@@ -3375,6 +3537,21 @@ fun MainScreen(
                     webViewActiveUrlRef.set(url)
                   }
                   val urlLower = url.orEmpty().lowercase()
+                  if (urlLower.contains("faselhd")) {
+                    try {
+                      val cm = CookieManager.getInstance()
+                      val cookieStr = cm.getCookie(url) ?: cm.getCookie("https://www.faselhd.cc") ?: ""
+                      if (cookieStr.isNotBlank()) {
+                        repository.saveFaselHdCookies(
+                          cookieHeader = cookieStr,
+                          userAgent = SearchAndSubtitlesService.FASEL_HD_FIXED_USER_AGENT
+                        )
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                          cm.flush()
+                        }
+                      }
+                    } catch (_: Throwable) {}
+                  }
                   val isStyledOrPageInteraction = webViewPageModeRef.get() ||
                     urlLower.contains("bingeapi") ||
                     urlLower.contains("watchseries") ||
@@ -3768,6 +3945,22 @@ fun MainScreen(
                             repository.savePlaybackProgress(
                               contentKey = webContentKey,
                               displayTitle = standardizedMediaInfo.displayTitle.ifBlank { rawTitleForKey },
+                              positionMs = posMs,
+                              durationMs = durMs
+                            )
+                            val srvIdx = seriesStructure.watchServers.indexOfFirst {
+                              it.name == activeServerName || it.embedUrl == currentUrl
+                            }
+                            repository.updateHistoryPlaybackMemory(
+                              watchUrl = activeWatchPageUrl.ifBlank { currentUrl },
+                              portal = activePortal,
+                              title = rawTitleForKey,
+                              seasonNumber = seasonForKey,
+                              episodeNumber = epNumForKey ?: 0,
+                              isSeries = seriesStructure.isSeries || epNumForKey != null,
+                              serverName = activeServerName,
+                              serverIndex = srvIdx,
+                              serverEmbedUrl = currentUrl,
                               positionMs = posMs,
                               durationMs = durMs
                             )
@@ -5612,7 +5805,7 @@ fun MainScreen(
             nextEpisodeItem?.let { playNextEpisodeAutomatically(it) }
           },
           contentKey = activeContentKey,
-          savedResumePositionMs = resumeHint.positionMs,
+          savedResumePositionMs = maxOf(resumeHint.positionMs, pendingWebResumeSeekMs),
           savedResumePercent = resumeHint.progressPercent,
           resumeFromTraktSync = resumeHint.fromTraktSync,
           onSavePlaybackProgress = { posMs, durMs ->
@@ -5620,6 +5813,22 @@ fun MainScreen(
               repository.savePlaybackProgress(
                 contentKey = activeContentKey,
                 displayTitle = pageTitle.ifBlank { rawTitleForKey },
+                positionMs = posMs,
+                durationMs = durMs
+              )
+              val activeSrvIdx = seriesStructure.watchServers.indexOfFirst {
+                it.name == activeServerName || it.embedUrl == activeEmbedRefererUrl
+              }
+              repository.updateHistoryPlaybackMemory(
+                watchUrl = activeWatchPageUrl.ifBlank { currentUrl },
+                portal = activePortal,
+                title = rawTitleForKey,
+                seasonNumber = activeSeasonResolved,
+                episodeNumber = activeEpNumResolved,
+                isSeries = seriesStructure.isSeries || activeEpNumResolved > 0,
+                serverName = activeServerName,
+                serverIndex = activeSrvIdx,
+                serverEmbedUrl = activeEmbedRefererUrl.ifBlank { playNativeVideoUrl.orEmpty() },
                 positionMs = posMs,
                 durationMs = durMs
               )
@@ -6483,6 +6692,20 @@ fun MainScreen(
               if (activeShowKeyForMemory.isNotBlank()) {
                 repository.saveShowPlaybackOverride(activeShowKeyForMemory, serverName = server.name)
               }
+              val chosenIdx = seriesStructure.watchServers.indexOfFirst {
+                it.embedUrl == server.embedUrl && it.name == server.name
+              }
+              repository.updateHistoryPlaybackMemory(
+                watchUrl = activeWatchPageUrl.ifBlank { currentUrl },
+                portal = activePortal,
+                title = seriesStructure.seriesTitle.ifBlank { pageTitle.ifBlank { lastSearchQuery } },
+                seasonNumber = if (seriesStructure.isSeries) seriesStructure.selectedSeasonNumber else 0,
+                episodeNumber = if (seriesStructure.isSeries) seriesStructure.currentEpisodeNumber else 0,
+                isSeries = seriesStructure.isSeries,
+                serverName = server.name,
+                serverIndex = chosenIdx,
+                serverEmbedUrl = server.embedUrl
+              )
               AppDiagnosticsLogger.activeServerName = server.name
               AppDiagnosticsLogger.recordBreadcrumb(context, "SELECT_SERVER", server.name)
               activeServerSelectionJob?.cancel()

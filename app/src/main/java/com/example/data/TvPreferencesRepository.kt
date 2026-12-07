@@ -422,6 +422,7 @@ class TvPreferencesRepository(context: Context) {
       if (map.remove(contentKey) != null) {
         persistPlaybackProgressLocked(map)
       }
+      updateHistoryProgressForContentKeyLocked(contentKey, 0L, durationMs)
       return
     }
 
@@ -436,6 +437,38 @@ class TvPreferencesRepository(context: Context) {
       updatedAtMs = System.currentTimeMillis()
     )
     persistPlaybackProgressLocked(map)
+    updateHistoryProgressForContentKeyLocked(contentKey, positionMs, durationMs.coerceAtLeast(0L))
+  }
+
+  private fun updateHistoryProgressForContentKeyLocked(
+    contentKey: String,
+    positionMs: Long,
+    durationMs: Long
+  ) {
+    val current = _historyFlow.value
+    if (current.isEmpty()) return
+    var modified = false
+    val updated = current.map { entry ->
+      val entryIsSeries = entry.isSeries || entry.seasonNumber > 0 || entry.episodeNumber > 0
+      val entryContentKey = buildNormalizedContentKey(
+        rawTitle = entry.title,
+        seasonNumber = if (entryIsSeries) entry.seasonNumber.coerceAtLeast(1) else null,
+        episodeNumber = if (entryIsSeries) entry.episodeNumber.coerceAtLeast(1) else null,
+        isSeries = entryIsSeries
+      )
+      if (entryContentKey.isNotBlank() && entryContentKey == contentKey) {
+        modified = true
+        entry.copy(
+          positionMs = positionMs.coerceAtLeast(0L),
+          durationMs = if (durationMs > 0L) durationMs else entry.durationMs
+        )
+      } else {
+        entry
+      }
+    }
+    if (modified) {
+      saveHistory(updated)
+    }
   }
 
   @Synchronized
@@ -1553,7 +1586,13 @@ class TvPreferencesRepository(context: Context) {
     portal: StreamingPortal,
     seasonNumber: Int = 0,
     episodeNumber: Int = 0,
-    isSeries: Boolean = false
+    isSeries: Boolean = false,
+    serverName: String = "",
+    serverIndex: Int = -1,
+    serverEmbedUrl: String = "",
+    positionMs: Long = 0L,
+    durationMs: Long = 0L,
+    fallbackTitleHint: String = ""
   ) {
     if (url.isBlank() || url.startsWith("about:") || url.startsWith("data:")) return
     // CRITICAL: Never persist third-party embed iframe URLs (vidtube, vidlink, vidsrc, etc.) or raw streams
@@ -1569,12 +1608,17 @@ class TvPreferencesRepository(context: Context) {
     ) return
 
     val canonicalUrl = StreamingPortal.sanitizePortalWatchUrl(url, portal)
-    val rawTitle = title.ifBlank { canonicalUrl }
+    val sanitizedInputTitle = sanitizeRealMediaTitle(
+      candidateTitle = title,
+      fallbackHint = fallbackTitleHint,
+      watchUrl = canonicalUrl
+    )
+    val rawTitle = sanitizedInputTitle.ifBlank { canonicalUrl }
 
     val parsedInfo = SearchAndSubtitlesService.formatStandardizedEpisodeInfo(
       seriesTitle = SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix(rawTitle),
       pageTitle = rawTitle,
-      lastSearchQuery = "",
+      lastSearchQuery = fallbackTitleHint,
       watchPageUrl = canonicalUrl,
       embedUrl = "",
       serverName = "",
@@ -1594,13 +1638,18 @@ class TvPreferencesRepository(context: Context) {
       resolvedIsSeries && (parsedInfo.episodeNumber ?: 0) > 0 -> parsedInfo.episodeNumber ?: 1
       else -> 0
     }
-    val cleanDisplayTitle = if (parsedInfo.cleanTitle.isNotBlank() &&
-      !parsedInfo.cleanTitle.equals("Asser TV", ignoreCase = true)
+    val candidateClean = if (parsedInfo.cleanTitle.isNotBlank() &&
+      !isGenericPortalOrAppTitle(parsedInfo.cleanTitle)
     ) {
       parsedInfo.cleanTitle
     } else {
       SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix(rawTitle).ifBlank { rawTitle }
     }
+    val cleanDisplayTitle = sanitizeRealMediaTitle(
+      candidateTitle = candidateClean,
+      fallbackHint = fallbackTitleHint,
+      watchUrl = canonicalUrl
+    )
 
     val incomingShowKey = if (resolvedIsSeries) {
       buildNormalizedContentKey(cleanDisplayTitle, null, null, isSeries = false)
@@ -1608,34 +1657,158 @@ class TvPreferencesRepository(context: Context) {
       ""
     }
 
+    var matchedPrevious: HistoryEntry? = null
     // UNIFIED CONTINUE WATCHING: deduplicate EVERY series into ONE single card across ALL portals & episodes
     val current = _historyFlow.value.filterNot { existing ->
-      if (existing.url == canonicalUrl) return@filterNot true
+      if (existing.url == canonicalUrl) {
+        if (matchedPrevious == null) matchedPrevious = existing
+        return@filterNot true
+      }
       if (resolvedIsSeries && incomingShowKey.isNotBlank()) {
         val existingBase = SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix(existing.title)
           .ifBlank { existing.title }
         val existingKey = buildNormalizedContentKey(existingBase, null, null, isSeries = false)
-        existingKey.isNotBlank() && existingKey == incomingShowKey
-      } else {
-        false
+        if (existingKey.isNotBlank() && existingKey == incomingShowKey) {
+          if (matchedPrevious == null) matchedPrevious = existing
+          return@filterNot true
+        }
       }
+      false
     }.toMutableList()
+
+    val prev = matchedPrevious
+    val isSameEpisodeAsPrev = prev != null &&
+      prev.url == canonicalUrl &&
+      prev.seasonNumber == resolvedSeason &&
+      prev.episodeNumber == resolvedEpisode
+
+    val finalTitle = when {
+      cleanDisplayTitle.isNotBlank() && !isGenericPortalOrAppTitle(cleanDisplayTitle) -> cleanDisplayTitle
+      prev != null && prev.title.isNotBlank() && !isGenericPortalOrAppTitle(prev.title) -> prev.title
+      else -> extractReadableTitleFromWatchUrl(canonicalUrl).ifBlank { "عمل سينمائي" }
+    }
+    val finalServerName = serverName.trim().ifBlank {
+      if (prev != null && prev.portal == portal) prev.serverName else ""
+    }
+    val finalServerIndex = if (serverIndex >= 0) {
+      serverIndex
+    } else if (prev != null && prev.portal == portal) {
+      prev.serverIndex
+    } else {
+      -1
+    }
+    val finalServerEmbedUrl = serverEmbedUrl.trim().ifBlank {
+      if (isSameEpisodeAsPrev) prev?.serverEmbedUrl.orEmpty() else ""
+    }
+    val contentKeyForPos = buildNormalizedContentKey(
+      rawTitle = finalTitle,
+      seasonNumber = if (resolvedIsSeries) resolvedSeason.coerceAtLeast(1) else null,
+      episodeNumber = if (resolvedIsSeries) resolvedEpisode.coerceAtLeast(1) else null,
+      isSeries = resolvedIsSeries
+    )
+    val savedProgressRec = getPlaybackProgress(contentKeyForPos)
+    val finalPositionMs = when {
+      positionMs > 0L -> positionMs
+      isSameEpisodeAsPrev && (prev?.positionMs ?: 0L) > 0L -> prev?.positionMs ?: 0L
+      savedProgressRec != null -> savedProgressRec.positionMs
+      else -> 0L
+    }
+    val finalDurationMs = when {
+      durationMs > 0L -> durationMs
+      isSameEpisodeAsPrev && (prev?.durationMs ?: 0L) > 0L -> prev?.durationMs ?: 0L
+      savedProgressRec != null -> savedProgressRec.durationMs
+      else -> 0L
+    }
 
     current.add(
       0,
       HistoryEntry(
-        id = UUID.randomUUID().toString(),
-        title = cleanDisplayTitle,
+        id = prev?.id ?: UUID.randomUUID().toString(),
+        title = finalTitle,
         url = canonicalUrl,
         portal = portal,
         seasonNumber = resolvedSeason,
         episodeNumber = resolvedEpisode,
-        isSeries = resolvedIsSeries
+        isSeries = resolvedIsSeries,
+        serverName = finalServerName,
+        serverIndex = finalServerIndex,
+        serverEmbedUrl = finalServerEmbedUrl,
+        positionMs = finalPositionMs,
+        durationMs = finalDurationMs,
+        fromTraktSync = prev?.fromTraktSync ?: false,
+        traktPlaybackId = prev?.traktPlaybackId ?: 0L,
+        traktProgressPercent = if (isSameEpisodeAsPrev) (prev?.traktProgressPercent ?: 0f) else 0f,
+        traktRuntimeMinutes = prev?.traktRuntimeMinutes ?: 0
       )
     )
     // Keep last 40 visited entries
     val trimmed = current.take(40)
     saveHistory(trimmed)
+  }
+
+  /**
+   * Updates the active playback memory (server name/index/embed URL and position/duration)
+   * on the matching Continue Watching card without resetting its position or creating duplicates.
+   */
+  @Synchronized
+  fun updateHistoryPlaybackMemory(
+    watchUrl: String,
+    portal: StreamingPortal,
+    title: String = "",
+    titleHint: String = "",
+    seasonNumber: Int? = 0,
+    episodeNumber: Int? = 0,
+    isSeries: Boolean = false,
+    serverName: String = "",
+    serverIndex: Int = -1,
+    serverEmbedUrl: String = "",
+    positionMs: Long = -1L,
+    durationMs: Long = -1L
+  ) {
+    val effectiveTitleHint = title.ifBlank { titleHint }
+    val resolvedSeason = (seasonNumber ?: 0).coerceAtLeast(0)
+    val resolvedEpisode = (episodeNumber ?: 0).coerceAtLeast(0)
+    val cleanWatchUrl = StreamingPortal.sanitizePortalWatchUrl(watchUrl, portal)
+    if (cleanWatchUrl.isBlank() || StreamingPortal.isEmbedIframeUrl(cleanWatchUrl)) return
+    val current = _historyFlow.value.toMutableList()
+    val idx = current.indexOfFirst { it.url == cleanWatchUrl }
+    if (idx >= 0) {
+      val existing = current[idx]
+      val betterTitle = sanitizeRealMediaTitle(
+        candidateTitle = effectiveTitleHint.ifBlank { existing.title },
+        fallbackHint = existing.title,
+        watchUrl = cleanWatchUrl
+      ).ifBlank { existing.title }
+      current[idx] = existing.copy(
+        title = if (!isGenericPortalOrAppTitle(betterTitle)) betterTitle else existing.title,
+        portal = portal,
+        seasonNumber = if (resolvedSeason > 0) resolvedSeason else existing.seasonNumber,
+        episodeNumber = if (resolvedEpisode > 0) resolvedEpisode else existing.episodeNumber,
+        isSeries = isSeries || existing.isSeries || resolvedSeason > 0 || resolvedEpisode > 0,
+        serverName = serverName.trim().ifBlank { existing.serverName },
+        serverIndex = if (serverIndex >= 0) serverIndex else existing.serverIndex,
+        serverEmbedUrl = serverEmbedUrl.trim().ifBlank { existing.serverEmbedUrl },
+        positionMs = if (positionMs >= 0L) positionMs else existing.positionMs,
+        durationMs = if (durationMs > 0L) durationMs else existing.durationMs,
+        timestamp = System.currentTimeMillis()
+      )
+      saveHistory(current)
+    } else {
+      addHistory(
+        title = effectiveTitleHint,
+        url = cleanWatchUrl,
+        portal = portal,
+        seasonNumber = resolvedSeason,
+        episodeNumber = resolvedEpisode,
+        isSeries = isSeries,
+        serverName = serverName,
+        serverIndex = serverIndex,
+        serverEmbedUrl = serverEmbedUrl,
+        positionMs = positionMs.coerceAtLeast(0L),
+        durationMs = durationMs.coerceAtLeast(0L),
+        fallbackTitleHint = effectiveTitleHint
+      )
+    }
   }
 
   fun removeHistoryEntry(id: String): HistoryEntry? {
@@ -1717,12 +1890,15 @@ class TvPreferencesRepository(context: Context) {
       val jsonArray = JSONArray(raw)
       for (i in 0 until jsonArray.length()) {
         val obj = jsonArray.getJSONObject(i)
-        val portal = StreamingPortal.fromId(obj.getString("portal"))
-        val rawUrl = obj.getString("url")
+        val portal = StreamingPortal.fromId(obj.optString("portal", obj.optString("portalId", StreamingPortal.TOP_CINEMA.id)))
+        val rawUrl = obj.optString("url", obj.optString("watchUrl", "")).trim()
+        // Strictly ignore Trakt-only entries that have no local watchUrl so Continue Watching never triggers search
+        if (rawUrl.isBlank()) continue
         val sanitizedUrl = StreamingPortal.sanitizePortalWatchUrl(rawUrl, portal)
-        val rawTitle = obj.getString("title")
-        val storedSeason = obj.optInt("seasonNumber", 0)
-        val storedEpisode = obj.optInt("episodeNumber", 0)
+        if (sanitizedUrl.isBlank()) continue
+        val rawTitle = obj.optString("title", "")
+        val storedSeason = obj.optInt("seasonNumber", obj.optInt("season", 0))
+        val storedEpisode = obj.optInt("episodeNumber", obj.optInt("episode", 0))
         val storedIsSeries = obj.optBoolean("isSeries", false)
 
         val parsedInfo = if (storedSeason <= 0 || storedEpisode <= 0) {
@@ -1744,7 +1920,12 @@ class TvPreferencesRepository(context: Context) {
         val resolvedIsSeries = storedIsSeries || (parsedInfo?.isSeries == true) || storedSeason > 0 || storedEpisode > 0
         val resolvedSeason = if (storedSeason > 0) storedSeason else if (resolvedIsSeries) (parsedInfo?.seasonNumber ?: 0) else 0
         val resolvedEpisode = if (storedEpisode > 0) storedEpisode else if (resolvedIsSeries) (parsedInfo?.episodeNumber ?: 0) else 0
-        val cleanTitle = SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix(rawTitle).ifBlank { rawTitle }
+        val strippedRaw = SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix(rawTitle).ifBlank { rawTitle }
+        val cleanTitle = sanitizeRealMediaTitle(
+          candidateTitle = strippedRaw,
+          fallbackHint = parsedInfo?.cleanTitle.orEmpty(),
+          watchUrl = sanitizedUrl
+        ).ifBlank { strippedRaw }
 
         if (resolvedIsSeries) {
           // Cross-portal unified deduplication: one single Continue Watching card per series
@@ -1756,7 +1937,7 @@ class TvPreferencesRepository(context: Context) {
 
         list.add(
           HistoryEntry(
-            id = obj.getString("id"),
+            id = obj.optString("id", UUID.randomUUID().toString()),
             title = cleanTitle,
             url = sanitizedUrl,
             portal = portal,
@@ -1764,6 +1945,11 @@ class TvPreferencesRepository(context: Context) {
             seasonNumber = resolvedSeason,
             episodeNumber = resolvedEpisode,
             isSeries = resolvedIsSeries,
+            serverName = obj.optString("serverName", ""),
+            serverIndex = obj.optInt("serverIndex", -1),
+            serverEmbedUrl = obj.optString("serverEmbedUrl", ""),
+            positionMs = obj.optLong("positionMs", 0L),
+            durationMs = obj.optLong("durationMs", 0L),
             fromTraktSync = obj.optBoolean("fromTraktSync", false),
             traktPlaybackId = obj.optLong("traktPlaybackId", 0L),
             traktProgressPercent = obj.optDouble("traktProgressPercent", 0.0).toFloat(),
@@ -1776,18 +1962,28 @@ class TvPreferencesRepository(context: Context) {
   }
 
   private fun saveHistory(list: List<HistoryEntry>) {
-    _historyFlow.value = list
+    val validList = list.filter { it.url.isNotBlank() }
+    _historyFlow.value = validList
     val jsonArray = JSONArray()
-    for (item in list) {
+    for (item in validList) {
       val obj = JSONObject().apply {
         put("id", item.id)
         put("title", item.title)
         put("url", item.url)
+        put("watchUrl", item.url)
         put("portal", item.portal.id)
+        put("portalId", item.portal.id)
         put("timestamp", item.timestamp)
         put("seasonNumber", item.seasonNumber)
+        put("season", item.seasonNumber)
         put("episodeNumber", item.episodeNumber)
+        put("episode", item.episodeNumber)
         put("isSeries", item.isSeries)
+        put("serverName", item.serverName)
+        put("serverIndex", item.serverIndex)
+        put("serverEmbedUrl", item.serverEmbedUrl)
+        put("positionMs", item.positionMs)
+        put("durationMs", item.durationMs)
         put("fromTraktSync", item.fromTraktSync)
         put("traktPlaybackId", item.traktPlaybackId)
         put("traktProgressPercent", item.traktProgressPercent.toDouble())
@@ -1893,16 +2089,58 @@ class TvPreferencesRepository(context: Context) {
     prefs.edit().putString(KEY_GITHUB_TOKEN, token.trim()).apply()
   }
 
+  fun getSavedFaselHdCookies(): String {
+    val fromCookieManager = try {
+      android.webkit.CookieManager.getInstance().getCookie("https://www.faselhd.cc")?.trim().orEmpty()
+    } catch (_: Throwable) {
+      ""
+    }
+    val stored = prefs.getString(KEY_FASELHD_COOKIES, "")?.trim().orEmpty()
+    if (fromCookieManager.contains("cf_clearance")) {
+      if (fromCookieManager != stored) {
+        prefs.edit().putString(KEY_FASELHD_COOKIES, fromCookieManager).apply()
+      }
+      return fromCookieManager
+    }
+    return stored.ifBlank { fromCookieManager }
+  }
+
+  fun saveFaselHdCookies(cookieHeader: String, userAgent: String = SearchAndSubtitlesService.FASEL_HD_FIXED_USER_AGENT) {
+    val cleanCookie = cookieHeader.trim()
+    if (cleanCookie.isBlank()) return
+    prefs.edit()
+      .putString(KEY_FASELHD_COOKIES, cleanCookie)
+      .putString(KEY_FASELHD_USER_AGENT, userAgent.ifBlank { SearchAndSubtitlesService.FASEL_HD_FIXED_USER_AGENT })
+      .apply()
+    syncFaselHdCookiesToCookieManager(cleanCookie)
+  }
+
+  private fun syncFaselHdCookiesToCookieManager(cookieHeader: String) {
+    val clean = cookieHeader.trim()
+    if (clean.isBlank()) return
+    try {
+      val cm = android.webkit.CookieManager.getInstance()
+      cm.setAcceptCookie(true)
+      val pairs = clean.split(";").map { it.trim() }.filter { it.contains("=") }
+      for (pair in pairs) {
+        cm.setCookie("https://www.faselhd.cc", "$pair; Domain=.faselhd.cc; Path=/")
+        cm.setCookie("https://faselhd.cc", "$pair; Domain=.faselhd.cc; Path=/")
+      }
+      cm.flush()
+    } catch (_: Throwable) {}
+  }
+
   /**
-   * Exports all user data (history, bookmarks, display mode, portal configs) to a backup JSON string.
+   * Exports all user data (history, bookmarks, display mode, portal configs, FaselHD cookies) to a backup JSON string.
    */
   fun exportUserDataJson(): String {
     val root = JSONObject()
-    root.put("version", 1)
+    root.put("version", 2)
     root.put("timestamp", System.currentTimeMillis())
     root.put("bookmarks", prefs.getString(KEY_BOOKMARKS_JSON, "[]"))
     root.put("history", prefs.getString(KEY_HISTORY_JSON, "[]"))
     root.put("playback_progress", prefs.getString(KEY_PLAYBACK_PROGRESS_JSON, "[]"))
+    root.put("show_overrides", prefs.getString(KEY_SHOW_OVERRIDES_JSON, "{}"))
     root.put("display_mode", prefs.getString(KEY_DISPLAY_MODE, AppDisplayMode.MOBILE.name))
     root.put("active_portal", prefs.getString(KEY_ACTIVE_PORTAL, StreamingPortal.TOP_CINEMA.id))
     root.put("github_repo", getGitHubRepo())
@@ -1921,6 +2159,9 @@ class TvPreferencesRepository(context: Context) {
     root.put("strict_iframe_sandbox", isStrictIframeSandboxEnabled())
     root.put("blocked_ads_count", _blockedAdsCountFlow.value)
     root.put("search_history", prefs.getString(KEY_SEARCH_HISTORY_JSON, "[]"))
+    val faselCookies = getSavedFaselHdCookies()
+    root.put("faselhd_cookies", faselCookies)
+    root.put("faselhd_user_agent", SearchAndSubtitlesService.FASEL_HD_FIXED_USER_AGENT)
     return root.toString(2)
   }
 
@@ -1934,6 +2175,7 @@ class TvPreferencesRepository(context: Context) {
       if (root.has("bookmarks")) editor.putString(KEY_BOOKMARKS_JSON, root.getString("bookmarks"))
       if (root.has("history")) editor.putString(KEY_HISTORY_JSON, root.getString("history"))
       if (root.has("playback_progress")) editor.putString(KEY_PLAYBACK_PROGRESS_JSON, root.getString("playback_progress"))
+      if (root.has("show_overrides")) editor.putString(KEY_SHOW_OVERRIDES_JSON, root.getString("show_overrides"))
       if (root.has("display_mode")) editor.putString(KEY_DISPLAY_MODE, root.getString("display_mode"))
       if (root.has("active_portal")) editor.putString(KEY_ACTIVE_PORTAL, root.getString("active_portal"))
       if (root.has("github_repo")) editor.putString(KEY_GITHUB_REPO, root.getString("github_repo"))
@@ -1951,6 +2193,16 @@ class TvPreferencesRepository(context: Context) {
       if (root.has("strict_iframe_sandbox")) editor.putBoolean(KEY_STRICT_IFRAME_SANDBOX, root.getBoolean("strict_iframe_sandbox"))
       if (root.has("blocked_ads_count")) editor.putInt(KEY_BLOCKED_ADS_COUNT, root.getInt("blocked_ads_count").coerceAtLeast(0))
       if (root.has("search_history")) editor.putString(KEY_SEARCH_HISTORY_JSON, root.getString("search_history"))
+      val restoredFaselCookies = root.optString("faselhd_cookies", "").trim()
+      if (restoredFaselCookies.isNotBlank()) {
+        editor.putString(KEY_FASELHD_COOKIES, restoredFaselCookies)
+        editor.putString(
+          KEY_FASELHD_USER_AGENT,
+          root.optString("faselhd_user_agent", SearchAndSubtitlesService.FASEL_HD_FIXED_USER_AGENT)
+        )
+        SearchAndSubtitlesService.setCachedFaselHdCookies(restoredFaselCookies)
+        syncFaselHdCookiesToCookieManager(restoredFaselCookies)
+      }
       editor.commit()
       loadBookmarks()
       loadHistory()
@@ -2035,12 +2287,117 @@ class TvPreferencesRepository(context: Context) {
     private const val SPORTS_SOURCES_SCHEMA_VERSION = 3
     private const val KEY_SPORTS_PREFERRED_QUALITY = "sports_preferred_quality_v1"
     private const val KEY_SPORTS_PREFERRED_LANG = "sports_preferred_lang_v1"
+    private const val KEY_FASELHD_COOKIES = "faselhd_cookies_v1"
+    private const val KEY_FASELHD_USER_AGENT = "faselhd_user_agent_v1"
     const val QUALITY_LOWEST = "lowest"
     const val QUALITY_AUTO = "auto"
     const val RESIZE_MODE_FILL = "fill"
     const val RESIZE_MODE_STRETCH = "stretch"
     const val RESIZE_MODE_FIT = "fit"
     const val DEFAULT_GITHUB_REPO = "savant47/Apk-apps"
+
+    fun isGenericPortalOrAppTitle(rawTitle: String?): Boolean {
+      val clean = rawTitle
+        ?.trim()
+        ?.lowercase()
+        ?.replace(Regex("[^a-z0-9\\u0621-\\u064A]+"), " ")
+        ?.replace(Regex("\\s+"), " ")
+        ?.trim()
+        ?: return true
+      if (clean.isBlank()) return true
+      if (clean.startsWith("http ") || clean.startsWith("https ") || clean.startsWith("www ")) return true
+      val genericNames = setOf(
+        "fasel",
+        "fasel hd",
+        "faselhd",
+        "faselhd cc",
+        "فاصل",
+        "فاصل اعلاني",
+        "فاصل إعلاني",
+        "topcinema",
+        "top cinema",
+        "توب سينما",
+        "akwam",
+        "اكوام",
+        "أكوام",
+        "watchseries",
+        "watch series",
+        "ووتش سيريز",
+        "laroza",
+        "لاروزا",
+        "asser tv",
+        "assertv",
+        "just a moment",
+        "cloudflare"
+      )
+      return genericNames.contains(clean)
+    }
+
+    fun extractReadableTitleFromWatchUrl(watchUrl: String): String {
+      if (watchUrl.isBlank()) return ""
+      return try {
+        val decoded = java.net.URLDecoder.decode(watchUrl, "UTF-8")
+        val path = java.net.URI(decoded.replace(" ", "%20")).path ?: decoded
+        val segments = path.split("/")
+          .map { it.trim() }
+          .filter {
+            it.isNotBlank() &&
+              !it.equals("movies", ignoreCase = true) &&
+              !it.equals("movie", ignoreCase = true) &&
+              !it.equals("series", ignoreCase = true) &&
+              !it.equals("seasons", ignoreCase = true) &&
+              !it.equals("season", ignoreCase = true) &&
+              !it.equals("episodes", ignoreCase = true) &&
+              !it.equals("episode", ignoreCase = true) &&
+              !it.equals("watch", ignoreCase = true) &&
+              !it.equals("tv", ignoreCase = true) &&
+              !it.equals("anime", ignoreCase = true) &&
+              !it.equals("recent_series", ignoreCase = true) &&
+              !it.all { ch -> ch.isDigit() }
+          }
+        val slug = segments.lastOrNull() ?: return ""
+        val unencoded = java.net.URLDecoder.decode(slug, "UTF-8")
+          .replace('-', ' ')
+          .replace('_', ' ')
+          .replace(Regex("\\s+"), " ")
+          .trim()
+        val stripped = SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix(unencoded).trim()
+        val candidate = stripped.ifBlank { unencoded }
+        if (isGenericPortalOrAppTitle(candidate)) "" else candidate
+      } catch (_: Exception) {
+        ""
+      }
+    }
+
+    fun sanitizeRealMediaTitle(
+      rawTitle: String? = null,
+      watchUrl: String = "",
+      fallbackTitle: String = "",
+      candidateTitle: String? = null,
+      fallbackHint: String = ""
+    ): String {
+      val primary = (rawTitle?.takeIf { it.isNotBlank() } ?: candidateTitle)?.trim().orEmpty()
+      val strippedPrimary = SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix(primary).trim()
+      if (strippedPrimary.isNotBlank() && !isGenericPortalOrAppTitle(strippedPrimary)) {
+        return strippedPrimary
+      }
+      if (primary.isNotBlank() && !isGenericPortalOrAppTitle(primary)) {
+        return primary
+      }
+      val hint = (fallbackTitle.takeIf { it.isNotBlank() } ?: fallbackHint).trim()
+      val strippedHint = SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix(hint).trim()
+      if (strippedHint.isNotBlank() && !isGenericPortalOrAppTitle(strippedHint)) {
+        return strippedHint
+      }
+      if (hint.isNotBlank() && !isGenericPortalOrAppTitle(hint)) {
+        return hint
+      }
+      val fromUrl = extractReadableTitleFromWatchUrl(watchUrl)
+      if (fromUrl.isNotBlank() && !isGenericPortalOrAppTitle(fromUrl)) {
+        return fromUrl
+      }
+      return ""
+    }
 
     fun normalizeVideoResizeMode(raw: String?): String {
       return when (raw?.trim()?.lowercase()) {
@@ -2190,14 +2547,16 @@ class TvPreferencesRepository(context: Context) {
 
     /**
      * Pure helper that merges Trakt paused playback items into local Continue Watching history
-     * without duplicating series or movies, preserving local watch URLs only when the episode still matches.
+     * WITHOUT ever overwriting or clearing locally saved `watchUrl` (`url`), `portalId` (`portal`),
+     * `serverName`, `serverIndex`, or `serverEmbedUrl`, and WITHOUT inserting unlinked Trakt items
+     * that have no local playback record (`watchUrl` is blank).
      */
     fun mergeTraktPlaybackIntoHistory(
       existingHistory: List<HistoryEntry>,
       traktItems: List<TraktPlaybackProgressItem>,
       defaultPortal: StreamingPortal = StreamingPortal.TOP_CINEMA
     ): List<HistoryEntry> {
-      val result = existingHistory.toMutableList()
+      val result = existingHistory.filter { it.url.isNotBlank() }.toMutableList()
       for (tItem in traktItems) {
         val traktBaseKey = buildNormalizedContentKey(tItem.title, null, null, isSeries = false)
         if (traktBaseKey.isBlank()) continue
@@ -2212,40 +2571,36 @@ class TvPreferencesRepository(context: Context) {
 
         if (matchIndex >= 0) {
           val existing = result[matchIndex]
-          val episodeChangedOnOtherDevice = !tItem.isMovie &&
-            (existing.seasonNumber != tItem.seasonNumber || existing.episodeNumber != tItem.episodeNumber) &&
-            tItem.pausedAtMs > existing.timestamp
+          val sameEpisode = tItem.isMovie ||
+            (existing.seasonNumber == tItem.seasonNumber && existing.episodeNumber == tItem.episodeNumber)
           val traktIsNewer = tItem.pausedAtMs > existing.timestamp
+          val resolvedTitle = if (isGenericPortalOrAppTitle(existing.title) && !isGenericPortalOrAppTitle(tItem.title)) {
+            tItem.title
+          } else {
+            existing.title
+          }
 
+          // STRICT SEPARATION FROM TRAKT SEARCH:
+          // Never clear existing.url, existing.portal, or existing.serverName!
           result[matchIndex] = existing.copy(
-            // Clear stale local URL if another device moved to a different episode so auto-resolve opens the right one!
-            url = if (episodeChangedOnOtherDevice) "" else existing.url,
-            seasonNumber = if (episodeChangedOnOtherDevice) tItem.seasonNumber else existing.seasonNumber,
-            episodeNumber = if (episodeChangedOnOtherDevice) tItem.episodeNumber else existing.episodeNumber,
-            timestamp = maxOf(existing.timestamp, tItem.pausedAtMs),
-            fromTraktSync = true,
-            traktPlaybackId = tItem.playbackId,
-            traktProgressPercent = if (traktIsNewer || existing.traktProgressPercent <= 0f) tItem.progressPercent else existing.traktProgressPercent,
+            title = resolvedTitle,
+            url = existing.url,
+            portal = existing.portal,
+            serverName = existing.serverName,
+            serverIndex = existing.serverIndex,
+            serverEmbedUrl = existing.serverEmbedUrl,
+            timestamp = if (sameEpisode) maxOf(existing.timestamp, tItem.pausedAtMs) else existing.timestamp,
+            fromTraktSync = sameEpisode,
+            traktPlaybackId = if (sameEpisode) tItem.playbackId else existing.traktPlaybackId,
+            traktProgressPercent = if (sameEpisode && (traktIsNewer || existing.traktProgressPercent <= 0f)) {
+              tItem.progressPercent
+            } else {
+              existing.traktProgressPercent
+            },
             traktRuntimeMinutes = if (tItem.runtimeMinutes > 0) tItem.runtimeMinutes else existing.traktRuntimeMinutes
           )
-        } else {
-          result.add(
-            HistoryEntry(
-              id = "trakt_pb_${tItem.playbackId}_${tItem.contentKey.hashCode()}",
-              title = tItem.title,
-              url = "", // Empty URL triggers live cross-portal resolution on tap!
-              portal = defaultPortal,
-              timestamp = tItem.pausedAtMs,
-              seasonNumber = if (tItem.isMovie) 0 else tItem.seasonNumber,
-              episodeNumber = if (tItem.isMovie) 0 else tItem.episodeNumber,
-              isSeries = !tItem.isMovie,
-              fromTraktSync = true,
-              traktPlaybackId = tItem.playbackId,
-              traktProgressPercent = tItem.progressPercent,
-              traktRuntimeMinutes = tItem.runtimeMinutes
-            )
-          )
         }
+        // Do NOT insert Trakt items that lack a local playback record (empty watchUrl) into Continue Watching!
       }
       return result.sortedByDescending { it.timestamp }
     }
