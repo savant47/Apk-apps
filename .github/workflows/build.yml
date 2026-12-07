@@ -40,8 +40,8 @@ jobs:
         run: |
           VERSION_CODE=$(grep -E '^\s*versionCode\s*=' app/build.gradle.kts | head -n 1 | sed -E 's/.*=\s*([0-9]+).*/\1/')
           VERSION_NAME=$(grep -E '^\s*versionName\s*=' app/build.gradle.kts | head -n 1 | sed -E 's/.*=\s*"([^"]+)".*/\1/')
-          VERSION_CODE=${VERSION_CODE:-187}
-          VERSION_NAME=${VERSION_NAME:-1.0.187}
+          VERSION_CODE=${VERSION_CODE:-190}
+          VERSION_NAME=${VERSION_NAME:-1.0.190}
           echo "code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
           echo "name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
           echo "Using version: v${VERSION_NAME} (versionCode=${VERSION_CODE})"
