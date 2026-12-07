@@ -218,6 +218,9 @@ class TvWebViewClient(
   @Volatile
   private var isCurrentlyOnLoginPage: Boolean = false
 
+  @Volatile
+  private var lastPageUrlForReferer: String = ""
+
   private var faselCfWaitGeneration: Int = 0
   private var faselCfWaitStartMs: Long = 0L
   private var faselCfLoggedCleared: Boolean = false
@@ -260,11 +263,12 @@ class TvWebViewClient(
       }
     }
 
-    // 3. On WatchSeries, Flixer, and EgyDead, allow CSS stylesheets (.css) so the page UI is never unstyled,
+    // 3. On WatchSeries, Flixer, and FaselHD, allow CSS stylesheets (.css) so the player UI is never unstyled/collapsed,
     // while still blocking heavy raster images/fonts in extractor mode to prevent WebView renderer OOM crashes
     val pathOnly = urlLower.substringBefore('?').substringBefore('#')
     val isStyledSpaPortal = host.contains("watchseries") ||
-      host.contains("flixer")
+      host.contains("flixer") ||
+      host.contains("faselhd")
     if (isStyledSpaPortal && pathOnly.endsWith(".css")) {
       return false
     }
@@ -657,7 +661,7 @@ class TvWebViewClient(
       if (!isBlockedAd) {
         val capturedHeaders = try {
           val map = request.requestHeaders?.toMutableMap() ?: mutableMapOf()
-          val currentViewUrl = view?.url ?: ""
+          val currentViewUrl = lastPageUrlForReferer
           if (!map.containsKey("Referer") && !map.containsKey("referer")) {
             if (urlStr.contains("flixer") || currentViewUrl.contains("flixer")) {
               map["Referer"] = "https://flixer.gd/"
@@ -669,7 +673,13 @@ class TvWebViewClient(
           }
           map.toMap()
         } catch (_: Exception) {
-          emptyMap()
+          val fallbackReferer = when {
+            urlStr.contains("scdns.io") || urlStr.contains("faselhd") -> "https://www.faselhd.cc/"
+            urlStr.contains("flixer") -> "https://flixer.gd/"
+            urlStr.contains("fmovie") -> "https://ww.fmoviess.org/"
+            else -> ""
+          }
+          if (fallbackReferer.isNotEmpty()) mapOf("Referer" to fallbackReferer) else emptyMap()
         }
         AppDiagnosticsLogger.log(
           "WebViewIntercept",
@@ -727,6 +737,9 @@ class TvWebViewClient(
   override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
     super.onPageStarted(view, url, favicon)
     val urlLower = (url ?: "").lowercase()
+    if (urlLower.startsWith("http")) {
+      lastPageUrlForReferer = urlLower
+    }
     if (urlLower.isNotBlank() &&
       !urlLower.contains("faselhd") &&
       !urlLower.contains("cloudflare") &&
@@ -1105,6 +1118,9 @@ class TvWebViewClient(
     } catch (_: Exception) {}
 
     val urlLower = url.lowercase()
+    if (urlLower.startsWith("http")) {
+      lastPageUrlForReferer = urlLower
+    }
     isCurrentlyOnLoginPage = urlLower.contains("/account/login") ||
       urlLower.contains("wp-login.php") ||
       urlLower.contains("/login/")

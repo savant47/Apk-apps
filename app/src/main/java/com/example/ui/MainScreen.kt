@@ -762,6 +762,11 @@ fun MainScreen(
   var movieSearchInitialQuery by remember { mutableStateOf("") }
   var movieSearchMediaType by remember { mutableStateOf<String?>(null) }
   var movieSearchRequestNonce by remember { mutableIntStateOf(0) }
+  var pendingSourcePickShowTitle by remember { mutableStateOf("") }
+  var pendingSourcePickSeason by remember { mutableIntStateOf(0) }
+  var pendingSourcePickEpisode by remember { mutableIntStateOf(0) }
+  var pendingSourcePickIsMovie by remember { mutableStateOf(false) }
+  var pendingSourcePickResumeMs by remember { mutableLongStateOf(0L) }
   var activeBackgroundPortalSearchJob by remember { mutableStateOf<Job?>(null) }
   var isGeneralBrowserSession by remember { mutableStateOf(false) }
 
@@ -781,7 +786,12 @@ fun MainScreen(
   fun openMovieSearchScreen(
     query: String = "",
     mediaType: String? = null,
-    source: String = "search_entry"
+    source: String = "search_entry",
+    targetSeason: Int = 0,
+    targetEpisode: Int = 0,
+    targetIsMovie: Boolean = false,
+    targetResumeMs: Long = 0L,
+    preservePendingTarget: Boolean = false
   ) {
     val cleanQuery = query.trim()
     val normalizedType = mediaType?.trim()?.lowercase()?.ifBlank { null }
@@ -795,6 +805,19 @@ fun MainScreen(
       "Search",
       "[SEARCH_TAP] activePortal=${activePortal.id}, source=$source, mediaType=${normalizedType ?: "all"}"
     )
+    if (preservePendingTarget && cleanQuery.isNotBlank()) {
+      pendingSourcePickShowTitle = cleanQuery
+      pendingSourcePickSeason = if (targetIsMovie) 0 else targetSeason.coerceAtLeast(1)
+      pendingSourcePickEpisode = if (targetIsMovie) 0 else targetEpisode.coerceAtLeast(1)
+      pendingSourcePickIsMovie = targetIsMovie
+      pendingSourcePickResumeMs = targetResumeMs.coerceAtLeast(0L)
+    } else {
+      pendingSourcePickShowTitle = ""
+      pendingSourcePickSeason = 0
+      pendingSourcePickEpisode = 0
+      pendingSourcePickIsMovie = false
+      pendingSourcePickResumeMs = 0L
+    }
     isWatchSidePanelOpen = false
     selectedSportsMatch = null
     selectedMainTab = AppMainTab.ASSER_TV
@@ -1423,6 +1446,9 @@ fun MainScreen(
     }
 
     if (!isGeneralBrowserSession && preferNativePlayer && !userManuallyDismissedNativePlayer) {
+      isWebPageMode = false
+      webViewPageModeRef.set(false)
+      showEmbedNoVideoBar = false
       AppDiagnosticsLogger.recordBreadcrumb(context, "STREAM_CAPTURED", "$sourceTag -> ExoPlayer")
       hardDestroyWebView("Direct stream captured via $sourceTag")
       playNativeVideoUrl = resolvedUrl
@@ -1925,151 +1951,23 @@ fun MainScreen(
     if (cleanShow.isBlank()) return
     val targetSeason = (seasonNumber ?: 1).coerceAtLeast(1)
     val targetEp = if (isMovie) 0 else (episodeNumber ?: 1).coerceAtLeast(1)
-    val epTag = if (!isMovie && targetEp > 0) {
-      " S${targetSeason.toString().padStart(2, '0')}E${targetEp.toString().padStart(2, '0')}"
-    } else {
-      ""
-    }
-
-    if (directWatchUrl.startsWith("http") &&
-        ContinueWatchingHelper.isDirectlyUsableWatchUrl(directWatchUrl, preferredPortal, !isMovie)) {
-      lastSearchQuery = cleanShow
-      isWatchSidePanelOpen = false
-      navigateTo(
-        url = directWatchUrl,
-        portal = preferredPortal,
-        title = "$cleanShow$epTag",
-        isGeneralBrowser = false,
-        autoScrapeAndLoadEmbed = true,
-        selectedSeasonNum = targetSeason,
-        selectedEpisodeNum = targetEp,
-        allowAutoPortalRecovery = true,
-        isMovieHint = isMovie,
-        resumeSeekMs = resumeSeekMs
-      )
-      return
-    }
-
-    Toast.makeText(
-      context,
-      "جاري البحث عن مصادر $cleanShow$epTag...",
-      Toast.LENGTH_SHORT
-    ).show()
 
     activeBackgroundPortalSearchJob?.cancel()
-    activeBackgroundPortalSearchJob = scope.launch {
-      isScrapingSeries = true
-      val allResults = withTimeoutOrNull(24_000L) {
-        searchService.searchAllPortals(cleanShow, mediaType = if (isMovie) "movie" else "tv")
-      } ?: emptyMap()
-      lastSearchQuery = cleanShow
-      if (allResults.isNotEmpty()) {
-        lastSearchPortalResults = allResults
-      }
+    activeBackgroundPortalSearchJob = null
+    isScrapingSeries = false
 
-      val normalizedExcluded = excludeUrl.trim().trimEnd('/').lowercase()
-      val isLegacyAndroidWebView = Build.VERSION.SDK_INT <= Build.VERSION_CODES.N_MR1
-      // Keep TopCinema #1, Akwam #2, and Fasel hd #3 directly under Akwam across portal ordering.
-      val portalOrder = if (isLegacyAndroidWebView) {
-        listOf(
-          StreamingPortal.TOP_CINEMA,
-          StreamingPortal.AKWAM,
-          StreamingPortal.FASEL_HD,
-          StreamingPortal.LAROZA,
-          preferredPortal,
-          StreamingPortal.WATCH_SERIES
-        ).distinct()
-      } else {
-        listOf(
-          StreamingPortal.TOP_CINEMA,
-          StreamingPortal.AKWAM,
-          StreamingPortal.FASEL_HD,
-          preferredPortal,
-          StreamingPortal.WATCH_SERIES,
-          StreamingPortal.LAROZA
-        ).distinct()
-      }
-
-      var chosenPortal = preferredPortal
-      var bestResult: SearchResultItem? = null
-      // Pass 1: Prefer genuine scraped results that are not the dead excluded URL
-      for (p in portalOrder) {
-        val realHits = allResults[p].orEmpty().filter { hit ->
-          !SearchAndSubtitlesService.isSyntheticFallbackResult(hit) &&
-            (normalizedExcluded.isBlank() || hit.url.trim().trimEnd('/').lowercase() != normalizedExcluded)
-        }
-        if (realHits.isNotEmpty()) {
-          chosenPortal = p
-          bestResult = realHits.firstOrNull {
-            it.title.contains(cleanShow, ignoreCase = true)
-          } ?: realHits.first()
-          break
-        }
-      }
-      // Pass 2: Fall back to any real scraped result even if URL matched
-      if (bestResult == null) {
-        for (p in portalOrder) {
-          val realHits = allResults[p].orEmpty().filterNot { SearchAndSubtitlesService.isSyntheticFallbackResult(it) }
-          if (realHits.isNotEmpty()) {
-            chosenPortal = p
-            bestResult = realHits.firstOrNull {
-              it.title.contains(cleanShow, ignoreCase = true)
-            } ?: realHits.first()
-            break
-          }
-        }
-      }
-      // Pass 3: Fall back to synthetic fallback links only if every portal had zero real results
-      if (bestResult == null) {
-        for (p in portalOrder) {
-          val hits = allResults[p].orEmpty()
-          if (hits.isNotEmpty()) {
-            chosenPortal = p
-            bestResult = hits.firstOrNull {
-              it.title.contains(cleanShow, ignoreCase = true)
-            } ?: hits.first()
-            break
-          }
-        }
-      }
-
-      if (bestResult != null) {
-        var targetUrl = bestResult.url
-        // For WatchSeries TV URLs (/tv/slug/id or /tv/slug/id/1/1), jump directly to exact S/E!
-        if (!isMovie && chosenPortal == StreamingPortal.WATCH_SERIES && targetUrl.contains("/tv/", ignoreCase = true)) {
-          val wsMatch = Regex("""(https?://[^/]+/tv/[^/]+/\d+)(?:/\d+/\d+)?""", RegexOption.IGNORE_CASE).find(targetUrl)
-          if (wsMatch != null) {
-            targetUrl = "${wsMatch.groupValues[1]}/$targetSeason/$targetEp"
-          }
-        }
-        isWatchSidePanelOpen = false
-        navigateTo(
-          url = targetUrl,
-          portal = chosenPortal,
-          title = "$cleanShow$epTag",
-          isGeneralBrowser = false,
-          autoScrapeAndLoadEmbed = true,
-          selectedSeasonNum = targetSeason,
-          selectedEpisodeNum = targetEp,
-          allowAutoPortalRecovery = false,
-          isMovieHint = isMovie,
-          resumeSeekMs = resumeSeekMs
-        )
-      } else {
-        isScrapingSeries = false
-        // Fallback: open portal search page directly
-        isWatchSidePanelOpen = false
-        navigateTo(
-          url = preferredPortal.buildSearchUrl(cleanShow),
-          portal = preferredPortal,
-          title = cleanShow,
-          isGeneralBrowser = false,
-          autoScrapeAndLoadEmbed = false,
-          allowAutoPortalRecovery = false,
-          isMovieHint = isMovie
-        )
-      }
-    }
+    // Always open the visible search & sources screen so the user sees the active search
+    // and chooses the exact source/provider they want instead of auto-launching silently.
+    openMovieSearchScreen(
+      query = cleanShow,
+      mediaType = if (isMovie) "movie" else "tv",
+      source = "trakt_source_picker",
+      targetSeason = if (isMovie) 0 else targetSeason,
+      targetEpisode = if (isMovie) 0 else targetEp,
+      targetIsMovie = isMovie,
+      targetResumeMs = resumeSeekMs,
+      preservePendingTarget = true
+    )
   }
 
   fun resumeHistoryEntry(entry: HistoryEntry) {
@@ -2860,7 +2758,9 @@ fun MainScreen(
             }
             s.textContent =
               'html, body { width: 100% !important; min-width: 100% !important; min-height: 100% !important; height: auto !important; overflow: auto !important; -webkit-overflow-scrolling: touch !important; touch-action: manipulation !important; } ' +
-              '#asser_clean_embed_frame, .player--iframe iframe, #Playerholder iframe { width: 100% !important; min-height: 75vh !important; height: 100vh !important; max-width: 100% !important; }';
+              '#asser_clean_embed_frame, .player--iframe iframe, #Playerholder iframe { width: 100% !important; min-height: 75vh !important; height: 100vh !important; max-width: 100% !important; } ' +
+              'video, .jw-video { display: block !important; opacity: 1 !important; visibility: visible !important; background: transparent !important; } ' +
+              '.jwplayer.jw-state-playing .jw-preview, .jwplayer.jw-state-playing .jw-poster { display: none !important; opacity: 0 !important; pointer-events: none !important; }';
           };
           applyToDoc(document);
           var ifs = document.querySelectorAll('iframe');
@@ -2902,20 +2802,29 @@ fun MainScreen(
             s.textContent =
               'header, nav, footer, .navbar, #header, #footer, .site-header, .site-footer, ' +
               '.breadcrumb, .breadcrumbs, #comments, .comments-area, .share-buttons, .social-share, ' +
-              'aside, .sidebar, .Single--Sidebar, .related--posts, .allepcont, .seasons--episodes ' +
+              'aside, .sidebar, .Single--Sidebar, .related--posts, .allepcont, .seasons--episodes, ' +
+              '.jwplayer.jw-state-playing .jw-preview, .jwplayer.jw-state-playing .jw-poster ' +
               '{ display: none !important; } ' +
-              'html, body { width: 100% !important; height: 100% !important; min-height: 100% !important; margin: 0 !important; padding: 0 !important; background: #000 !important; overflow: auto !important; }';
+              'html, body { width: 100% !important; height: 100% !important; min-height: 100% !important; margin: 0 !important; padding: 0 !important; background: #000 !important; overflow: auto !important; } ' +
+              'video, .jw-video { display: block !important; opacity: 1 !important; visibility: visible !important; z-index: 2 !important; background: transparent !important; }';
             var vids = doc.querySelectorAll('video');
             for (var i = 0; i < vids.length; i++) {
               var v = vids[i];
+              v.style.setProperty('display', 'block', 'important');
+              v.style.setProperty('opacity', '1', 'important');
+              v.style.setProperty('visibility', 'visible', 'important');
               v.style.setProperty('width', '100%', 'important');
               v.style.setProperty('height', '100%', 'important');
+              v.style.setProperty('min-height', '220px', 'important');
               v.style.setProperty('max-width', 'none', 'important');
               v.style.setProperty('max-height', 'none', 'important');
               v.style.setProperty('object-fit', '$cssObjectFit', 'important');
               var p = v.parentElement;
               var depth = 0;
               while (p && p !== doc.body && depth < 6) {
+                p.style.setProperty('display', 'block', 'important');
+                p.style.setProperty('opacity', '1', 'important');
+                p.style.setProperty('visibility', 'visible', 'important');
                 p.style.setProperty('width', '100%', 'important');
                 p.style.setProperty('height', '100%', 'important');
                 p.style.setProperty('max-width', 'none', 'important');
@@ -3432,6 +3341,7 @@ fun MainScreen(
                     combined.contains("mapple") ||
                     combined.contains("cloudflare") ||
                     combined.contains("challenges.cloudflare.com") ||
+                    combined.contains("faselhd") ||
                     combined.contains("faselhdcdn") ||
                     combined.contains("gstatic")
                 }
@@ -3466,7 +3376,6 @@ fun MainScreen(
                   }
                   val urlLower = url.orEmpty().lowercase()
                   val isStyledOrPageInteraction = webViewPageModeRef.get() ||
-                    !webViewHasPlayableVideoRef.get() ||
                     urlLower.contains("bingeapi") ||
                     urlLower.contains("watchseries") ||
                     urlLower.contains("vidfast") ||
@@ -3687,7 +3596,8 @@ fun MainScreen(
                 currentUrl == watchedUrl &&
                 webViewServerLoadNonce == watchedNonce
             ) {
-              preferNativePlayer = false
+              // Switch to Page Mode so the user can interact with Play/Cloudflare on slow embeds,
+              // while keeping preferNativePlayer enabled so captured HLS/MP4 streams still launch NativeTvExoPlayer.
               enterWebPageMode(
                 reason = "No playable <video> detected within 12s",
                 noVideoDetected = true
@@ -4217,6 +4127,7 @@ fun MainScreen(
                             applyWebViewVideoIsolationCss(webViewRef, webResizeNormalized)
                           }
                         } else {
+                          preferNativePlayer = false
                           enterWebPageMode(reason = "Manual toggle to Page Mode", noVideoDetected = false)
                         }
                       },
@@ -5501,6 +5412,7 @@ fun MainScreen(
                           applyWebViewVideoIsolationCss(webViewRef, webResizeNormalized)
                         }
                       } else {
+                        preferNativePlayer = false
                         enterWebPageMode(reason = "Gear sheet toggle to Page Mode", noVideoDetected = false)
                       }
                     },
@@ -6256,6 +6168,18 @@ fun MainScreen(
 
           AppMainTab.ASSER_TV -> {
             if (isMovieSearchScreenOpen) {
+              val pendingMatchesQuery = pendingSourcePickShowTitle.isNotBlank() &&
+                movieSearchInitialQuery.equals(pendingSourcePickShowTitle, ignoreCase = true)
+              val pendingBannerText = if (pendingMatchesQuery) {
+                if (!pendingSourcePickIsMovie && pendingSourcePickEpisode > 0) {
+                  val epTag = "S${pendingSourcePickSeason.coerceAtLeast(1).toString().padStart(2, '0')}E${pendingSourcePickEpisode.toString().padStart(2, '0')}"
+                  "اختر المصدر لتشغيل: $pendingSourcePickShowTitle ($epTag)"
+                } else {
+                  "اختر المصدر لتشغيل: $pendingSourcePickShowTitle"
+                }
+              } else {
+                null
+              }
               MovieSearchScreen(
                 initialQuery = movieSearchInitialQuery,
                 initialMediaType = movieSearchMediaType,
@@ -6263,20 +6187,51 @@ fun MainScreen(
                 activePortal = activePortal,
                 repository = repository,
                 searchService = searchService,
+                pendingTargetLabel = pendingBannerText,
                 onLaunchResultWithSources = { url, portal, title, query, resultsMap ->
                   lastSearchQuery = query
                   lastSearchPortalResults = resultsMap
                   isWatchSidePanelOpen = false
+                  val usePendingTarget = pendingSourcePickShowTitle.isNotBlank() &&
+                    (query.trim().equals(pendingSourcePickShowTitle, ignoreCase = true) ||
+                      query.trim().contains(pendingSourcePickShowTitle, ignoreCase = true) ||
+                      pendingSourcePickShowTitle.contains(query.trim(), ignoreCase = true))
+                  val targetIsMovie = if (usePendingTarget) pendingSourcePickIsMovie else (movieSearchMediaType == "movie")
+                  val targetSeason = if (usePendingTarget && !targetIsMovie) pendingSourcePickSeason.coerceAtLeast(1) else 1
+                  val targetEpisode = if (usePendingTarget && !targetIsMovie) pendingSourcePickEpisode else 0
+                  val targetResumeMs = if (usePendingTarget) pendingSourcePickResumeMs else 0L
+                  var targetUrl = url
+                  if (!targetIsMovie && targetEpisode > 0 && portal == StreamingPortal.WATCH_SERIES && targetUrl.contains("/tv/", ignoreCase = true)) {
+                    val wsMatch = Regex("""(https?://[^/]+/tv/[^/]+/\d+)(?:/\d+/\d+)?""", RegexOption.IGNORE_CASE).find(targetUrl)
+                    if (wsMatch != null) {
+                      targetUrl = "${wsMatch.groupValues[1]}/$targetSeason/$targetEpisode"
+                    }
+                  }
+                  val epSuffix = if (!targetIsMovie && targetEpisode > 0) {
+                    " S${targetSeason.toString().padStart(2, '0')}E${targetEpisode.toString().padStart(2, '0')}"
+                  } else {
+                    ""
+                  }
                   navigateTo(
-                    url = url,
+                    url = targetUrl,
                     portal = portal,
-                    title = title,
+                    title = if (epSuffix.isNotBlank() && !title.contains("S${targetSeason.toString().padStart(2, '0')}", ignoreCase = true)) "$title$epSuffix" else title,
                     isGeneralBrowser = false,
                     autoScrapeAndLoadEmbed = true,
-                    isMovieHint = (movieSearchMediaType == "movie")
+                    selectedSeasonNum = targetSeason,
+                    selectedEpisodeNum = targetEpisode,
+                    isMovieHint = targetIsMovie,
+                    resumeSeekMs = targetResumeMs
                   )
                 },
-                onCloseSearch = { isMovieSearchScreenOpen = false },
+                onCloseSearch = {
+                  isMovieSearchScreenOpen = false
+                  pendingSourcePickShowTitle = ""
+                  pendingSourcePickSeason = 0
+                  pendingSourcePickEpisode = 0
+                  pendingSourcePickIsMovie = false
+                  pendingSourcePickResumeMs = 0L
+                },
                 modifier = Modifier.weight(1f)
               )
             } else {

@@ -589,6 +589,7 @@ fun MovieSearchScreen(
     portalResultsMap: Map<StreamingPortal, List<SearchResultItem>>
   ) -> Unit,
   onCloseSearch: () -> Unit,
+  pendingTargetLabel: String? = null,
   modifier: Modifier = Modifier
 ) {
   BackHandler { onCloseSearch() }
@@ -956,6 +957,35 @@ fun MovieSearchScreen(
                         )
                       }
                     }
+                  }
+                }
+
+                if (!pendingTargetLabel.isNullOrBlank()) {
+                  Row(
+                    modifier = Modifier
+                      .fillMaxWidth()
+                      .clip(AppRadius.ButtonShape)
+                      .background(AppColors.Accent.copy(alpha = 0.14f))
+                      .border(1.dp, AppColors.Accent.copy(alpha = 0.45f), AppRadius.ButtonShape)
+                      .padding(horizontal = 12.dp, vertical = 8.dp)
+                      .testTag("search_pending_target_banner"),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                  ) {
+                    Icon(
+                      imageVector = AppIcons.Play,
+                      contentDescription = null,
+                      tint = AppColors.Accent,
+                      modifier = Modifier.size(16.dp)
+                    )
+                    Text(
+                      text = pendingTargetLabel.toWesternDigits(),
+                      color = AppColors.TextPrimary,
+                      fontSize = 12.5.sp,
+                      fontWeight = FontWeight.SemiBold,
+                      maxLines = 2,
+                      overflow = TextOverflow.Ellipsis
+                    )
                   }
                 }
               }
