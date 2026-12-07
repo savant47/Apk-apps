@@ -145,7 +145,7 @@ fun WatchSidePanel(
       verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
       // =====================================================================
-      // 1. SEASON & EPISODES (FIRST)
+      // 1. SEASON & EPISODES (FIRST — COMPACT & CLEAN)
       // =====================================================================
       if (seriesStructure.seasons.isNotEmpty()) {
         val seasonsListState = rememberLazyListState()
@@ -166,17 +166,32 @@ fun WatchSidePanel(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
           ) {
-            Text(
-              text = "الموسم",
-              color = AppColors.TextPrimary,
-              fontSize = 14.sp,
-              fontWeight = FontWeight.Bold
-            )
-            Text(
-              text = "الموسم ${seriesStructure.selectedSeasonNumber}".toWesternDigits(),
-              color = AppColors.TextSecondary,
-              fontSize = 12.5.sp
-            )
+            Row(
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+              Text(
+                text = "المواسم",
+                color = AppColors.TextPrimary,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Bold
+              )
+              Text(
+                text = "· الموسم ${seriesStructure.selectedSeasonNumber}".toWesternDigits(),
+                color = AppColors.Accent,
+                fontSize = 12.5.sp,
+                fontWeight = FontWeight.SemiBold
+              )
+            }
+            if (seriesStructure.episodes.isNotEmpty()) {
+              SheetChip(
+                label = if (isCurrentEpisodeWatched) "تمت المشاهدة ✓" else "تحديد كمشاهد",
+                isSelected = isCurrentEpisodeWatched,
+                selectedColor = AppColors.Success,
+                onClick = onToggleCurrentEpisodeWatched,
+                testTag = "btn_side_panel_mark_watched"
+              )
+            }
           }
 
           LazyRow(
@@ -209,7 +224,7 @@ fun WatchSidePanel(
             horizontalArrangement = Arrangement.spacedBy(8.dp)
           ) {
             Text(
-              text = "الحلقة",
+              text = "الحلقات (${seriesStructure.episodes.size})".toWesternDigits(),
               color = AppColors.TextPrimary,
               fontSize = 14.sp,
               fontWeight = FontWeight.Bold
@@ -223,9 +238,9 @@ fun WatchSidePanel(
             }
           }
 
-          if (seriesStructure.episodes.isNotEmpty()) {
+          if (seriesStructure.seasons.isEmpty() && seriesStructure.episodes.isNotEmpty()) {
             SheetChip(
-              label = if (isCurrentEpisodeWatched) "تمت المشاهدة" else "تحديد كمشاهد",
+              label = if (isCurrentEpisodeWatched) "تمت المشاهدة ✓" else "تحديد كمشاهد",
               isSelected = isCurrentEpisodeWatched,
               selectedColor = AppColors.Success,
               onClick = onToggleCurrentEpisodeWatched,
@@ -562,19 +577,18 @@ private fun EpisodeNumberTile(
   val isFocused by interaction.collectIsFocusedAsState()
 
   val bgColor = when {
-    isCurrent -> AppColors.Accent
-    isFocused -> AppColors.SurfaceAlt
+    isCurrent || isFocused -> AppColors.AccentSubtle
     else -> AppColors.SurfaceAlt
   }
   val borderColor = when {
-    isFocused -> AppColors.Accent
+    isFocused -> AppColors.AccentFocus
     isCurrent -> AppColors.Accent
-    isWatched -> AppColors.Success
+    isWatched -> AppColors.Success.copy(alpha = 0.7f)
     else -> AppColors.Border
   }
-  val borderWidth = if (isFocused) 2.dp else 1.dp
+  val borderWidth = if (isFocused || isCurrent) 2.dp else 1.dp
   val textColor = when {
-    isCurrent -> AppColors.OnAccent
+    isCurrent || isFocused -> AppColors.Accent
     isWatched -> AppColors.Success
     else -> AppColors.TextPrimary
   }
@@ -587,19 +601,19 @@ private fun EpisodeNumberTile(
     border = BorderStroke(borderWidth, borderColor),
     modifier = Modifier
       .widthIn(min = 56.dp)
-      .heightIn(min = 48.dp)
+      .heightIn(min = 44.dp)
       .focusable(interactionSource = interaction)
       .testTag("episode_card_$episodeNumber")
   ) {
     Row(
-      modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+      modifier = Modifier.padding(horizontal = 11.dp, vertical = 8.dp),
       verticalAlignment = Alignment.CenterVertically,
       horizontalArrangement = Arrangement.spacedBy(4.dp)
     ) {
       Text(
         text = "$episodeNumber".toWesternDigits(),
         color = textColor,
-        fontSize = 14.sp,
+        fontSize = 13.5.sp,
         fontWeight = FontWeight.Bold,
         maxLines = 1,
         softWrap = false
@@ -608,8 +622,8 @@ private fun EpisodeNumberTile(
         Icon(
           imageVector = AppIcons.Check,
           contentDescription = "تمت المشاهدة",
-          tint = if (isCurrent) AppColors.OnAccent else AppColors.Success,
-          modifier = Modifier.size(14.dp)
+          tint = if (isCurrent) AppColors.Accent else AppColors.Success,
+          modifier = Modifier.size(13.dp)
         )
       }
     }

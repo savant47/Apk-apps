@@ -65,6 +65,88 @@ object AppRuntimeMemoryGuard {
       _memoryTrimEvents.tryEmit(level)
     } catch (_: Throwable) {}
   }
+
+  fun isLowRamDevice(context: android.content.Context): Boolean {
+    val am = context.getSystemService(android.content.Context.ACTIVITY_SERVICE) as? android.app.ActivityManager
+    return Build.VERSION.SDK_INT <= Build.VERSION_CODES.N_MR1 || (am?.isLowRamDevice == true)
+  }
+
+  private fun calculateDirSizeBytes(dir: File?): Long {
+    if (dir == null || !dir.exists()) return 0L
+    var total = 0L
+    val files = dir.listFiles() ?: return 0L
+    for (f in files) {
+      total += if (f.isDirectory) calculateDirSizeBytes(f) else f.length()
+    }
+    return total
+  }
+
+  private fun deleteDirContentsSafely(dir: File?) {
+    if (dir == null || !dir.exists()) return
+    val files = dir.listFiles() ?: return
+    for (f in files) {
+      try {
+        if (f.isDirectory) {
+          deleteDirContentsSafely(f)
+        }
+        f.delete()
+      } catch (_: Throwable) {}
+    }
+  }
+
+  fun getEstimatedAppCacheBytes(context: android.content.Context): Long {
+    return try {
+      calculateDirSizeBytes(context.cacheDir) +
+        calculateDirSizeBytes(context.externalCacheDir)
+    } catch (_: Throwable) {
+      0L
+    }
+  }
+
+  /**
+   * Clears all temporary app caches (Coil image memory & disk cache, OkHttp/temp cacheDir,
+   * and WebView disk cache if initialized) WITHOUT touching user preferences, history,
+   * favorites, Room accounts, or Trakt credentials.
+   * Returns approximate freed bytes.
+   */
+  @OptIn(coil.annotation.ExperimentalCoilApi::class)
+  fun clearAllAppCaches(context: android.content.Context): Long {
+    val beforeBytes = getEstimatedAppCacheBytes(context)
+    try {
+      val loader = coil.Coil.imageLoader(context)
+      loader.memoryCache?.clear()
+      loader.diskCache?.clear()
+    } catch (_: Throwable) {}
+
+    if (hasWebViewBeenCreated) {
+      try {
+        val act = getForegroundActivity()
+        if (act != null) {
+          WebView(act).apply {
+            clearCache(true)
+            destroy()
+          }
+        }
+      } catch (_: Throwable) {}
+    }
+
+    try {
+      deleteDirContentsSafely(context.cacheDir)
+      deleteDirContentsSafely(context.externalCacheDir)
+    } catch (_: Throwable) {}
+
+    try {
+      AppDiagnosticsLogger.trimInMemoryLogs(30)
+    } catch (_: Throwable) {}
+
+    val afterBytes = getEstimatedAppCacheBytes(context)
+    val freed = (beforeBytes - afterBytes).coerceAtLeast(0L)
+    AppDiagnosticsLogger.log(
+      "CacheClear",
+      "Cleared app caches: freed=${freed / 1024}KB (before=${beforeBytes / 1024}KB, after=${afterBytes / 1024}KB)"
+    )
+    return freed
+  }
 }
 
 class TvCinemaApplication : Application(), ImageLoaderFactory {
@@ -132,43 +214,41 @@ class TvCinemaApplication : Application(), ImageLoaderFactory {
   }
 
   /**
-   * Ultra-lightweight Coil ImageLoader capped strictly for 1GB RAM Android TV 9 devices:
-   * - Max 8% app heap memory cache on Android 9 (10% on newer devices)
-   * - Small 12MB disk cache on Android 9 (16MB on newer devices)
-   * - Hardware bitmaps disabled on Android 9 (SDK <= 28) to prevent GPU GL_INVALID_VALUE / buffer exhaustion
-   * - RGB_565 bitmaps on Android 9 to halve decoded poster RAM usage
+   * Ultra-lightweight Coil ImageLoader capped strictly for Low-RAM / Android 7 (SDK <= 25) & 1GB RAM TV devices:
+   * - Detects Low-RAM mode when `Build.VERSION.SDK_INT <= 25` or `ActivityManager.isLowRamDevice == true`
+   * - Forces `Bitmap.Config.RGB_565` in Low-RAM mode and on Android 9 or lower to halve decoded poster RAM usage
+   * - Caps `memoryCache` to 12MB (`12 * 1024 * 1024`) in Low-RAM mode
+   * - Disables hardware bitmaps on Low-RAM / Android 9 (SDK <= 28) and disables `crossfade(false)`
    */
   override fun newImageLoader(): ImageLoader {
-    val isAndroid7OrLower = Build.VERSION.SDK_INT <= Build.VERSION_CODES.N_MR1
+    val isLowRamMode = AppRuntimeMemoryGuard.isLowRamDevice(this)
     val isAndroid9OrLower = Build.VERSION.SDK_INT <= Build.VERSION_CODES.P
     return ImageLoader.Builder(this)
       .memoryCache {
-        MemoryCache.Builder(this)
-          .maxSizePercent(
-            when {
-              isAndroid7OrLower -> 0.06
-              isAndroid9OrLower -> 0.08
-              else -> 0.10
-            }
-          )
+        val builder = MemoryCache.Builder(this)
           .strongReferencesEnabled(true)
           .weakReferencesEnabled(false)
-          .build()
+        if (isLowRamMode) {
+          builder.maxSizeBytes(12 * 1024 * 1024) // Strict 12MB cap for Low-RAM / SDK <= 25 devices
+        } else {
+          builder.maxSizePercent(if (isAndroid9OrLower) 0.08 else 0.10)
+        }
+        builder.build()
       }
       .diskCache {
         DiskCache.Builder()
           .directory(File(cacheDir, "image_cache"))
           .maxSizeBytes(
             when {
-              isAndroid7OrLower -> 10L * 1024L * 1024L
+              isLowRamMode -> 12L * 1024L * 1024L
               isAndroid9OrLower -> 12L * 1024L * 1024L
               else -> 16L * 1024L * 1024L
             }
           )
           .build()
       }
-      .allowHardware(!isAndroid9OrLower)
-      .bitmapConfig(if (isAndroid9OrLower) Bitmap.Config.RGB_565 else Bitmap.Config.ARGB_8888)
+      .allowHardware(!isLowRamMode && !isAndroid9OrLower)
+      .bitmapConfig(if (isLowRamMode || isAndroid9OrLower) Bitmap.Config.RGB_565 else Bitmap.Config.ARGB_8888)
       .allowRgb565(true)
       .crossfade(false)
       .respectCacheHeaders(false)

@@ -507,6 +507,7 @@ fun AppPosterListCard(
   onClick: () -> Unit,
   onLongClick: (() -> Unit)? = null,
   actionsRow: (@Composable () -> Unit)? = null,
+  trailingActions: (@Composable () -> Unit)? = null,
   modifier: Modifier = Modifier,
   testTag: String? = null
 ) {
@@ -525,11 +526,11 @@ fun AppPosterListCard(
   }
 
   Surface(
-    color = AppColors.Surface,
+    color = if (isFocused) AppColors.SurfaceAlt else AppColors.Surface,
     shape = AppRadius.CardShape,
     border = BorderStroke(
       width = if (isFocused) 2.dp else 1.dp,
-      color = if (isFocused) AppColors.Accent else AppColors.Border
+      color = if (isFocused) AppColors.AccentFocus else AppColors.Border
     ),
     modifier = modifier
       .fillMaxWidth()
@@ -546,14 +547,14 @@ fun AppPosterListCard(
     Row(
       modifier = Modifier
         .fillMaxWidth()
-        .padding(12.dp),
+        .padding(10.dp),
       horizontalArrangement = Arrangement.spacedBy(12.dp),
-      verticalAlignment = Alignment.Top
+      verticalAlignment = if (trailingActions != null) Alignment.CenterVertically else Alignment.Top
     ) {
       // Poster on Start (Right in RTL) — fixed 2:3 ratio
       Box(
         modifier = Modifier
-          .width(76.dp)
+          .width(if (trailingActions != null) 62.dp else 72.dp)
           .aspectRatio(2f / 3f)
           .clip(AppRadius.ButtonShape)
           .background(AppColors.SurfaceAlt)
@@ -572,19 +573,19 @@ fun AppPosterListCard(
             imageVector = AppIcons.Film,
             contentDescription = null,
             tint = AppColors.TextSecondary,
-            modifier = Modifier.size(24.dp)
+            modifier = Modifier.size(22.dp)
           )
         }
       }
 
       Column(
         modifier = Modifier.weight(1f),
-        verticalArrangement = Arrangement.spacedBy(6.dp)
+        verticalArrangement = Arrangement.spacedBy(5.dp)
       ) {
         Text(
           text = title.toWesternDigits(),
           color = AppColors.TextPrimary,
-          fontSize = 15.5.sp,
+          fontSize = 15.sp,
           fontWeight = FontWeight.Bold,
           maxLines = 1,
           overflow = TextOverflow.Ellipsis
@@ -594,7 +595,7 @@ fun AppPosterListCard(
           Text(
             text = subtitle.toWesternDigits(),
             color = AppColors.Accent,
-            fontSize = 13.sp,
+            fontSize = 12.5.sp,
             fontWeight = FontWeight.SemiBold,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
@@ -617,7 +618,7 @@ fun AppPosterListCard(
           Text(
             text = metaLine.toWesternDigits(),
             color = AppColors.TextSecondary,
-            fontSize = 12.sp,
+            fontSize = 11.5.sp,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
           )
@@ -627,6 +628,10 @@ fun AppPosterListCard(
           Spacer(modifier = Modifier.height(2.dp))
           actionsRow()
         }
+      }
+
+      if (trailingActions != null) {
+        trailingActions()
       }
     }
   }
@@ -865,8 +870,91 @@ fun AppCardContainer(
 }
 
 /**
- * Permanent, non-clickable translucent white OSD overlay in the top-right corner of the player.
- * Displays English 12-hour time on line 1 and English short date on line 2 (alpha = 0.55f) with subtle drop shadow.
+ * Unified 36.dp capsule/circular toolbar button for player top bars & app top bar:
+ * - Background: #CC171B22 (AppColors.ToolbarButtonBg)
+ * - Border: 1.dp #2A313E -> 2.dp #38BDF8 on D-Pad focus or active state
+ * - Icon: Icons.Rounded at 20.dp
+ */
+@Composable
+fun PlayerToolbarCapsuleButton(
+  icon: ImageVector,
+  contentDescription: String,
+  onClick: () -> Unit,
+  modifier: Modifier = Modifier,
+  label: String? = null,
+  badgeText: String? = null,
+  isActive: Boolean = false,
+  iconTint: Color? = null,
+  enabled: Boolean = true,
+  testTag: String? = null
+) {
+  val interactionSource = remember { MutableInteractionSource() }
+  val isFocused by interactionSource.collectIsFocusedAsState()
+  val bgColor = when {
+    !enabled -> AppColors.ToolbarButtonBg.copy(alpha = 0.45f)
+    isFocused || isActive -> AppColors.AccentSubtle
+    else -> AppColors.ToolbarButtonBg
+  }
+  val borderColor = when {
+    isFocused -> AppColors.AccentFocus
+    isActive -> AppColors.Accent
+    else -> AppColors.Border
+  }
+  val borderWidth = if (isFocused) 2.dp else 1.dp
+  val resolvedTint = iconTint ?: when {
+    !enabled -> AppColors.TextSecondary.copy(alpha = 0.4f)
+    isFocused || isActive -> AppColors.Accent
+    else -> AppColors.TextPrimary
+  }
+
+  Row(
+    modifier = modifier
+      .height(36.dp)
+      .clip(AppRadius.CapsuleShape)
+      .background(bgColor, AppRadius.CapsuleShape)
+      .border(borderWidth, borderColor, AppRadius.CapsuleShape)
+      .clickable(
+        enabled = enabled,
+        interactionSource = interactionSource,
+        indication = null,
+        onClick = onClick
+      )
+      .focusable(enabled = enabled, interactionSource = interactionSource)
+      .padding(horizontal = if (!label.isNullOrBlank() || !badgeText.isNullOrBlank()) 10.dp else 8.dp)
+      .then(if (testTag != null) Modifier.testTag(testTag) else Modifier),
+    verticalAlignment = Alignment.CenterVertically,
+    horizontalArrangement = Arrangement.spacedBy(5.dp)
+  ) {
+    Icon(
+      imageVector = icon,
+      contentDescription = contentDescription,
+      tint = resolvedTint,
+      modifier = Modifier.size(20.dp)
+    )
+    if (!label.isNullOrBlank()) {
+      Text(
+        text = label.toWesternDigits(),
+        color = if (isFocused || isActive) AppColors.TextPrimary else AppColors.TextSecondary,
+        fontSize = 11.5.sp,
+        fontWeight = FontWeight.SemiBold,
+        maxLines = 1
+      )
+    }
+    if (!badgeText.isNullOrBlank()) {
+      Text(
+        text = badgeText.toWesternDigits(),
+        color = AppColors.Accent,
+        fontSize = 10.5.sp,
+        fontWeight = FontWeight.Bold,
+        maxLines = 1
+      )
+    }
+  }
+}
+
+/**
+ * Compact, zero-glare dark capsule clock & date overlay in the top-right corner of the player.
+ * Background #880F1115 with 1.dp #2A313E border, clear font, no GPU-heavy blur shadow.
  */
 @Composable
 fun PlayerOsClockOverlay(
@@ -877,49 +965,44 @@ fun PlayerOsClockOverlay(
 
   LaunchedEffect(Unit) {
     val timeFormat = java.text.SimpleDateFormat("hh:mm a", java.util.Locale.ENGLISH)
-    val dateFormat = java.text.SimpleDateFormat("EEE dd MMM yyyy", java.util.Locale.ENGLISH)
+    val dateFormat = java.text.SimpleDateFormat("EEE dd MMM", java.util.Locale.ENGLISH)
     while (true) {
       val now = java.util.Date()
       currentTime = timeFormat.format(now)
       currentDate = dateFormat.format(now)
-      delay(1000L)
+      delay(15_000L)
     }
   }
 
   if (currentTime.isNotBlank()) {
-    Column(
+    Row(
       modifier = modifier
         .padding(horizontal = 4.dp, vertical = 2.dp)
-        .background(Color.Black.copy(alpha = 0.25f), RoundedCornerShape(8.dp))
-        .padding(horizontal = 10.dp, vertical = 6.dp),
-      horizontalAlignment = Alignment.End
+        .clip(AppRadius.CapsuleShape)
+        .background(AppColors.ClockCapsuleBg, AppRadius.CapsuleShape)
+        .border(1.dp, AppColors.Border, AppRadius.CapsuleShape)
+        .padding(horizontal = 10.dp, vertical = 4.dp),
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.spacedBy(6.dp)
     ) {
       Text(
         text = currentTime.toWesternDigits(),
-        color = Color.White.copy(alpha = 0.55f),
-        fontSize = 13.sp,
-        fontWeight = FontWeight.Bold,
-        style = androidx.compose.ui.text.TextStyle(
-          shadow = androidx.compose.ui.graphics.Shadow(
-            color = Color.Black,
-            offset = androidx.compose.ui.geometry.Offset(1f, 1f),
-            blurRadius = 3f
-          )
-        )
+        color = AppColors.TextPrimary,
+        fontSize = 11.5.sp,
+        fontWeight = FontWeight.Bold
+      )
+      Text(
+        text = "•",
+        color = AppColors.Border,
+        fontSize = 10.sp
       )
       Text(
         text = currentDate.toWesternDigits(),
-        color = Color.White.copy(alpha = 0.55f),
-        fontSize = 11.sp,
-        fontWeight = FontWeight.Medium,
-        style = androidx.compose.ui.text.TextStyle(
-          shadow = androidx.compose.ui.graphics.Shadow(
-            color = Color.Black,
-            offset = androidx.compose.ui.geometry.Offset(1f, 1f),
-            blurRadius = 3f
-          )
-        )
+        color = AppColors.TextSecondary,
+        fontSize = 10.5.sp,
+        fontWeight = FontWeight.Medium
       )
     }
   }
 }
+

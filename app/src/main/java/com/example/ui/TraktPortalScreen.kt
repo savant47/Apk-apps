@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -827,19 +828,48 @@ private fun TraktNextToWatchCard(
     progressFraction = progressFraction,
     onClick = onPlay,
     testTag = "trakt_next_row_${item.id}",
-    actionsRow = {
+    trailingActions = {
       Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
         verticalAlignment = Alignment.CenterVertically
       ) {
-        AppPrimaryButton(
-          text = "تشغيل",
-          icon = AppIcons.Play,
+        val playInteraction = remember { MutableInteractionSource() }
+        val isPlayFocused by playInteraction.collectIsFocusedAsState()
+        Surface(
           onClick = onPlay,
-          modifier = Modifier.weight(1f),
-          testTag = "btn_trakt_row_play_${item.id}"
-        )
+          interactionSource = playInteraction,
+          color = if (isPlayFocused) AppColors.Accent else AppColors.AccentSubtle,
+          shape = AppRadius.ButtonShape,
+          border = BorderStroke(
+            width = if (isPlayFocused) 2.dp else 1.dp,
+            color = AppColors.Accent
+          ),
+          modifier = Modifier
+            .height(38.dp)
+            .focusable(interactionSource = playInteraction)
+            .testTag("btn_trakt_row_play_${item.id}")
+        ) {
+          Row(
+            modifier = Modifier.padding(horizontal = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+          ) {
+            Icon(
+              imageVector = AppIcons.Play,
+              contentDescription = "تشغيل",
+              tint = if (isPlayFocused) AppColors.OnAccent else AppColors.Accent,
+              modifier = Modifier.size(16.dp)
+            )
+            Text(
+              text = "تشغيل",
+              color = if (isPlayFocused) AppColors.OnAccent else AppColors.TextPrimary,
+              fontSize = 12.sp,
+              fontWeight = FontWeight.Bold,
+              maxLines = 1,
+              softWrap = false
+            )
+          }
+        }
 
         if (isMarkingWatched) {
           Surface(
@@ -847,28 +877,55 @@ private fun TraktNextToWatchCard(
             shape = AppRadius.ButtonShape,
             border = BorderStroke(1.dp, AppColors.Success),
             modifier = Modifier
-              .width(96.dp)
-              .heightIn(min = 48.dp)
+              .width(64.dp)
+              .height(38.dp)
           ) {
             Box(contentAlignment = Alignment.Center) {
               CircularProgressIndicator(
                 color = AppColors.Success,
                 strokeWidth = 2.dp,
-                modifier = Modifier.size(18.dp)
+                modifier = Modifier.size(16.dp)
               )
             }
           }
         } else {
-          AppOutlineButton(
-            text = "تم",
-            icon = AppIcons.Check,
-            borderColor = AppColors.Success,
-            contentColor = AppColors.Success,
-            containerColor = Color.Transparent,
+          val watchedInteraction = remember { MutableInteractionSource() }
+          val isWatchedFocused by watchedInteraction.collectIsFocusedAsState()
+          Surface(
             onClick = onMarkWatched,
-            modifier = Modifier.width(96.dp),
-            testTag = "btn_trakt_row_watched_${item.id}"
-          )
+            interactionSource = watchedInteraction,
+            color = if (isWatchedFocused) AppColors.Success.copy(alpha = 0.22f) else AppColors.SurfaceAlt,
+            shape = AppRadius.ButtonShape,
+            border = BorderStroke(
+              width = if (isWatchedFocused) 2.dp else 1.dp,
+              color = if (isWatchedFocused) AppColors.Accent else AppColors.Success.copy(alpha = 0.7f)
+            ),
+            modifier = Modifier
+              .height(38.dp)
+              .focusable(interactionSource = watchedInteraction)
+              .testTag("btn_trakt_row_watched_${item.id}")
+          ) {
+            Row(
+              modifier = Modifier.padding(horizontal = 10.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+              Icon(
+                imageVector = AppIcons.Check,
+                contentDescription = "تم",
+                tint = AppColors.Success,
+                modifier = Modifier.size(15.dp)
+              )
+              Text(
+                text = "تم",
+                color = AppColors.Success,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                softWrap = false
+              )
+            }
+          }
         }
       }
     }

@@ -390,6 +390,22 @@ fun UnifiedSettingsDialog(
             // =================================================================
             // GROUP 3: النظام
             // =================================================================
+            var estimatedCacheBytes by remember {
+              mutableStateOf(
+                runCatching { com.example.AppRuntimeMemoryGuard.getEstimatedAppCacheBytes(context) }.getOrDefault(0L)
+              )
+            }
+            val formattedCacheSize = remember(estimatedCacheBytes) {
+              val mb = estimatedCacheBytes.toDouble() / (1024.0 * 1024.0)
+              if (mb >= 1.0) {
+                String.format(java.util.Locale.ENGLISH, "%.1f MB", mb)
+              } else if (estimatedCacheBytes > 0L) {
+                val kb = estimatedCacheBytes.toDouble() / 1024.0
+                String.format(java.util.Locale.ENGLISH, "%.0f KB", kb)
+              } else {
+                "0 MB"
+              }
+            }
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
               AppGroupLabel(text = "النظام", modifier = Modifier.padding(horizontal = 4.dp))
               AppCardContainer {
@@ -402,6 +418,32 @@ fun UnifiedSettingsDialog(
                     onOpenUpdate()
                   },
                   testTag = "settings_row_update"
+                )
+                AppListRow(
+                  icon = AppIcons.Trash,
+                  title = "مسح الكاش الخاص بالتطبيق",
+                  subtitle = "تفريغ ذاكرة الصور وملفات الويب المؤقتة ($formattedCacheSize) دون حذف بياناتك".toWesternDigits(),
+                  badgeText = formattedCacheSize,
+                  onClick = {
+                    val freedBytes = runCatching {
+                      com.example.AppRuntimeMemoryGuard.clearAllAppCaches(context)
+                    }.getOrDefault(0L)
+                    estimatedCacheBytes = runCatching {
+                      com.example.AppRuntimeMemoryGuard.getEstimatedAppCacheBytes(context)
+                    }.getOrDefault(0L)
+                    val freedMb = freedBytes.toDouble() / (1024.0 * 1024.0)
+                    val freedLabel = if (freedMb >= 0.5) {
+                      String.format(java.util.Locale.ENGLISH, "%.1f MB", freedMb)
+                    } else {
+                      "الكاش المؤقت"
+                    }
+                    Toast.makeText(
+                      context,
+                      "تم مسح كاش التطبيق بنجاح ($freedLabel)".toWesternDigits(),
+                      Toast.LENGTH_SHORT
+                    ).show()
+                  },
+                  testTag = "settings_row_clear_cache"
                 )
                 AppListRow(
                   icon = AppIcons.Bug,

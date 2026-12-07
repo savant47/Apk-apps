@@ -1218,5 +1218,9 @@ object AppIcons {
       }
     }
   }
+
+  val VolumeUp: ImageVector get() = VolumeOn
+  val VolumeMute: ImageVector get() = VolumeOff
+  val CheckCircle: ImageVector get() = Trakt
 }
 

@@ -90,13 +90,13 @@ fun AppMainTabSwitcherBar(
   Column(
     modifier = modifier
       .fillMaxWidth()
-      .background(AppColors.Background)
+      .background(AppColors.TopBarBg)
   ) {
-    // 1. Top Bar: Logo on one side; Account, Favourites, Settings (+ Sync on Trakt) on the other
+    // 1. Top Bar: Logo on one side; Account, Favourites, History, Settings (+ Sync on Trakt) in 36dp unified capsule buttons on the other
     Row(
       modifier = Modifier
         .fillMaxWidth()
-        .padding(horizontal = 12.dp, vertical = 6.dp),
+        .padding(horizontal = 12.dp, vertical = 5.dp),
       horizontalArrangement = Arrangement.SpaceBetween,
       verticalAlignment = Alignment.CenterVertically
     ) {
@@ -108,13 +108,13 @@ fun AppMainTabSwitcherBar(
           painter = painterResource(id = R.drawable.ic_assertv_logo),
           contentDescription = "Asser TV Logo",
           modifier = Modifier
-            .size(28.dp)
+            .size(26.dp)
             .clip(AppRadius.ButtonShape)
         )
         Text(
           text = "Asser TV",
           color = AppColors.TextPrimary,
-          fontSize = 17.sp,
+          fontSize = 16.sp,
           fontWeight = FontWeight.Bold,
           maxLines = 1,
           softWrap = false
@@ -123,67 +123,73 @@ fun AppMainTabSwitcherBar(
 
       Row(
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(2.dp)
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
       ) {
         if (selectedTab == AppMainTab.TRAKT) {
           if (isSyncingTrakt) {
             Box(
               modifier = Modifier
-                .size(48.dp)
+                .size(36.dp)
+                .clip(AppRadius.PillShape)
+                .background(AppColors.ToolbarButtonBg)
+                .border(1.dp, AppColors.Border, AppRadius.PillShape)
                 .testTag("top_chip_trakt_sync"),
               contentAlignment = Alignment.Center
             ) {
               CircularProgressIndicator(
                 color = AppColors.Accent,
                 strokeWidth = 2.dp,
-                modifier = Modifier.size(18.dp)
+                modifier = Modifier.size(16.dp)
               )
             }
           } else {
-            AppIconButton(
+            PlayerToolbarCapsuleButton(
               icon = AppIcons.Refresh,
               contentDescription = "مزامنة Trakt الآن",
               onClick = onTraktSyncNow,
               isActive = false,
-              iconSize = 20.dp,
               testTag = "top_chip_trakt_sync"
             )
           }
         }
 
-        AppIconButton(
+        PlayerToolbarCapsuleButton(
           icon = AppIcons.User,
           contentDescription = if (accountDisplayName.isNotBlank()) "حسابي: $accountDisplayName" else "الحساب",
           onClick = onOpenAccount,
           isActive = accountDisplayName.isNotBlank(),
-          iconSize = 20.dp,
           testTag = "top_chip_account"
         )
 
-        AppIconButton(
+        PlayerToolbarCapsuleButton(
           icon = AppIcons.Bookmark,
           contentDescription = "المفضلة",
           onClick = onOpenBookmarks,
-          iconSize = 20.dp,
           testTag = "top_chip_bookmarks"
         )
 
-        AppIconButton(
+        PlayerToolbarCapsuleButton(
+          icon = AppIcons.History,
+          contentDescription = "السجل",
+          onClick = onOpenHistory,
+          testTag = "top_chip_history"
+        )
+
+        PlayerToolbarCapsuleButton(
           icon = AppIcons.Settings,
           contentDescription = "الإعدادات",
           onClick = onOpenSettings,
-          iconSize = 20.dp,
           testTag = "top_chip_settings_gear"
         )
       }
     }
 
-    // 2. Four Navigation Cards directly under Top Bar on every page (compact single row)
+    // 2. Four Navigation Tabs directly under Top Bar (~25% shorter height for TV & mobile comfort)
     Row(
       modifier = Modifier
         .fillMaxWidth()
         .padding(horizontal = 10.dp)
-        .padding(bottom = 10.dp),
+        .padding(bottom = 7.dp),
       horizontalArrangement = Arrangement.spacedBy(6.dp),
       verticalAlignment = Alignment.CenterVertically
     ) {
@@ -246,66 +252,49 @@ private fun MainModeTabItem(
   val isFocused by interactionSource.collectIsFocusedAsState()
 
   val bgColor = when {
-    isFocused -> AppColors.SurfaceAlt
-    isSelected -> AppColors.Surface
+    isFocused || isSelected -> AppColors.AccentSubtle
     else -> AppColors.Surface
   }
   val borderColor = when {
-    isFocused -> AppColors.Accent
-    isSelected -> AppColors.Accent
+    isFocused || isSelected -> AppColors.Accent
     else -> AppColors.Border
   }
-  val borderWidth = if (isFocused) 2.dp else 1.dp
+  val borderWidth = if (isFocused || isSelected) 2.dp else 1.dp
   val contentColor = if (isSelected || isFocused) AppColors.Accent else AppColors.TextPrimary
   val iconTint = if (isSelected || isFocused) AppColors.Accent else AppColors.TextSecondary
 
   Box(
     modifier = modifier
-      .heightIn(min = 52.dp)
-      .clip(AppRadius.CardShape)
+      .heightIn(min = 38.dp)
+      .clip(AppRadius.ButtonShape)
       .background(bgColor)
       .border(
         width = borderWidth,
         color = borderColor,
-        shape = AppRadius.CardShape
+        shape = AppRadius.ButtonShape
       )
       .clickable(interactionSource = interactionSource, indication = null) { onClick() }
       .focusable(interactionSource = interactionSource)
-      .padding(horizontal = 4.dp, vertical = 6.dp)
+      .padding(horizontal = 6.dp, vertical = 5.dp)
       .testTag(testTag),
     contentAlignment = Alignment.Center
   ) {
-    Column(
-      horizontalAlignment = Alignment.CenterHorizontally,
-      verticalArrangement = Arrangement.spacedBy(2.dp)
+    Row(
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.spacedBy(5.dp)
     ) {
-      Row(
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(4.dp)
-      ) {
-        Icon(
-          imageVector = icon,
-          contentDescription = title,
-          tint = iconTint,
-          modifier = Modifier.size(17.dp)
-        )
-        Text(
-          text = title,
-          color = contentColor,
-          fontSize = 12.sp,
-          lineHeight = 15.sp,
-          fontWeight = FontWeight.Bold,
-          maxLines = 1,
-          softWrap = false,
-          overflow = TextOverflow.Ellipsis
-        )
-      }
+      Icon(
+        imageVector = icon,
+        contentDescription = "$title - $subtitle",
+        tint = iconTint,
+        modifier = Modifier.size(17.dp)
+      )
       Text(
-        text = subtitle,
-        color = if (isSelected) AppColors.Accent else AppColors.TextSecondary,
-        fontSize = 10.sp,
-        lineHeight = 13.sp,
-        fontWeight = FontWeight.Medium,
+        text = title,
+        color = contentColor,
+        fontSize = 12.5.sp,
+        lineHeight = 15.sp,
+        fontWeight = FontWeight.Bold,
         maxLines = 1,
         softWrap = false,
         overflow = TextOverflow.Ellipsis

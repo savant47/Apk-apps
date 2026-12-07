@@ -42,8 +42,8 @@ jobs:
         run: |
           BASE_CODE=$(grep -E '^\s*versionCode\s*=' app/build.gradle.kts | head -n 1 | grep -oE '[0-9]+' | tail -n 1 || true)
           BASE_NAME=$(grep -E '^\s*versionName\s*=' app/build.gradle.kts | head -n 1 | grep -oE '"[^"]+"' | tail -n 1 | tr -d '"' || true)
-          BASE_CODE=${BASE_CODE:-192}
-          BASE_NAME=${BASE_NAME:-1.0.192}
+          BASE_CODE=${BASE_CODE:-193}
+          BASE_NAME=${BASE_NAME:-1.0.193}
 
           MAJOR_MINOR=$(echo "$BASE_NAME" | sed -E 's/^([0-9]+\.[0-9]+)\..*/\1/')
           if [ -z "$MAJOR_MINOR" ] || [ "$MAJOR_MINOR" = "$BASE_NAME" ]; then

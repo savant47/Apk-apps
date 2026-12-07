@@ -1,5 +1,8 @@
 package com.example.ui.theme
 
+import android.app.ActivityManager
+import android.content.Context
+import android.os.Build
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Shapes
@@ -8,47 +11,58 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import java.util.Locale
 
 /**
- * Single source of truth for Asser TV's flat teal visual design system.
- * Flat surfaces, 1.dp borders, zero gradients/shadows/blur, single teal accent.
+ * Single source of truth for Asser TV's Zero-Glare Matte Dark visual design system.
+ * Flat surfaces, 1.dp borders (#2A313E), zero gradients/shadows/blur, calm ice-blue focus (#38BDF8),
+ * and calm amber (#F59E0B) for ratings.
  */
 object AppColors {
-  val Background = Color(0xFF0A0F14)
-  val Surface = Color(0xFF121A22)
-  val SurfaceAlt = Color(0xFF18232E)
-  val Border = Color(0xFF1F2B36)
+  val Background = Color(0xFF0F1115)
+  val Surface = Color(0xFF171B22)
+  val SurfaceAlt = Color(0xFF202631)
+  val Border = Color(0xFF2A313E)
 
-  val Accent = Color(0xFF22D3EE)
-  val AccentPressed = Color(0xFF0EA5C0)
-  val OnAccent = Color(0xFF06242B)
+  val Accent = Color(0xFF38BDF8)
+  val AccentFocus = Color(0xFF38BDF8)
+  val AccentPressed = Color(0xFF0284C7)
+  val OnAccent = Color(0xFF081420)
 
-  val TextPrimary = Color(0xFFF2F5FA)
-  val TextSecondary = Color(0xFF8FA0B3)
+  val TextPrimary = Color(0xFFF1F5F9)
+  val TextSecondary = Color(0xFF94A3B8)
 
-  val Success = Color(0xFF3DD68C)
-  val Danger = Color(0xFFE23B3B)
+  val RatingAmber = Color(0xFFF59E0B)
+  val Warning = Color(0xFFF59E0B)
+  val Success = Color(0xFF22C55E)
+  val Danger = Color(0xFFEF4444)
 
-  // Flat semantic tints derived strictly from core tokens
-  val AccentSubtle = Accent.copy(alpha = 0.14f)
-  val SuccessSubtle = Success.copy(alpha = 0.14f)
-  val DangerSubtle = Danger.copy(alpha = 0.14f)
-  val Scrim = Background.copy(alpha = 0.84f)
-  val PlayerOverlay = Background.copy(alpha = 0.88f)
-  val ChipSurface = Background.copy(alpha = 0.90f)
+  // Flat semantic tints & player top bar tokens derived strictly from core tokens
+  val AccentSubtle = Color(0x1F38BDF8)
+  val WarningSubtle = Color(0x24F59E0B)
+  val SuccessSubtle = Color(0x2422C55E)
+  val DangerSubtle = Color(0x24EF4444)
+  val TopBarBg = Color(0xE60F1115)
+  val ToolbarButtonBg = Color(0xCC171B22)
+  val ClockCapsuleBg = Color(0x880F1115)
+  val Scrim = Color(0xD60F1115)
+  val PlayerOverlay = Color(0xE60F1115)
+  val ChipSurface = Color(0xE6171B22)
 }
 
 object AppRadius {
-  val Card = 12.dp
+  val Card = 10.dp
   val Button = 8.dp
-  val Chip = 8.dp
+  val Chip = 6.dp
+  val Capsule = 18.dp
   val Pill = 999.dp
 
   val CardShape = RoundedCornerShape(Card)
   val ButtonShape = RoundedCornerShape(Button)
   val ChipShape = RoundedCornerShape(Chip)
+  val CapsuleShape = RoundedCornerShape(Capsule)
   val PillShape = RoundedCornerShape(Pill)
   val BottomSheetShape = RoundedCornerShape(topStart = Card, topEnd = Card)
 }
@@ -61,7 +75,7 @@ val AppShapes = Shapes(
 
 /**
  * Global lightweight-mode switch ("وضع خفيف"): disables transitions/animations
- * for crisp performance on Android 7.1.2 / 1 GB RAM devices.
+ * for crisp performance on Android 7.1.2 (SDK <= 25) / 1 GB RAM devices.
  */
 val LocalLightweightMode = staticCompositionLocalOf { false }
 
@@ -99,13 +113,13 @@ private val AppDarkColorScheme =
   darkColorScheme(
     primary = AppColors.Accent,
     onPrimary = AppColors.OnAccent,
-    primaryContainer = AppColors.AccentPressed,
-    onPrimaryContainer = AppColors.OnAccent,
+    primaryContainer = AppColors.SurfaceAlt,
+    onPrimaryContainer = AppColors.TextPrimary,
     secondary = AppColors.Accent,
     onSecondary = AppColors.OnAccent,
     secondaryContainer = AppColors.SurfaceAlt,
     onSecondaryContainer = AppColors.TextPrimary,
-    tertiary = AppColors.Success,
+    tertiary = AppColors.RatingAmber,
     onTertiary = AppColors.OnAccent,
     background = AppColors.Background,
     onBackground = AppColors.TextPrimary,
@@ -125,7 +139,11 @@ fun MyApplicationTheme(
   lightweightMode: Boolean = false,
   content: @Composable () -> Unit,
 ) {
-  CompositionLocalProvider(LocalLightweightMode provides lightweightMode) {
+  val context = LocalContext.current
+  val isSystemLowRam = Build.VERSION.SDK_INT <= Build.VERSION_CODES.N_MR1 ||
+    ((context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager)?.isLowRamDevice == true)
+  val effectiveLightweightMode = lightweightMode || isSystemLowRam
+  CompositionLocalProvider(LocalLightweightMode provides effectiveLightweightMode) {
     MaterialTheme(
       colorScheme = AppDarkColorScheme,
       typography = Typography,

@@ -27,7 +27,10 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -36,6 +39,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -66,6 +70,7 @@ import androidx.compose.material.icons.filled.VideoLibrary
 import androidx.compose.material.icons.filled.VolumeMute
 import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
@@ -319,11 +324,18 @@ fun MainScreen(
     return clientId to accessToken
   }
 
+  val pendingForcedTraktResyncRef = remember { AtomicBoolean(false) }
+
   fun triggerFullTraktSync(showToast: Boolean = true, forceRefresh: Boolean = true) {
     if (!forceRefresh && repository.isTraktUpNextCacheFresh()) {
       return
     }
-    if (isSyncingTrakt) return
+    if (isSyncingTrakt) {
+      if (forceRefresh) {
+        pendingForcedTraktResyncRef.set(true)
+      }
+      return
+    }
     scope.launch {
       isSyncingTrakt = true
       try {
@@ -401,6 +413,9 @@ fun MainScreen(
         }
       } finally {
         isSyncingTrakt = false
+        if (pendingForcedTraktResyncRef.getAndSet(false)) {
+          triggerFullTraktSync(showToast = false, forceRefresh = true)
+        }
       }
     }
   }
@@ -408,24 +423,41 @@ fun MainScreen(
   fun buildTraktSyncItemForEpisode(
     rawShowTitle: String,
     seasonNumber: Int,
-    episodeNumber: Int
+    episodeNumber: Int,
+    extraAliases: List<String> = emptyList()
   ): Pair<UpNextItem, UpNextItem?> {
-    val cleanShow = SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix(rawShowTitle)
-      .ifBlank { rawShowTitle }
-      .trim()
-    val showKey = TvPreferencesRepository.buildNormalizedContentKey(cleanShow, null, null, isSeries = false)
-    val matchedUpNext = repository.upNextFlow.value.firstOrNull {
-      (showKey.isNotBlank() && it.seriesKey == showKey) ||
-        it.showTitle.equals(cleanShow, ignoreCase = true)
+    val allTitleCandidates = buildList {
+      for (raw in listOf(rawShowTitle) + extraAliases) {
+        for (cand in traktSyncService.buildCleanTraktTitleCandidates(raw)) {
+          if (cand.isNotBlank() && cand !in this) add(cand)
+        }
+      }
     }
+    val cleanShow = allTitleCandidates.firstOrNull().orEmpty().ifBlank {
+      SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix(rawShowTitle).ifBlank { rawShowTitle }.trim()
+    }
+    val candidateKeys = allTitleCandidates
+      .map { TvPreferencesRepository.buildNormalizedContentKey(it, null, null, isSeries = false) }
+      .filter { it.isNotBlank() }
+      .toSet()
+
+    val matchedUpNext = repository.upNextFlow.value.firstOrNull { upItem ->
+      (upItem.seriesKey.isNotBlank() && upItem.seriesKey in candidateKeys) ||
+        allTitleCandidates.any { cand -> upItem.showTitle.equals(cand, ignoreCase = true) }
+    }
+    val resolvedShowTitle = matchedUpNext?.showTitle?.takeIf { it.isNotBlank() } ?: cleanShow
+    val showKey = matchedUpNext?.seriesKey?.takeIf { it.isNotBlank() }
+      ?: TvPreferencesRepository.buildNormalizedContentKey(resolvedShowTitle, null, null, isSeries = false)
+
     val itemForSync = (matchedUpNext ?: UpNextItem(
       id = "trakt_ep_${showKey}_${seasonNumber}_$episodeNumber",
       seriesKey = showKey,
-      showTitle = cleanShow,
+      showTitle = resolvedShowTitle,
       seasonNumber = seasonNumber.coerceAtLeast(1),
       episodeNumber = episodeNumber.coerceAtLeast(1),
       fromTrakt = true
     )).copy(
+      showTitle = resolvedShowTitle,
       seasonNumber = seasonNumber.coerceAtLeast(1),
       episodeNumber = episodeNumber.coerceAtLeast(1),
       traktEpisodeId = if (
@@ -444,6 +476,9 @@ fun MainScreen(
   val lastPauseScrobbleKeyRef = remember { AtomicReference("") }
   val lastPauseScrobbleTimeRef = remember { AtomicReference(0L) }
   val lastPauseScrobblePctRef = remember { AtomicReference(-1f) }
+  val autoMarkedWatchedSessionKeysRef = remember {
+    java.util.Collections.synchronizedSet(mutableSetOf<String>())
+  }
 
   fun refreshTraktPlaybackOnly() {
     if (!repository.isTraktConnected()) return
@@ -502,6 +537,9 @@ fun MainScreen(
         val trimmed = raw.trim()
         if (trimmed.isBlank()) continue
         add(trimmed)
+        for (cleanCand in traktSyncService.buildCleanTraktTitleCandidates(trimmed)) {
+          if (cleanCand.isNotBlank()) add(cleanCand)
+        }
         val strippedSuffix = SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix(trimmed).trim()
         if (strippedSuffix.isNotBlank()) {
           add(strippedSuffix)
@@ -529,11 +567,10 @@ fun MainScreen(
     progressPercent: Float,
     extraAliases: List<String> = emptyList()
   ) {
-    val cleanTitle = SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix(showTitle)
-      .ifBlank { showTitle }
-      .trim()
+    val cleanTitle = traktSyncService.buildCleanTraktTitleCandidates(showTitle).firstOrNull().orEmpty()
+      .ifBlank { SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix(showTitle).ifBlank { showTitle }.trim() }
     if (cleanTitle.isBlank()) return
-    if (episodeNumber > 0 && progressPercent >= 80f) {
+    if (episodeNumber > 0 && progressPercent >= 90f) {
       updateLocalWatchedEpisodeState(
         rawShowTitle = cleanTitle,
         seasonNumber = seasonNumber,
@@ -547,6 +584,10 @@ fun MainScreen(
     val isPauseAction = action.equals("pause", ignoreCase = true)
     val dedupKey = "${cleanTitle.lowercase()}|s${seasonNumber}e${episodeNumber}"
     if (isPauseAction) {
+      // Never send a pause scrobble if this episode/movie was already auto-marked watched at >=90%
+      if (autoMarkedWatchedSessionKeysRef.contains(dedupKey) || progressPercent >= 90f) {
+        return
+      }
       val nowMs = System.currentTimeMillis()
       val prevKey = lastPauseScrobbleKeyRef.get()
       val prevTime = lastPauseScrobbleTimeRef.get()
@@ -561,7 +602,7 @@ fun MainScreen(
 
     val isEpisode = episodeNumber > 0
     val itemForSync = if (isEpisode) {
-      buildTraktSyncItemForEpisode(cleanTitle, seasonNumber, episodeNumber).first
+      buildTraktSyncItemForEpisode(cleanTitle, seasonNumber, episodeNumber, extraAliases).first
     } else {
       null
     }
@@ -599,7 +640,7 @@ fun MainScreen(
           val errMsg = "تعذر مزامنة حالة المشاهدة (Scrobble $action) مع Trakt"
           repository.setTraktLastSyncError(errMsg)
         }
-      } else if (action.equals("stop", ignoreCase = true) && progressPercent >= 80f) {
+      } else if (action.equals("stop", ignoreCase = true) && progressPercent >= 85f) {
         triggerFullTraktSync(showToast = false, forceRefresh = true)
       }
     }
@@ -621,14 +662,23 @@ fun MainScreen(
     val s = seasonNumber.coerceAtLeast(1)
     val e = episodeNumber.coerceAtLeast(1)
     val epLabel = "S%02dE%02d".format(java.util.Locale.US, s, e)
+    val (itemForSync, _) = buildTraktSyncItemForEpisode(cleanShow, s, e, extraAliases)
+    val canonicalDedupKey = "${itemForSync.showTitle.lowercase()}|s${s}e${e}"
+    if (markWatched) {
+      autoMarkedWatchedSessionKeysRef.add(canonicalDedupKey)
+      autoMarkedWatchedSessionKeysRef.add("${cleanShow.lowercase()}|s${s}e${e}")
+    } else {
+      autoMarkedWatchedSessionKeysRef.remove(canonicalDedupKey)
+      autoMarkedWatchedSessionKeysRef.remove("${cleanShow.lowercase()}|s${s}e${e}")
+    }
 
     // Immediately update local watched state so the UI episode card & player badge reflect watched status right away
     updateLocalWatchedEpisodeState(
-      rawShowTitle = cleanShow,
+      rawShowTitle = itemForSync.showTitle,
       seasonNumber = s,
       episodeNumber = e,
       markWatched = markWatched,
-      extraAliases = extraAliases
+      extraAliases = extraAliases + listOf(cleanShow)
     )
 
     if (!repository.isTraktConnected()) {
@@ -640,7 +690,6 @@ fun MainScreen(
       return
     }
 
-    val (itemForSync, _) = buildTraktSyncItemForEpisode(cleanShow, s, e)
     scope.launch {
       val creds = getValidTraktCredentials(forceRefresh = false)
       if (creds == null) {
@@ -665,11 +714,11 @@ fun MainScreen(
       if (synced) {
         repository.setTraktLastSyncError(null)
         updateLocalWatchedEpisodeState(
-          rawShowTitle = cleanShow,
+          rawShowTitle = itemForSync.showTitle,
           seasonNumber = s,
           episodeNumber = e,
           markWatched = markWatched,
-          extraAliases = extraAliases
+          extraAliases = extraAliases + listOf(cleanShow)
         )
         if (markWatched) {
           if (showToast) {
@@ -2257,13 +2306,30 @@ fun MainScreen(
         scraped.episodes
       }
 
-      val mergedNextEpisode = if (mergedEpisodes.isNotEmpty() && scraped.currentEpisodeNumber > 0) {
-        mergedEpisodes.firstOrNull { it.episodeNumber == scraped.currentEpisodeNumber + 1 } ?: scraped.nextEpisode
+      val effectiveEpNum = if (scraped.currentEpisodeNumber > 0) {
+        scraped.currentEpisodeNumber
+      } else if (req.selectedEpisodeNum > 0) {
+        req.selectedEpisodeNum
+      } else {
+        searchService.extractEpisodeNumberFromText(req.targetUrl) ?: 0
+      }
+      val effectiveSeasonNum = if (scraped.selectedSeasonNumber > 0) {
+        scraped.selectedSeasonNumber
+      } else {
+        req.selectedSeasonNum.coerceAtLeast(1)
+      }
+      val effectiveIsSeries = scraped.isSeries || effectiveEpNum > 0 || mergedEpisodes.isNotEmpty()
+      val mergedNextEpisode = if (mergedEpisodes.isNotEmpty() && effectiveEpNum > 0) {
+        mergedEpisodes.firstOrNull { it.episodeNumber == effectiveEpNum + 1 } ?: scraped.nextEpisode
       } else {
         scraped.nextEpisode
       }
 
       seriesStructure = scraped.copy(
+        isSeries = effectiveIsSeries,
+        selectedSeasonNumber = effectiveSeasonNum,
+        currentSeason = effectiveSeasonNum,
+        currentEpisodeNumber = effectiveEpNum,
         seasons = if (mergedSeasons.size > scraped.seasons.size) mergedSeasons else scraped.seasons,
         episodes = mergedEpisodes,
         nextEpisode = mergedNextEpisode
@@ -2291,7 +2357,19 @@ fun MainScreen(
         fallbackTitle = req.titleHint.ifBlank { lastSearchQuery }
       )
       if (canonicalTitle.isNotBlank() && !TvPreferencesRepository.isGenericPortalOrAppTitle(canonicalTitle)) {
-        pageTitle = canonicalTitle
+        val epBadgeSuffix = if (effectiveIsSeries && effectiveEpNum > 0) {
+          " S%02dE%02d".format(java.util.Locale.US, effectiveSeasonNum, effectiveEpNum)
+        } else {
+          ""
+        }
+        pageTitle = if (
+          epBadgeSuffix.isNotBlank() &&
+          !canonicalTitle.contains(Regex("""\bS0*\d+\s*E0*\d+\b""", RegexOption.IGNORE_CASE))
+        ) {
+          "$canonicalTitle$epBadgeSuffix"
+        } else {
+          canonicalTitle
+        }
       }
       if (!StreamingPortal.isEmbedIframeUrl(resolvedPortalWatchUrl)) {
         activeWatchPageUrl = resolvedPortalWatchUrl
@@ -2299,9 +2377,9 @@ fun MainScreen(
           title = canonicalTitle,
           url = resolvedPortalWatchUrl,
           portal = req.portal,
-          seasonNumber = if (scraped.isSeries) scraped.selectedSeasonNumber else 0,
-          episodeNumber = if (scraped.isSeries) scraped.currentEpisodeNumber else 0,
-          isSeries = scraped.isSeries,
+          seasonNumber = if (effectiveIsSeries) effectiveSeasonNum else 0,
+          episodeNumber = if (effectiveIsSeries) effectiveEpNum else 0,
+          isSeries = effectiveIsSeries,
           serverName = req.preferredServerName,
           serverIndex = req.preferredServerIndex,
           serverEmbedUrl = req.preferredServerEmbedUrl,
@@ -2695,12 +2773,75 @@ fun MainScreen(
     return if (pureShow.isNotBlank()) "$pureShow S${s}E${e}" else fallbackEpTitle
   }
 
+  /**
+   * Immediately marks the currently playing episode or movie as watched on Trakt (with deduplication per session key)
+   * and triggers an immediate Trakt account sync whenever playback reaches >= 90%, finishes, or auto-advances.
+   */
+  fun markCurrentPlayingMediaWatchedOnTraktNow(reason: String, showToast: Boolean = true) {
+    if (isGeneralBrowserSession) return
+    val currentWatchUrlForKey = activeWatchPageUrl.ifBlank { currentUrl }
+    val resolvedEpNum = (
+      extractEpisodeNumberFromText(activeEmbedRefererUrl)
+        ?: extractEpisodeNumberFromText(currentWatchUrlForKey)
+        ?: standardizedMediaInfo.episodeNumber
+        ?: seriesStructure.currentEpisodeNumber.takeIf { it > 0 }
+        ?: extractEpisodeNumberFromText(pageTitle)
+        ?: 0
+      ).coerceAtLeast(0)
+    val resolvedSeasonNum = (standardizedMediaInfo.seasonNumber ?: seriesStructure.selectedSeasonNumber).coerceAtLeast(1)
+    val rawTitle = seriesStructure.seriesTitle.ifBlank {
+      standardizedMediaInfo.cleanTitle.ifBlank { pageTitle.ifBlank { lastSearchQuery } }
+    }
+    val cleanShow = SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix(
+      standardizedMediaInfo.cleanTitle.ifBlank { rawTitle }
+    ).ifBlank { rawTitle }.trim()
+    if (cleanShow.isBlank()) return
+
+    val sessionKey = "${cleanShow.lowercase()}|s${if (resolvedEpNum > 0) resolvedSeasonNum else 0}e$resolvedEpNum"
+    if (!autoMarkedWatchedSessionKeysRef.add(sessionKey)) {
+      return
+    }
+    val aliases = listOf(
+      seriesStructure.seriesTitle,
+      standardizedMediaInfo.cleanTitle,
+      lastSearchQuery,
+      pendingSourcePickShowTitle,
+      pageTitle
+    )
+    AppDiagnosticsLogger.log(
+      "AutoWatched90",
+      "Marking watched immediately ($reason): title='$cleanShow' S${if (resolvedEpNum > 0) resolvedSeasonNum else 0}E$resolvedEpNum"
+    )
+    if (resolvedEpNum > 0) {
+      syncPlayerEpisodeWithTrakt(
+        showTitle = cleanShow,
+        seasonNumber = resolvedSeasonNum,
+        episodeNumber = resolvedEpNum,
+        markWatched = true,
+        useScrobbleStop = true,
+        showToast = showToast,
+        extraAliases = aliases
+      )
+    } else {
+      sendPlayerScrobbleToTrakt(
+        showTitle = cleanShow,
+        seasonNumber = 0,
+        episodeNumber = 0,
+        action = "stop",
+        progressPercent = 100f,
+        extraAliases = aliases
+      )
+    }
+  }
+
   fun playNextEpisodeAutomatically(nextEp: ScrapedEpisodeItem) {
     if (nextEp.url.isBlank()) {
       webViewStatusBannerMessage = "المصدر غير متاح حاليا"
       Toast.makeText(context, "المصدر غير متاح حاليا", Toast.LENGTH_LONG).show()
       return
     }
+    // Always ensure the finishing episode is marked watched and synced on Trakt BEFORE advancing to nextEp
+    markCurrentPlayingMediaWatchedOnTraktNow(reason = "auto_next_transition", showToast = true)
     val nextTitle = buildCleanEpisodeNavTitle(nextEp.seasonNumber, nextEp.episodeNumber, nextEp.title)
     AppDiagnosticsLogger.log(
       "AutoNext",
@@ -3222,6 +3363,7 @@ fun MainScreen(
                 TvPlayerBridge(
                   onVideoEnded = {
                     post {
+                      markCurrentPlayingMediaWatchedOnTraktNow(reason = "webview_video_ended", showToast = true)
                       if (autoPlayNextEpisode) {
                         resolveNextEpisode()?.let { nextEp ->
                           playNextEpisodeAutomatically(nextEp)
@@ -3927,6 +4069,9 @@ fun MainScreen(
                           } catch (_: Throwable) {}
                         }
                         val nowMs = System.currentTimeMillis()
+                        if (durMs > 30_000L && posMs >= (durMs * 0.90).toLong()) {
+                          markCurrentPlayingMediaWatchedOnTraktNow(reason = "webview_90_percent", showToast = true)
+                        }
                         if (durMs > 30_000L && posMs > 5_000L && !pausedFlag && (nowMs - lastWebProgressSavedAtMs >= 10_000L)) {
                           lastWebProgressSavedAtMs = nowMs
                           val currentWatchUrlForKey = activeWatchPageUrl.ifBlank { currentUrl }
@@ -4100,36 +4245,18 @@ fun MainScreen(
           modifier: Modifier = Modifier
         ) {
           val isMutedNow = audioBoostPercent == 0
-          val bgAlpha = if (translucent) 0.62f else 1f
-          val baseColor = if (translucent) AppColors.Surface.copy(alpha = bgAlpha) else AppColors.SurfaceAlt
-          val borderColor = when {
-            showWebVolumePopover -> AppColors.Accent
-            isMutedNow -> AppColors.Danger
-            translucent -> AppColors.Border.copy(alpha = 0.65f)
-            else -> AppColors.Border
-          }
           Box(modifier = modifier) {
-            Surface(
+            PlayerToolbarCapsuleButton(
+              icon = if (isMutedNow) AppIcons.VolumeMute else AppIcons.VolumeUp,
+              contentDescription = "التحكم في الصوت (${audioBoostPercent}%)",
               onClick = {
                 webControlsAutoHideNonce += 1
                 showWebVolumePopover = !showWebVolumePopover
               },
-              color = baseColor,
-              shape = AppRadius.ButtonShape,
-              border = BorderStroke(1.dp, borderColor),
-              modifier = Modifier
-                .size(48.dp)
-                .testTag(buttonTestTag)
-            ) {
-              Box(contentAlignment = Alignment.Center) {
-                Icon(
-                  imageVector = if (isMutedNow) Icons.Default.VolumeMute else Icons.Default.VolumeUp,
-                  contentDescription = "التحكم في الصوت (${audioBoostPercent}%)",
-                  tint = if (isMutedNow) AppColors.Danger else if (showWebVolumePopover) AppColors.Accent else AppColors.TextPrimary,
-                  modifier = Modifier.size(21.dp)
-                )
-              }
-            }
+              isActive = showWebVolumePopover || audioBoostPercent > 100,
+              iconTint = if (isMutedNow) AppColors.Danger else if (showWebVolumePopover || audioBoostPercent > 100) AppColors.Accent else AppColors.TextPrimary,
+              testTag = buttonTestTag
+            )
 
             if (showWebVolumePopover) {
               Popup(
@@ -4139,9 +4266,9 @@ fun MainScreen(
               ) {
                 CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
                   Surface(
-                    color = AppColors.Surface.copy(alpha = 0.96f),
+                    color = AppColors.Surface,
                     shape = AppRadius.CardShape,
-                    border = BorderStroke(1.dp, AppColors.Accent.copy(alpha = 0.78f)),
+                    border = BorderStroke(1.dp, AppColors.Border),
                     modifier = Modifier
                       .width(224.dp)
                       .testTag("webview_volume_popover")
@@ -4193,28 +4320,18 @@ fun MainScreen(
           buttonTestTag: String,
           modifier: Modifier = Modifier
         ) {
-          Surface(
+          PlayerToolbarCapsuleButton(
+            icon = AppIcons.SkipNext,
+            contentDescription = "تخطي للحلقة التالية",
             onClick = {
               webControlsAutoHideNonce += 1
               showWebVolumePopover = false
               nextEpisodeItem?.let { playNextEpisodeAutomatically(it) }
             },
-            color = if (translucent) AppColors.Surface.copy(alpha = 0.62f) else AppColors.SurfaceAlt,
-            shape = AppRadius.ButtonShape,
-            border = BorderStroke(1.dp, if (translucent) AppColors.Border.copy(alpha = 0.65f) else AppColors.Border),
-            modifier = modifier
-              .size(48.dp)
-              .testTag(buttonTestTag)
-          ) {
-            Box(contentAlignment = Alignment.Center) {
-              Icon(
-                imageVector = Icons.Default.SkipNext,
-                contentDescription = "تخطي للحلقة التالية",
-                tint = AppColors.Accent,
-                modifier = Modifier.size(21.dp)
-              )
-            }
-          }
+            iconTint = AppColors.Accent,
+            modifier = modifier,
+            testTag = buttonTestTag
+          )
         }
 
         val showPageModeActionBar = isWebPageMode && showEmbedNoVideoBar
@@ -4243,19 +4360,26 @@ fun MainScreen(
           modifier = Modifier
             .align(Alignment.TopCenter)
             .fillMaxWidth()
+            .then(
+              if (showWebFloatingControls) {
+                Modifier.background(AppColors.TopBarBg)
+              } else {
+                Modifier
+              }
+            )
         ) {
           CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
             Row(
               modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 10.dp, vertical = 8.dp),
+                .padding(horizontal = 10.dp, vertical = 6.dp),
               verticalAlignment = Alignment.CenterVertically,
-              horizontalArrangement = Arrangement.spacedBy(8.dp)
+              horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
               Row(
                 modifier = Modifier.weight(1f),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
               ) {
                 if (showWebFloatingControls) {
                   Box(
@@ -4267,18 +4391,18 @@ fun MainScreen(
                       Row(
                         verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier
-                          .background(AppColors.Surface.copy(alpha = 0.88f), AppRadius.ButtonShape)
-                          .border(1.dp, AppColors.Border, AppRadius.ButtonShape)
+                          .background(AppColors.ToolbarButtonBg, AppRadius.PillShape)
+                          .border(1.dp, AppColors.Border, AppRadius.PillShape)
                           .clickable {
                             isWebPlayerControlsVisible = !isWebPlayerControlsVisible
                             webControlsAutoHideNonce += 1
                           }
-                          .padding(horizontal = 10.dp, vertical = 6.dp)
+                          .padding(horizontal = 10.dp, vertical = 5.dp)
                           .testTag("webview_top_left_episode_title_container")
                       ) {
                         Box(
                           modifier = Modifier
-                            .size(7.dp)
+                            .size(6.dp)
                             .clip(CircleShape)
                             .background(AppColors.Accent)
                         )
@@ -4286,7 +4410,7 @@ fun MainScreen(
                         Text(
                           text = overlayTitle.toWesternDigits(),
                           color = AppColors.TextPrimary,
-                          fontSize = 13.sp,
+                          fontSize = 12.5.sp,
                           fontWeight = FontWeight.Bold,
                           maxLines = 1,
                           overflow = TextOverflow.Ellipsis
@@ -4297,11 +4421,15 @@ fun MainScreen(
 
                   Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                     modifier = Modifier.horizontalScroll(rememberScrollState())
                   ) {
                     // Page Mode <-> Player Mode manual toggle button ("الصفحة" / "المشغل")
-                    Surface(
+                    PlayerToolbarCapsuleButton(
+                      icon = if (isWebPageMode) AppIcons.Play else AppIcons.Globe,
+                      label = if (isWebPageMode) "المشغل" else "الصفحة",
+                      contentDescription = if (isWebPageMode) "المشغل" else "الصفحة",
+                      isActive = isWebPageMode,
                       onClick = {
                         showWebVolumePopover = false
                         webControlsAutoHideNonce += 1
@@ -4324,37 +4452,14 @@ fun MainScreen(
                           enterWebPageMode(reason = "Manual toggle to Page Mode", noVideoDetected = false)
                         }
                       },
-                      color = if (isWebPageMode) AppColors.Accent else AppColors.Surface.copy(alpha = 0.90f),
-                      shape = AppRadius.ButtonShape,
-                      border = BorderStroke(1.dp, if (isWebPageMode) AppColors.Accent else AppColors.Border),
-                      modifier = Modifier
-                        .heightIn(min = 48.dp)
-                        .testTag("btn_webview_page_mode_toggle")
-                    ) {
-                      Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                      ) {
-                        Icon(
-                          imageVector = if (isWebPageMode) AppIcons.Play else AppIcons.Globe,
-                          contentDescription = if (isWebPageMode) "المشغل" else "الصفحة",
-                          tint = if (isWebPageMode) Color.Black else AppColors.Accent,
-                          modifier = Modifier.size(17.dp)
-                        )
-                        Text(
-                          text = if (isWebPageMode) "المشغل" else "الصفحة",
-                          color = if (isWebPageMode) Color.Black else AppColors.TextPrimary,
-                          fontSize = 12.sp,
-                          fontWeight = FontWeight.Bold,
-                          maxLines = 1,
-                          softWrap = false
-                        )
-                      }
-                    }
+                      testTag = "btn_webview_page_mode_toggle"
+                    )
 
-                    // Aspect Ratio toggle button (ملاءمة / ملء / تكبير)
-                    Surface(
+                    // Aspect Ratio toggle button (ملاءمة / ملء / تمديد)
+                    PlayerToolbarCapsuleButton(
+                      icon = AppIcons.AspectRatio,
+                      label = webResizeShortLabel,
+                      contentDescription = "أبعاد الصورة: $webResizeShortLabel",
                       onClick = {
                         isWebPlayerControlsVisible = true
                         webControlsAutoHideNonce += 1
@@ -4366,90 +4471,30 @@ fun MainScreen(
                         repository.setVideoResizeMode(nextMode)
                         applyResizeModeToWebViewVideo(nextMode)
                       },
-                      color = AppColors.Surface.copy(alpha = 0.90f),
-                      shape = AppRadius.ButtonShape,
-                      border = BorderStroke(1.dp, AppColors.Border),
-                      modifier = Modifier
-                        .heightIn(min = 48.dp)
-                        .testTag("btn_webview_aspect_ratio")
-                    ) {
-                      Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                      ) {
-                        Icon(
-                          imageVector = AppIcons.AspectRatio,
-                          contentDescription = "أبعاد الصورة: $webResizeShortLabel",
-                          tint = AppColors.Accent,
-                          modifier = Modifier.size(18.dp)
-                        )
-                        Text(
-                          text = webResizeShortLabel,
-                          color = AppColors.TextPrimary,
-                          fontSize = 12.sp,
-                          fontWeight = FontWeight.Bold,
-                          maxLines = 1,
-                          softWrap = false
-                        )
-                      }
-                    }
+                      testTag = "btn_webview_aspect_ratio"
+                    )
 
                     // Fullscreen toggle button (locks/unlocks landscape rotation)
-                    Surface(
+                    PlayerToolbarCapsuleButton(
+                      icon = if (isFullscreenVideo) AppIcons.Minimize else AppIcons.Maximize,
+                      contentDescription = if (isFullscreenVideo) "إنهاء ملء الشاشة" else "ملء الشاشة",
                       onClick = {
                         isWebPlayerControlsVisible = true
                         webControlsAutoHideNonce += 1
                         toggleVideoFullscreen(!isFullscreenVideo)
                       },
-                      color = AppColors.Surface.copy(alpha = 0.90f),
-                      shape = AppRadius.ButtonShape,
-                      border = BorderStroke(1.dp, AppColors.Border),
-                      modifier = Modifier
-                        .size(48.dp)
-                        .testTag("btn_webview_fullscreen")
-                    ) {
-                      Box(contentAlignment = Alignment.Center) {
-                        Icon(
-                          imageVector = if (isFullscreenVideo) AppIcons.Minimize else AppIcons.Maximize,
-                          contentDescription = if (isFullscreenVideo) "إنهاء ملء الشاشة" else "ملء الشاشة",
-                          tint = AppColors.TextPrimary,
-                          modifier = Modifier.size(20.dp)
-                        )
-                      }
-                    }
+                      testTag = "btn_webview_fullscreen"
+                    )
 
                     // الحلقات button
-                    Surface(
+                    PlayerToolbarCapsuleButton(
+                      icon = AppIcons.ListEpisodes,
+                      label = "الحلقات",
+                      contentDescription = "الحلقات والمصادر",
+                      isActive = isWatchSidePanelOpen,
                       onClick = { isWatchSidePanelOpen = true },
-                      color = AppColors.Surface.copy(alpha = 0.90f),
-                      shape = AppRadius.ButtonShape,
-                      border = BorderStroke(1.dp, AppColors.Border),
-                      modifier = Modifier
-                        .heightIn(min = 48.dp)
-                        .testTag("btn_open_watch_side_panel")
-                    ) {
-                      Row(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                      ) {
-                        Icon(
-                          imageVector = AppIcons.ListEpisodes,
-                          contentDescription = "الحلقات والمصادر",
-                          tint = AppColors.Accent,
-                          modifier = Modifier.size(18.dp)
-                        )
-                        Text(
-                          text = "الحلقات",
-                          color = AppColors.TextPrimary,
-                          fontSize = 13.sp,
-                          fontWeight = FontWeight.SemiBold,
-                          maxLines = 1,
-                          softWrap = false
-                        )
-                      }
-                    }
+                      testTag = "btn_open_watch_side_panel"
+                    )
 
                     // Next Episode button in top bar next to Episodes, Volume, Settings Gear, and Clock
                     if (canShowNextEpisodeButton) {
@@ -4459,35 +4504,24 @@ fun MainScreen(
                       )
                     }
 
-                    // Compact Speaker 🔉 + Anchored Floating Volume Popover in top bar
+                    // Compact Speaker + Anchored Floating Volume Popover in top bar
                     WebVolumeIconWithPopover(
                       translucent = true,
                       buttonTestTag = "btn_webview_top_volume"
                     )
 
-                    // Settings Gear (⚙️) button in top bar
-                    Surface(
+                    // Settings Gear button in top bar
+                    PlayerToolbarCapsuleButton(
+                      icon = AppIcons.Settings,
+                      contentDescription = "إعدادات المشغل والسيرفرات",
+                      isActive = showWebGearSettingsSheet,
                       onClick = {
                         webControlsAutoHideNonce += 1
                         showWebVolumePopover = false
                         showWebGearSettingsSheet = true
                       },
-                      color = AppColors.Surface.copy(alpha = 0.90f),
-                      shape = AppRadius.ButtonShape,
-                      border = BorderStroke(1.dp, AppColors.Accent),
-                      modifier = Modifier
-                        .size(48.dp)
-                        .testTag("btn_webview_top_settings_gear")
-                    ) {
-                      Box(contentAlignment = Alignment.Center) {
-                        Icon(
-                          imageVector = Icons.Default.Settings,
-                          contentDescription = "إعدادات المشغل والسيرفرات",
-                          tint = AppColors.Accent,
-                          modifier = Modifier.size(20.dp)
-                        )
-                      }
-                    }
+                      testTag = "btn_webview_top_settings_gear"
+                    )
                   }
                 }
               }
@@ -4498,6 +4532,9 @@ fun MainScreen(
                 )
               }
             }
+          }
+          if (showWebFloatingControls) {
+            HorizontalDivider(color = AppColors.Border, thickness = 1.dp)
           }
 
           // Honest status message banner when a source asks for a human check or is down
@@ -5090,14 +5127,14 @@ fun MainScreen(
           )
         }
 
-        // Unified Settings Gear (⚙️) Sheet in WebView Mode (Servers, Qualities, Aspect Ratio, Subtitles)
+        // Compact Side Drawer (Servers & Settings) in WebView Mode (320dp-360dp right-aligned drawer, 4 compact sections)
         if (showWebGearSettingsSheet) {
           Box(
             modifier = Modifier
               .fillMaxSize()
-              .background(Color.Black.copy(alpha = 0.78f))
+              .background(Color.Black.copy(alpha = 0.72f))
               .clickable { showWebGearSettingsSheet = false },
-            contentAlignment = Alignment.Center
+            contentAlignment = Alignment.CenterEnd
           ) {
             CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
               Surface(
@@ -5105,18 +5142,18 @@ fun MainScreen(
                 shape = AppRadius.CardShape,
                 border = BorderStroke(1.dp, AppColors.Border),
                 modifier = Modifier
-                  .fillMaxWidth(0.94f)
-                  .widthIn(max = 500.dp)
-                  .padding(12.dp)
+                  .widthIn(min = 320.dp, max = 360.dp)
+                  .fillMaxHeight()
+                  .padding(vertical = 8.dp, horizontal = 8.dp)
                   .clickable(enabled = false) {}
                   .testTag("webview_gear_settings_sheet")
               ) {
                 Column(
                   modifier = Modifier
-                    .padding(horizontal = 16.dp, vertical = 14.dp)
-                    .verticalScroll(rememberScrollState()),
-                  verticalArrangement = Arrangement.spacedBy(12.dp)
+                    .fillMaxSize()
+                    .padding(horizontal = 14.dp, vertical = 12.dp)
                 ) {
+                  // Compact Drawer Header
                   Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -5127,561 +5164,549 @@ fun MainScreen(
                       horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                       Icon(
-                        imageVector = Icons.Default.Settings,
+                        imageVector = AppIcons.Settings,
                         contentDescription = null,
                         tint = AppColors.Accent,
-                        modifier = Modifier.size(20.dp)
+                        modifier = Modifier.size(19.dp)
                       )
                       Column {
                         Text(
                           text = "إعدادات المشغل والسيرفرات",
                           color = AppColors.TextPrimary,
-                          fontSize = 16.sp,
-                          fontWeight = FontWeight.ExtraBold
+                          fontSize = 15.sp,
+                          fontWeight = FontWeight.Bold
                         )
                         Text(
-                          text = "السيرفر الحالي: $activeServerName",
-                          color = AppColors.Accent,
-                          fontSize = 12.sp,
-                          fontWeight = FontWeight.SemiBold
+                          text = "السيرفر: $activeServerName",
+                          color = AppColors.TextSecondary,
+                          fontSize = 11.5.sp,
+                          fontWeight = FontWeight.Medium
                         )
                       }
                     }
 
-                    Surface(
+                    PlayerToolbarCapsuleButton(
+                      icon = AppIcons.Close,
+                      contentDescription = "إغلاق",
                       onClick = { showWebGearSettingsSheet = false },
-                      color = AppColors.SurfaceAlt,
-                      shape = AppRadius.ButtonShape,
-                      border = BorderStroke(1.dp, AppColors.Border),
-                      modifier = Modifier
-                        .size(48.dp)
-                        .testTag("btn_close_webview_gear_sheet")
-                    ) {
-                      Box(contentAlignment = Alignment.Center) {
-                        Icon(
-                          imageVector = Icons.Default.Close,
-                          contentDescription = "إغلاق",
-                          tint = AppColors.TextPrimary,
-                          modifier = Modifier.size(18.dp)
-                        )
-                      }
-                    }
+                      testTag = "btn_close_webview_gear_sheet"
+                    )
                   }
 
-                  // Favorite (المفضلة) pinned at top of WebView Settings Gear (with current server)
-                  val webFavTargetUrl = activeWatchPageUrl.ifBlank { currentUrl.ifBlank { activePortal.homeUrl } }
-                  val webFavPinnedServer = activeServerName.trim().ifBlank {
-                    seriesStructure.watchServers.firstOrNull {
-                      it.embedUrl == currentUrl || it.embedUrl == activeEmbedRefererUrl
-                    }?.name.orEmpty()
-                  }
-                  val isWebMediaBookmarked = bookmarks.any { it.url == webFavTargetUrl }
-                  Surface(
-                    onClick = {
-                      if (webFavTargetUrl.isNotBlank()) {
-                        val existing = repository.getBookmarks().firstOrNull { it.url == webFavTargetUrl }
-                        if (existing != null) {
-                          repository.removeBookmark(existing.id)
-                          Toast.makeText(context, "تمت الإزالة من المفضلة", Toast.LENGTH_SHORT).show()
-                        } else {
-                          val favTitle = standardizedMediaInfo.cleanTitle
-                            .ifBlank { seriesStructure.seriesTitle }
-                            .ifBlank { pageTitle }
-                            .ifBlank { lastSearchQuery }
-                            .ifBlank { activePortal.displayNameArabic }
-                          repository.addBookmark(
-                            title = favTitle,
-                            url = webFavTargetUrl,
-                            portal = activePortal,
-                            preferredServerName = webFavPinnedServer
-                          )
-                          if (webFavPinnedServer.isNotBlank()) {
-                            val favShowKey = SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix(favTitle).ifBlank { favTitle }
-                            repository.saveShowPlaybackOverride(favShowKey, serverName = webFavPinnedServer)
-                          }
-                          val favMsg = if (webFavPinnedServer.isNotBlank()) {
-                            "تمت الإضافة إلى المفضلة (سيرفر: $webFavPinnedServer)"
-                          } else {
-                            "تمت الإضافة إلى المفضلة"
-                          }
-                          Toast.makeText(context, favMsg, Toast.LENGTH_SHORT).show()
-                        }
-                      }
-                    },
-                    color = if (isWebMediaBookmarked) AppColors.Accent.copy(alpha = 0.16f) else AppColors.SurfaceAlt,
-                    shape = AppRadius.ButtonShape,
-                    border = BorderStroke(1.dp, if (isWebMediaBookmarked) AppColors.Accent else AppColors.Border),
+                  Spacer(modifier = Modifier.height(8.dp))
+                  HorizontalDivider(color = AppColors.Border, thickness = 1.dp)
+                  Spacer(modifier = Modifier.height(10.dp))
+
+                  Column(
                     modifier = Modifier
-                      .fillMaxWidth()
-                      .heightIn(min = 48.dp)
-                      .testTag("btn_webview_gear_favorite")
+                      .weight(1f)
+                      .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
                   ) {
-                    Row(
-                      modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                      verticalAlignment = Alignment.CenterVertically,
-                      horizontalArrangement = Arrangement.Center
-                    ) {
-                      Icon(
-                        imageVector = AppIcons.Bookmark,
-                        contentDescription = if (isWebMediaBookmarked) "إزالة من المفضلة" else "إضافة إلى المفضلة",
-                        tint = if (isWebMediaBookmarked) AppColors.Accent else AppColors.TextSecondary,
-                        modifier = Modifier.size(18.dp)
-                      )
-                      Spacer(modifier = Modifier.width(8.dp))
+                    // 1. السيرفرات (Available servers + Page/Player mode chip)
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                       Text(
-                        text = when {
-                          isWebMediaBookmarked && webFavPinnedServer.isNotBlank() ->
-                            "في المفضلة ($webFavPinnedServer) • إزالة"
-                          isWebMediaBookmarked -> "في المفضلة • إزالة"
-                          webFavPinnedServer.isNotBlank() ->
-                            "إضافة إلى المفضلة ($webFavPinnedServer)"
-                          else -> "إضافة إلى المفضلة"
-                        },
-                        color = if (isWebMediaBookmarked) AppColors.Accent else AppColors.TextPrimary,
-                        fontSize = 13.sp,
+                        text = "1. السيرفرات (${seriesStructure.watchServers.size})",
+                        color = AppColors.TextSecondary,
+                        fontSize = 12.sp,
                         fontWeight = FontWeight.Bold
                       )
-                    }
-                  }
-
-                  // 1. Switch Watch Servers directly
-                  if (seriesStructure.watchServers.isNotEmpty()) {
-                    Text(
-                      text = "تبديل السيرفر (${seriesStructure.watchServers.size}):",
-                      color = AppColors.Accent,
-                      fontSize = 13.5.sp,
-                      fontWeight = FontWeight.Bold
-                    )
-                    Row(
-                      modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                      horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                      seriesStructure.watchServers.forEach { srv ->
-                        val isCurrentSrv = srv.name == activeServerName || srv.embedUrl == currentUrl
-                        Surface(
-                          onClick = {
-                            showWebGearSettingsSheet = false
-                            userManuallyDismissedNativePlayer = false
-                            preferNativePlayer = true
-                            activeEmbedRefererUrl = srv.embedUrl
-                            activeServerName = srv.name
-                            val gearShowKey = SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix(
-                              standardizedMediaInfo.cleanTitle.ifBlank { seriesStructure.seriesTitle.ifBlank { lastSearchQuery } }
-                            )
-                            if (gearShowKey.isNotBlank()) {
-                              repository.saveShowPlaybackOverride(gearShowKey, serverName = srv.name)
-                            }
-                            AppDiagnosticsLogger.activeServerName = srv.name
-                            activeServerSelectionJob?.cancel()
-                            activeServerSelectionJob = scope.launch {
-                              val resolution = searchService.extractDirectStreamFromServer(
-                                embedUrl = srv.embedUrl,
-                                refererUrl = activeWatchPageUrl.ifBlank { activePortal.homeUrl }
-                              )
-                              if (resolution.primaryStreamUrl.isNotBlank() && preferNativePlayer) {
-                                val chosenUrl = selectPreferredDirectStreamUrl(resolution.primaryStreamUrl, resolution.detectedQualities)
-                                activeEmbedRefererUrl = resolution.refererUrl.ifBlank { srv.embedUrl }
-                                detectedVideoUrl = chosenUrl
-                                detectedVideoHeaders = mapOf(
-                                  "Referer" to activeEmbedRefererUrl,
-                                  "User-Agent" to desktopChromeUa
+                      if (seriesStructure.watchServers.isNotEmpty()) {
+                        Row(
+                          modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                          horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                          seriesStructure.watchServers.forEach { srv ->
+                            val isCurrentSrv = srv.name == activeServerName || srv.embedUrl == currentUrl
+                            val srvInteraction = remember { MutableInteractionSource() }
+                            val isSrvFocused by srvInteraction.collectIsFocusedAsState()
+                            Surface(
+                              onClick = {
+                                showWebGearSettingsSheet = false
+                                userManuallyDismissedNativePlayer = false
+                                preferNativePlayer = true
+                                activeEmbedRefererUrl = srv.embedUrl
+                                activeServerName = srv.name
+                                val gearShowKey = SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix(
+                                  standardizedMediaInfo.cleanTitle.ifBlank { seriesStructure.seriesTitle.ifBlank { lastSearchQuery } }
                                 )
-                                if (resolution.detectedQualities.isNotEmpty()) {
-                                  mergeDetectedQualities(resolution.detectedQualities)
+                                if (gearShowKey.isNotBlank()) {
+                                  repository.saveShowPlaybackOverride(gearShowKey, serverName = srv.name)
                                 }
-                                hardDestroyWebView("Gear server switch resolved direct stream")
-                                playNativeVideoUrl = chosenUrl
-                              } else {
-                                val resolvedTarget = resolution.refererUrl.takeIf { it.startsWith("http") }
-                                  ?: srv.embedUrl.takeIf { it.startsWith("http") }
-                                  ?: activeWatchPageUrl.ifBlank { activePortal.homeUrl }
-                                loadServerIntoWebView(
-                                  targetWebView = webViewRef,
-                                  targetServerUrl = resolvedTarget,
-                                  isDirectEmbed = srv.isDirectEmbed,
-                                  portalRefererPageUrl = activeWatchPageUrl.ifBlank { activePortal.homeUrl },
-                                  forceReload = true
+                                AppDiagnosticsLogger.activeServerName = srv.name
+                                activeServerSelectionJob?.cancel()
+                                activeServerSelectionJob = scope.launch {
+                                  val resolution = searchService.extractDirectStreamFromServer(
+                                    embedUrl = srv.embedUrl,
+                                    refererUrl = activeWatchPageUrl.ifBlank { activePortal.homeUrl }
+                                  )
+                                  if (resolution.primaryStreamUrl.isNotBlank() && preferNativePlayer) {
+                                    val chosenUrl = selectPreferredDirectStreamUrl(resolution.primaryStreamUrl, resolution.detectedQualities)
+                                    activeEmbedRefererUrl = resolution.refererUrl.ifBlank { srv.embedUrl }
+                                    detectedVideoUrl = chosenUrl
+                                    detectedVideoHeaders = mapOf(
+                                      "Referer" to activeEmbedRefererUrl,
+                                      "User-Agent" to desktopChromeUa
+                                    )
+                                    if (resolution.detectedQualities.isNotEmpty()) {
+                                      mergeDetectedQualities(resolution.detectedQualities)
+                                    }
+                                    hardDestroyWebView("Gear server switch resolved direct stream")
+                                    playNativeVideoUrl = chosenUrl
+                                  } else {
+                                    val resolvedTarget = resolution.refererUrl.takeIf { it.startsWith("http") }
+                                      ?: srv.embedUrl.takeIf { it.startsWith("http") }
+                                      ?: activeWatchPageUrl.ifBlank { activePortal.homeUrl }
+                                    loadServerIntoWebView(
+                                      targetWebView = webViewRef,
+                                      targetServerUrl = resolvedTarget,
+                                      isDirectEmbed = srv.isDirectEmbed,
+                                      portalRefererPageUrl = activeWatchPageUrl.ifBlank { activePortal.homeUrl },
+                                      forceReload = true
+                                    )
+                                  }
+                                }
+                                Toast.makeText(context, "جاري تشغيل: ${srv.name}", Toast.LENGTH_SHORT).show()
+                              },
+                              interactionSource = srvInteraction,
+                              color = if (isCurrentSrv || isSrvFocused) AppColors.AccentSubtle else AppColors.SurfaceAlt,
+                              shape = AppRadius.ButtonShape,
+                              border = BorderStroke(
+                                width = if (isCurrentSrv || isSrvFocused) 2.dp else 1.dp,
+                                color = if (isCurrentSrv || isSrvFocused) AppColors.Accent else AppColors.Border
+                              ),
+                              modifier = Modifier
+                                .heightIn(min = 38.dp)
+                                .focusable(interactionSource = srvInteraction)
+                            ) {
+                              Box(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                                contentAlignment = Alignment.Center
+                              ) {
+                                Text(
+                                  text = srv.name,
+                                  color = if (isCurrentSrv || isSrvFocused) AppColors.Accent else AppColors.TextPrimary,
+                                  fontSize = 12.sp,
+                                  fontWeight = FontWeight.Bold
                                 )
                               }
                             }
-                            Toast.makeText(context, "جاري تشغيل: ${srv.name}", Toast.LENGTH_SHORT).show()
+                          }
+                        }
+                      }
+
+                      // Compact Page Mode / Player Mode switch chip
+                      Surface(
+                        onClick = {
+                          showWebGearSettingsSheet = false
+                          if (isWebPageMode) {
+                            isWebPageMode = false
+                            webViewPageModeRef.set(false)
+                            showEmbedNoVideoBar = false
+                            isWebPlayerControlsVisible = true
+                            val canUseNative = !detectedVideoUrl.isNullOrBlank() &&
+                              !failedNativeStreamUrls.contains(detectedVideoUrl)
+                            if (canUseNative) {
+                              preferNativePlayer = true
+                              hardDestroyWebView("Gear toggle switched to player mode")
+                              playNativeVideoUrl = detectedVideoUrl
+                            } else if (webPlayableVideoDetected) {
+                              applyWebViewVideoIsolationCss(webViewRef, webResizeNormalized)
+                            }
+                          } else {
+                            preferNativePlayer = false
+                            enterWebPageMode(reason = "Gear sheet toggle to Page Mode", noVideoDetected = false)
+                          }
+                        },
+                        color = if (isWebPageMode) AppColors.AccentSubtle else AppColors.SurfaceAlt,
+                        shape = AppRadius.ButtonShape,
+                        border = BorderStroke(1.dp, if (isWebPageMode) AppColors.Accent else AppColors.Border),
+                        modifier = Modifier
+                          .fillMaxWidth()
+                          .heightIn(min = 38.dp)
+                          .testTag("btn_gear_webview_page_mode_toggle")
+                      ) {
+                        Row(
+                          modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                          verticalAlignment = Alignment.CenterVertically,
+                          horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                          Text(
+                            text = if (isWebPageMode) "وضع العرض: الصفحة الكاملة" else "وضع العرض: المشغل المعزول",
+                            color = AppColors.TextPrimary,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold
+                          )
+                          Text(
+                            text = if (isWebPageMode) "المشغل" else "الصفحة",
+                            color = AppColors.Accent,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold
+                          )
+                        }
+                      }
+                    }
+
+                    HorizontalDivider(color = AppColors.Border, thickness = 1.dp)
+
+                    // 2. الجودة والترجمة (Quality chips + Subtitles & Sync in a single row)
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                      Text(
+                        text = "2. الجودة والترجمة",
+                        color = AppColors.TextSecondary,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold
+                      )
+                      if (detectedVideoQualities.isNotEmpty()) {
+                        Row(
+                          modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                          horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                          detectedVideoQualities.forEach { qOpt ->
+                            val isSelected = TvPreferencesRepository.normalizeQualityId(currentVideoQuality) == qOpt.id
+                            Surface(
+                              onClick = {
+                                applyVideoQualityInPlayer(qOpt.id, qOpt.label, qOpt.streamUrl)
+                                showWebGearSettingsSheet = false
+                              },
+                              color = if (isSelected) AppColors.AccentSubtle else AppColors.SurfaceAlt,
+                              shape = AppRadius.ButtonShape,
+                              border = BorderStroke(
+                                width = if (isSelected) 2.dp else 1.dp,
+                                color = if (isSelected) AppColors.Accent else AppColors.Border
+                              ),
+                              modifier = Modifier.heightIn(min = 36.dp)
+                            ) {
+                              Box(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                contentAlignment = Alignment.Center
+                              ) {
+                                Text(
+                                  text = qOpt.label,
+                                  color = if (isSelected) AppColors.Accent else AppColors.TextPrimary,
+                                  fontSize = 12.sp,
+                                  fontWeight = FontWeight.Bold
+                                )
+                              }
+                            }
+                          }
+                        }
+                      }
+
+                      Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                      ) {
+                        Surface(
+                          onClick = {
+                            showWebGearSettingsSheet = false
+                            showSubtitlesDialog = true
                           },
-                          color = if (isCurrentSrv) AppColors.Accent else AppColors.SurfaceAlt,
+                          color = AppColors.SurfaceAlt,
                           shape = AppRadius.ButtonShape,
-                          border = BorderStroke(1.dp, if (isCurrentSrv) AppColors.Accent else AppColors.Border),
-                          modifier = Modifier.heightIn(min = 48.dp)
+                          border = BorderStroke(1.dp, AppColors.Border),
+                          modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 38.dp)
                         ) {
                           Row(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            horizontalArrangement = Arrangement.Center
                           ) {
+                            Icon(
+                              imageVector = AppIcons.Subtitles,
+                              contentDescription = null,
+                              tint = AppColors.Accent,
+                              modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
                             Text(
-                              text = srv.name,
-                              color = if (isCurrentSrv) Color.Black else AppColors.TextPrimary,
-                              fontSize = 12.5.sp,
+                              text = "الترجمة والتزامن",
+                              color = AppColors.TextPrimary,
+                              fontSize = 12.sp,
                               fontWeight = FontWeight.Bold
                             )
                           }
                         }
-                      }
-                    }
-                  }
 
-                  // 2. Video Quality Selection
-                  if (detectedVideoQualities.isNotEmpty()) {
-                    Row(
-                      verticalAlignment = Alignment.CenterVertically,
-                      horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                      Icon(
-                        imageVector = Icons.Default.HighQuality,
-                        contentDescription = null,
-                        tint = AppColors.Accent,
-                        modifier = Modifier.size(17.dp)
-                      )
-                      Text(
-                        text = "الجودة:",
-                        color = AppColors.Accent,
-                        fontSize = 13.5.sp,
-                        fontWeight = FontWeight.Bold
-                      )
-                    }
-                    Row(
-                      modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                      horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                      detectedVideoQualities.forEach { qOpt ->
-                        val isSelected = TvPreferencesRepository.normalizeQualityId(currentVideoQuality) == qOpt.id
                         Surface(
                           onClick = {
-                            applyVideoQualityInPlayer(qOpt.id, qOpt.label, qOpt.streamUrl)
-                            showWebGearSettingsSheet = false
+                            val nextVal = !clearSubtitleOnEpisodeChange
+                            repository.setClearSubtitleOnEpisodeChangeEnabled(nextVal)
                           },
-                          color = if (isSelected) AppColors.Accent else AppColors.SurfaceAlt,
+                          color = if (clearSubtitleOnEpisodeChange) AppColors.AccentSubtle else AppColors.SurfaceAlt,
                           shape = AppRadius.ButtonShape,
-                          border = BorderStroke(1.dp, if (isSelected) AppColors.Accent else AppColors.Border),
-                          modifier = Modifier.heightIn(min = 48.dp)
-                        ) {
-                          Box(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                            contentAlignment = Alignment.Center
-                          ) {
-                            Text(
-                              text = qOpt.label,
-                              color = if (isSelected) Color.Black else AppColors.TextPrimary,
-                              fontSize = 12.5.sp,
-                              fontWeight = FontWeight.Bold
-                            )
-                          }
-                        }
-                      }
-                    }
-                  }
-
-                  // 3. Aspect Ratio & Subtitles Quick Row
-                  Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                  ) {
-                    Surface(
-                      onClick = {
-                        val nextMode = when (webResizeNormalized) {
-                          TvPreferencesRepository.RESIZE_MODE_FIT -> TvPreferencesRepository.RESIZE_MODE_STRETCH
-                          TvPreferencesRepository.RESIZE_MODE_STRETCH -> TvPreferencesRepository.RESIZE_MODE_FILL
-                          else -> TvPreferencesRepository.RESIZE_MODE_FIT
-                        }
-                        repository.setVideoResizeMode(nextMode)
-                        applyResizeModeToWebViewVideo(nextMode)
-                      },
-                      color = AppColors.SurfaceAlt,
-                      shape = AppRadius.ButtonShape,
-                      border = BorderStroke(1.dp, AppColors.Border),
-                      modifier = Modifier
-                        .weight(1f)
-                        .heightIn(min = 48.dp)
-                    ) {
-                      Row(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.Center
-                      ) {
-                        Icon(
-                          imageVector = AppIcons.AspectRatio,
-                          contentDescription = null,
-                          tint = AppColors.Accent,
-                          modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                          text = "الأبعاد: $webResizeShortLabel",
-                          color = AppColors.TextPrimary,
-                          fontSize = 12.5.sp,
-                          fontWeight = FontWeight.Bold
-                        )
-                      }
-                    }
-
-                    Surface(
-                      onClick = {
-                        showWebGearSettingsSheet = false
-                        showSubtitlesDialog = true
-                      },
-                      color = AppColors.SurfaceAlt,
-                      shape = AppRadius.ButtonShape,
-                      border = BorderStroke(1.dp, AppColors.Border),
-                      modifier = Modifier
-                        .weight(1f)
-                        .heightIn(min = 48.dp)
-                    ) {
-                      Row(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.Center
-                      ) {
-                        Icon(
-                          imageVector = Icons.Default.Subtitles,
-                          contentDescription = null,
-                          tint = AppColors.Accent,
-                          modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                          text = "الترجمة والتزامن",
-                          color = AppColors.TextPrimary,
-                          fontSize = 12.5.sp,
-                          fontWeight = FontWeight.Bold
-                        )
-                      }
-                    }
-                  }
-
-                  // 3.5 Audio Boost Control (100% .. 400%)
-                  Column(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                  ) {
-                    Text(
-                      text = "مستوى تضخيم الصوت (${audioBoostPercent}%):",
-                      color = AppColors.Accent,
-                      fontSize = 13.5.sp,
-                      fontWeight = FontWeight.Bold
-                    )
-                    Row(
-                      modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                      horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                      listOf(100, 150, 200, 300, 400).forEach { boostOpt ->
-                        val isBoostSelected = audioBoostPercent == boostOpt
-                        Surface(
-                          onClick = {
-                            repository.setAudioBoostPercent(boostOpt)
-                            applyWebViewAudioBoost(boostOpt)
-                          },
-                          color = if (isBoostSelected) AppColors.Accent else AppColors.SurfaceAlt,
-                          shape = AppRadius.ButtonShape,
-                          border = BorderStroke(1.dp, if (isBoostSelected) AppColors.Accent else AppColors.Border),
+                          border = BorderStroke(1.dp, if (clearSubtitleOnEpisodeChange) AppColors.Accent else AppColors.Border),
                           modifier = Modifier
-                            .heightIn(min = 48.dp)
-                            .testTag("btn_webview_audio_boost_$boostOpt")
+                            .heightIn(min = 38.dp)
+                            .testTag("btn_toggle_clear_subtitle_on_episode_change")
                         ) {
                           Box(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
                             contentAlignment = Alignment.Center
                           ) {
                             Text(
-                              text = "${boostOpt}%",
-                              color = if (isBoostSelected) Color.Black else AppColors.TextPrimary,
-                              fontSize = 12.5.sp,
-                              fontWeight = FontWeight.Bold
+                              text = if (clearSubtitleOnEpisodeChange) "مسح بالحلقة: مفعّل" else "مسح بالحلقة: متوقف",
+                              color = if (clearSubtitleOnEpisodeChange) AppColors.Accent else AppColors.TextSecondary,
+                              fontSize = 11.5.sp,
+                              fontWeight = FontWeight.SemiBold
                             )
                           }
                         }
                       }
                     }
-                  }
 
-                  // 4. Open Full Episodes & Sources Sheet
-                  Surface(
-                    onClick = {
-                      showWebGearSettingsSheet = false
-                      isWatchSidePanelOpen = true
-                    },
-                    color = AppColors.SurfaceAlt,
-                    shape = AppRadius.ButtonShape,
-                    border = BorderStroke(1.dp, AppColors.Accent),
-                    modifier = Modifier
-                      .fillMaxWidth()
-                      .heightIn(min = 48.dp)
-                  ) {
-                    Row(
-                      modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                      verticalAlignment = Alignment.CenterVertically,
-                      horizontalArrangement = Arrangement.Center
-                    ) {
-                      Icon(
-                        imageVector = AppIcons.ListEpisodes,
-                        contentDescription = null,
-                        tint = AppColors.Accent,
-                        modifier = Modifier.size(18.dp)
-                      )
-                      Spacer(modifier = Modifier.width(8.dp))
+                    HorizontalDivider(color = AppColors.Border, thickness = 1.dp)
+
+                    // 3. الصوت والأبعاد (Audio boost 100%-400% + Aspect Ratio)
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                       Text(
-                        text = "قائمة الحلقات وجميع المصادر",
-                        color = AppColors.TextPrimary,
-                        fontSize = 13.sp,
+                        text = "3. الصوت والأبعاد (${audioBoostPercent}% • $webResizeShortLabel)",
+                        color = AppColors.TextSecondary,
+                        fontSize = 12.sp,
                         fontWeight = FontWeight.Bold
                       )
-                    }
-                  }
-
-                  // 4.5 Toggle to show/hide the app's bottom control bar in WebView mode
-                  Surface(
-                    onClick = {
-                      val nextShow = !showAppBottomBarInWebView
-                      showAppBottomBarInWebView = nextShow
-                      isWebPlayerControlsVisible = nextShow
-                      if (nextShow) {
-                        webControlsAutoHideNonce += 1
-                      }
-                    },
-                    color = if (showAppBottomBarInWebView) AppColors.Accent.copy(alpha = 0.16f) else AppColors.SurfaceAlt,
-                    shape = AppRadius.ButtonShape,
-                    border = BorderStroke(1.dp, if (showAppBottomBarInWebView) AppColors.Accent else AppColors.Border),
-                    modifier = Modifier
-                      .fillMaxWidth()
-                      .heightIn(min = 48.dp)
-                      .testTag("btn_toggle_webview_app_bottom_bar")
-                  ) {
-                    Row(
-                      modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                      verticalAlignment = Alignment.CenterVertically,
-                      horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                      Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                          text = "شريط تحكم التطبيق العلوي",
-                          color = AppColors.TextPrimary,
-                          fontSize = 13.sp,
-                          fontWeight = FontWeight.Bold
-                        )
-                        Text(
-                          text = if (showAppBottomBarInWebView) "ظاهر أعلى المشغل (يختفي تلقائياً بعد عدم الاستخدام)" else "مخفي افتراضياً ليبقى المشغل نظيفاً",
-                          color = AppColors.TextSecondary,
-                          fontSize = 11.sp
-                        )
-                      }
-                      Text(
-                        text = if (showAppBottomBarInWebView) "إخفاء" else "إظهار",
-                        color = AppColors.Accent,
-                        fontSize = 12.5.sp,
-                        fontWeight = FontWeight.ExtraBold
-                      )
-                    }
-                  }
-
-                  // 4.6 Manual toggle between Page Mode ("الصفحة") and Player Mode ("المشغل")
-                  Surface(
-                    onClick = {
-                      showWebGearSettingsSheet = false
-                      if (isWebPageMode) {
-                        isWebPageMode = false
-                        webViewPageModeRef.set(false)
-                        showEmbedNoVideoBar = false
-                        isWebPlayerControlsVisible = true
-                        val canUseNative = !detectedVideoUrl.isNullOrBlank() &&
-                          !failedNativeStreamUrls.contains(detectedVideoUrl)
-                        if (canUseNative) {
-                          preferNativePlayer = true
-                          hardDestroyWebView("Gear toggle switched to player mode")
-                          playNativeVideoUrl = detectedVideoUrl
-                        } else if (webPlayableVideoDetected) {
-                          applyWebViewVideoIsolationCss(webViewRef, webResizeNormalized)
+                      Row(
+                        modifier = Modifier
+                          .fillMaxWidth()
+                          .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                      ) {
+                        listOf(100, 150, 200, 300, 400).forEach { boostOpt ->
+                          val isBoostSelected = audioBoostPercent == boostOpt
+                          Surface(
+                            onClick = {
+                              repository.setAudioBoostPercent(boostOpt)
+                              applyWebViewAudioBoost(boostOpt)
+                            },
+                            color = if (isBoostSelected) AppColors.AccentSubtle else AppColors.SurfaceAlt,
+                            shape = AppRadius.ButtonShape,
+                            border = BorderStroke(
+                              width = if (isBoostSelected) 2.dp else 1.dp,
+                              color = if (isBoostSelected) AppColors.Accent else AppColors.Border
+                            ),
+                            modifier = Modifier
+                              .heightIn(min = 36.dp)
+                              .testTag("btn_webview_audio_boost_$boostOpt")
+                          ) {
+                            Box(
+                              modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                              contentAlignment = Alignment.Center
+                            ) {
+                              Text(
+                                text = "${boostOpt}%",
+                                color = if (isBoostSelected) AppColors.Accent else AppColors.TextPrimary,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold
+                              )
+                            }
+                          }
                         }
-                      } else {
-                        preferNativePlayer = false
-                        enterWebPageMode(reason = "Gear sheet toggle to Page Mode", noVideoDetected = false)
                       }
-                    },
-                    color = if (isWebPageMode) AppColors.Accent.copy(alpha = 0.16f) else AppColors.SurfaceAlt,
-                    shape = AppRadius.ButtonShape,
-                    border = BorderStroke(1.dp, if (isWebPageMode) AppColors.Accent else AppColors.Border),
-                    modifier = Modifier
-                      .fillMaxWidth()
-                      .heightIn(min = 48.dp)
-                      .testTag("btn_gear_webview_page_mode_toggle")
-                  ) {
-                    Row(
-                      modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                      verticalAlignment = Alignment.CenterVertically,
-                      horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                      Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                          text = "وضع العرض في المشغل المدمج",
-                          color = AppColors.TextPrimary,
-                          fontSize = 13.sp,
-                          fontWeight = FontWeight.Bold
-                        )
-                        Text(
-                          text = if (isWebPageMode) "الآن: عرض الصفحة كاملة (قابل للتمرير والتكبير)" else "الآن: وضع المشغل المعزول",
-                          color = AppColors.TextSecondary,
-                          fontSize = 11.sp
-                        )
-                      }
-                      Text(
-                        text = if (isWebPageMode) "المشغل" else "الصفحة",
-                        color = AppColors.Accent,
-                        fontSize = 12.5.sp,
-                        fontWeight = FontWeight.ExtraBold
-                      )
-                    }
-                  }
 
-                  // 4.7 Toggle to clear previous episode's subtitle on next episode change
-                  Surface(
-                    onClick = {
-                      val nextVal = !clearSubtitleOnEpisodeChange
-                      repository.setClearSubtitleOnEpisodeChangeEnabled(nextVal)
-                    },
-                    color = if (clearSubtitleOnEpisodeChange) AppColors.Accent.copy(alpha = 0.16f) else AppColors.SurfaceAlt,
-                    shape = AppRadius.ButtonShape,
-                    border = BorderStroke(1.dp, if (clearSubtitleOnEpisodeChange) AppColors.Accent else AppColors.Border),
-                    modifier = Modifier
-                      .fillMaxWidth()
-                      .heightIn(min = 48.dp)
-                      .testTag("btn_toggle_clear_subtitle_on_episode_change")
-                  ) {
-                    Row(
-                      modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                      verticalAlignment = Alignment.CenterVertically,
-                      horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                      Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                          text = "إلغاء الترجمة عند تغيير الحلقة",
-                          color = AppColors.TextPrimary,
-                          fontSize = 13.sp,
-                          fontWeight = FontWeight.Bold
-                        )
-                        Text(
-                          text = if (clearSubtitleOnEpisodeChange) "تُمسح ترجمة الحلقة السابقة لاختيار الجديدة يدوياً" else "تبقى الترجمة الحالية نشطة عند الانتقال للحلقة التالية",
-                          color = AppColors.TextSecondary,
-                          fontSize = 11.sp
-                        )
+                      Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                      ) {
+                        listOf(
+                          TvPreferencesRepository.RESIZE_MODE_FIT to "ملاءمة",
+                          TvPreferencesRepository.RESIZE_MODE_FILL to "ملء",
+                          TvPreferencesRepository.RESIZE_MODE_STRETCH to "تمديد"
+                        ).forEach { (modeId, modeLabel) ->
+                          val isModeSelected = webResizeNormalized == modeId
+                          Surface(
+                            onClick = {
+                              repository.setVideoResizeMode(modeId)
+                              applyResizeModeToWebViewVideo(modeId)
+                            },
+                            color = if (isModeSelected) AppColors.AccentSubtle else AppColors.SurfaceAlt,
+                            shape = AppRadius.ButtonShape,
+                            border = BorderStroke(
+                              width = if (isModeSelected) 2.dp else 1.dp,
+                              color = if (isModeSelected) AppColors.Accent else AppColors.Border
+                            ),
+                            modifier = Modifier
+                              .weight(1f)
+                              .heightIn(min = 36.dp)
+                          ) {
+                            Box(
+                              modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                              contentAlignment = Alignment.Center
+                            ) {
+                              Text(
+                                text = modeLabel,
+                                color = if (isModeSelected) AppColors.Accent else AppColors.TextPrimary,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold
+                              )
+                            }
+                          }
+                        }
                       }
+                    }
+
+                    HorizontalDivider(color = AppColors.Border, thickness = 1.dp)
+
+                    // 4. إجراءات سريعة (Favorite, Episodes list, Show/Hide top bar)
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                       Text(
-                        text = if (clearSubtitleOnEpisodeChange) "مفعّل" else "متوقف",
-                        color = AppColors.Accent,
-                        fontSize = 12.5.sp,
-                        fontWeight = FontWeight.ExtraBold
+                        text = "4. إجراءات سريعة",
+                        color = AppColors.TextSecondary,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold
                       )
+
+                      val webFavTargetUrl = activeWatchPageUrl.ifBlank { currentUrl.ifBlank { activePortal.homeUrl } }
+                      val webFavPinnedServer = activeServerName.trim().ifBlank {
+                        seriesStructure.watchServers.firstOrNull {
+                          it.embedUrl == currentUrl || it.embedUrl == activeEmbedRefererUrl
+                        }?.name.orEmpty()
+                      }
+                      val isWebMediaBookmarked = bookmarks.any { it.url == webFavTargetUrl }
+
+                      Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                      ) {
+                        Surface(
+                          onClick = {
+                            if (webFavTargetUrl.isNotBlank()) {
+                              val existing = repository.getBookmarks().firstOrNull { it.url == webFavTargetUrl }
+                              if (existing != null) {
+                                repository.removeBookmark(existing.id)
+                                Toast.makeText(context, "تمت الإزالة من المفضلة", Toast.LENGTH_SHORT).show()
+                              } else {
+                                val favTitle = standardizedMediaInfo.cleanTitle
+                                  .ifBlank { seriesStructure.seriesTitle }
+                                  .ifBlank { pageTitle }
+                                  .ifBlank { lastSearchQuery }
+                                  .ifBlank { activePortal.displayNameArabic }
+                                repository.addBookmark(
+                                  title = favTitle,
+                                  url = webFavTargetUrl,
+                                  portal = activePortal,
+                                  preferredServerName = webFavPinnedServer
+                                )
+                                if (webFavPinnedServer.isNotBlank()) {
+                                  val favShowKey = SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix(favTitle).ifBlank { favTitle }
+                                  repository.saveShowPlaybackOverride(favShowKey, serverName = webFavPinnedServer)
+                                }
+                                val favMsg = if (webFavPinnedServer.isNotBlank()) {
+                                  "تمت الإضافة إلى المفضلة (سيرفر: $webFavPinnedServer)"
+                                } else {
+                                  "تمت الإضافة إلى المفضلة"
+                                }
+                                Toast.makeText(context, favMsg, Toast.LENGTH_SHORT).show()
+                              }
+                            }
+                          },
+                          color = if (isWebMediaBookmarked) AppColors.AccentSubtle else AppColors.SurfaceAlt,
+                          shape = AppRadius.ButtonShape,
+                          border = BorderStroke(1.dp, if (isWebMediaBookmarked) AppColors.Accent else AppColors.Border),
+                          modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 38.dp)
+                            .testTag("btn_webview_gear_favorite")
+                        ) {
+                          Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.Center
+                          ) {
+                            Icon(
+                              imageVector = AppIcons.Bookmark,
+                              contentDescription = if (isWebMediaBookmarked) "إزالة من المفضلة" else "إضافة إلى المفضلة",
+                              tint = if (isWebMediaBookmarked) AppColors.Accent else AppColors.TextSecondary,
+                              modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                              text = if (isWebMediaBookmarked) "في المفضلة" else "إضافة للمفضلة",
+                              color = if (isWebMediaBookmarked) AppColors.Accent else AppColors.TextPrimary,
+                              fontSize = 12.sp,
+                              fontWeight = FontWeight.Bold,
+                              maxLines = 1
+                            )
+                          }
+                        }
+
+                        Surface(
+                          onClick = {
+                            showWebGearSettingsSheet = false
+                            isWatchSidePanelOpen = true
+                          },
+                          color = AppColors.SurfaceAlt,
+                          shape = AppRadius.ButtonShape,
+                          border = BorderStroke(1.dp, AppColors.Border),
+                          modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 38.dp)
+                        ) {
+                          Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.Center
+                          ) {
+                            Icon(
+                              imageVector = AppIcons.ListEpisodes,
+                              contentDescription = null,
+                              tint = AppColors.Accent,
+                              modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                              text = "الحلقات والمواسم",
+                              color = AppColors.TextPrimary,
+                              fontSize = 12.sp,
+                              fontWeight = FontWeight.Bold,
+                              maxLines = 1
+                            )
+                          }
+                        }
+                      }
+
+                      // Toggle to show/hide top control bar in WebView mode
+                      Surface(
+                        onClick = {
+                          val nextShow = !showAppBottomBarInWebView
+                          showAppBottomBarInWebView = nextShow
+                          isWebPlayerControlsVisible = nextShow
+                          if (nextShow) {
+                            webControlsAutoHideNonce += 1
+                          }
+                        },
+                        color = if (showAppBottomBarInWebView) AppColors.AccentSubtle else AppColors.SurfaceAlt,
+                        shape = AppRadius.ButtonShape,
+                        border = BorderStroke(1.dp, if (showAppBottomBarInWebView) AppColors.Accent else AppColors.Border),
+                        modifier = Modifier
+                          .fillMaxWidth()
+                          .heightIn(min = 38.dp)
+                          .testTag("btn_toggle_webview_app_bottom_bar")
+                      ) {
+                        Row(
+                          modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                          verticalAlignment = Alignment.CenterVertically,
+                          horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                          Text(
+                            text = "شريط التحكم العلوي",
+                            color = AppColors.TextPrimary,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold
+                          )
+                          Text(
+                            text = if (showAppBottomBarInWebView) "ظاهر (إخفاء)" else "مخفي (إظهار)",
+                            color = AppColors.Accent,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold
+                          )
+                        }
+                      }
                     }
                   }
                 }
@@ -5867,26 +5892,10 @@ fun MainScreen(
             }
           },
           onAutoMarkWatched = {
-            if (activeEpNumResolved > 0 && activeShowCleanForWatched.isNotBlank()) {
-              syncPlayerEpisodeWithTrakt(
-                showTitle = activeShowCleanForWatched,
-                seasonNumber = activeSeasonResolved,
-                episodeNumber = activeEpNumResolved,
-                markWatched = true,
-                useScrobbleStop = true,
-                showToast = true,
-                extraAliases = listOf(seriesStructure.seriesTitle, standardizedMediaInfo.cleanTitle, lastSearchQuery, pageTitle)
-              )
-            } else if (activeEpNumResolved == 0 && activeShowCleanForWatched.isNotBlank()) {
-              sendPlayerScrobbleToTrakt(
-                showTitle = activeShowCleanForWatched,
-                seasonNumber = 0,
-                episodeNumber = 0,
-                action = "stop",
-                progressPercent = 95f,
-                extraAliases = listOf(seriesStructure.seriesTitle, standardizedMediaInfo.cleanTitle, lastSearchQuery, pageTitle)
-              )
-            }
+            markCurrentPlayingMediaWatchedOnTraktNow(
+              reason = "exoplayer_90_percent",
+              showToast = true
+            )
           },
           onToggleWatchedManual = {
             if (activeEpNumResolved > 0 && activeShowCleanForWatched.isNotBlank()) {
@@ -6110,10 +6119,10 @@ fun MainScreen(
             modifier = if (displayMode == AppDisplayMode.MOBILE) Modifier.statusBarsPadding() else Modifier
           )
         } else {
-          // Clean Flat Teal Watch Top Bar: Back + Title + Single Bottom Sheet Trigger + Fullscreen
+          // Matte Dark Watch Top Bar (#E60F1115 + 1dp #2A313E border + 36dp capsule buttons)
           CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
             Surface(
-              color = AppColors.Background,
+              color = AppColors.TopBarBg,
               modifier = Modifier
                 .fillMaxWidth()
                 .then(if (displayMode == AppDisplayMode.MOBILE) Modifier.statusBarsPadding() else Modifier)
@@ -6126,7 +6135,7 @@ fun MainScreen(
                   horizontalArrangement = Arrangement.SpaceBetween,
                   verticalAlignment = Alignment.CenterVertically
                 ) {
-                  AppIconButton(
+                  PlayerToolbarCapsuleButton(
                     icon = AppIcons.ArrowRight,
                     contentDescription = "رجوع",
                     onClick = { isHomeActive = true },
@@ -6168,14 +6177,14 @@ fun MainScreen(
                         standardizedMediaInfo.cleanTitle.ifBlank { activePortal.displayNameArabic }
                       }.toWesternDigits(),
                       color = AppColors.TextPrimary,
-                      fontSize = 15.5.sp,
+                      fontSize = 15.sp,
                       fontWeight = FontWeight.Bold,
                       maxLines = 1,
                       overflow = TextOverflow.Ellipsis
                     )
                     Text(
                       text = activeSourceServerSubtitle,
-                      color = AppColors.Accent.copy(alpha = 0.85f),
+                      color = AppColors.TextSecondary,
                       fontSize = 11.sp,
                       fontWeight = FontWeight.Medium,
                       maxLines = 1,
@@ -6189,10 +6198,10 @@ fun MainScreen(
                   val watchFavTargetUrl = activeWatchPageUrl.ifBlank { currentUrl.ifBlank { activePortal.homeUrl } }
                   val isWatchBookmarked = bookmarks.any { it.url == watchFavTargetUrl }
                   Row(
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically
                   ) {
-                    AppIconButton(
+                    PlayerToolbarCapsuleButton(
                       icon = AppIcons.Bookmark,
                       contentDescription = if (isWatchBookmarked) "إزالة من المفضلة" else "إضافة إلى المفضلة",
                       isActive = isWatchBookmarked,
@@ -6234,14 +6243,14 @@ fun MainScreen(
                       },
                       testTag = "btn_top_watch_favorite"
                     )
-                    AppIconButton(
+                    PlayerToolbarCapsuleButton(
                       icon = AppIcons.ListEpisodes,
                       contentDescription = "الحلقات والمصادر",
                       isActive = isWatchSidePanelOpen,
                       onClick = { isWatchSidePanelOpen = !isWatchSidePanelOpen },
                       testTag = "btn_top_toggle_side_panel"
                     )
-                    AppIconButton(
+                    PlayerToolbarCapsuleButton(
                       icon = if (isFullscreenVideo) AppIcons.Minimize else AppIcons.Maximize,
                       contentDescription = if (isFullscreenVideo) "تصغير شاشة الفيديو" else "ملء شاشة الفيديو",
                       onClick = { toggleVideoFullscreen(!isFullscreenVideo) },

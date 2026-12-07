@@ -1234,7 +1234,6 @@ private fun HomeCenteredSearchBlock(
   focusRequester: FocusRequester,
   onOpenSearchHistory: () -> Unit
 ) {
-
   Box(
     modifier = Modifier.fillMaxWidth(),
     contentAlignment = Alignment.Center
@@ -1242,141 +1241,143 @@ private fun HomeCenteredSearchBlock(
     Column(
       modifier = Modifier
         .fillMaxWidth()
-        .widthIn(max = 640.dp)
+        .widthIn(max = 680.dp)
         .clip(AppRadius.CardShape)
         .background(AppColors.Surface)
         .border(1.dp, AppColors.Border, AppRadius.CardShape)
-        .padding(18.dp),
+        .padding(horizontal = 12.dp, vertical = 10.dp),
       horizontalAlignment = Alignment.CenterHorizontally,
-      verticalArrangement = Arrangement.spacedBy(12.dp)
+      verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-      Text(
-        text = "Asser TV",
-        color = AppColors.TextPrimary,
-        fontSize = 22.sp,
-        fontWeight = FontWeight.Bold,
-        textAlign = TextAlign.Center
-      )
-
-      // 52dp input with 1dp accent border and search icon
-      OutlinedTextField(
-        value = searchQuery,
-        onValueChange = onQueryChange,
-        textStyle = TextStyle(
-          color = AppColors.TextPrimary,
-          fontSize = 15.sp,
-          fontWeight = FontWeight.Medium
-        ),
-        placeholder = {
-          Text(
-            text = "ابحث عن فيلم أو مسلسل...",
-            color = AppColors.TextSecondary,
-            fontSize = 14.5.sp,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis
-          )
-        },
-        leadingIcon = {
-          Icon(
-            imageVector = AppIcons.Search,
-            contentDescription = "بحث",
-            tint = AppColors.Accent,
-            modifier = Modifier.size(20.dp)
-          )
-        },
-        trailingIcon = {
-          if (searchQuery.isNotEmpty()) {
-            AppIconButton(
-              icon = AppIcons.Close,
-              contentDescription = "مسح البحث",
-              onClick = onClearSearch
-            )
-          }
-        },
-        singleLine = true,
-        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-        keyboardActions = KeyboardActions(onSearch = { onExecuteSearch() }),
-        colors = OutlinedTextFieldDefaults.colors(
-          focusedContainerColor = AppColors.Background,
-          unfocusedContainerColor = AppColors.Background,
-          focusedBorderColor = AppColors.Accent,
-          unfocusedBorderColor = AppColors.Accent,
-          focusedTextColor = AppColors.TextPrimary,
-          unfocusedTextColor = AppColors.TextPrimary,
-          cursorColor = AppColors.Accent
-        ),
-        shape = AppRadius.ButtonShape,
-        modifier = Modifier
-          .fillMaxWidth()
-          .heightIn(min = 52.dp)
-          .focusRequester(focusRequester)
-          .testTag("home_search_input")
-      )
-
-      // Row: 46dp accent search button + History icon button
+      // Single compact horizontal row: Search Input + "بحث" Button + History Button
       Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp)
       ) {
-        val btnInteraction = remember { MutableInteractionSource() }
-        val isBtnFocused by btnInteraction.collectIsFocusedAsState()
-        Button(
-          onClick = onExecuteSearch,
-          interactionSource = btnInteraction,
-          colors = ButtonDefaults.buttonColors(
-            containerColor = AppColors.Accent,
-            contentColor = AppColors.OnAccent
+        OutlinedTextField(
+          value = searchQuery,
+          onValueChange = onQueryChange,
+          textStyle = TextStyle(
+            color = AppColors.TextPrimary,
+            fontSize = 14.sp,
+            fontWeight = FontWeight.Medium
+          ),
+          placeholder = {
+            Text(
+              text = "ابحث عن فيلم أو مسلسل...",
+              color = AppColors.TextSecondary,
+              fontSize = 13.5.sp,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis
+            )
+          },
+          leadingIcon = {
+            Icon(
+              imageVector = AppIcons.Search,
+              contentDescription = "بحث",
+              tint = AppColors.Accent,
+              modifier = Modifier.size(19.dp)
+            )
+          },
+          trailingIcon = {
+            if (searchQuery.isNotEmpty()) {
+              AppIconButton(
+                icon = AppIcons.Close,
+                contentDescription = "مسح البحث",
+                onClick = onClearSearch
+              )
+            }
+          },
+          singleLine = true,
+          keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+          keyboardActions = KeyboardActions(onSearch = { onExecuteSearch() }),
+          colors = OutlinedTextFieldDefaults.colors(
+            focusedContainerColor = AppColors.Background,
+            unfocusedContainerColor = AppColors.Background,
+            focusedBorderColor = AppColors.Accent,
+            unfocusedBorderColor = AppColors.Border,
+            focusedTextColor = AppColors.TextPrimary,
+            unfocusedTextColor = AppColors.TextPrimary,
+            cursorColor = AppColors.Accent
           ),
           shape = AppRadius.ButtonShape,
-          border = if (isBtnFocused) BorderStroke(2.dp, AppColors.TextPrimary) else null,
-          contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
           modifier = Modifier
             .weight(1f)
-            .heightIn(min = 46.dp)
+            .heightIn(min = 48.dp)
+            .focusRequester(focusRequester)
+            .testTag("home_search_input")
+        )
+
+        val btnInteraction = remember { MutableInteractionSource() }
+        val isBtnFocused by btnInteraction.collectIsFocusedAsState()
+        Surface(
+          onClick = onExecuteSearch,
+          interactionSource = btnInteraction,
+          color = if (isBtnFocused) AppColors.Accent else AppColors.AccentSubtle,
+          shape = AppRadius.ButtonShape,
+          border = BorderStroke(
+            width = if (isBtnFocused) 2.dp else 1.dp,
+            color = AppColors.Accent
+          ),
+          modifier = Modifier
+            .height(48.dp)
+            .focusable(interactionSource = btnInteraction)
             .testTag("home_search_submit_btn")
         ) {
-          Icon(
-            imageVector = AppIcons.Search,
-            contentDescription = null,
-            tint = AppColors.OnAccent,
-            modifier = Modifier.size(18.dp)
-          )
-          Spacer(modifier = Modifier.width(8.dp))
-          Text(
-            text = "بحث في جميع المصادر",
-            color = AppColors.OnAccent,
-            fontSize = 15.sp,
-            fontWeight = FontWeight.Bold,
-            maxLines = 1,
-            softWrap = false
-          )
+          Row(
+            modifier = Modifier.padding(horizontal = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+          ) {
+            Icon(
+              imageVector = AppIcons.Search,
+              contentDescription = null,
+              tint = if (isBtnFocused) AppColors.OnAccent else AppColors.Accent,
+              modifier = Modifier.size(18.dp)
+            )
+            Text(
+              text = "بحث",
+              color = if (isBtnFocused) AppColors.OnAccent else AppColors.TextPrimary,
+              fontSize = 14.sp,
+              fontWeight = FontWeight.Bold,
+              maxLines = 1,
+              softWrap = false
+            )
+          }
         }
 
+        val histInteraction = remember { MutableInteractionSource() }
+        val isHistFocused by histInteraction.collectIsFocusedAsState()
         Surface(
           onClick = onOpenSearchHistory,
-          color = AppColors.SurfaceAlt,
+          interactionSource = histInteraction,
+          color = if (isHistFocused) AppColors.AccentSubtle else AppColors.SurfaceAlt,
           shape = AppRadius.ButtonShape,
-          border = BorderStroke(1.dp, AppColors.Border),
+          border = BorderStroke(
+            width = if (isHistFocused) 2.dp else 1.dp,
+            color = if (isHistFocused) AppColors.Accent else AppColors.Border
+          ),
           modifier = Modifier
-            .size(46.dp)
+            .size(48.dp)
+            .focusable(interactionSource = histInteraction)
             .testTag("home_btn_search_history")
         ) {
           Box(contentAlignment = Alignment.Center) {
             Icon(
               imageVector = AppIcons.History,
               contentDescription = "سجل البحث",
-              tint = AppColors.Accent,
+              tint = if (isHistFocused) AppColors.Accent else AppColors.TextPrimary,
               modifier = Modifier.size(20.dp)
             )
           }
         }
       }
 
-      // Suggestion chips as flat outlined pills
+      // Compact suggestion chips row directly underneath
       LazyRow(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(8.dp)
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
       ) {
         items(quickSuggestions, key = { it }) { chip ->
           val chipInteraction = remember { MutableInteractionSource() }
@@ -1384,25 +1385,25 @@ private fun HomeCenteredSearchBlock(
           Surface(
             onClick = { onSuggestionClick(chip) },
             interactionSource = chipInteraction,
-            color = if (isChipFocused) AppColors.SurfaceAlt else AppColors.Background,
+            color = if (isChipFocused) AppColors.AccentSubtle else AppColors.Background,
             shape = AppRadius.PillShape,
             border = BorderStroke(
               width = if (isChipFocused) 2.dp else 1.dp,
               color = if (isChipFocused) AppColors.Accent else AppColors.Border
             ),
             modifier = Modifier
-              .heightIn(min = 38.dp)
+              .heightIn(min = 32.dp)
               .focusable(interactionSource = chipInteraction)
               .testTag("home_suggestion_$chip")
           ) {
             Box(
               contentAlignment = Alignment.Center,
-              modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+              modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
             ) {
               Text(
                 text = chip,
                 color = if (isChipFocused) AppColors.Accent else AppColors.TextSecondary,
-                fontSize = 13.sp,
+                fontSize = 12.sp,
                 fontWeight = FontWeight.Medium,
                 maxLines = 1,
                 softWrap = false
@@ -1803,20 +1804,25 @@ fun UniformPosterCard(
         }
       }
 
-      // Small flat rating/episode chip in top-end corner
+      // Small flat rating/episode chip in top-end corner (uses calm amber #F59E0B for ratings)
       if (cornerChipText.isNotBlank()) {
+        val isRatingBadge = cornerChipText.contains("★") || cornerChipText.any { it == '.' }
         Box(
           modifier = Modifier
             .align(Alignment.TopEnd)
             .padding(6.dp)
             .clip(AppRadius.ChipShape)
             .background(AppColors.ChipSurface)
-            .border(1.dp, AppColors.Border, AppRadius.ChipShape)
+            .border(
+              1.dp,
+              if (isRatingBadge) AppColors.RatingAmber.copy(alpha = 0.55f) else AppColors.Border,
+              AppRadius.ChipShape
+            )
             .padding(horizontal = 6.dp, vertical = 2.dp)
         ) {
           Text(
             text = cornerChipText.toWesternDigits(),
-            color = AppColors.TextPrimary,
+            color = if (isRatingBadge) AppColors.RatingAmber else AppColors.TextPrimary,
             fontSize = 11.sp,
             fontWeight = FontWeight.SemiBold,
             maxLines = 1,

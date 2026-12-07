@@ -633,14 +633,14 @@ private fun MatchCardItem(
   Box(
     modifier = Modifier
       .fillMaxWidth()
-      .heightIn(min = 78.dp)
+      .heightIn(min = 64.dp)
       .clip(AppRadius.CardShape)
-      .background(if (isFocused) AppColors.SurfaceAlt else AppColors.Surface)
+      .background(if (isFocused) AppColors.AccentSubtle else AppColors.Surface)
       .border(
         width = if (isFocused) 2.dp else 1.dp,
         color = when {
           isFocused -> AppColors.Accent
-          isLive -> AppColors.Danger
+          isLive -> AppColors.Danger.copy(alpha = 0.65f)
           else -> AppColors.Border
         },
         shape = AppRadius.CardShape
@@ -651,12 +651,12 @@ private fun MatchCardItem(
         onClick = onClick
       )
       .focusable(interactionSource = interactionSource)
-      .padding(horizontal = 12.dp, vertical = 10.dp)
+      .padding(horizontal = 10.dp, vertical = 7.dp)
       .testTag("match_card_${match.mergedKey}")
   ) {
     Column(
       modifier = Modifier.fillMaxWidth(),
-      verticalArrangement = Arrangement.spacedBy(6.dp)
+      verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
       Row(
         modifier = Modifier.fillMaxWidth(),
