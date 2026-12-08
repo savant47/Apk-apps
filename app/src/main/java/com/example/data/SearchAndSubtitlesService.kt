@@ -1550,89 +1550,106 @@ class SearchAndSubtitlesService {
   private fun fetchFaselHdDuckDuckGoSdk25Fallback(query: String): List<SearchResultItem> {
     val results = mutableListOf<SearchResultItem>()
     val seenUrls = mutableSetOf<String>()
-    try {
-      val encoded = URLEncoder.encode("site:faselhd.cc ${query.trim()}", "UTF-8")
-      val ddgUrl = "https://html.duckduckgo.com/html/?q=$encoded"
-      val req = Request.Builder()
-        .url(ddgUrl)
-        .header("User-Agent", FASEL_HD_FIXED_USER_AGENT)
-        .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
-        .header("Accept-Language", "ar,en-US;q=0.9,en;q=0.8")
-        .build()
-      fastScraperClient.newCall(req).execute().use { resp ->
-        if (resp.code in 200..299) {
-          val html = resp.body?.string().orEmpty()
-          if (html.isNotBlank()) {
-            val doc = Jsoup.parse(html, ddgUrl)
-            val anchors = doc.select("a.result__a, a.result__url, div.result a[href], a[href]")
-            for (a in anchors) {
-              if (results.size >= 16) break
-              val rawHref = a.attr("href").trim()
-              if (rawHref.isBlank()) continue
-              val unwrappedUrl = when {
-                rawHref.contains("uddg=") -> {
-                  val encPart = rawHref.substringAfter("uddg=").substringBefore("&")
-                  try { java.net.URLDecoder.decode(encPart, "UTF-8").trim() } catch (_: Exception) { "" }
+    val queryVariants = buildList {
+      add(query.trim())
+      addAll(buildFaselHdFallbackQueries(query))
+    }.filter { it.isNotBlank() }.distinct()
+
+    val searchTemplates = listOf(
+      { q: String -> "https://html.duckduckgo.com/html/?q=" + URLEncoder.encode("$q فاصل إعلاني", "UTF-8") },
+      { q: String -> "https://html.duckduckgo.com/html/?q=" + URLEncoder.encode("faselhd $q", "UTF-8") },
+      { q: String -> "https://lite.duckduckgo.com/lite/?q=" + URLEncoder.encode("faselhd $q فاصل إعلاني", "UTF-8") }
+    )
+
+    for (q in queryVariants.take(2)) {
+      if (results.size >= 8) break
+      for (buildSearchUrl in searchTemplates) {
+        if (results.size >= 10) break
+        try {
+          val targetSearchUrl = buildSearchUrl(q)
+          val req = Request.Builder()
+            .url(targetSearchUrl)
+            .header("User-Agent", FASEL_HD_FIXED_USER_AGENT)
+            .header("Referer", "https://duckduckgo.com/")
+            .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+            .header("Accept-Language", "ar,en-US;q=0.9,en;q=0.8")
+            .build()
+          fastScraperClient.newCall(req).execute().use { resp ->
+            if (resp.code in 200..299) {
+              val html = resp.body?.string().orEmpty()
+              if (html.isNotBlank()) {
+                val doc = Jsoup.parse(html, targetSearchUrl)
+                val anchors = doc.select("a.result__a, a.result-link, a.result__url, div.result a[href], a[href]")
+                for (a in anchors) {
+                  if (results.size >= 16) break
+                  val rawHref = a.attr("href").trim()
+                  if (rawHref.isBlank()) continue
+                  val unwrappedUrl = when {
+                    rawHref.contains("uddg=") -> {
+                      val encPart = rawHref.substringAfter("uddg=").substringBefore("&")
+                      try { java.net.URLDecoder.decode(encPart, "UTF-8").trim() } catch (_: Exception) { "" }
+                    }
+                    rawHref.startsWith("http") -> rawHref
+                    rawHref.startsWith("//") -> "https:$rawHref"
+                    else -> ""
+                  }
+                  if (!unwrappedUrl.startsWith("http")) continue
+                  val lowerUrl = unwrappedUrl.lowercase()
+                  if (!lowerUrl.contains("faselhd")) continue
+                  if (lowerUrl.contains("?s=") ||
+                    lowerUrl.contains("/tag/") ||
+                    lowerUrl.contains("/category/") ||
+                    lowerUrl.contains("/actor/") ||
+                    lowerUrl.contains("/page/") ||
+                    lowerUrl.contains("duckduckgo.com") ||
+                    Regex("https?://(?:www\\.)?faselhds?\\.[a-z0-9]+/?$").matches(lowerUrl)
+                  ) continue
+
+                  val normalizedUrl = unwrappedUrl
+                    .replace(Regex("https?://(?:www\\.)?faselhds?\\.[a-z0-9]+", RegexOption.IGNORE_CASE), "https://www.faselhd.cc")
+                    .substringBefore("#")
+                    .trim()
+                  if (!seenUrls.add(normalizedUrl)) continue
+
+                  val rawAnchorText = cleanHtmlEntities(a.text().replace(whitespaceRegex, " ").trim())
+                  val cleanedTitle = rawAnchorText
+                    .replace(Regex("\\s*[-|•]\\s*(?:فاصل إعلاني|فاصل اعلاني|FaselHD|Fasel\\s*hd).*$", RegexOption.IGNORE_CASE), "")
+                    .trim()
+                    .ifBlank { TvPreferencesRepository.extractReadableTitleFromWatchUrl(normalizedUrl) }
+                  if (cleanedTitle.isBlank() || TvPreferencesRepository.isGenericPortalOrAppTitle(cleanedTitle)) continue
+
+                  val decodedHref = try { java.net.URLDecoder.decode(normalizedUrl, "UTF-8") } catch (_: Exception) { normalizedUrl }
+                  val decLower = decodedHref.lowercase()
+                  val isSeries = decLower.contains("/seasons/") ||
+                    decLower.contains("/series/") ||
+                    decLower.contains("/episodes/") ||
+                    decLower.contains("/recent_series/") ||
+                    cleanedTitle.contains("مسلسل") ||
+                    cleanedTitle.contains("الموسم") ||
+                    cleanedTitle.contains("حلقة")
+                  val year = Regex("\\b(19|20)\\d{2}\\b").find(cleanedTitle)?.value.orEmpty()
+
+                  results.add(
+                    SearchResultItem(
+                      id = "fasel_ddg_${seenUrls.size}_${normalizedUrl.hashCode()}",
+                      title = cleanedTitle,
+                      url = normalizedUrl,
+                      portal = StreamingPortal.FASEL_HD,
+                      posterUrl = "https://images.unsplash.com/photo-1489599849927-2ee91cede3ba?w=400&q=80",
+                      type = if (isSeries) "مسلسل (Fasel hd)" else "فيلم (Fasel hd)",
+                      year = year,
+                      quality = if (isSeries) "مسلسل" else "HD",
+                      rating = "8.2"
+                    )
+                  )
                 }
-                rawHref.startsWith("http") -> rawHref
-                rawHref.startsWith("//") -> "https:$rawHref"
-                else -> ""
               }
-              if (!unwrappedUrl.startsWith("http")) continue
-              val lowerUrl = unwrappedUrl.lowercase()
-              if (!lowerUrl.contains("faselhd.")) continue
-              if (lowerUrl.contains("?s=") ||
-                lowerUrl.contains("/tag/") ||
-                lowerUrl.contains("/category/") ||
-                lowerUrl.contains("/actor/") ||
-                lowerUrl.contains("/page/") ||
-                lowerUrl.endsWith("faselhd.cc") ||
-                lowerUrl.endsWith("faselhd.cc/")
-              ) continue
-
-              val normalizedUrl = unwrappedUrl
-                .replace(Regex("https?://(?:www\\.)?faselhd\\.[a-z0-9]+", RegexOption.IGNORE_CASE), "https://www.faselhd.cc")
-                .substringBefore("#")
-                .trim()
-              if (!seenUrls.add(normalizedUrl)) continue
-
-              val rawAnchorText = cleanHtmlEntities(a.text().replace(whitespaceRegex, " ").trim())
-              val cleanedTitle = rawAnchorText
-                .replace(Regex("\\s*[-|•]\\s*(?:فاصل إعلاني|فاصل اعلاني|FaselHD|Fasel\\s*hd).*$", RegexOption.IGNORE_CASE), "")
-                .trim()
-                .ifBlank { TvPreferencesRepository.extractReadableTitleFromWatchUrl(normalizedUrl) }
-              if (cleanedTitle.isBlank() || TvPreferencesRepository.isGenericPortalOrAppTitle(cleanedTitle)) continue
-
-              val decodedHref = try { java.net.URLDecoder.decode(normalizedUrl, "UTF-8") } catch (_: Exception) { normalizedUrl }
-              val decLower = decodedHref.lowercase()
-              val isSeries = decLower.contains("/seasons/") ||
-                decLower.contains("/series/") ||
-                decLower.contains("/episodes/") ||
-                decLower.contains("/recent_series/") ||
-                cleanedTitle.contains("مسلسل") ||
-                cleanedTitle.contains("الموسم") ||
-                cleanedTitle.contains("حلقة")
-              val year = Regex("\\b(19|20)\\d{2}\\b").find(cleanedTitle)?.value.orEmpty()
-
-              results.add(
-                SearchResultItem(
-                  id = "fasel_ddg_${seenUrls.size}_${normalizedUrl.hashCode()}",
-                  title = cleanedTitle,
-                  url = normalizedUrl,
-                  portal = StreamingPortal.FASEL_HD,
-                  posterUrl = "https://images.unsplash.com/photo-1489599849927-2ee91cede3ba?w=400&q=80",
-                  type = if (isSeries) "مسلسل (Fasel hd)" else "فيلم (Fasel hd)",
-                  year = year,
-                  quality = if (isSeries) "مسلسل" else "HD",
-                  rating = "8.2"
-                )
-              )
             }
           }
+        } catch (e: Exception) {
+          AppDiagnosticsLogger.log("FaselHD", "SDK25 fallback error for '$q': ${e.message}")
         }
       }
-    } catch (e: Exception) {
-      AppDiagnosticsLogger.log("FaselHD", "DuckDuckGo SDK25 fallback error for '$query': ${e.message}")
     }
     AppDiagnosticsLogger.log("FaselHD", "[FASEL_SDK25_FALLBACK] count=${results.size}")
     return results
