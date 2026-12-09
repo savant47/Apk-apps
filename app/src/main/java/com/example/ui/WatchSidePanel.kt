@@ -102,7 +102,7 @@ fun WatchSidePanel(
   modifier: Modifier = Modifier
 ) {
   var selectedPortalTab by remember(activePortal) { mutableStateOf(activePortal) }
-  var isAdvancedExpanded by remember { mutableStateOf(false) }
+  var isAdvancedExpanded by remember { mutableStateOf(true) }
 
   val currentActiveServer = remember(seriesStructure.watchServers, currentUrl, activeServerName) {
     seriesStructure.watchServers.firstOrNull {
@@ -125,10 +125,7 @@ fun WatchSidePanel(
   }
 
   val headerTitle = if (searchQuery.isNotBlank()) searchQuery else activePortal.displayNameArabic
-  val headerSubtitle = buildString {
-    append(activePortal.displayNameArabic)
-    if (displayedServerLabel.isNotBlank()) append(" · $displayedServerLabel")
-  }
+  val headerSubtitle = activePortal.displayNameArabic
 
   AppBottomSheetContainer(
     title = headerTitle,
@@ -148,18 +145,6 @@ fun WatchSidePanel(
       // 1. SEASON & EPISODES (FIRST — COMPACT & CLEAN)
       // =====================================================================
       if (seriesStructure.seasons.isNotEmpty()) {
-        val seasonsListState = rememberLazyListState()
-        LaunchedEffect(seriesStructure.selectedSeasonNumber, seriesStructure.seasons.size) {
-          val activeIdx = seriesStructure.seasons.indexOfFirst {
-            it.seasonNumber == seriesStructure.selectedSeasonNumber
-          }
-          if (activeIdx >= 0) {
-            try {
-              seasonsListState.scrollToItem((activeIdx - 1).coerceAtLeast(0))
-            } catch (_: Throwable) {}
-          }
-        }
-
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
           Row(
             modifier = Modifier.fillMaxWidth(),
@@ -194,12 +179,13 @@ fun WatchSidePanel(
             }
           }
 
-          LazyRow(
-            state = seasonsListState,
+          FlowRow(
+            modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
-            modifier = Modifier.fillMaxWidth()
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+            maxItemsInEachRow = 6
           ) {
-            items(seriesStructure.seasons, key = { "${it.seasonNumber}_${it.url}" }) { season ->
+            seriesStructure.seasons.forEach { season ->
               val isSelected = season.seasonNumber == seriesStructure.selectedSeasonNumber
               SheetChip(
                 label = season.title.toWesternDigits(),
@@ -347,7 +333,7 @@ fun WatchSidePanel(
             .padding(12.dp),
           verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-          // A. Sources (Horizontal Chips)
+          // A. Sources (FlowRow)
           Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(
               text = "المصادر",
@@ -357,11 +343,11 @@ fun WatchSidePanel(
             )
 
             val enabledPortals = remember { StreamingPortal.values().filter { it.isEnabled } }
-            Row(
-              modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState()),
-              horizontalArrangement = Arrangement.spacedBy(8.dp)
+            FlowRow(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
+              verticalArrangement = Arrangement.spacedBy(8.dp),
+              maxItemsInEachRow = 3
             ) {
               enabledPortals.forEach { portal ->
                 val count = portalResultsMap[portal]?.size ?: 0
@@ -396,7 +382,7 @@ fun WatchSidePanel(
                       onSelectSearchResult(resultItem, selectedPortalTab)
                       onClosePanel()
                     },
-                    testTag = "source_result_${resultItem.id}"
+                    testTag = "side_panel_src_${selectedPortalTab.id}_$idx"
                   )
                 }
               }
@@ -436,11 +422,11 @@ fun WatchSidePanel(
             }
 
             if (seriesStructure.watchServers.isNotEmpty()) {
-              Row(
-                modifier = Modifier
-                  .fillMaxWidth()
-                  .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+              FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                maxItemsInEachRow = 3
               ) {
                 seriesStructure.watchServers.forEachIndexed { idx, srv ->
                   val isSelected = (currentActiveServer != null && srv.id == currentActiveServer.id) ||
@@ -452,7 +438,7 @@ fun WatchSidePanel(
                       onSelectWatchServer(srv)
                       onClosePanel()
                     },
-                    testTag = "server_carousel_card_${srv.id}"
+                    testTag = "side_panel_srv_${srv.id}"
                   )
                 }
               }
@@ -487,36 +473,94 @@ fun WatchSidePanel(
               )
             }
 
-            if (detectedQualities.isNotEmpty()) {
-              Row(
-                modifier = Modifier
-                  .fillMaxWidth()
-                  .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-              ) {
-                detectedQualities.forEach { qOption ->
-                  SheetChip(
-                    label = qOption.label.toWesternDigits(),
-                    isSelected = currentQuality == qOption.id,
-                    onClick = {
-                      onSelectQuality(qOption)
-                      onClosePanel()
-                    },
-                    testTag = "quality_chip_${qOption.id}"
-                  )
+            val realHeights = remember(detectedQualities) {
+              detectedQualities
+                .filter {
+                  it.height > 0 &&
+                    !it.id.equals(TvPreferencesRepository.QUALITY_LOWEST, ignoreCase = true) &&
+                    !it.id.equals(TvPreferencesRepository.QUALITY_AUTO, ignoreCase = true)
                 }
+                .distinctBy { it.height }
+                .sortedByDescending { it.height }
+            }
+            val qualityRows = remember(realHeights) {
+              buildList {
+                add(
+                  VideoQualityOption(
+                    id = TvPreferencesRepository.QUALITY_AUTO,
+                    label = if (realHeights.isNotEmpty()) "تلقائي (أعلى ${realHeights.first().height}p)" else "تلقائي",
+                    height = 0,
+                    streamUrl = "",
+                    isAuto = true
+                  )
+                )
+                addAll(realHeights)
+                add(
+                  VideoQualityOption(
+                    id = TvPreferencesRepository.QUALITY_LOWEST,
+                    label = "توفير الباقة (أقل جودة متاحة)",
+                    height = 0,
+                    streamUrl = "",
+                    isAuto = false
+                  )
+                )
               }
-            } else {
-              val savedLabel = when (currentQuality.lowercase()) {
-                "lowest" -> "توفير الباقة"
-                "auto" -> "تلقائي"
-                else -> "${currentQuality}p"
+            }
+
+            Column(
+              modifier = Modifier.fillMaxWidth(),
+              verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+              qualityRows.forEach { qOption ->
+                val isSelected = currentQuality.equals(qOption.id, ignoreCase = true)
+                AppListRow(
+                  icon = when {
+                    qOption.isAuto -> AppIcons.Sliders
+                    qOption.id == TvPreferencesRepository.QUALITY_LOWEST -> AppIcons.Zap
+                    else -> AppIcons.Gauge
+                  },
+                  title = qOption.label.toWesternDigits(),
+                  subtitle = when {
+                    qOption.isAuto -> "اختيار الجودة حسب سرعة الاتصال"
+                    qOption.id == TvPreferencesRepository.QUALITY_LOWEST -> "تثبيت أقل دقة لتوفير البيانات"
+                    qOption.height >= 1080 -> "تثبيت دقة فائقة FHD"
+                    qOption.height >= 720 -> "تثبيت دقة عالية HD"
+                    else -> "تثبيت دقة قياسية SD"
+                  },
+                  isActive = isSelected,
+                  showDivider = false,
+                  trailingContent = if (isSelected) {
+                    {
+                      Icon(
+                        imageVector = AppIcons.Check,
+                        contentDescription = null,
+                        tint = AppColors.Accent,
+                        modifier = Modifier.size(18.dp)
+                      )
+                    }
+                  } else null,
+                  onClick = {
+                    onSelectQuality(qOption)
+                    onClosePanel()
+                  },
+                  testTag = "side_panel_quality_${qOption.id}"
+                )
               }
-              Text(
-                text = "$savedLabel · جاري فحص الجودات المتاحة".toWesternDigits(),
-                color = AppColors.TextSecondary,
-                fontSize = 12.5.sp
-              )
+
+              if (detectedQualities.isEmpty()) {
+                Text(
+                  text = "جاري فحص الجودات المتاحة لهذا السيرفر...".toWesternDigits(),
+                  color = AppColors.TextSecondary,
+                  fontSize = 12.5.sp
+                )
+              } else if (realHeights.size <= 1) {
+                Text(
+                  text = "هذا السيرفر يبث بجودة واحدة فقط — لتغيير الدقة جرّب سيرفر تاني من الأعلى",
+                  color = AppColors.Warning,
+                  fontSize = 12.sp,
+                  modifier = Modifier.testTag("quality_single_variant_hint")
+                )
+              }
             }
           }
 
@@ -613,7 +657,7 @@ private fun EpisodeNumberTile(
       Text(
         text = "$episodeNumber".toWesternDigits(),
         color = textColor,
-        fontSize = 13.5.sp,
+        fontSize = 15.sp,
         fontWeight = FontWeight.Bold,
         maxLines = 1,
         softWrap = false

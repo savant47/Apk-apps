@@ -34,6 +34,8 @@ import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -225,7 +227,8 @@ private data class EpisodeScrapeRequest(
   val isMovieHint: Boolean = false,
   val preferredServerName: String = "",
   val preferredServerIndex: Int = -1,
-  val preferredServerEmbedUrl: String = ""
+  val preferredServerEmbedUrl: String = "",
+  val preferredQualityId: String = ""
 )
 
 private data class PendingWebViewLoad(
@@ -249,6 +252,7 @@ private tailrec fun Context.findActivity(): Activity? = when (this) {
   else -> null
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun MainScreen(
   repository: TvPreferencesRepository,
@@ -928,6 +932,8 @@ fun MainScreen(
   var preferNativePlayer by remember { mutableStateOf(true) }
   var userManuallyDismissedNativePlayer by remember { mutableStateOf(false) }
   var activeSubtitleItem by remember { mutableStateOf<SubtitleItem?>(null) }
+  var lastAutoSubEpisodeKey by remember { mutableStateOf("") }
+  var manualSubtitleEpisodeKey by remember { mutableStateOf("") }
   val subtitleStyle by repository.subtitleStyleFlow.collectAsState()
   val autoPlayNextEpisode by repository.autoPlayNextEpisodeFlow.collectAsState()
   val clearSubtitleOnEpisodeChange by repository.clearSubtitleOnEpisodeChangeFlow.collectAsState()
@@ -976,6 +982,112 @@ fun MainScreen(
         selectedSeasonHint = seriesStructure.selectedSeasonNumber,
         currentEpisodeHint = seriesStructure.currentEpisodeNumber
       )
+    }
+  }
+
+  val currentWatchUrlForSubKey = activeWatchPageUrl.ifBlank { currentUrl }.trim()
+  val activeSeasonForSubKey = (standardizedMediaInfo.seasonNumber ?: seriesStructure.selectedSeasonNumber).coerceAtLeast(1)
+  val activeEpisodeForSubKey = (standardizedMediaInfo.episodeNumber ?: seriesStructure.currentEpisodeNumber).coerceAtLeast(0)
+  val episodeSubKey = "${activePortal.id}|$currentWatchUrlForSubKey|S${activeSeasonForSubKey}E$activeEpisodeForSubKey"
+
+  // Automatic Arabic Subtitle Loader exclusively for WatchSeries (on new movie/episode, Continue Watching resume, or Auto-Next)
+  LaunchedEffect(episodeSubKey, activePortal, isHomeActive, isGeneralBrowserSession) {
+    if (isHomeActive || isGeneralBrowserSession) return@LaunchedEffect
+    if (activePortal == StreamingPortal.WATCH_SERIES &&
+      currentWatchUrlForSubKey.startsWith("http", ignoreCase = true) &&
+      !currentWatchUrlForSubKey.contains("/search", ignoreCase = true) &&
+      !currentWatchUrlForSubKey.contains("?s=", ignoreCase = true) &&
+      episodeSubKey != lastAutoSubEpisodeKey &&
+      episodeSubKey != manualSubtitleEpisodeKey
+    ) {
+      lastAutoSubEpisodeKey = episodeSubKey
+      val info = SearchAndSubtitlesService.formatStandardizedEpisodeInfo(
+        seriesTitle = seriesStructure.seriesTitle,
+        pageTitle = pageTitle,
+        lastSearchQuery = lastSearchQuery,
+        watchPageUrl = currentWatchUrlForSubKey,
+        embedUrl = activeEmbedRefererUrl.ifBlank { currentUrl },
+        serverName = activeServerName,
+        isSeriesHint = seriesStructure.isSeries || activeEpisodeForSubKey > 0,
+        selectedSeasonHint = activeSeasonForSubKey,
+        currentEpisodeHint = activeEpisodeForSubKey
+      )
+      val subQuery = info.subtitleQuery.trim()
+      if (subQuery.isBlank()) {
+        AppDiagnosticsLogger.log("AutoSubWS", "[AUTO_SUB_WS] none query=''")
+        return@LaunchedEffect
+      }
+      val resolvedSub = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+        try {
+          val results = searchService.searchAllSubtitles(
+            query = subQuery,
+            languageCode = "ar",
+            sourceFilter = com.example.model.SubtitleSourceFilter.ALL,
+            explicitSeason = info.seasonNumber,
+            explicitEpisode = info.episodeNumber
+          )
+          val normCleanTitle = info.cleanTitle.lowercase()
+            .replace(Regex("[^a-z0-9\\u0621-\\u064A]+"), " ")
+            .trim()
+          val titleTokens = normCleanTitle.split(Regex("\\s+")).filter { it.length >= 2 }
+          val seTagRegex = Regex("\\bS0*([0-9]{1,2})\\s*E0*([0-9]{1,3})\\b", RegexOption.IGNORE_CASE)
+          val xTagRegex = Regex("\\b0*([0-9]{1,2})x0*([0-9]{1,3})\\b", RegexOption.IGNORE_CASE)
+          val epOnlyRegex = Regex("\\bE0*([0-9]{1,3})\\b", RegexOption.IGNORE_CASE)
+
+          val firstSub = results.firstOrNull { sub ->
+            val hasValidPayload = sub.downloadUrl.startsWith("http", ignoreCase = true) || sub.rawVttDataUri.isNotBlank()
+            if (!hasValidPayload) return@firstOrNull false
+            if (sub.source.contains("مدمج", ignoreCase = true)) return@firstOrNull true
+
+            val normRelease = sub.releaseName.lowercase()
+              .replace(Regex("[^a-z0-9\\u0621-\\u064A]+"), " ")
+              .trim()
+            val matchesTitle = titleTokens.isNotEmpty() && titleTokens.all { token -> normRelease.contains(token) }
+            if (!matchesTitle) return@firstOrNull false
+
+            if (info.isSeries && info.episodeNumber != null && info.episodeNumber > 0) {
+              val targetS = (info.seasonNumber ?: 1).coerceAtLeast(1)
+              val targetE = info.episodeNumber
+              val sePairs = (seTagRegex.findAll(sub.releaseName) + xTagRegex.findAll(sub.releaseName)).mapNotNull { m ->
+                val s = m.groupValues[1].toIntOrNull()
+                val e = m.groupValues[2].toIntOrNull()
+                if (s != null && e != null) s to e else null
+              }.toList()
+              val epOnlyMatches = epOnlyRegex.findAll(sub.releaseName).mapNotNull { it.groupValues[1].toIntOrNull() }.toList()
+              when {
+                sePairs.isNotEmpty() -> sePairs.any { (s, e) -> s == targetS && e == targetE }
+                epOnlyMatches.isNotEmpty() -> epOnlyMatches.contains(targetE)
+                else -> true // No conflicting episode tag present
+              }
+            } else {
+              true
+            }
+          } ?: return@withContext null
+          searchService.resolveAndParseSubtitleItem(context, firstSub)
+        } catch (_: Throwable) {
+          null
+        }
+      }
+      val currentCheckUrl = activeWatchPageUrl.ifBlank { currentUrl }.trim()
+      val currentCheckSeason = (standardizedMediaInfo.seasonNumber ?: seriesStructure.selectedSeasonNumber).coerceAtLeast(1)
+      val currentCheckEp = (standardizedMediaInfo.episodeNumber ?: seriesStructure.currentEpisodeNumber).coerceAtLeast(0)
+      val currentCheckKey = "${activePortal.id}|$currentCheckUrl|S${currentCheckSeason}E$currentCheckEp"
+      if (resolvedSub != null &&
+        (resolvedSub.parsedCues.isNotEmpty() || resolvedSub.localFileUri.isNotBlank()) &&
+        currentCheckKey == episodeSubKey &&
+        episodeSubKey != manualSubtitleEpisodeKey
+      ) {
+        activeSubtitleItem = resolvedSub
+        AppDiagnosticsLogger.log(
+          "AutoSubWS",
+          "[AUTO_SUB_WS] loaded='${resolvedSub.releaseName}' cues=${resolvedSub.parsedCues.size} query='${info.subtitleQuery}'"
+        )
+      } else if (resolvedSub == null || (resolvedSub.parsedCues.isEmpty() && resolvedSub.localFileUri.isBlank())) {
+        AppDiagnosticsLogger.log(
+          "AutoSubWS",
+          "[AUTO_SUB_WS] none query='${info.subtitleQuery}'"
+        )
+      }
     }
   }
 
@@ -1068,7 +1180,7 @@ fun MainScreen(
     val bestHeight = combinedVariants.firstOrNull()?.height ?: 0
     val lowestHeight = combinedVariants.lastOrNull()?.height ?: 0
     val lowestLabel = if (lowestHeight > 0) "توفير ${lowestHeight}p" else "توفير الباقة"
-    val autoLabel = if (bestHeight > 0) "تلقائي ${bestHeight}p" else "تلقائي"
+    val autoLabel = if (bestHeight > 0) "تلقائي (أعلى ${bestHeight}p)" else "تلقائي"
 
     val merged = mutableListOf<VideoQualityOption>()
     merged.add(
@@ -1257,6 +1369,20 @@ fun MainScreen(
     }
   }
 
+  // Silent 10-minute non-video RAM cleanup during active video playback
+  LaunchedEffect(isHomeActive, playNativeVideoUrl, isWebViewMounted) {
+    while (!isHomeActive && (!playNativeVideoUrl.isNullOrBlank() || isWebViewMounted)) {
+      kotlinx.coroutines.delay(10 * 60_000L)
+      if (!isHomeActive && (!playNativeVideoUrl.isNullOrBlank() || isWebViewMounted)) {
+        try {
+          coil.Coil.imageLoader(context).memoryCache?.clear()
+        } catch (_: Throwable) {}
+        AppDiagnosticsLogger.trimInMemoryLogs(30)
+        AppDiagnosticsLogger.log("LowRamGuard", "[PERIODIC_RAM_TRIM] 10m")
+      }
+    }
+  }
+
   fun toggleVideoFullscreen(enable: Boolean) {
     isFullscreenVideo = enable
     isBarVisible = !enable
@@ -1281,6 +1407,30 @@ fun MainScreen(
   fun applyVideoQualityInPlayer(qualityId: String, qualityLabel: String, directVariantUrl: String = "") {
     val normalizedId = TvPreferencesRepository.normalizeQualityId(qualityId)
     repository.setPreferredQuality(normalizedId)
+    val showKeyForQuality = SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix(
+      standardizedMediaInfo.cleanTitle.ifBlank { seriesStructure.seriesTitle.ifBlank { pageTitle.ifBlank { lastSearchQuery } } }
+    ).ifBlank { seriesStructure.seriesTitle.ifBlank { pageTitle } }
+    if (showKeyForQuality.isNotBlank()) {
+      repository.saveShowPlaybackOverride(showKeyForQuality, qualityId = normalizedId)
+    }
+    val watchUrlForMemory = activeWatchPageUrl.ifBlank { currentUrl }
+    if (!isGeneralBrowserSession && watchUrlForMemory.startsWith("http", ignoreCase = true)) {
+      val activeSrvIdx = seriesStructure.watchServers.indexOfFirst {
+        it.name == activeServerName || it.embedUrl == activeEmbedRefererUrl
+      }
+      repository.updateHistoryPlaybackMemory(
+        watchUrl = watchUrlForMemory,
+        portal = activePortal,
+        title = seriesStructure.seriesTitle.ifBlank { pageTitle.ifBlank { lastSearchQuery } },
+        seasonNumber = if (seriesStructure.isSeries) seriesStructure.selectedSeasonNumber else 0,
+        episodeNumber = if (seriesStructure.isSeries) seriesStructure.currentEpisodeNumber else 0,
+        isSeries = seriesStructure.isSeries,
+        serverName = activeServerName,
+        serverIndex = activeSrvIdx,
+        serverEmbedUrl = activeEmbedRefererUrl,
+        qualityId = normalizedId
+      )
+    }
     AppDiagnosticsLogger.selectedQualityId = normalizedId
     AppDiagnosticsLogger.log("QUALITY", "اختيار الجودة (محفوظة): $qualityLabel (id=$normalizedId) | url=$directVariantUrl")
 
@@ -1492,9 +1642,16 @@ fun MainScreen(
 
     if (lower.contains(".m3u8")) {
       scope.launch {
-        val hlsQualities = searchService.parseHlsQualitiesFromManifest(resolvedUrl, effectiveReferer)
+        val masterUrl = searchService.resolveMasterPlaylistUrl(resolvedUrl, effectiveReferer)
+        val hlsQualities = searchService.parseHlsQualitiesFromManifest(masterUrl, effectiveReferer)
         if (hlsQualities.isNotEmpty()) {
           mergeDetectedQualities(hlsQualities)
+        }
+        if (masterUrl != resolvedUrl) {
+          detectedVideoUrl = masterUrl
+          if (playNativeVideoUrl == resolvedUrl) {
+            playNativeVideoUrl = masterUrl
+          }
         }
       }
     }
@@ -1833,7 +1990,8 @@ fun MainScreen(
     isMovieHint: Boolean = false,
     preferredServerName: String = "",
     preferredServerIndex: Int = -1,
-    preferredServerEmbedUrl: String = ""
+    preferredServerEmbedUrl: String = "",
+    preferredQualityId: String = ""
   ) {
     val normalizedKey = "${portal.id}|${targetUrl.trim().trimEnd('/').lowercase()}|s${selectedSeasonNum}e${selectedEpisodeNum}"
     if (!force && (inFlightScrapeKeyRef.get() == normalizedKey || lastResolvedScrapeKeyRef.get() == normalizedKey)) {
@@ -1863,6 +2021,13 @@ fun MainScreen(
       titleHint.ifBlank { seriesStructure.seriesTitle.ifBlank { lastSearchQuery.ifBlank { pageTitle } } }
     ).ifBlank { titleHint.ifBlank { lastSearchQuery.ifBlank { pageTitle } } }
 
+    val normalizedPrefQuality = preferredQualityId.trim().takeIf { it.isNotBlank() }?.let {
+      TvPreferencesRepository.normalizeQualityId(it)
+    }.orEmpty()
+    if (normalizedPrefQuality.isNotBlank()) {
+      repository.setPreferredQuality(normalizedPrefQuality)
+      AppDiagnosticsLogger.selectedQualityId = normalizedPrefQuality
+    }
     activeEpisodeScrapeRequest = EpisodeScrapeRequest(
       requestKey = normalizedKey,
       targetUrl = targetUrl,
@@ -1876,7 +2041,8 @@ fun MainScreen(
       isMovieHint = isMovieHint,
       preferredServerName = preferredServerName,
       preferredServerIndex = preferredServerIndex,
-      preferredServerEmbedUrl = preferredServerEmbedUrl
+      preferredServerEmbedUrl = preferredServerEmbedUrl,
+      preferredQualityId = normalizedPrefQuality
     )
   }
 
@@ -1894,7 +2060,8 @@ fun MainScreen(
     resumeSeekMs: Long = 0L,
     preferredServerName: String = "",
     preferredServerIndex: Int = -1,
-    preferredServerEmbedUrl: String = ""
+    preferredServerEmbedUrl: String = "",
+    preferredQualityId: String = ""
   ) {
     val targetPortal = portal ?: activePortal
     val cleanUrl = if (isGeneralBrowser) {
@@ -1966,6 +2133,13 @@ fun MainScreen(
       activePortal = portal
       repository.setActivePortal(portal)
     }
+    val effectiveNavQualityId = preferredQualityId.trim().takeIf { it.isNotBlank() }?.let {
+      TvPreferencesRepository.normalizeQualityId(it)
+    }.orEmpty()
+    if (effectiveNavQualityId.isNotBlank()) {
+      repository.setPreferredQuality(effectiveNavQualityId)
+      AppDiagnosticsLogger.selectedQualityId = effectiveNavQualityId
+    }
     if (!isGeneralBrowser && !isEmbedTarget && cleanUrl.startsWith("http")) {
       val cleanHistoryTitle = TvPreferencesRepository.sanitizeRealMediaTitle(
         rawTitle = (title ?: pageTitle),
@@ -1982,6 +2156,7 @@ fun MainScreen(
         serverName = preferredServerName,
         serverIndex = preferredServerIndex,
         serverEmbedUrl = preferredServerEmbedUrl,
+        qualityId = effectiveNavQualityId,
         positionMs = resumeSeekMs
       )
     }
@@ -2030,7 +2205,8 @@ fun MainScreen(
         isMovieHint = isMovieHint,
         preferredServerName = preferredServerName,
         preferredServerIndex = preferredServerIndex,
-        preferredServerEmbedUrl = preferredServerEmbedUrl
+        preferredServerEmbedUrl = preferredServerEmbedUrl,
+        preferredQualityId = effectiveNavQualityId
       )
     }
   }
@@ -2105,15 +2281,33 @@ fun MainScreen(
     }
     val resumeSeekMs = maxOf(directEntryPosMs, hintPosMs)
     val loggedServerName = entry.serverName.ifBlank { "auto" }
+    val urlOwner = StreamingPortal.fromUrl(targetWatchUrl)
+    val targetPortal = if (StreamingPortal.belongsToPortalDomain(targetWatchUrl, urlOwner)) {
+      urlOwner
+    } else {
+      entry.portal
+    }
+
+    val restoredQualityId = TvPreferencesRepository.normalizeQualityId(
+      entry.qualityId.ifBlank {
+        repository.getShowPreferredQuality(entry.title).orEmpty()
+      }.ifBlank {
+        if (cleanShowTitle.isNotBlank()) repository.getShowPreferredQuality(cleanShowTitle).orEmpty() else ""
+      }.ifBlank {
+        repository.getPreferredQuality()
+      }
+    )
+    repository.setPreferredQuality(restoredQualityId)
+    AppDiagnosticsLogger.selectedQualityId = restoredQualityId
 
     AppDiagnosticsLogger.log(
       "Resume",
-      "[RESUME_TAP] portal=${entry.portal.id} server=$loggedServerName S${if (isSeriesEntry) targetSeason else 0}E$targetEpisode posMs=$resumeSeekMs url=$targetWatchUrl"
+      "[RESUME_TAP] portal=${targetPortal.id} server=$loggedServerName quality=$restoredQualityId S${targetSeason}E$targetEpisode posMs=$resumeSeekMs url=$targetWatchUrl"
     )
     AppDiagnosticsLogger.recordBreadcrumb(
       context,
       "RESUME_TAP",
-      "portal=${entry.portal.id}, server=$loggedServerName, S${if (isSeriesEntry) targetSeason else 0}E$targetEpisode, posMs=$resumeSeekMs"
+      "portal=${targetPortal.id}, server=$loggedServerName, quality=$restoredQualityId, S${if (isSeriesEntry) targetSeason else 0}E$targetEpisode, posMs=$resumeSeekMs"
     )
 
     isMovieSearchScreenOpen = false
@@ -2125,11 +2319,14 @@ fun MainScreen(
       return
     }
 
-    // Open the player DIRECTLY with full playback memory (portalId, watchUrl, season, episode, serverName/serverIndex, positionMs)
+    activePortal = targetPortal
+    repository.setActivePortal(targetPortal)
+
+    // Open the player DIRECTLY with full playback memory (portalId, watchUrl, season, episode, serverName/serverIndex, qualityId, positionMs)
     // and strictly NEVER redirect to the search screen (allowAutoPortalRecovery = false).
     navigateTo(
       url = targetWatchUrl,
-      portal = entry.portal,
+      portal = targetPortal,
       title = realEntryTitle,
       isGeneralBrowser = false,
       autoScrapeAndLoadEmbed = true,
@@ -2140,7 +2337,8 @@ fun MainScreen(
       resumeSeekMs = resumeSeekMs,
       preferredServerName = entry.serverName,
       preferredServerIndex = entry.serverIndex,
-      preferredServerEmbedUrl = entry.serverEmbedUrl
+      preferredServerEmbedUrl = entry.serverEmbedUrl,
+      preferredQualityId = restoredQualityId
     )
   }
 
@@ -2383,6 +2581,7 @@ fun MainScreen(
           serverName = req.preferredServerName,
           serverIndex = req.preferredServerIndex,
           serverEmbedUrl = req.preferredServerEmbedUrl,
+          qualityId = req.preferredQualityId.ifBlank { currentVideoQuality },
           positionMs = pendingWebResumeSeekMs
         )
       }
@@ -2390,7 +2589,8 @@ fun MainScreen(
       val rememberedShowKey = SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix(
         canonicalTitle.ifBlank { req.titleHint.ifBlank { pageTitle } }
       ).ifBlank { canonicalTitle.ifBlank { req.titleHint } }
-      val savedShowQualityId = if (rememberedShowKey.isNotBlank()) repository.getShowPreferredQuality(rememberedShowKey) else null
+      val savedShowQualityId = req.preferredQualityId.takeIf { it.isNotBlank() }
+        ?: if (rememberedShowKey.isNotBlank()) repository.getShowPreferredQuality(rememberedShowKey) else null
       val savedShowServerName = req.preferredServerName.ifBlank {
         if (rememberedShowKey.isNotBlank()) repository.getShowPreferredServer(rememberedShowKey).orEmpty() else ""
       }
@@ -2443,6 +2643,7 @@ fun MainScreen(
           serverName = activeServerName,
           serverIndex = bestServerIdx,
           serverEmbedUrl = bestServer?.embedUrl ?: chosenDirectUrl,
+          qualityId = savedShowQualityId ?: currentVideoQuality,
           positionMs = pendingWebResumeSeekMs
         )
         if (preferNativePlayer || req.portal == StreamingPortal.AKWAM) {
@@ -2493,6 +2694,7 @@ fun MainScreen(
           serverName = resolvedName,
           serverIndex = chosenServerIdx,
           serverEmbedUrl = chosenServerUrl,
+          qualityId = savedShowQualityId ?: currentVideoQuality,
           positionMs = pendingWebResumeSeekMs
         )
         if (scraped.directStreamUrl.isBlank()) {
@@ -3063,7 +3265,8 @@ fun MainScreen(
               'html, body { width: 100% !important; min-width: 100% !important; min-height: 100% !important; height: auto !important; overflow: auto !important; -webkit-overflow-scrolling: touch !important; touch-action: manipulation !important; } ' +
               '#asser_clean_embed_frame, .player--iframe iframe, #Playerholder iframe { width: 100% !important; min-height: 75vh !important; height: 100vh !important; max-width: 100% !important; } ' +
               'video, .jw-video { display: block !important; opacity: 1 !important; visibility: visible !important; background: transparent !important; } ' +
-              '.jwplayer.jw-state-playing .jw-preview, .jwplayer.jw-state-playing .jw-poster { display: none !important; opacity: 0 !important; pointer-events: none !important; }';
+              '.jwplayer.jw-state-playing .jw-preview, .jwplayer.jw-state-playing .jw-poster { display: none !important; opacity: 0 !important; pointer-events: none !important; } ' +
+              '[onclick], [role="button"], a[href], button, .vjs-big-play-button, .jw-icon, .plyr__control, .play-button, .server, .servers li, .watch--servers--list li { cursor: pointer !important; pointer-events: auto !important; }';
           };
           applyToDoc(document);
           var ifs = document.querySelectorAll('iframe');
@@ -4387,7 +4590,7 @@ fun MainScreen(
                     contentAlignment = Alignment.CenterStart
                   ) {
                     val overlayTitle = standardizedMediaInfo.displayTitle.ifBlank { pageTitle.ifBlank { seriesStructure.seriesTitle } }
-                    if (isFullscreenVideo && overlayTitle.isNotBlank() && !overlayTitle.equals("Asser TV", ignoreCase = true)) {
+                    if (overlayTitle.isNotBlank() && !overlayTitle.equals("Asser TV", ignoreCase = true)) {
                       Row(
                         verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier
@@ -4413,7 +4616,8 @@ fun MainScreen(
                           fontSize = 12.5.sp,
                           fontWeight = FontWeight.Bold,
                           maxLines = 1,
-                          overflow = TextOverflow.Ellipsis
+                          overflow = TextOverflow.Ellipsis,
+                          modifier = Modifier.testTag("webview_top_left_episode_title")
                         )
                       }
                     }
@@ -4422,7 +4626,9 @@ fun MainScreen(
                   Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    modifier = Modifier.horizontalScroll(rememberScrollState())
+                    modifier = Modifier
+                      .horizontalScroll(rememberScrollState())
+                      .testTag("webview_top_end_controls")
                   ) {
                     // Page Mode <-> Player Mode manual toggle button ("الصفحة" / "المشغل")
                     PlayerToolbarCapsuleButton(
@@ -4508,6 +4714,21 @@ fun MainScreen(
                     WebVolumeIconWithPopover(
                       translucent = true,
                       buttonTestTag = "btn_webview_top_volume"
+                    )
+
+                    // Quick Subtitles CC button in top bar right next to Speaker/Volume button
+                    PlayerToolbarCapsuleButton(
+                      icon = AppIcons.Subtitles,
+                      label = "CC",
+                      contentDescription = "الترجمة (CC)",
+                      isActive = activeSubtitleItem != null,
+                      onClick = {
+                        webControlsAutoHideNonce += 1
+                        showWebVolumePopover = false
+                        showWebGearSettingsSheet = false
+                        showSubtitlesDialog = true
+                      },
+                      testTag = "btn_webview_top_subtitles"
                     )
 
                     // Settings Gear button in top bar
@@ -4753,29 +4974,19 @@ fun MainScreen(
                       }
                     }
 
-                    // Subtitles button
-                    Surface(
+                    // Subtitles CC button right next to Speaker/Volume button
+                    PlayerToolbarCapsuleButton(
+                      icon = AppIcons.Subtitles,
+                      label = "CC",
+                      contentDescription = "الترجمة (CC)",
+                      isActive = activeSubtitleItem != null,
                       onClick = {
                         webControlsAutoHideNonce += 1
                         showWebVolumePopover = false
                         showSubtitlesDialog = true
                       },
-                      color = AppColors.SurfaceAlt,
-                      shape = AppRadius.ButtonShape,
-                      border = BorderStroke(1.dp, if (activeSubtitleItem != null) AppColors.Accent else AppColors.Border),
-                      modifier = Modifier
-                        .size(48.dp)
-                        .testTag("btn_webview_bottom_subtitles")
-                    ) {
-                      Box(contentAlignment = Alignment.Center) {
-                        Icon(
-                          imageVector = Icons.Default.Subtitles,
-                          contentDescription = "الترجمة",
-                          tint = if (activeSubtitleItem != null) AppColors.Accent else AppColors.TextPrimary,
-                          modifier = Modifier.size(20.dp)
-                        )
-                      }
-                    }
+                      testTag = "btn_webview_bottom_subtitles"
+                    )
 
                     // Compact Speaker 🔉 + Anchored Floating Volume Popover
                     WebVolumeIconWithPopover(
@@ -4941,29 +5152,19 @@ fun MainScreen(
                     )
                   }
 
-                  // Subtitles button
-                  Surface(
+                  // Subtitles CC button right next to Speaker/Volume button
+                  PlayerToolbarCapsuleButton(
+                    icon = AppIcons.Subtitles,
+                    label = "CC",
+                    contentDescription = "الترجمة (CC)",
+                    isActive = activeSubtitleItem != null,
                     onClick = {
                       webControlsAutoHideNonce += 1
                       showWebVolumePopover = false
                       showSubtitlesDialog = true
                     },
-                    color = AppColors.SurfaceAlt,
-                    shape = AppRadius.ButtonShape,
-                    border = BorderStroke(1.dp, if (activeSubtitleItem != null) AppColors.Accent else AppColors.Border),
-                    modifier = Modifier
-                      .size(48.dp)
-                      .testTag("btn_webview_bottom_subtitles")
-                  ) {
-                    Box(contentAlignment = Alignment.Center) {
-                      Icon(
-                        imageVector = Icons.Default.Subtitles,
-                        contentDescription = "الترجمة",
-                        tint = if (activeSubtitleItem != null) AppColors.Accent else AppColors.TextPrimary,
-                        modifier = Modifier.size(20.dp)
-                      )
-                    }
-                  }
+                    testTag = "btn_webview_bottom_subtitles"
+                  )
 
                   // Compact Speaker 🔉 + Anchored Floating Volume Popover
                   WebVolumeIconWithPopover(
@@ -5212,11 +5413,11 @@ fun MainScreen(
                         fontWeight = FontWeight.Bold
                       )
                       if (seriesStructure.watchServers.isNotEmpty()) {
-                        Row(
-                          modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                          horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        FlowRow(
+                          modifier = Modifier.fillMaxWidth(),
+                          horizontalArrangement = Arrangement.spacedBy(8.dp),
+                          verticalArrangement = Arrangement.spacedBy(8.dp),
+                          maxItemsInEachRow = 3
                         ) {
                           seriesStructure.watchServers.forEach { srv ->
                             val isCurrentSrv = srv.name == activeServerName || srv.embedUrl == currentUrl
@@ -5233,8 +5434,22 @@ fun MainScreen(
                                   standardizedMediaInfo.cleanTitle.ifBlank { seriesStructure.seriesTitle.ifBlank { lastSearchQuery } }
                                 )
                                 if (gearShowKey.isNotBlank()) {
-                                  repository.saveShowPlaybackOverride(gearShowKey, serverName = srv.name)
+                                  repository.setShowPreferredServer(gearShowKey, srv.name)
                                 }
+                                val chosenIdx = seriesStructure.watchServers.indexOfFirst {
+                                  it.embedUrl == srv.embedUrl && it.name == srv.name
+                                }
+                                repository.updateHistoryPlaybackMemory(
+                                  watchUrl = activeWatchPageUrl.ifBlank { currentUrl },
+                                  portal = activePortal,
+                                  title = seriesStructure.seriesTitle.ifBlank { pageTitle.ifBlank { lastSearchQuery } },
+                                  seasonNumber = if (seriesStructure.isSeries) seriesStructure.selectedSeasonNumber else 0,
+                                  episodeNumber = if (seriesStructure.isSeries) seriesStructure.currentEpisodeNumber else 0,
+                                  isSeries = seriesStructure.isSeries,
+                                  serverName = srv.name,
+                                  serverIndex = chosenIdx,
+                                  serverEmbedUrl = srv.embedUrl
+                                )
                                 AppDiagnosticsLogger.activeServerName = srv.name
                                 activeServerSelectionJob?.cancel()
                                 activeServerSelectionJob = scope.launch {
@@ -5280,6 +5495,7 @@ fun MainScreen(
                               modifier = Modifier
                                 .heightIn(min = 38.dp)
                                 .focusable(interactionSource = srvInteraction)
+                                .testTag("web_gear_srv_${srv.id}")
                             ) {
                               Box(
                                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
@@ -5351,7 +5567,7 @@ fun MainScreen(
 
                     HorizontalDivider(color = AppColors.Border, thickness = 1.dp)
 
-                    // 2. الجودة والترجمة (Quality chips + Subtitles & Sync in a single row)
+                    // 2. الجودة والترجمة (Vertical Quality AppListRows + Subtitles & Sync)
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                       Text(
                         text = "2. الجودة والترجمة",
@@ -5359,42 +5575,78 @@ fun MainScreen(
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Bold
                       )
-                      if (detectedVideoQualities.isNotEmpty()) {
-                        Row(
-                          modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                          horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                          detectedVideoQualities.forEach { qOpt ->
-                            val isSelected = TvPreferencesRepository.normalizeQualityId(currentVideoQuality) == qOpt.id
-                            Surface(
-                              onClick = {
-                                applyVideoQualityInPlayer(qOpt.id, qOpt.label, qOpt.streamUrl)
-                                showWebGearSettingsSheet = false
-                              },
-                              color = if (isSelected) AppColors.AccentSubtle else AppColors.SurfaceAlt,
-                              shape = AppRadius.ButtonShape,
-                              border = BorderStroke(
-                                width = if (isSelected) 2.dp else 1.dp,
-                                color = if (isSelected) AppColors.Accent else AppColors.Border
-                              ),
-                              modifier = Modifier.heightIn(min = 36.dp)
-                            ) {
-                              Box(
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                                contentAlignment = Alignment.Center
-                              ) {
-                                Text(
-                                  text = qOpt.label,
-                                  color = if (isSelected) AppColors.Accent else AppColors.TextPrimary,
-                                  fontSize = 12.sp,
-                                  fontWeight = FontWeight.Bold
-                                )
-                              }
-                            }
-                          }
+                      val realHeightVariants = detectedVideoQualities
+                        .filter {
+                          it.height > 0 &&
+                            it.id != TvPreferencesRepository.QUALITY_AUTO &&
+                            it.id != TvPreferencesRepository.QUALITY_LOWEST &&
+                            !it.isAuto
                         }
+                        .distinctBy { it.height }
+                        .sortedByDescending { it.height }
+                      val maxH = realHeightVariants.firstOrNull()?.height ?: 0
+                      val minH = realHeightVariants.lastOrNull()?.height ?: 0
+                      val orderedGearQualities = buildList {
+                        add(
+                          VideoQualityOption(
+                            id = TvPreferencesRepository.QUALITY_AUTO,
+                            label = if (maxH > 0) "تلقائي (أعلى ${maxH}p)" else "تلقائي",
+                            height = 0,
+                            streamUrl = "",
+                            isAuto = true
+                          )
+                        )
+                        addAll(
+                          realHeightVariants.map { variant ->
+                            val badge = when {
+                              variant.height >= 1080 -> "Full HD"
+                              variant.height >= 720 -> "HD"
+                              else -> "SD"
+                            }
+                            variant.copy(label = "${variant.height}p • $badge")
+                          }
+                        )
+                        add(
+                          VideoQualityOption(
+                            id = TvPreferencesRepository.QUALITY_LOWEST,
+                            label = if (minH > 0) "توفير الباقة (${minH}p)" else "توفير الباقة (أقل جودة)",
+                            height = 0,
+                            streamUrl = "",
+                            isAuto = false
+                          )
+                        )
+                      }
+                      val normalizedCurrentQ = TvPreferencesRepository.normalizeQualityId(currentVideoQuality)
+                      Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                      ) {
+                        orderedGearQualities.forEachIndexed { idx, qOpt ->
+                          val isSelected = normalizedCurrentQ == qOpt.id ||
+                            (qOpt.height > 0 && normalizedCurrentQ == qOpt.height.toString())
+                          AppListRow(
+                            icon = AppIcons.Sliders,
+                            title = qOpt.label,
+                            isActive = isSelected,
+                            badgeText = if (isSelected) "مفعّل" else null,
+                            showDivider = idx < orderedGearQualities.lastIndex,
+                            onClick = {
+                              applyVideoQualityInPlayer(qOpt.id, qOpt.label, qOpt.streamUrl)
+                              showWebGearSettingsSheet = false
+                            },
+                            testTag = "web_gear_quality_${qOpt.id}"
+                          )
+                        }
+                      }
+                      if (realHeightVariants.size <= 1 && detectedVideoQualities.isNotEmpty()) {
+                        Text(
+                          text = "هذا السيرفر يبث بجودة واحدة فقط — جرب سيرفر آخر للجودات المتعددة",
+                          color = AppColors.TextSecondary,
+                          fontSize = 11.5.sp,
+                          modifier = Modifier
+                            .padding(horizontal = 4.dp, vertical = 2.dp)
+                            .testTag("web_gear_quality_single_variant_hint")
+                        )
                       }
 
                       Row(
@@ -5471,18 +5723,18 @@ fun MainScreen(
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Bold
                       )
-                      Row(
-                        modifier = Modifier
-                          .fillMaxWidth()
-                          .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                      FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        maxItemsInEachRow = 4
                       ) {
-                        listOf(100, 150, 200, 300, 400).forEach { boostOpt ->
-                          val isBoostSelected = audioBoostPercent == boostOpt
+                        listOf(100, 150, 250, 400).forEach { preset ->
+                          val isBoostSelected = audioBoostPercent == preset
                           Surface(
                             onClick = {
-                              repository.setAudioBoostPercent(boostOpt)
-                              applyWebViewAudioBoost(boostOpt)
+                              repository.setAudioBoostPercent(preset)
+                              applyWebViewAudioBoost(preset)
                             },
                             color = if (isBoostSelected) AppColors.AccentSubtle else AppColors.SurfaceAlt,
                             shape = AppRadius.ButtonShape,
@@ -5492,14 +5744,14 @@ fun MainScreen(
                             ),
                             modifier = Modifier
                               .heightIn(min = 36.dp)
-                              .testTag("btn_webview_audio_boost_$boostOpt")
+                              .testTag("web_gear_audio_preset_$preset")
                           ) {
                             Box(
                               modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
                               contentAlignment = Alignment.Center
                             ) {
                               Text(
-                                text = "${boostOpt}%",
+                                text = "${preset}%",
                                 color = if (isBoostSelected) AppColors.Accent else AppColors.TextPrimary,
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.Bold
@@ -5957,6 +6209,13 @@ fun MainScreen(
           onQualitiesDetected = { exoQualities ->
             mergeDetectedQualities(exoQualities)
           },
+          onQualityUnavailable = { requested, actual ->
+            Toast.makeText(
+              context,
+              "الجودة ${requested}p غير متاحة على هذا السيرفر — تم التثبيت على ${actual}p",
+              Toast.LENGTH_SHORT
+            ).show()
+          },
           onDismiss = {
             if (isFullscreenVideo) {
               toggleVideoFullscreen(false)
@@ -6173,20 +6432,10 @@ fun MainScreen(
                     verticalArrangement = Arrangement.spacedBy(1.dp)
                   ) {
                     Text(
-                      text = standardizedMediaInfo.displayTitle.ifBlank {
-                        standardizedMediaInfo.cleanTitle.ifBlank { activePortal.displayNameArabic }
-                      }.toWesternDigits(),
-                      color = AppColors.TextPrimary,
-                      fontSize = 15.sp,
-                      fontWeight = FontWeight.Bold,
-                      maxLines = 1,
-                      overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
                       text = activeSourceServerSubtitle,
                       color = AppColors.TextSecondary,
-                      fontSize = 11.sp,
-                      fontWeight = FontWeight.Medium,
+                      fontSize = 12.sp,
+                      fontWeight = FontWeight.SemiBold,
                       maxLines = 1,
                       overflow = TextOverflow.Ellipsis,
                       modifier = Modifier.testTag("top_bar_active_source_server_subtitle")
@@ -6699,7 +6948,7 @@ fun MainScreen(
               activeEmbedRefererUrl = server.embedUrl
               activeServerName = server.name
               if (activeShowKeyForMemory.isNotBlank()) {
-                repository.saveShowPlaybackOverride(activeShowKeyForMemory, serverName = server.name)
+                repository.setShowPreferredServer(activeShowKeyForMemory, server.name)
               }
               val chosenIdx = seriesStructure.watchServers.indexOfFirst {
                 it.embedUrl == server.embedUrl && it.name == server.name
@@ -6776,6 +7025,17 @@ fun MainScreen(
               } else {
                 item.title
               }
+              repository.updateHistoryPlaybackMemory(
+                watchUrl = item.url,
+                portal = portal,
+                title = seriesStructure.seriesTitle.ifBlank { item.title },
+                seasonNumber = if (seriesStructure.isSeries || targetEpisode > 0) targetSeason else 0,
+                episodeNumber = targetEpisode,
+                isSeries = seriesStructure.isSeries || targetEpisode > 0,
+                serverName = "",
+                serverIndex = -1,
+                serverEmbedUrl = ""
+              )
               navigateTo(
                 url = item.url,
                 portal = portal,
@@ -6806,6 +7066,19 @@ fun MainScreen(
                 cleanShow.isNotBlank() && targetEpisode > 0 -> buildCleanEpisodeNavTitle(targetSeason, targetEpisode, cleanShow)
                 cleanShow.isNotBlank() -> cleanShow
                 else -> portal.displayNameArabic
+              }
+              if (existingRealHit != null) {
+                repository.updateHistoryPlaybackMemory(
+                  watchUrl = existingRealHit.url,
+                  portal = portal,
+                  title = cleanShow.ifBlank { existingRealHit.title },
+                  seasonNumber = if (seriesStructure.isSeries || targetEpisode > 0) targetSeason else 0,
+                  episodeNumber = targetEpisode,
+                  isSeries = seriesStructure.isSeries || targetEpisode > 0,
+                  serverName = "",
+                  serverIndex = -1,
+                  serverEmbedUrl = ""
+                )
               }
               navigateTo(
                 url = targetUrl,
@@ -6918,12 +7191,14 @@ fun MainScreen(
         repository.setClearSubtitleOnEpisodeChangeEnabled(enabled)
       },
       onClearSubtitle = {
+        manualSubtitleEpisodeKey = episodeSubKey
         activeSubtitleItem = null
         showSubtitlesDialog = false
         Toast.makeText(context, "تم إيقاف الترجمة", Toast.LENGTH_SHORT).show()
       },
       onDismiss = { showSubtitlesDialog = false },
       onApplySubtitle = { sub ->
+        manualSubtitleEpisodeKey = episodeSubKey
         showSubtitlesDialog = false
         activeSubtitleItem = sub
         val trackSrc = sub.rawVttDataUri.ifBlank { sub.downloadUrl }
@@ -7033,6 +7308,7 @@ fun MainScreen(
   if (showQualityDialog) {
     VideoQualityDialog(
       currentQuality = currentVideoQuality,
+      detectedHeights = detectedVideoQualities.mapNotNull { it.height.takeIf { h -> h > 0 } },
       onSelectQuality = { qualityId, qualityLabel ->
         showQualityDialog = false
         applyVideoQualityInPlayer(qualityId, qualityLabel)
@@ -7269,6 +7545,23 @@ fun MainScreen(
 }
 
 @Composable
+private fun PlayerCompactSquareBtn(
+  icon: ImageVector,
+  contentDescription: String,
+  isActive: Boolean = false,
+  onClick: () -> Unit,
+  testTag: String
+) {
+  PlayerToolbarCapsuleButton(
+    icon = icon,
+    contentDescription = contentDescription,
+    isActive = isActive,
+    onClick = onClick,
+    testTag = testTag
+  )
+}
+
+@Composable
 private fun WatchTopBarSquareBtn(
   icon: ImageVector,
   tint: Color,
@@ -7283,7 +7576,9 @@ private fun WatchTopBarSquareBtn(
     shape = RoundedCornerShape(8.dp),
     border = BorderStroke(1.dp, CinemaBorder),
     modifier = Modifier
-      .size(32.dp)
+      .size(40.dp)
+      .heightIn(min = 40.dp)
+      .widthIn(min = 40.dp)
       .testTag(testTag)
   ) {
     Box(contentAlignment = Alignment.Center) {
@@ -7291,7 +7586,7 @@ private fun WatchTopBarSquareBtn(
         imageVector = icon,
         contentDescription = contentDescription,
         tint = tint,
-        modifier = Modifier.size(16.dp)
+        modifier = Modifier.size(20.dp)
       )
     }
   }

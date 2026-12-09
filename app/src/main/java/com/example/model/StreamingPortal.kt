@@ -128,12 +128,13 @@ enum class StreamingPortal(
 
     fun fromId(id: String): StreamingPortal {
       return when (id.lowercase()) {
+        "topcinema", "top_cinema", "top-cinema" -> TOP_CINEMA
         "watchseries", "fmovies", "flixer", "spacepowerfan" -> WATCH_SERIES
         "faselhd", "fasel-hd", "fasel_hd" -> FASEL_HD
         "laroza" -> LAROZA
         "akwam", "akwam.ss", "ak.sv" -> AKWAM
         "portal5" -> PORTAL_5
-        else -> WATCH_SERIES
+        else -> TOP_CINEMA
       }
     }
 
@@ -260,6 +261,7 @@ data class HistoryEntry(
   val serverName: String = "",
   val serverIndex: Int = -1,
   val serverEmbedUrl: String = "",
+  val qualityId: String = "",
   val positionMs: Long = 0L,
   val durationMs: Long = 0L,
   val fromTraktSync: Boolean = false,

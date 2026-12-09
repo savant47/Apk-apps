@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.HorizontalDivider
@@ -165,10 +166,15 @@ private fun TvNavFlatButton(
     shape = AppRadius.ButtonShape,
     border = BorderStroke(
       width = if (isFocused) 2.dp else 1.dp,
-      color = if (isFocused || isActive) AppColors.Accent else AppColors.Border
+      color = when {
+        isFocused -> AppColors.AccentFocus
+        isActive -> AppColors.Accent
+        else -> AppColors.Border
+      }
     ),
     modifier = Modifier
       .heightIn(min = 48.dp)
+      .widthIn(min = 40.dp)
       .testTag(testTag)
   ) {
     Row(

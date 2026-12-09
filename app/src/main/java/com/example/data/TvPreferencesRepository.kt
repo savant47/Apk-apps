@@ -886,6 +886,10 @@ class TvPreferencesRepository(context: Context) {
     return map
   }
 
+  fun setShowPreferredServer(showTitle: String, serverName: String) {
+    saveShowPlaybackOverride(showTitle, serverName = serverName)
+  }
+
   @Synchronized
   fun saveShowPlaybackOverride(showTitle: String, serverName: String? = null, qualityId: String? = null) {
     val key = buildNormalizedContentKey(showTitle, null, null, isSeries = false)
@@ -1580,6 +1584,16 @@ class TvPreferencesRepository(context: Context) {
     return _bookmarksFlow.value
   }
 
+  private fun resolveCanonicalPortal(watchUrl: String, declaredPortal: StreamingPortal): StreamingPortal {
+    if (watchUrl.startsWith("http", ignoreCase = true) && !StreamingPortal.belongsToPortalDomain(watchUrl, declaredPortal)) {
+      val inferred = StreamingPortal.fromUrl(watchUrl)
+      if (StreamingPortal.belongsToPortalDomain(watchUrl, inferred)) {
+        return inferred
+      }
+    }
+    return declaredPortal
+  }
+
   fun addHistory(
     title: String,
     url: String,
@@ -1590,6 +1604,7 @@ class TvPreferencesRepository(context: Context) {
     serverName: String = "",
     serverIndex: Int = -1,
     serverEmbedUrl: String = "",
+    qualityId: String = "",
     positionMs: Long = 0L,
     durationMs: Long = 0L,
     fallbackTitleHint: String = ""
@@ -1607,7 +1622,9 @@ class TvPreferencesRepository(context: Context) {
       lowerUrl.contains("search.php")
     ) return
 
-    val canonicalUrl = StreamingPortal.sanitizePortalWatchUrl(url, portal)
+    val preCanonicalPortal = resolveCanonicalPortal(url, portal)
+    val canonicalUrl = StreamingPortal.sanitizePortalWatchUrl(url, preCanonicalPortal)
+    val resolvedPortal = resolveCanonicalPortal(canonicalUrl, preCanonicalPortal)
     val sanitizedInputTitle = sanitizeRealMediaTitle(
       candidateTitle = title,
       fallbackHint = fallbackTitleHint,
@@ -1688,17 +1705,20 @@ class TvPreferencesRepository(context: Context) {
       else -> extractReadableTitleFromWatchUrl(canonicalUrl).ifBlank { "عمل سينمائي" }
     }
     val finalServerName = serverName.trim().ifBlank {
-      if (prev != null && prev.portal == portal) prev.serverName else ""
+      if (prev != null && prev.portal == resolvedPortal) prev.serverName else ""
     }
     val finalServerIndex = if (serverIndex >= 0) {
       serverIndex
-    } else if (prev != null && prev.portal == portal) {
+    } else if (prev != null && prev.portal == resolvedPortal) {
       prev.serverIndex
     } else {
       -1
     }
     val finalServerEmbedUrl = serverEmbedUrl.trim().ifBlank {
       if (isSameEpisodeAsPrev) prev?.serverEmbedUrl.orEmpty() else ""
+    }
+    val finalQualityId = qualityId.trim().ifBlank {
+      prev?.qualityId.orEmpty()
     }
     val contentKeyForPos = buildNormalizedContentKey(
       rawTitle = finalTitle,
@@ -1726,13 +1746,14 @@ class TvPreferencesRepository(context: Context) {
         id = prev?.id ?: UUID.randomUUID().toString(),
         title = finalTitle,
         url = canonicalUrl,
-        portal = portal,
+        portal = resolvedPortal,
         seasonNumber = resolvedSeason,
         episodeNumber = resolvedEpisode,
         isSeries = resolvedIsSeries,
         serverName = finalServerName,
         serverIndex = finalServerIndex,
         serverEmbedUrl = finalServerEmbedUrl,
+        qualityId = finalQualityId,
         positionMs = finalPositionMs,
         durationMs = finalDurationMs,
         fromTraktSync = prev?.fromTraktSync ?: false,
@@ -1762,16 +1783,41 @@ class TvPreferencesRepository(context: Context) {
     serverName: String = "",
     serverIndex: Int = -1,
     serverEmbedUrl: String = "",
+    qualityId: String = "",
     positionMs: Long = -1L,
     durationMs: Long = -1L
   ) {
     val effectiveTitleHint = title.ifBlank { titleHint }
     val resolvedSeason = (seasonNumber ?: 0).coerceAtLeast(0)
     val resolvedEpisode = (episodeNumber ?: 0).coerceAtLeast(0)
-    val cleanWatchUrl = StreamingPortal.sanitizePortalWatchUrl(watchUrl, portal)
+    val prePortal = resolveCanonicalPortal(watchUrl, portal)
+    val cleanWatchUrl = StreamingPortal.sanitizePortalWatchUrl(watchUrl, prePortal)
     if (cleanWatchUrl.isBlank() || StreamingPortal.isEmbedIframeUrl(cleanWatchUrl)) return
+    val resolvedPortal = resolveCanonicalPortal(cleanWatchUrl, prePortal)
     val current = _historyFlow.value.toMutableList()
-    val idx = current.indexOfFirst { it.url == cleanWatchUrl }
+    val candidateBaseTitle = sanitizeRealMediaTitle(
+      candidateTitle = effectiveTitleHint,
+      fallbackHint = "",
+      watchUrl = cleanWatchUrl
+    )
+    val candidateShowKey = if (candidateBaseTitle.isNotBlank()) {
+      buildNormalizedContentKey(
+        SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix(candidateBaseTitle).ifBlank { candidateBaseTitle },
+        null,
+        null,
+        isSeries = false
+      )
+    } else ""
+
+    var idx = current.indexOfFirst { it.url == cleanWatchUrl }
+    if (idx < 0 && candidateShowKey.isNotBlank()) {
+      idx = current.indexOfFirst { existing ->
+        val existingBase = SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix(existing.title).ifBlank { existing.title }
+        val existingKey = buildNormalizedContentKey(existingBase, null, null, isSeries = false)
+        existingKey.isNotBlank() && existingKey == candidateShowKey
+      }
+    }
+
     if (idx >= 0) {
       val existing = current[idx]
       val betterTitle = sanitizeRealMediaTitle(
@@ -1781,13 +1827,15 @@ class TvPreferencesRepository(context: Context) {
       ).ifBlank { existing.title }
       current[idx] = existing.copy(
         title = if (!isGenericPortalOrAppTitle(betterTitle)) betterTitle else existing.title,
-        portal = portal,
+        url = cleanWatchUrl,
+        portal = resolvedPortal,
         seasonNumber = if (resolvedSeason > 0) resolvedSeason else existing.seasonNumber,
         episodeNumber = if (resolvedEpisode > 0) resolvedEpisode else existing.episodeNumber,
         isSeries = isSeries || existing.isSeries || resolvedSeason > 0 || resolvedEpisode > 0,
         serverName = serverName.trim().ifBlank { existing.serverName },
         serverIndex = if (serverIndex >= 0) serverIndex else existing.serverIndex,
         serverEmbedUrl = serverEmbedUrl.trim().ifBlank { existing.serverEmbedUrl },
+        qualityId = qualityId.trim().ifBlank { existing.qualityId },
         positionMs = if (positionMs >= 0L) positionMs else existing.positionMs,
         durationMs = if (durationMs > 0L) durationMs else existing.durationMs,
         timestamp = System.currentTimeMillis()
@@ -1797,13 +1845,14 @@ class TvPreferencesRepository(context: Context) {
       addHistory(
         title = effectiveTitleHint,
         url = cleanWatchUrl,
-        portal = portal,
+        portal = resolvedPortal,
         seasonNumber = resolvedSeason,
         episodeNumber = resolvedEpisode,
         isSeries = isSeries,
         serverName = serverName,
         serverIndex = serverIndex,
         serverEmbedUrl = serverEmbedUrl,
+        qualityId = qualityId,
         positionMs = positionMs.coerceAtLeast(0L),
         durationMs = durationMs.coerceAtLeast(0L),
         fallbackTitleHint = effectiveTitleHint
@@ -1886,16 +1935,22 @@ class TvPreferencesRepository(context: Context) {
 
     val list = mutableListOf<HistoryEntry>()
     val seenSeriesPortalKeys = mutableSetOf<String>()
+    var selfHealedAnyPortal = false
     try {
       val jsonArray = JSONArray(raw)
       for (i in 0 until jsonArray.length()) {
         val obj = jsonArray.getJSONObject(i)
-        val portal = StreamingPortal.fromId(obj.optString("portal", obj.optString("portalId", StreamingPortal.TOP_CINEMA.id)))
+        val declaredPortal = StreamingPortal.fromId(obj.optString("portal", obj.optString("portalId", StreamingPortal.TOP_CINEMA.id)))
         val rawUrl = obj.optString("url", obj.optString("watchUrl", "")).trim()
         // Strictly ignore Trakt-only entries that have no local watchUrl so Continue Watching never triggers search
         if (rawUrl.isBlank()) continue
-        val sanitizedUrl = StreamingPortal.sanitizePortalWatchUrl(rawUrl, portal)
+        val prePortal = resolveCanonicalPortal(rawUrl, declaredPortal)
+        val sanitizedUrl = StreamingPortal.sanitizePortalWatchUrl(rawUrl, prePortal)
         if (sanitizedUrl.isBlank()) continue
+        val portal = resolveCanonicalPortal(sanitizedUrl, prePortal)
+        if (portal != declaredPortal) {
+          selfHealedAnyPortal = true
+        }
         val rawTitle = obj.optString("title", "")
         val storedSeason = obj.optInt("seasonNumber", obj.optInt("season", 0))
         val storedEpisode = obj.optInt("episodeNumber", obj.optInt("episode", 0))
@@ -1948,6 +2003,7 @@ class TvPreferencesRepository(context: Context) {
             serverName = obj.optString("serverName", ""),
             serverIndex = obj.optInt("serverIndex", -1),
             serverEmbedUrl = obj.optString("serverEmbedUrl", ""),
+            qualityId = obj.optString("qualityId", ""),
             positionMs = obj.optLong("positionMs", 0L),
             durationMs = obj.optLong("durationMs", 0L),
             fromTraktSync = obj.optBoolean("fromTraktSync", false),
@@ -1959,6 +2015,9 @@ class TvPreferencesRepository(context: Context) {
       }
     } catch (_: Exception) {}
     _historyFlow.value = list
+    if (selfHealedAnyPortal && list.isNotEmpty()) {
+      saveHistory(list)
+    }
   }
 
   private fun saveHistory(list: List<HistoryEntry>) {
@@ -1982,6 +2041,7 @@ class TvPreferencesRepository(context: Context) {
         put("serverName", item.serverName)
         put("serverIndex", item.serverIndex)
         put("serverEmbedUrl", item.serverEmbedUrl)
+        put("qualityId", item.qualityId)
         put("positionMs", item.positionMs)
         put("durationMs", item.durationMs)
         put("fromTraktSync", item.fromTraktSync)
@@ -2589,6 +2649,7 @@ class TvPreferencesRepository(context: Context) {
             serverName = existing.serverName,
             serverIndex = existing.serverIndex,
             serverEmbedUrl = existing.serverEmbedUrl,
+            qualityId = existing.qualityId,
             timestamp = if (sameEpisode) maxOf(existing.timestamp, tItem.pausedAtMs) else existing.timestamp,
             fromTraktSync = sameEpisode,
             traktPlaybackId = if (sameEpisode) tItem.playbackId else existing.traktPlaybackId,

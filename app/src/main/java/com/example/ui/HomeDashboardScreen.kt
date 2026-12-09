@@ -17,6 +17,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -66,6 +68,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.PointerType
@@ -157,6 +160,11 @@ fun HomeDashboardScreen(
   val focusManager = LocalFocusManager.current
   val searchInputFocusRequester = remember { FocusRequester() }
   val listState = rememberLazyListState()
+  val continueWatchingListState = rememberLazyListState()
+  val upNextListState = rememberLazyListState()
+  val trendingListState = rememberLazyListState()
+  val top10MoviesListState = rememberLazyListState()
+  val top10TvListState = rememberLazyListState()
 
   var searchQuery by remember { mutableStateOf("") }
   var localSearchOpen by remember { mutableStateOf(false) }
@@ -312,6 +320,7 @@ fun HomeDashboardScreen(
             ContinueWatchingSection(
               history = resumableHistory.take(15),
               repository = repository,
+              rowState = continueWatchingListState,
               onResumeItem = { entry ->
                 if (onResumeHistory != null) {
                   onResumeHistory(entry)
@@ -369,6 +378,7 @@ fun HomeDashboardScreen(
             HomeUpNextPosterRow(
               items = displayedUpNext.take(20),
               posterWidth = posterWidth,
+              rowState = upNextListState,
               onPlayItem = onPlayUpNext,
               onLongPressItem = { item ->
                 val epCode = formatWestern("S%02dE%02d", item.seasonNumber, item.episodeNumber)
@@ -416,6 +426,7 @@ fun HomeDashboardScreen(
                 items = trendingItems.take(20),
                 showRankChip = false,
                 posterWidth = posterWidth,
+                rowListState = trendingListState,
                 onItemClick = { media ->
                   openMovieSearch(
                     query = media.searchTitle.ifBlank { media.title },
@@ -462,6 +473,7 @@ fun HomeDashboardScreen(
                 items = top10Movies.take(10),
                 showRankChip = true,
                 posterWidth = posterWidth,
+                rowListState = top10MoviesListState,
                 onItemClick = { media ->
                   openMovieSearch(
                     query = media.searchTitle.ifBlank { media.title },
@@ -508,6 +520,7 @@ fun HomeDashboardScreen(
                 items = top10TvSeries.take(10),
                 showRankChip = true,
                 posterWidth = posterWidth,
+                rowListState = top10TvListState,
                 onItemClick = { media ->
                   openMovieSearch(
                     query = media.searchTitle.ifBlank { media.title },
@@ -1123,6 +1136,23 @@ fun MovieSearchScreen(
                     },
                     spellingSuggestion = spellingSuggestion,
                     onSearchSuggestion = { corrected -> submitSearch(corrected, activeMediaType) },
+                    onRetryPortalSearch = {
+                      val retryQ = submittedQuery.trim()
+                      if (retryQ.isNotBlank() && portal !in searchingPortals) {
+                        searchingPortals = searchingPortals + portal
+                        scope.launch(Dispatchers.IO) {
+                          val freshItems = runCatching {
+                            searchService.searchSinglePortal(portal, retryQ, activeMediaType)
+                          }.getOrDefault(emptyList())
+                          withContext(Dispatchers.Main) {
+                            val updated = portalResultsMap.toMutableMap()
+                            updated[portal] = freshItems
+                            portalResultsMap = updated
+                            searchingPortals = searchingPortals - portal
+                          }
+                        }
+                      }
+                    },
                     onLaunchManualUrl = { manualUrl ->
                       onLaunchResultWithSources(
                         manualUrl,
@@ -1416,6 +1446,87 @@ private fun HomeCenteredSearchBlock(
   }
 }
 
+@Composable
+fun HorizontalSectionHeader(
+  title: String,
+  onScrollPrev: (() -> Unit)? = null,
+  onScrollNext: (() -> Unit)? = null,
+  modifier: Modifier = Modifier
+) {
+  Row(
+    modifier = modifier.fillMaxWidth(),
+    horizontalArrangement = Arrangement.SpaceBetween,
+    verticalAlignment = Alignment.CenterVertically
+  ) {
+    Text(
+      text = title.toWesternDigits(),
+      color = AppColors.TextPrimary,
+      fontSize = 16.5.sp,
+      fontWeight = FontWeight.Bold,
+      maxLines = 1,
+      overflow = TextOverflow.Ellipsis,
+      modifier = Modifier.weight(1f)
+    )
+
+    if (onScrollPrev != null && onScrollNext != null) {
+      Row(
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically
+      ) {
+        val prevInteraction = remember { MutableInteractionSource() }
+        val isPrevFocused by prevInteraction.collectIsFocusedAsState()
+        Surface(
+          onClick = onScrollPrev,
+          interactionSource = prevInteraction,
+          color = AppColors.SurfaceAlt,
+          shape = AppRadius.ButtonShape,
+          border = BorderStroke(
+            width = if (isPrevFocused) 2.dp else 1.dp,
+            color = if (isPrevFocused) AppColors.AccentFocus else AppColors.Border
+          ),
+          modifier = Modifier
+            .size(32.dp)
+            .focusable(interactionSource = prevInteraction)
+        ) {
+          Box(contentAlignment = Alignment.Center) {
+            Icon(
+              imageVector = AppIcons.ChevronRight,
+              contentDescription = "السابق",
+              tint = if (isPrevFocused) AppColors.Accent else AppColors.TextPrimary,
+              modifier = Modifier.size(16.dp)
+            )
+          }
+        }
+
+        val nextInteraction = remember { MutableInteractionSource() }
+        val isNextFocused by nextInteraction.collectIsFocusedAsState()
+        Surface(
+          onClick = onScrollNext,
+          interactionSource = nextInteraction,
+          color = AppColors.SurfaceAlt,
+          shape = AppRadius.ButtonShape,
+          border = BorderStroke(
+            width = if (isNextFocused) 2.dp else 1.dp,
+            color = if (isNextFocused) AppColors.AccentFocus else AppColors.Border
+          ),
+          modifier = Modifier
+            .size(32.dp)
+            .focusable(interactionSource = nextInteraction)
+        ) {
+          Box(contentAlignment = Alignment.Center) {
+            Icon(
+              imageVector = AppIcons.ChevronLeft,
+              contentDescription = "التالي",
+              tint = if (isNextFocused) AppColors.Accent else AppColors.TextPrimary,
+              modifier = Modifier.size(16.dp)
+            )
+          }
+        }
+      }
+    }
+  }
+}
+
 /**
  * "كمّل مشاهدة" section directly under the search block.
  * Clean flat cards with teal progress bar; actions (favourite, remove, clear) in long-press menu.
@@ -1425,13 +1536,14 @@ private fun HomeCenteredSearchBlock(
 fun ContinueWatchingSection(
   history: List<HistoryEntry>,
   repository: TvPreferencesRepository? = null,
+  rowState: LazyListState = rememberLazyListState(),
   onResumeItem: (HistoryEntry) -> Unit,
   onLongPressItem: (HistoryEntry) -> Unit
 ) {
-  val rowState = rememberLazyListState()
   val scope = rememberCoroutineScope()
   val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
   val dragSlopPx = with(LocalDensity.current) { 8.dp.toPx() }
+  val validHistory = remember(history) { history.filter { it.url.isNotBlank() } }
 
   Column(
     modifier = Modifier
@@ -1439,12 +1551,24 @@ fun ContinueWatchingSection(
       .testTag("continue_watching_section"),
     verticalArrangement = Arrangement.spacedBy(10.dp)
   ) {
-    Text(
-      text = "كمّل مشاهدة",
-      color = AppColors.TextPrimary,
-      fontSize = 16.5.sp,
-      fontWeight = FontWeight.Bold,
-      maxLines = 1
+    HorizontalSectionHeader(
+      title = "كمّل مشاهدة",
+      onScrollPrev = {
+        scope.launch {
+          runCatching {
+            rowState.animateScrollToItem((rowState.firstVisibleItemIndex - 4).coerceAtLeast(0))
+          }
+        }
+      },
+      onScrollNext = {
+        scope.launch {
+          runCatching {
+            rowState.animateScrollToItem(
+              (rowState.firstVisibleItemIndex + 4).coerceAtMost((validHistory.size - 1).coerceAtLeast(0))
+            )
+          }
+        }
+      }
     )
 
     LazyRow(
@@ -1460,7 +1584,7 @@ fun ContinueWatchingSection(
           dragSlopPx = dragSlopPx
         )
     ) {
-      items(history.filter { it.url.isNotBlank() }, key = { it.id }) { entry ->
+      items(validHistory, key = { it.id }) { entry ->
         val interactionSource = remember { MutableInteractionSource() }
         val isFocused by interactionSource.collectIsFocusedAsState()
         val isSeries = entry.isSeries || entry.seasonNumber > 0 || entry.episodeNumber > 0
@@ -1510,11 +1634,11 @@ fun ContinueWatchingSection(
         }
 
         Surface(
-          color = AppColors.Surface,
+          color = if (isFocused) AppColors.SurfaceAlt else AppColors.Surface,
           shape = AppRadius.CardShape,
           border = BorderStroke(
             width = if (isFocused) 2.dp else 1.dp,
-            color = if (isFocused) AppColors.Accent else AppColors.Border
+            color = if (isFocused) AppColors.AccentFocus else AppColors.Border
           ),
           modifier = Modifier
             .width(248.dp)
@@ -1586,10 +1710,10 @@ fun ContinueWatchingSection(
 private fun HomeUpNextPosterRow(
   items: List<UpNextItem>,
   posterWidth: Dp,
+  rowState: LazyListState = rememberLazyListState(),
   onPlayItem: (UpNextItem) -> Unit,
   onLongPressItem: (UpNextItem) -> Unit
 ) {
-  val rowState = rememberLazyListState()
   val scope = rememberCoroutineScope()
   val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
   val dragSlopPx = with(LocalDensity.current) { 8.dp.toPx() }
@@ -1598,12 +1722,24 @@ private fun HomeUpNextPosterRow(
     modifier = Modifier.fillMaxWidth(),
     verticalArrangement = Arrangement.spacedBy(10.dp)
   ) {
-    Text(
-      text = "التالي للمشاهدة",
-      color = AppColors.TextPrimary,
-      fontSize = 16.5.sp,
-      fontWeight = FontWeight.Bold,
-      maxLines = 1
+    HorizontalSectionHeader(
+      title = "التالي للمشاهدة",
+      onScrollPrev = {
+        scope.launch {
+          runCatching {
+            rowState.animateScrollToItem((rowState.firstVisibleItemIndex - 4).coerceAtLeast(0))
+          }
+        }
+      },
+      onScrollNext = {
+        scope.launch {
+          runCatching {
+            rowState.animateScrollToItem(
+              (rowState.firstVisibleItemIndex + 4).coerceAtMost((items.size - 1).coerceAtLeast(0))
+            )
+          }
+        }
+      }
     )
 
     LazyRow(
@@ -1624,7 +1760,8 @@ private fun HomeUpNextPosterRow(
         UniformPosterCard(
           title = item.showTitle,
           posterUrl = item.posterUrl,
-          cornerChipText = epBadge,
+          cornerChipText = "",
+          topStartBadge = epBadge,
           rankNumber = null,
           cardWidth = posterWidth,
           onClick = { onPlayItem(item) },
@@ -1642,10 +1779,10 @@ private fun HomePosterRow(
   items: List<CatalogMediaItem>,
   showRankChip: Boolean,
   posterWidth: Dp,
+  rowListState: LazyListState = rememberLazyListState(),
   onItemClick: (CatalogMediaItem) -> Unit,
   onItemLongClick: (CatalogMediaItem) -> Unit
 ) {
-  val rowListState = rememberLazyListState()
   val rowScope = rememberCoroutineScope()
   val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
   val dragSlopPx = with(LocalDensity.current) { 8.dp.toPx() }
@@ -1655,13 +1792,24 @@ private fun HomePosterRow(
     modifier = Modifier.fillMaxWidth(),
     verticalArrangement = Arrangement.spacedBy(10.dp)
   ) {
-    Text(
-      text = title.toWesternDigits(),
-      color = AppColors.TextPrimary,
-      fontSize = 16.5.sp,
-      fontWeight = FontWeight.Bold,
-      maxLines = 1,
-      overflow = TextOverflow.Ellipsis
+    HorizontalSectionHeader(
+      title = title,
+      onScrollPrev = {
+        rowScope.launch {
+          runCatching {
+            rowListState.animateScrollToItem((rowListState.firstVisibleItemIndex - 4).coerceAtLeast(0))
+          }
+        }
+      },
+      onScrollNext = {
+        rowScope.launch {
+          runCatching {
+            rowListState.animateScrollToItem(
+              (rowListState.firstVisibleItemIndex + 4).coerceAtMost((items.size - 1).coerceAtLeast(0))
+            )
+          }
+        }
+      }
     )
 
     LazyRow(
@@ -1702,12 +1850,81 @@ private fun HomePosterRow(
   }
 }
 
+@Composable
+private fun PosterArtworkBox(
+  title: String,
+  posterUrl: String,
+  modifier: Modifier = Modifier
+) {
+  val context = LocalContext.current
+  val isStockOrBlank = remember(posterUrl) {
+    posterUrl.isBlank() || posterUrl.contains("images.unsplash.com", ignoreCase = true)
+  }
+  var imageLoadFailed by remember(posterUrl) { mutableStateOf(false) }
+
+  val imageRequest = remember(posterUrl, isStockOrBlank) {
+    if (!isStockOrBlank) {
+      ImageRequest.Builder(context)
+        .data(posterUrl)
+        .size(200, 300)
+        .allowHardware(Build.VERSION.SDK_INT > Build.VERSION_CODES.P)
+        .crossfade(false)
+        .build()
+    } else null
+  }
+
+  Box(modifier = modifier.fillMaxSize()) {
+    if (imageRequest != null && !imageLoadFailed) {
+      AsyncImage(
+        model = imageRequest,
+        contentDescription = title,
+        contentScale = ContentScale.Crop,
+        onError = { imageLoadFailed = true },
+        modifier = Modifier.fillMaxSize()
+      )
+    } else {
+      Box(
+        modifier = Modifier
+          .fillMaxSize()
+          .background(
+            Brush.verticalGradient(
+              listOf(AppColors.SurfaceAlt, AppColors.Surface)
+            )
+          )
+          .padding(horizontal = 12.dp),
+        contentAlignment = Alignment.Center
+      ) {
+        Column(
+          horizontalAlignment = Alignment.CenterHorizontally,
+          verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+          Icon(
+            imageVector = AppIcons.Tv,
+            contentDescription = null,
+            tint = AppColors.TextSecondary.copy(alpha = 0.55f),
+            modifier = Modifier.size(28.dp)
+          )
+          Text(
+            text = title.toWesternDigits(),
+            fontSize = 12.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = AppColors.TextPrimary,
+            maxLines = 3,
+            overflow = TextOverflow.Ellipsis,
+            textAlign = TextAlign.Center
+          )
+        }
+      }
+    }
+  }
+}
+
 /**
  * Uniform 2:3 Poster Card used across every Home row and search result row:
  * - Same 2:3 aspect ratio everywhere
  * - Coil request capped at 200x300px for 1GB RAM Android 7 smoothness
  * - 1 title line with ellipsis
- * - Small rating chip in corner (no large star, no gradient)
+ * - Small rating chip in corner only when rating parses as Double in 1.0..10.0 and is not "0" or "0.0"
  * - Rank chip (#1, #2...) ONLY when showRankChip = true (Top 10 rows)
  * - Long-press opens single actions menu
  */
@@ -1717,6 +1934,8 @@ fun UniformPosterCard(
   title: String,
   posterUrl: String,
   cornerChipText: String = "",
+  topStartBadge: String = "",
+  rowHeaderTitle: String = "",
   rankNumber: Int? = null,
   cardWidth: Dp = 136.dp,
   onFocused: () -> Unit = {},
@@ -1724,19 +1943,25 @@ fun UniformPosterCard(
   onLongClick: (() -> Unit)? = null,
   testTag: String = "poster_card"
 ) {
-  val context = LocalContext.current
   val interactionSource = remember { MutableInteractionSource() }
   val isFocused by interactionSource.collectIsFocusedAsState()
 
-  val imageRequest = remember(posterUrl) {
-    if (posterUrl.isNotBlank()) {
-      ImageRequest.Builder(context)
-        .data(posterUrl)
-        .size(200, 300)
-        .allowHardware(Build.VERSION.SDK_INT > Build.VERSION_CODES.P)
-        .crossfade(false)
-        .build()
-    } else null
+  val cleanRatingBadge = remember(cornerChipText) {
+    cornerChipText.trim()
+      .removePrefix("★")
+      .removePrefix("⭐")
+      .trim()
+  }
+  val showRatingBadge = remember(cleanRatingBadge) {
+    if (cleanRatingBadge.isBlank() || cleanRatingBadge == "0" || cleanRatingBadge == "0.0") {
+      false
+    } else {
+      val parsed = cleanRatingBadge.toDoubleOrNull()
+      parsed != null && parsed in 1.0..10.0
+    }
+  }
+  val showTopStartBadge = remember(topStartBadge, rowHeaderTitle) {
+    topStartBadge.isNotBlank() && !topStartBadge.equals(rowHeaderTitle, ignoreCase = true)
   }
 
   Column(
@@ -1758,32 +1983,19 @@ fun UniformPosterCard(
         .fillMaxWidth()
         .aspectRatio(2f / 3f)
         .clip(AppRadius.CardShape)
-        .background(AppColors.Surface)
+        .background(if (isFocused) AppColors.SurfaceAlt else AppColors.Surface)
         .border(
           width = if (isFocused) 2.dp else 1.dp,
-          color = if (isFocused) AppColors.Accent else AppColors.Border,
+          color = if (isFocused) AppColors.AccentFocus else AppColors.Border,
           shape = AppRadius.CardShape
         )
     ) {
-      if (imageRequest != null) {
-        AsyncImage(
-          model = imageRequest,
-          contentDescription = title,
-          contentScale = ContentScale.Crop,
-          modifier = Modifier.fillMaxSize()
-        )
-      } else {
-        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-          Icon(
-            imageVector = AppIcons.Film,
-            contentDescription = null,
-            tint = AppColors.TextSecondary,
-            modifier = Modifier.size(28.dp)
-          )
-        }
-      }
+      PosterArtworkBox(
+        title = title,
+        posterUrl = posterUrl
+      )
 
-      // Rank chip ONLY on Top 10 rows
+      // Rank chip ONLY on Top 10 rows, or topStartBadge when non-blank and not duplicating row header
       if (rankNumber != null) {
         Box(
           modifier = Modifier
@@ -1802,11 +2014,29 @@ fun UniformPosterCard(
             softWrap = false
           )
         }
+      } else if (showTopStartBadge) {
+        Box(
+          modifier = Modifier
+            .align(Alignment.TopStart)
+            .padding(6.dp)
+            .clip(AppRadius.ChipShape)
+            .background(AppColors.ChipSurface)
+            .border(1.dp, AppColors.Border, AppRadius.ChipShape)
+            .padding(horizontal = 6.dp, vertical = 2.dp)
+        ) {
+          Text(
+            text = topStartBadge.toWesternDigits(),
+            color = AppColors.TextPrimary,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            softWrap = false
+          )
+        }
       }
 
-      // Small flat rating/episode chip in top-end corner (uses calm amber #F59E0B for ratings)
-      if (cornerChipText.isNotBlank()) {
-        val isRatingBadge = cornerChipText.contains("★") || cornerChipText.any { it == '.' }
+      // Rating badge in top-end corner strictly only when rating parses as Double in 1.0..10.0
+      if (showRatingBadge) {
         Box(
           modifier = Modifier
             .align(Alignment.TopEnd)
@@ -1815,14 +2045,14 @@ fun UniformPosterCard(
             .background(AppColors.ChipSurface)
             .border(
               1.dp,
-              if (isRatingBadge) AppColors.RatingAmber.copy(alpha = 0.55f) else AppColors.Border,
+              AppColors.RatingAmber.copy(alpha = 0.55f),
               AppRadius.ChipShape
             )
             .padding(horizontal = 6.dp, vertical = 2.dp)
         ) {
           Text(
-            text = cornerChipText.toWesternDigits(),
-            color = if (isRatingBadge) AppColors.RatingAmber else AppColors.TextPrimary,
+            text = cleanRatingBadge.toWesternDigits(),
+            color = AppColors.RatingAmber,
             fontSize = 11.sp,
             fontWeight = FontWeight.SemiBold,
             maxLines = 1,
@@ -1844,6 +2074,7 @@ fun UniformPosterCard(
   }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun PortalResultsSection(
   portal: StreamingPortal,
@@ -1855,8 +2086,12 @@ fun PortalResultsSection(
   onItemLongClick: ((SearchResultItem) -> Unit)? = null,
   spellingSuggestion: String? = null,
   onSearchSuggestion: ((String) -> Unit)? = null,
+  onRetryPortalSearch: (() -> Unit)? = null,
   onLaunchManualUrl: ((String) -> Unit)? = null
 ) {
+  val portalRowState = rememberLazyListState()
+  val portalRowScope = rememberCoroutineScope()
+
   Column(
     modifier = Modifier.fillMaxWidth(),
     verticalArrangement = Arrangement.spacedBy(10.dp)
@@ -1889,53 +2124,235 @@ fun PortalResultsSection(
           )
         }
       }
-      Text(
-        text = if (isPortalSearching && results.isEmpty()) {
-          "جاري البحث..."
-        } else {
-          "${results.size} نتيجة".toWesternDigits()
-        },
-        color = if (isPortalSearching && results.isEmpty()) AppColors.Accent else AppColors.TextSecondary,
-        fontSize = 12.5.sp,
-        fontWeight = FontWeight.Medium,
-        maxLines = 1,
-        softWrap = false
-      )
+
+      Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+      ) {
+        Text(
+          text = if (isPortalSearching && results.isEmpty()) {
+            "جاري البحث..."
+          } else {
+            "${results.size} نتيجة".toWesternDigits()
+          },
+          color = if (isPortalSearching && results.isEmpty()) AppColors.Accent else AppColors.TextSecondary,
+          fontSize = 12.5.sp,
+          fontWeight = FontWeight.Medium,
+          maxLines = 1,
+          softWrap = false
+        )
+
+        if (results.size > 8) {
+          val prevInteraction = remember { MutableInteractionSource() }
+          val isPrevFocused by prevInteraction.collectIsFocusedAsState()
+          Surface(
+            onClick = {
+              portalRowScope.launch {
+                runCatching {
+                  portalRowState.animateScrollToItem(
+                    (portalRowState.firstVisibleItemIndex - 4).coerceAtLeast(0)
+                  )
+                }
+              }
+            },
+            interactionSource = prevInteraction,
+            color = AppColors.SurfaceAlt,
+            shape = AppRadius.ButtonShape,
+            border = BorderStroke(
+              width = if (isPrevFocused) 2.dp else 1.dp,
+              color = if (isPrevFocused) AppColors.AccentFocus else AppColors.Border
+            ),
+            modifier = Modifier
+              .size(36.dp)
+              .focusable(interactionSource = prevInteraction)
+              .testTag("btn_scroll_prev_${portal.id}")
+          ) {
+            Box(contentAlignment = Alignment.Center) {
+              Icon(
+                imageVector = AppIcons.ChevronRight,
+                contentDescription = "السابق",
+                tint = if (isPrevFocused) AppColors.Accent else AppColors.TextPrimary,
+                modifier = Modifier.size(18.dp)
+              )
+            }
+          }
+
+          val nextInteraction = remember { MutableInteractionSource() }
+          val isNextFocused by nextInteraction.collectIsFocusedAsState()
+          Surface(
+            onClick = {
+              portalRowScope.launch {
+                runCatching {
+                  portalRowState.animateScrollToItem(
+                    (portalRowState.firstVisibleItemIndex + 4).coerceAtMost((results.size - 1).coerceAtLeast(0))
+                  )
+                }
+              }
+            },
+            interactionSource = nextInteraction,
+            color = AppColors.SurfaceAlt,
+            shape = AppRadius.ButtonShape,
+            border = BorderStroke(
+              width = if (isNextFocused) 2.dp else 1.dp,
+              color = if (isNextFocused) AppColors.AccentFocus else AppColors.Border
+            ),
+            modifier = Modifier
+              .size(36.dp)
+              .focusable(interactionSource = nextInteraction)
+              .testTag("btn_scroll_next_${portal.id}")
+          ) {
+            Box(contentAlignment = Alignment.Center) {
+              Icon(
+                imageVector = AppIcons.ChevronLeft,
+                contentDescription = "التالي",
+                tint = if (isNextFocused) AppColors.Accent else AppColors.TextPrimary,
+                modifier = Modifier.size(18.dp)
+              )
+            }
+          }
+        }
+      }
     }
 
     if (isPortalSearching && results.isEmpty()) {
-      AppCardContainer {
-        AppStatusState(
-          message = "جاري البحث في ${portal.displayNameArabic}...",
-          isLoading = true,
-          testTag = "portal_loading_${portal.id}"
-        )
+      Surface(
+        color = AppColors.Surface,
+        shape = AppRadius.CardShape,
+        border = BorderStroke(1.dp, AppColors.Border),
+        modifier = Modifier
+          .fillMaxWidth()
+          .heightIn(min = 56.dp)
+          .testTag("portal_loading_${portal.id}")
+      ) {
+        Row(
+          modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+          CircularProgressIndicator(
+            color = AppColors.Accent,
+            strokeWidth = 2.dp,
+            modifier = Modifier.size(18.dp)
+          )
+          Text(
+            text = "جاري البحث في ${portal.displayNameArabic}...",
+            color = AppColors.TextSecondary,
+            fontSize = 13.5.sp,
+            fontWeight = FontWeight.Medium
+          )
+        }
       }
     } else if (results.isEmpty()) {
-      val emptyPortalMessage = if (
-        portal == StreamingPortal.AKWAM &&
-        SearchAndSubtitlesService.lastAkwamSearchFetchFailed
-      ) {
-        "تعذر الاتصال بالمصدر حاليا"
-      } else {
-        "لا توجد نتائج"
+      val isFaselFetchFailure = portal == StreamingPortal.FASEL_HD &&
+        !isPortalSearching &&
+        SearchAndSubtitlesService.lastFaselHdFetchFailed
+      val emptyPortalMessage = when {
+        isFaselFetchFailure -> "تعذر الوصول إلى Fasel hd — اضغط لإعادة المحاولة"
+        portal == StreamingPortal.AKWAM && SearchAndSubtitlesService.lastAkwamSearchFetchFailed -> "تعذر الاتصال بالمصدر حاليا"
+        else -> "لا توجد نتائج في ${portal.displayNameArabic}"
       }
-      AppCardContainer {
-        AppStatusState(
-          message = emptyPortalMessage,
-          icon = AppIcons.Search,
-          actionLabel = if (spellingSuggestion != null && onSearchSuggestion != null) {
-            "بحث عن: $spellingSuggestion"
-          } else null,
-          onAction = if (spellingSuggestion != null && onSearchSuggestion != null) {
-            ({ onSearchSuggestion(spellingSuggestion) })
-          } else null,
-          testTag = "portal_empty_${portal.id}"
-        )
+      Surface(
+        color = AppColors.Surface,
+        shape = AppRadius.CardShape,
+        border = BorderStroke(1.dp, AppColors.Border),
+        modifier = Modifier
+          .fillMaxWidth()
+          .heightIn(min = 56.dp)
+          .testTag("portal_empty_${portal.id}")
+      ) {
+        Row(
+          modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 56.dp)
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+          Row(
+            modifier = Modifier.weight(1f),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+          ) {
+            Icon(
+              imageVector = AppIcons.Search,
+              contentDescription = null,
+              tint = AppColors.TextSecondary,
+              modifier = Modifier.size(18.dp)
+            )
+            Text(
+              text = emptyPortalMessage,
+              color = AppColors.TextSecondary,
+              fontSize = 13.5.sp,
+              fontWeight = FontWeight.Medium,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis
+            )
+          }
+
+          if (isFaselFetchFailure && onRetryPortalSearch != null) {
+            val retryInteraction = remember { MutableInteractionSource() }
+            val isRetryFocused by retryInteraction.collectIsFocusedAsState()
+            Surface(
+              onClick = onRetryPortalSearch,
+              interactionSource = retryInteraction,
+              color = if (isRetryFocused) AppColors.Accent else AppColors.AccentSubtle,
+              shape = AppRadius.ButtonShape,
+              border = BorderStroke(
+                width = if (isRetryFocused) 2.dp else 1.dp,
+                color = if (isRetryFocused) AppColors.AccentFocus else AppColors.Accent
+              ),
+              modifier = Modifier
+                .heightIn(min = 36.dp)
+                .focusable(interactionSource = retryInteraction)
+                .testTag("btn_retry_faselhd_search")
+            ) {
+              Row(
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+              ) {
+                Icon(
+                  imageVector = AppIcons.Refresh,
+                  contentDescription = null,
+                  tint = if (isRetryFocused) AppColors.OnAccent else AppColors.Accent,
+                  modifier = Modifier.size(15.dp)
+                )
+                Text(
+                  text = "إعادة المحاولة",
+                  color = if (isRetryFocused) AppColors.OnAccent else AppColors.Accent,
+                  fontSize = 12.5.sp,
+                  fontWeight = FontWeight.Bold
+                )
+              }
+            }
+          }
+        }
+      }
+    } else if (results.size <= 8) {
+      FlowRow(
+        modifier = Modifier
+          .fillMaxWidth()
+          .padding(horizontal = 20.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+      ) {
+        results.forEach { item ->
+          UniformPosterCard(
+            title = item.title,
+            posterUrl = item.posterUrl,
+            cornerChipText = item.rating.toWesternDigits(),
+            rowHeaderTitle = portal.displayNameArabic,
+            rankNumber = null,
+            cardWidth = posterWidth,
+            onClick = { onItemClick(item) },
+            onLongClick = onItemLongClick?.let { cb -> { cb(item) } },
+            testTag = "result_card_${item.id}"
+          )
+        }
       }
     } else {
-      val portalRowState = rememberLazyListState()
-      val portalRowScope = rememberCoroutineScope()
       val portalIsRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
       val portalDragSlopPx = with(LocalDensity.current) { 8.dp.toPx() }
       LazyRow(
@@ -1955,7 +2372,8 @@ fun PortalResultsSection(
           UniformPosterCard(
             title = item.title,
             posterUrl = item.posterUrl,
-            cornerChipText = item.rating.ifBlank { item.year }.toWesternDigits(),
+            cornerChipText = item.rating.toWesternDigits(),
+            rowHeaderTitle = portal.displayNameArabic,
             rankNumber = null,
             cardWidth = posterWidth,
             onClick = { onItemClick(item) },

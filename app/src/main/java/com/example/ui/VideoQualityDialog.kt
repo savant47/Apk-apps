@@ -33,6 +33,7 @@ data class VideoQualityOption(
 @Composable
 fun VideoQualityDialog(
   currentQuality: String = TvPreferencesRepository.QUALITY_LOWEST,
+  detectedHeights: List<Int> = emptyList(),
   onSelectQuality: (qualityId: String, qualityLabel: String) -> Unit,
   onDismiss: () -> Unit
 ) {
@@ -40,65 +41,54 @@ fun VideoQualityDialog(
     mutableStateOf(TvPreferencesRepository.normalizeQualityId(currentQuality))
   }
 
-  val options = remember {
-    listOf(
-      VideoQualityOption(
-        id = TvPreferencesRepository.QUALITY_LOWEST,
-        title = "توفير الباقة",
-        subtitle = "أقل دقة متاحة (240p - 480p)",
-        badge = "توفير",
-        icon = AppIcons.Zap,
-        color = AppColors.Accent
-      ),
-      VideoQualityOption(
-        id = TvPreferencesRepository.QUALITY_AUTO,
-        title = "تلقائي",
-        subtitle = "حسب سرعة الإنترنت",
-        badge = "Auto",
-        icon = AppIcons.Sliders,
-        color = AppColors.Accent
-      ),
-      VideoQualityOption(
-        id = "1080",
-        title = "1080p فائقة",
-        subtitle = "أعلى وضوح",
-        badge = "FHD",
-        icon = AppIcons.Gauge,
-        color = AppColors.Accent
-      ),
-      VideoQualityOption(
-        id = "720",
-        title = "720p عالية",
-        subtitle = "وضوح وسرعة متوازنة",
-        badge = "HD",
-        icon = AppIcons.Gauge,
-        color = AppColors.Accent
-      ),
-      VideoQualityOption(
-        id = "480",
-        title = "480p متوسطة",
-        subtitle = "تشغيل سلس بدون تقطيع",
-        badge = "SD",
-        icon = AppIcons.Gauge,
-        color = AppColors.Accent
-      ),
-      VideoQualityOption(
-        id = "360",
-        title = "360p موفرة",
-        subtitle = "استهلاك بيانات قليل",
-        badge = "360p",
-        icon = AppIcons.Zap,
-        color = AppColors.Accent
-      ),
-      VideoQualityOption(
-        id = "240",
-        title = "240p اقتصادية",
-        subtitle = "للشبكات الضعيفة",
-        badge = "240p",
-        icon = AppIcons.Zap,
-        color = AppColors.Accent
+  val options = remember(detectedHeights) {
+    val heightsToRender = if (detectedHeights.isNotEmpty()) {
+      detectedHeights.filter { it > 0 }.distinct().sortedDescending()
+    } else {
+      listOf(1080, 720, 480, 360, 240)
+    }
+    buildList {
+      add(
+        VideoQualityOption(
+          id = TvPreferencesRepository.QUALITY_AUTO,
+          title = "تلقائي",
+          subtitle = "حسب سرعة الإنترنت",
+          badge = "Auto",
+          icon = AppIcons.Sliders,
+          color = AppColors.Accent
+        )
       )
-    )
+      for (h in heightsToRender) {
+        val (titleText, subtitleText, badgeText) = when {
+          h >= 1080 -> Triple("${h}p فائقة", "أعلى وضوح", "FHD")
+          h >= 720 -> Triple("${h}p عالية", "وضوح وسرعة متوازنة", "HD")
+          h >= 480 -> Triple("${h}p متوسطة", "تشغيل سلس بدون تقطيع", "SD")
+          h >= 360 -> Triple("${h}p موفرة", "استهلاك بيانات قليل", "${h}p")
+          else -> Triple("${h}p اقتصادية", "للشبكات الضعيفة", "${h}p")
+        }
+        val iconVec = if (h >= 480) AppIcons.Gauge else AppIcons.Zap
+        add(
+          VideoQualityOption(
+            id = h.toString(),
+            title = titleText,
+            subtitle = subtitleText,
+            badge = badgeText,
+            icon = iconVec,
+            color = AppColors.Accent
+          )
+        )
+      }
+      add(
+        VideoQualityOption(
+          id = TvPreferencesRepository.QUALITY_LOWEST,
+          title = "توفير الباقة",
+          subtitle = "أقل دقة متاحة (240p - 480p)",
+          badge = "توفير",
+          icon = AppIcons.Zap,
+          color = AppColors.Accent
+        )
+      )
+    }
   }
 
   AppBottomSheetContainer(

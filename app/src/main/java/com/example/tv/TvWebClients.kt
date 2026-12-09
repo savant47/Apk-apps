@@ -1527,9 +1527,6 @@ class TvWebViewClient(
 
             var vids = document.querySelectorAll('video');
             vids.forEach(function(v) {
-              if (v.videoHeight && v.videoHeight >= 144) {
-                addQ(v.videoHeight);
-              }
               var sources = v.querySelectorAll('source');
               sources.forEach(function(s) {
                 var sz = s.getAttribute('size') || s.getAttribute('label') || s.getAttribute('res') || '';

@@ -214,6 +214,7 @@ fun NativeTvExoPlayer(
   onOpenSubtitles: () -> Unit = {},
   onOpenDiagnostics: () -> Unit = {},
   onQualitiesDetected: (List<VideoQualityOption>) -> Unit = {},
+  onQualityUnavailable: (requestedHeight: Int, actualHeight: Int) -> Unit = { _, _ -> },
   audioBoostPercent: Int = 100,
   onAudioBoostChanged: (Int) -> Unit = {},
   isCurrentEpisodeWatched: Boolean = false,
@@ -243,6 +244,7 @@ fun NativeTvExoPlayer(
   val latestOnClearPlaybackProgress by rememberUpdatedState(onClearPlaybackProgress)
   val latestOnAutoMarkWatched by rememberUpdatedState(onAutoMarkWatched)
   val latestOnScrobbleEvent by rememberUpdatedState(onScrobbleEvent)
+  val latestOnQualityUnavailable by rememberUpdatedState(onQualityUnavailable)
 
   var currentAudioBoostPercent by remember { mutableIntStateOf(CleanAudioBoostMath.clampBoostPercent(audioBoostPercent)) }
   var preMuteAudioBoostPercent by remember {
@@ -416,12 +418,16 @@ fun NativeTvExoPlayer(
           }
           builder
             .setForceLowestBitrate(false)
+            .setAllowVideoMixedMimeTypeAdaptiveness(false)
+            .setAllowVideoNonSeamlessAdaptiveness(false)
             .setMaxVideoSize(maxWidth, targetHeight + 45)
             .setMinVideoSize(0, 0)
             .setMaxVideoBitrate(Int.MAX_VALUE)
         } else {
           builder
             .setForceLowestBitrate(true)
+            .setAllowVideoMixedMimeTypeAdaptiveness(false)
+            .setAllowVideoNonSeamlessAdaptiveness(false)
             .setMaxVideoSize(854, 480)
             .setMinVideoSize(0, 0)
             .setMaxVideoBitrate(1_200_000)
@@ -773,8 +779,10 @@ fun NativeTvExoPlayer(
         }
         paramsBuilder
           .setForceLowestBitrate(true)
+          .setAllowVideoMixedMimeTypeAdaptiveness(false)
+          .setAllowVideoNonSeamlessAdaptiveness(false)
+          .setMinVideoSize(0, (minHeight - 20).coerceAtLeast(0))
           .setMaxVideoSize(Int.MAX_VALUE, minHeight + 20)
-          .setMinVideoSize(0, 0)
       }
       AppDiagnosticsLogger.log(
         "ExoPlayerQuality",
@@ -817,8 +825,10 @@ fun NativeTvExoPlayer(
           }
           paramsBuilder
             .setForceLowestBitrate(false)
-            .setMaxVideoSize(Int.MAX_VALUE, bestMatchHeight + 25)
-            .setMinVideoSize(0, 0)
+            .setAllowVideoMixedMimeTypeAdaptiveness(false)
+            .setAllowVideoNonSeamlessAdaptiveness(false)
+            .setMinVideoSize(0, (bestMatchHeight - 30).coerceAtLeast(0))
+            .setMaxVideoSize(Int.MAX_VALUE, bestMatchHeight + 30)
         }
         AppDiagnosticsLogger.log(
           "ExoPlayerQuality",
@@ -826,6 +836,12 @@ fun NativeTvExoPlayer(
         )
       }
     } else {
+      paramsBuilder
+        .setForceLowestBitrate(false)
+        .setAllowVideoMixedMimeTypeAdaptiveness(true)
+        .setAllowVideoNonSeamlessAdaptiveness(true)
+        .clearVideoSizeConstraints()
+        .setMaxVideoBitrate(Int.MAX_VALUE)
       AppDiagnosticsLogger.log("ExoPlayerQuality", "Applied Auto quality selection")
     }
 
@@ -891,6 +907,15 @@ fun NativeTvExoPlayer(
           if (normalizedPref != TvPreferencesRepository.QUALITY_AUTO && lastTrackOverrideSignature != sig) {
             lastTrackOverrideSignature = sig
             applyQualityToTrackSelector(normalizedPref, tracks)
+            val requested = normalizedPref.toIntOrNull()
+            if (requested != null && sorted.none { it in (requested - 30)..(requested + 30) }) {
+              val actual = sorted.filter { it <= requested + 45 }.maxOrNull() ?: sorted.minOrNull() ?: requested
+              latestOnQualityUnavailable(requested, actual)
+              AppDiagnosticsLogger.log(
+                "ExoPlayerQuality",
+                "[QUALITY_UNAVAILABLE] requested=${requested}p actual=${actual}p available=${sorted.joinToString(",")}"
+              )
+            }
           }
         }
       }
@@ -1104,6 +1129,78 @@ fun NativeTvExoPlayer(
     player.addListener(listener)
     onDispose {
       player.removeListener(listener)
+    }
+  }
+
+  // Video Freeze Watchdog (detects audio advancing while video frames stall for >= 6s on Amlogic hardware decoder)
+  // and Silent 10-Minute Non-Video RAM Trim during playback
+  LaunchedEffect(player, videoUrl) {
+    var lastRenderedFrameElapsedMs = android.os.SystemClock.elapsedRealtime()
+    var lastWatchdogRecoveryElapsedMs = 0L
+    var lastCheckedAudioPosMs = -1L
+    val frameTracker = androidx.media3.exoplayer.video.VideoFrameMetadataListener { _, _, _, _ ->
+      lastRenderedFrameElapsedMs = android.os.SystemClock.elapsedRealtime()
+    }
+    try {
+      player.setVideoFrameMetadataListener(frameTracker)
+      while (!isPlayerReleased) {
+        delay(2_000L)
+        if (isPlayerReleased) break
+        val nowElapsed = android.os.SystemClock.elapsedRealtime()
+        val isReadyAndPlaying = try {
+          player.isPlaying && player.playbackState == Player.STATE_READY && !showResumePrompt
+        } catch (_: Throwable) {
+          false
+        }
+        if (isReadyAndPlaying) {
+          val currentPos = try { player.currentPosition.coerceAtLeast(0L) } catch (_: Throwable) { 0L }
+          if (lastCheckedAudioPosMs < 0L) {
+            lastCheckedAudioPosMs = currentPos
+            lastRenderedFrameElapsedMs = nowElapsed
+          } else {
+            val audioDeltaMs = currentPos - lastCheckedAudioPosMs
+            val stallMs = nowElapsed - lastRenderedFrameElapsedMs
+            if (audioDeltaMs > 3_000L && stallMs >= 6_000L && (nowElapsed - lastWatchdogRecoveryElapsedMs >= 20_000L)) {
+              lastWatchdogRecoveryElapsedMs = nowElapsed
+              lastRenderedFrameElapsedMs = nowElapsed
+              lastCheckedAudioPosMs = currentPos
+              val resumePos = player.currentPosition
+              AppDiagnosticsLogger.log(
+                "ExoPlayerQuality",
+                "[VIDEO_FREEZE_RECOVER] posMs=$resumePos stallMs=$stallMs",
+                isError = true
+              )
+              player.stop()
+              player.prepare()
+              player.seekTo(resumePos)
+              player.playWhenReady = true
+            } else if (stallMs < 2_500L || audioDeltaMs < 0L) {
+              lastCheckedAudioPosMs = currentPos
+            }
+          }
+        } else {
+          lastCheckedAudioPosMs = -1L
+          lastRenderedFrameElapsedMs = nowElapsed
+        }
+      }
+    } catch (_: Throwable) {
+    } finally {
+      try {
+        player.clearVideoFrameMetadataListener(frameTracker)
+      } catch (_: Throwable) {}
+    }
+  }
+
+  LaunchedEffect(player, videoUrl, context) {
+    while (!isPlayerReleased) {
+      delay(10 * 60_000L)
+      if (!isPlayerReleased) {
+        try {
+          coil.Coil.imageLoader(context).memoryCache?.clear()
+        } catch (_: Throwable) {}
+        AppDiagnosticsLogger.trimInMemoryLogs(30)
+        AppDiagnosticsLogger.log("LowRamGuard", "[PERIODIC_RAM_TRIM] 10m")
+      }
     }
   }
 
@@ -1952,6 +2049,7 @@ fun NativeTvExoPlayer(
         if (onOpenEpisodesSheet != null) add("episodes")
         if (hasNextEpisode) add("next_episode")
         add("volume_icon")
+        add("subtitles")
         add("settings")
       }
     }
@@ -2204,7 +2302,23 @@ fun NativeTvExoPlayer(
                   }
                 }
 
-                // 6. Settings Gear button (36.dp capsule + 20.dp rounded icon)
+                // 6. Quick Subtitles CC button right next to Speaker/Volume button (36.dp capsule + CC label)
+                PlayerToolbarCapsuleButton(
+                  icon = AppIcons.Subtitles,
+                  label = "CC",
+                  contentDescription = "الترجمة (CC)",
+                  isActive = activeSubtitle != null,
+                  onClick = {
+                    controllerAutoHideResetNonce += 1
+                    showBottomVolumePopover = false
+                    showQuickAudioPanel = false
+                    showGearSettingsMenu = false
+                    onOpenSubtitles()
+                  },
+                  testTag = "btn_player_top_subtitles"
+                )
+
+                // 7. Settings Gear button (36.dp capsule + 20.dp rounded icon)
                 PlayerToolbarCapsuleButton(
                   icon = AppIcons.Settings,
                   contentDescription = "إعدادات المشغل",

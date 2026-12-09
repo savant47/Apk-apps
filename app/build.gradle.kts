@@ -16,8 +16,8 @@ android {
     targetSdk = 36
     val envVersionCode = System.getenv("APP_VERSION_CODE")?.trim()?.toIntOrNull()
     val envVersionName = System.getenv("APP_VERSION_NAME")?.trim()?.takeIf { it.isNotBlank() }
-    versionCode = envVersionCode ?: 193
-    versionName = envVersionName ?: "1.0.193"
+    versionCode = envVersionCode ?: 195
+    versionName = envVersionName ?: "1.0.195"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }

@@ -10,7 +10,7 @@ data class SearchResultItem(
   val year: String = "",
   val quality: String = "1080p Web-DL",
   val description: String = "",
-  val rating: String = "8.2"
+  val rating: String = ""
 )
 
 data class CatalogMediaItem(
@@ -19,7 +19,7 @@ data class CatalogMediaItem(
   val searchTitle: String = title,
   val posterUrl: String,
   val backdropUrl: String = posterUrl,
-  val rating: String = "8.4",
+  val rating: String = "",
   val year: String = "2025",
   val genre: String = "Drama • Action",
   val overview: String = "",

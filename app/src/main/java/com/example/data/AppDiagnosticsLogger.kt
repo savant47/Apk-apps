@@ -474,6 +474,40 @@ object AppDiagnosticsLogger {
       val sanitizedBytes = sanitizeAndTrimForPasteRs(reportText, maxUtf8Bytes = 64 * 1024)
       val cleanLogText = maskSensitiveLogData(String(sanitizedBytes, Charsets.UTF_8))
 
+      // Primary endpoint: dpaste.com API v2 (fast, reliable on Android 7 / SDK 25)
+      try {
+        val dpasteComForm = FormBody.Builder()
+          .add("content", cleanLogText)
+          .add("syntax", "text")
+          .add("expiry_days", "1")
+          .build()
+
+        val dpasteComReq = Request.Builder()
+          .url("https://dpaste.com/api/v2/")
+          .post(dpasteComForm)
+          .header("User-Agent", "curl/8.0")
+          .header("Accept", "text/plain, */*")
+          .build()
+
+        logUploadHttpClient.newCall(dpasteComReq).execute().use { response ->
+          lastStatusCode = response.code
+          val bodyText = response.body?.string()?.trim().orEmpty()
+          val pasteUrl = bodyText.lineSequence()
+            .map { it.trim().trim('"') }
+            .firstOrNull { it.startsWith("https://dpaste.com/") || it.startsWith("http://dpaste.com/") }
+            ?: response.header("Location")?.trim()?.takeIf { it.startsWith("http") }
+
+          if (response.isSuccessful && !pasteUrl.isNullOrBlank()) {
+            val rawTxtUrl = if (pasteUrl.endsWith(".txt")) pasteUrl else "${pasteUrl.trimEnd('/')}.txt"
+            log("LogExport", "Uploaded log to dpaste.com (HTTP $lastStatusCode): $rawTxtUrl")
+            return@withContext Result.success(rawTxtUrl)
+          }
+        }
+      } catch (_: Exception) {
+        // Fall through to secondary endpoint
+      }
+
+      // Secondary fallback: dpaste.org API
       val multipartBody = MultipartBody.Builder()
         .setType(MultipartBody.FORM)
         .addFormDataPart("content", cleanLogText)
@@ -501,12 +535,12 @@ object AppDiagnosticsLogger {
           return@withContext Result.success(dpasteUrl)
         }
 
-        log("LogExport", "dpaste.org upload failed -> HTTP $lastStatusCode", isError = true)
+        log("LogExport", "Log upload failed -> HTTP $lastStatusCode", isError = true)
         return@withContext Result.failure(Exception("HTTP $lastStatusCode"))
       }
     } catch (_: Exception) {
       val codeLabel = if (lastStatusCode > 0) "HTTP $lastStatusCode" else "HTTP 0"
-      log("LogExport", "dpaste.org upload error -> $codeLabel", isError = true)
+      log("LogExport", "Log upload error -> $codeLabel", isError = true)
       Result.failure(Exception(codeLabel))
     }
   }

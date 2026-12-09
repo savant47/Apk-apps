@@ -909,7 +909,8 @@ fun PlayerToolbarCapsuleButton(
 
   Row(
     modifier = modifier
-      .height(36.dp)
+      .heightIn(min = 36.dp)
+      .widthIn(min = 36.dp)
       .clip(AppRadius.CapsuleShape)
       .background(bgColor, AppRadius.CapsuleShape)
       .border(borderWidth, borderColor, AppRadius.CapsuleShape)
@@ -920,24 +921,25 @@ fun PlayerToolbarCapsuleButton(
         onClick = onClick
       )
       .focusable(enabled = enabled, interactionSource = interactionSource)
-      .padding(horizontal = if (!label.isNullOrBlank() || !badgeText.isNullOrBlank()) 10.dp else 8.dp)
+      .padding(horizontal = if (!label.isNullOrBlank() || !badgeText.isNullOrBlank()) 9.dp else 8.dp)
       .then(if (testTag != null) Modifier.testTag(testTag) else Modifier),
     verticalAlignment = Alignment.CenterVertically,
-    horizontalArrangement = Arrangement.spacedBy(5.dp)
+    horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally)
   ) {
     Icon(
       imageVector = icon,
       contentDescription = contentDescription,
       tint = resolvedTint,
-      modifier = Modifier.size(20.dp)
+      modifier = Modifier.size(19.dp)
     )
     if (!label.isNullOrBlank()) {
       Text(
         text = label.toWesternDigits(),
-        color = if (isFocused || isActive) AppColors.TextPrimary else AppColors.TextSecondary,
+        color = if (isFocused || isActive) AppColors.Accent else AppColors.TextPrimary,
         fontSize = 11.5.sp,
-        fontWeight = FontWeight.SemiBold,
-        maxLines = 1
+        fontWeight = FontWeight.Bold,
+        maxLines = 1,
+        softWrap = false
       )
     }
     if (!badgeText.isNullOrBlank()) {
@@ -946,7 +948,8 @@ fun PlayerToolbarCapsuleButton(
         color = AppColors.Accent,
         fontSize = 10.5.sp,
         fontWeight = FontWeight.Bold,
-        maxLines = 1
+        maxLines = 1,
+        softWrap = false
       )
     }
   }

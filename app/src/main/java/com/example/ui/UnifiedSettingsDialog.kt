@@ -329,6 +329,12 @@ fun UnifiedSettingsDialog(
             // =================================================================
             // GROUP 1: العرض
             // =================================================================
+            val currentQuality by repository.preferredQualityFlow.collectAsState()
+            val qualitySubtitle = when (currentQuality.lowercase()) {
+              TvPreferencesRepository.QUALITY_LOWEST -> "الحالي: توفير الباقة (أقل جودة متاحة)"
+              TvPreferencesRepository.QUALITY_AUTO -> "الحالي: تلقائي"
+              else -> "الحالي: ${currentQuality}p"
+            }
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
               AppGroupLabel(text = "العرض", modifier = Modifier.padding(horizontal = 4.dp))
               AppCardContainer {
@@ -348,6 +354,21 @@ fun UnifiedSettingsDialog(
                   subtitle = if (controlMode == ControlMode.VIRTUAL_MOUSE) "الماوس الافتراضي" else "أسهم التنقل (D-Pad)",
                   onClick = onToggleControlMode,
                   testTag = "settings_row_control_mode"
+                )
+                AppListRow(
+                  icon = AppIcons.Sliders,
+                  title = "جودة الفيديو الافتراضية",
+                  subtitle = qualitySubtitle,
+                  onClick = {
+                    val nextQuality = when (currentQuality.lowercase()) {
+                      TvPreferencesRepository.QUALITY_LOWEST -> TvPreferencesRepository.QUALITY_AUTO
+                      TvPreferencesRepository.QUALITY_AUTO -> "720"
+                      "720" -> "1080"
+                      else -> TvPreferencesRepository.QUALITY_LOWEST
+                    }
+                    repository.setPreferredQuality(nextQuality)
+                  },
+                  testTag = "settings_row_video_quality"
                 )
                 AppListRow(
                   icon = AppIcons.Zap,

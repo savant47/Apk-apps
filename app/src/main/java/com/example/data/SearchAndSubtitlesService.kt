@@ -291,6 +291,27 @@ class SearchAndSubtitlesService {
       urlLower.contains("challenge")
   }
 
+  @Volatile
+  private var loggedFaselWebViewInfo = false
+
+  private fun logFaselWebViewInfoOnce(context: Context) {
+    if (loggedFaselWebViewInfo) return
+    loggedFaselWebViewInfo = true
+    val pkg = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+      try { android.webkit.WebView.getCurrentWebViewPackage() } catch (_: Throwable) { null }
+    } else {
+      listOf("com.google.android.webview", "com.android.webview", "com.android.chrome")
+        .firstNotNullOfOrNull { name ->
+          try { context.packageManager.getPackageInfo(name, 0) } catch (_: Throwable) { null }
+        }
+    }
+    val defaultUa = try { android.webkit.WebSettings.getDefaultUserAgent(context) } catch (_: Throwable) { "unknown" }
+    AppDiagnosticsLogger.log(
+      "FaselHD",
+      "[WEBVIEW_INFO] pkg=${pkg?.packageName ?: "unknown"} ver=${pkg?.versionName ?: "unknown"} sdk=${android.os.Build.VERSION.SDK_INT} defaultUA=$defaultUa"
+    )
+  }
+
   private suspend fun fetchRenderedHtmlViaHeadlessWebView(
     targetUrl: String,
     refererUrl: String = "",
@@ -301,12 +322,14 @@ class SearchAndSubtitlesService {
       ensureHeadlessMemoryTrimObserver()
       var pageFinished = false
       var rendererGone = false
-      var challengeAborted = false
       var latestHtml = ""
-      val isSdk25OrLower = android.os.Build.VERSION.SDK_INT <= android.os.Build.VERSION_CODES.N_MR1
       try {
         com.example.AppRuntimeMemoryGuard.hasWebViewBeenCreated = true
         val webViewUa = resolveFaselHdUserAgent(appCtx)
+        AppDiagnosticsLogger.log(
+          "FaselHD",
+          "[FASEL_UA] webview=$webViewUa okhttp=$FASEL_HD_FIXED_USER_AGENT same=${webViewUa == FASEL_HD_FIXED_USER_AGENT}"
+        )
         val wv = sharedHeadlessWebView ?: android.webkit.WebView(appCtx).also { created ->
           created.setLayerType(android.view.View.LAYER_TYPE_SOFTWARE, null)
           if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
@@ -333,7 +356,6 @@ class SearchAndSubtitlesService {
           sharedHeadlessWebView = created
         }
 
-        // Attach WebChromeClient on EVERY call so onConsoleMessage monitors Cloudflare CSP script blocks live
         wv.webChromeClient = object : android.webkit.WebChromeClient() {
           override fun onCreateWindow(
             view: android.webkit.WebView?,
@@ -344,19 +366,8 @@ class SearchAndSubtitlesService {
 
           override fun onConsoleMessage(consoleMessage: android.webkit.ConsoleMessage?): Boolean {
             val msg = consoleMessage?.message().orEmpty()
-            if (!challengeAborted &&
-              msg.contains("Refused to load the script", ignoreCase = true) &&
-              msg.contains("cdn-cgi/challenge-platform", ignoreCase = true)
-            ) {
-              challengeAborted = true
-              lastHeadlessChallengeAborted = true
-              val reason = "csp_script_blocked: ${msg.take(160)}"
-              AppDiagnosticsLogger.log(
-                "FaselHD",
-                "[FASEL_CHALLENGE_ABORT] reason=$reason url=${maskUrl(targetUrl)}",
-                isError = true
-              )
-              destroySharedHeadlessWebViewSafely()
+            if (msg.isNotBlank()) {
+              AppDiagnosticsLogger.log("FaselHD", "[CONSOLE] ${msg.take(160)}")
             }
             return true
           }
@@ -492,13 +503,32 @@ class SearchAndSubtitlesService {
         if (refererUrl.isNotBlank()) {
           headers["Referer"] = normalizeHttpUrlForFetch(refererUrl)
         }
+        val initialCookieSnapshot = try {
+          android.webkit.CookieManager.getInstance().getCookie("https://www.faselhd.cc")?.trim().orEmpty()
+        } catch (_: Throwable) { "" }
+        var newlyAcquiredClearanceAtMs = 0L
+        var reloadedAfterClearance = false
+
         wv.loadUrl(normalizedTargetUrl, headers)
 
         val startMs = System.currentTimeMillis()
-        while (System.currentTimeMillis() - startMs < timeoutMs && !rendererGone && !challengeAborted) {
+        while (System.currentTimeMillis() - startMs < timeoutMs && !rendererGone) {
           kotlinx.coroutines.delay(500L)
-          if (rendererGone || challengeAborted) break
+          if (rendererGone) break
           val activeWv = sharedHeadlessWebView ?: break
+
+          try {
+            val cm = android.webkit.CookieManager.getInstance()
+            val ck = cm.getCookie("https://www.faselhd.cc")?.trim().orEmpty()
+            if (ck.contains("cf_clearance")) {
+              cachedFaselHdCookies = ck
+              persistFaselHdCookieInSharedPrefs(ck)
+              if (newlyAcquiredClearanceAtMs == 0L && ck != initialCookieSnapshot) {
+                newlyAcquiredClearanceAtMs = System.currentTimeMillis()
+              }
+            }
+          } catch (_: Throwable) {}
+
           val snapshot = kotlinx.coroutines.suspendCancellableCoroutine<String> { cont ->
             try {
               activeWv.evaluateJavascript(
@@ -515,7 +545,6 @@ class SearchAndSubtitlesService {
               if (cont.isActive) cont.resumeWith(Result.success(""))
             }
           }
-          if (challengeAborted) break
           if (snapshot.isNotBlank()) {
             val pageTitle = snapshot.substringBefore("|||CF_SPLIT|||", "").lowercase()
             val htmlBody = snapshot.substringAfter("|||CF_SPLIT|||", snapshot)
@@ -543,40 +572,29 @@ class SearchAndSubtitlesService {
               val hasChallengeTitle = pageTitle.contains("just a moment") ||
                 pageTitle.contains("attention required") ||
                 pageTitle.contains("cloudflare") ||
-                pageTitle.contains("access denied")
+                pageTitle.contains("access denied") ||
+                pageTitle.contains("لحظة") ||
+                pageTitle.contains("لحظه") ||
+                pageTitle.contains("انتظار")
               val hasActiveChallengeDom = lower.contains("id=\"challenge-running\"") ||
                 lower.contains("id='challenge-running'") ||
                 lower.contains("id=\"challenge-form\"") ||
                 lower.contains("id='challenge-form'") ||
                 lower.contains("id=\"cf-challenge-running\"") ||
                 lower.contains("id='cf-challenge-running'") ||
+                lower.contains("challenge-error-title") ||
                 lower.contains("window._cf_chl_opt") ||
                 lower.contains("cf-browser-verification") ||
                 lower.contains("checking your browser before accessing") ||
                 lower.contains("checking if the site connection is secure") ||
-                lower.contains("verify you are human")
+                lower.contains("verify you are human") ||
+                lower.contains("التحقق من أنك إنسان") ||
+                lower.contains("مراجعة أمان اتصالك")
               val isCfChallenge = hasChallengeTitle ||
                 hasActiveChallengeDom ||
                 ((lower.contains("/cdn-cgi/challenge-platform") || lower.contains("cf-turnstile")) && !hasContentMarkers)
 
-              // Fast-Fail on Android 7 (SDK <= 25) if stuck on "just a moment..." / Cloudflare challenge for > 6 seconds
-              val elapsedMs = System.currentTimeMillis() - startMs
-              if (isSdk25OrLower && elapsedMs >= 6_000L && (pageTitle.contains("just a moment") || isCfChallenge)) {
-                challengeAborted = true
-                lastHeadlessChallengeAborted = true
-                val reason = "sdk25_just_a_moment_timeout_${elapsedMs}ms (title='$pageTitle')"
-                AppDiagnosticsLogger.log(
-                  "FaselHD",
-                  "[FASEL_CHALLENGE_ABORT] reason=$reason url=${maskUrl(targetUrl)}",
-                  isError = true
-                )
-                destroySharedHeadlessWebViewSafely()
-                break
-              }
-
-              if ((!isCfChallenge && (hasFaselMarkers || (pageFinished && (hasContentMarkers || htmlBody.length > 4000)))) ||
-                (pageFinished && !isCfChallenge && htmlBody.length > 1800)
-              ) {
+              if (!isCfChallenge && (hasFaselMarkers || (pageFinished && hasContentMarkers))) {
                 try {
                   val cm = android.webkit.CookieManager.getInstance()
                   val ck = cm.getCookie("https://www.faselhd.cc")?.trim().orEmpty()
@@ -587,24 +605,57 @@ class SearchAndSubtitlesService {
                 } catch (_: Throwable) {}
                 break
               }
+
+              if (newlyAcquiredClearanceAtMs > 0L &&
+                !reloadedAfterClearance &&
+                !hasContentMarkers &&
+                (System.currentTimeMillis() - newlyAcquiredClearanceAtMs >= 3_000L)
+              ) {
+                reloadedAfterClearance = true
+                try {
+                  activeWv.loadUrl(normalizedTargetUrl, headers)
+                } catch (_: Throwable) {}
+              }
             }
           }
         }
         try {
           android.webkit.CookieManager.getInstance().flush()
         } catch (_: Throwable) {}
-        if (challengeAborted) "" else latestHtml
+        latestHtml
       } catch (e: Throwable) {
         AppDiagnosticsLogger.log("HeadlessWebView", "Headless fetch failed for ${maskUrl(targetUrl)}: ${e.message}")
-        if (challengeAborted) "" else latestHtml
+        latestHtml
       } finally {
-        if (!rendererGone && !challengeAborted) {
+        if (!rendererGone) {
           try {
             sharedHeadlessWebView?.stopLoading()
           } catch (_: Throwable) {}
         }
       }
     }
+  }
+
+  private suspend fun fetchFaselHdRenderedHtmlWithRetry(
+    targetUrl: String,
+    refererUrl: String,
+    attempts: Int = 2
+  ): String {
+    for (attempt in 1..attempts) {
+      val result = fetchRenderedHtmlViaHeadlessWebView(
+        targetUrl = targetUrl,
+        refererUrl = refererUrl,
+        timeoutMs = 25_000L
+      )
+      if (result.isNotBlank() && !isFaselHdChallengeHtml(200, result)) {
+        return result
+      }
+      if (attempt < attempts) {
+        AppDiagnosticsLogger.log("FaselHD", "[FASEL_HEADLESS_RETRY] attempt=$attempt")
+        destroySharedHeadlessWebViewSafely()
+      }
+    }
+    return ""
   }
 
   // Pre-compiled patterns for fast zero-allocation scraping loops
@@ -979,6 +1030,62 @@ class SearchAndSubtitlesService {
     }
   }
 
+  private val tmdbRatingCache = java.util.concurrent.ConcurrentHashMap<String, String>()
+
+  private suspend fun enrichRatingsFromTmdb(
+    items: List<SearchResultItem>
+  ): List<SearchResultItem> = withContext(Dispatchers.IO) {
+    var lookups = 0
+    items.map { item ->
+      if (item.rating.isNotBlank()) return@map item
+      val cleanTitle = formatStandardizedEpisodeInfo(
+        seriesTitle = "",
+        pageTitle = item.title,
+        lastSearchQuery = "",
+        watchPageUrl = item.url,
+        embedUrl = "",
+        serverName = "",
+        isSeriesHint = false,
+        selectedSeasonHint = 0,
+        currentEpisodeHint = 0
+      ).cleanTitle.trim()
+      if (cleanTitle.length < 2) return@map item
+      val cacheKey = "${cleanTitle.lowercase()}_${item.year}"
+      val cached = tmdbRatingCache[cacheKey]
+      if (cached != null) {
+        return@map if (cached.isNotBlank()) item.copy(rating = cached) else item
+      }
+      if (lookups >= 12) return@map item
+      lookups++
+      val fetched = try {
+        val encoded = URLEncoder.encode(cleanTitle, "UTF-8")
+        val url = "https://api.themoviedb.org/3/search/multi?api_key=$tmdbKey&query=$encoded&include_adult=false&language=en-US"
+        val req = Request.Builder().url(url).header("User-Agent", desktopUserAgent).build()
+        fastManifestClient.newCall(req).execute().use { resp ->
+          val body = resp.body?.string().orEmpty()
+          val arr = if (body.isNotBlank()) JSONObject(body).optJSONArray("results") else null
+          var best = ""
+          if (arr != null) {
+            for (i in 0 until minOf(arr.length(), 4)) {
+              val obj = arr.optJSONObject(i) ?: continue
+              val mt = obj.optString("media_type")
+              if (mt != "movie" && mt != "tv") continue
+              val vote = obj.optDouble("vote_average", 0.0)
+              val count = obj.optInt("vote_count", 0)
+              if (vote > 0.0 && count >= 15) {
+                best = String.format(java.util.Locale.US, "%.1f", vote)
+                break
+              }
+            }
+          }
+          best
+        }
+      } catch (_: Exception) { "" }
+      tmdbRatingCache[cacheKey] = fetched
+      if (fetched.isNotBlank()) item.copy(rating = fetched) else item
+    }
+  }
+
   /**
    * Progressive Non-Blocking Search across all active portals in parallel on Dispatchers.IO.
    * Invokes [onPortalCompleted] immediately as each source finishes without waiting for slower sources.
@@ -1011,6 +1118,26 @@ class SearchAndSubtitlesService {
     for (portal in activePortals) {
       orderedResults[portal] = resultStore[portal].orEmpty()
     }
+
+    val flatItems = orderedResults.values.flatten()
+    if (flatItems.isNotEmpty()) {
+      val enrichedById = enrichRatingsFromTmdb(flatItems).associateBy { it.id }
+      for (portal in activePortals) {
+        val currentList = orderedResults[portal].orEmpty()
+        if (currentList.isEmpty()) continue
+        var changed = false
+        val enrichedList = currentList.map { item ->
+          val updated = enrichedById[item.id] ?: item
+          if (updated != item) changed = true
+          updated
+        }
+        if (changed) {
+          orderedResults[portal] = enrichedList
+          onPortalCompleted(portal, enrichedList)
+        }
+      }
+    }
+
     orderedResults
   }
 
@@ -1106,7 +1233,7 @@ class SearchAndSubtitlesService {
                       type = if (isSeries) "مسلسل (لاروزا)" else "فيلم (لاروزا)",
                       quality = if (duration.isNotBlank()) "مدة: $duration" else "HD 1080p",
                       year = "2024",
-                      rating = "8.3"
+                      rating = ""
                     )
                   )
                   count++
@@ -1133,7 +1260,7 @@ class SearchAndSubtitlesService {
         type = "لاروزا (LaRoza)",
         quality = "سيرفرات سريعة HD",
         year = "2025",
-        rating = "8.4"
+        rating = ""
       )
     )
   }
@@ -1209,7 +1336,7 @@ class SearchAndSubtitlesService {
             type = if (isSeries) "مسلسل (توب سينما)" else "فيلم (توب سينما)",
             quality = if (rawTitle.contains("1080", ignoreCase = true)) "1080p Web-DL" else "HD 720p",
             year = Regex("(19|20)[0-9]{2}").find(rawTitle)?.value ?: "2025",
-            rating = "8.5"
+            rating = ""
           )
         )
       }
@@ -1288,7 +1415,9 @@ class SearchAndSubtitlesService {
           val releaseDate = item.optString("release_date", item.optString("first_air_date", ""))
           val year = if (releaseDate.length >= 4) releaseDate.substring(0, 4) else "2024"
           val vote = item.optDouble("vote_average", 0.0)
-          val ratingStr = if (vote > 0) String.format(java.util.Locale.US, "%.1f", vote) else "8.2"
+          val ratingStr = if (vote > 0.0 && item.optInt("vote_count", 0) >= 15) {
+            String.format(java.util.Locale.US, "%.1f", vote)
+          } else ""
 
           val safeSlug = rawTitle.lowercase()
             .replace("[^a-z0-9]+".toRegex(), "-")
@@ -1312,7 +1441,7 @@ class SearchAndSubtitlesService {
               portal = StreamingPortal.WATCH_SERIES,
               posterUrl = posterUrl,
               type = if (isSeries) "مسلسل (WatchSeries)" else "فيلم (WatchSeries)",
-              quality = "⭐ $ratingStr | 1080p",
+              quality = if (ratingStr.isBlank()) "1080p" else "⭐ $ratingStr | 1080p",
               year = year,
               rating = ratingStr
             )
@@ -1338,31 +1467,38 @@ class SearchAndSubtitlesService {
       lower.contains("seasondiv") ||
       lower.contains("epall") ||
       lower.contains("video_player") ||
-      lower.contains("faselhd")
+      lower.contains("movieitem") ||
+      lower.contains("blockitem")
     val hasWordPressOrPortalDom = hasFaselContent ||
       lower.contains("wp-content") ||
       lower.contains("wp-includes") ||
       lower.contains("/episodes/") ||
       lower.contains("/seasons/") ||
       lower.contains("/movies/") ||
-      lower.contains("/series/") ||
-      lower.contains("<h1")
+      lower.contains("/series/")
 
     val hasChallengeTitle = titleLower.contains("just a moment") ||
       titleLower.contains("attention required") ||
       titleLower.contains("cloudflare") ||
       titleLower.contains("access denied") ||
-      titleLower.contains("ddos-guard")
+      titleLower.contains("ddos-guard") ||
+      titleLower.contains("لحظة") ||
+      titleLower.contains("لحظه") ||
+      titleLower.contains("انتظار")
     val hasActiveChallengeDom = lower.contains("id=\"challenge-running\"") ||
       lower.contains("id='challenge-running'") ||
       lower.contains("id=\"challenge-form\"") ||
       lower.contains("id='challenge-form'") ||
       lower.contains("id=\"cf-challenge-running\"") ||
       lower.contains("id='cf-challenge-running'") ||
+      lower.contains("challenge-error-title") ||
       lower.contains("window._cf_chl_opt") ||
       lower.contains("cf-browser-verification") ||
       lower.contains("checking your browser before accessing") ||
-      lower.contains("checking if the site connection is secure")
+      lower.contains("checking if the site connection is secure") ||
+      lower.contains("verify you are human") ||
+      lower.contains("التحقق من أنك إنسان") ||
+      lower.contains("مراجعة أمان اتصالك")
 
     if (hasChallengeTitle || hasActiveChallengeDom) {
       // Only treat as real page if strong FaselHD DOM markers exist AND title isn't a challenge title
@@ -1373,13 +1509,18 @@ class SearchAndSubtitlesService {
         lower.contains("/cdn-cgi/challenge-platform") ||
           lower.contains("cf-turnstile") ||
           lower.contains("just a moment") ||
-          lower.contains("attention required")
+          lower.contains("attention required") ||
+          lower.contains("لحظة واحدة")
       )
     ) {
       return true
     }
 
-    if (hasWordPressOrPortalDom && html.length >= 4000) {
+    if (!hasWordPressOrPortalDom) {
+      return true
+    }
+
+    if (hasWordPressOrPortalDom && html.length >= 2500) {
       return false
     }
 
@@ -1396,6 +1537,12 @@ class SearchAndSubtitlesService {
     val effectiveReferer = normalizeHttpUrlForFetch(refererUrl.ifBlank { "$baseOrigin/" })
     val httpUa = FASEL_HD_FIXED_USER_AGENT
     var needsWebViewFallback = false
+
+    val webViewUa = resolveFaselHdUserAgent(com.example.AppRuntimeMemoryGuard.appContext)
+    AppDiagnosticsLogger.log(
+      "FaselHD",
+      "[FASEL_UA] webview=$webViewUa okhttp=$httpUa same=${webViewUa == httpUa}"
+    )
 
     try {
       val cookieHeader = safeGetWebViewCookie(requestUrl)
@@ -1437,11 +1584,10 @@ class SearchAndSubtitlesService {
     }
 
     if (needsWebViewFallback) {
-      val isSdk25 = android.os.Build.VERSION.SDK_INT <= android.os.Build.VERSION_CODES.N_MR1
-      val renderedHtml = fetchRenderedHtmlViaHeadlessWebView(
+      val renderedHtml = fetchFaselHdRenderedHtmlWithRetry(
         targetUrl = requestUrl,
         refererUrl = effectiveReferer,
-        timeoutMs = if (isSdk25) 7_000L else 22_000L
+        attempts = 2
       )
       if (renderedHtml.isNotBlank() && !isFaselHdChallengeHtml(200, renderedHtml)) {
         return renderedHtml to requestUrl
@@ -1462,200 +1608,38 @@ class SearchAndSubtitlesService {
   private fun buildFaselHdFallbackQueries(query: String): List<String> {
     val clean = query.trim().replace("’", "'").replace("‘", "'")
     val variants = mutableListOf<String>()
+    val withoutPunctuation = clean
+      .replace(Regex("[:\\-–—.,!?/]+"), " ")
+      .replace(whitespaceRegex, " ")
+      .trim()
+    if (withoutPunctuation.isNotBlank() && !withoutPunctuation.equals(clean, ignoreCase = true)) {
+      variants.add(withoutPunctuation)
+    }
     // WordPress title search splits on apostrophes (e.g. "The Devil’s Hour" has "Devil" + "s", not "devils")
-    val withoutPossessive = clean
+    val withoutPossessive = withoutPunctuation
       .replace(Regex("'s\\b", RegexOption.IGNORE_CASE), "")
       .replace(Regex("\\b([a-zA-Z]{4,})s\\b"), "$1")
       .replace(whitespaceRegex, " ")
       .trim()
-    if (withoutPossessive.isNotBlank() && !withoutPossessive.equals(clean, ignoreCase = true)) {
+    if (withoutPossessive.isNotBlank() && !withoutPossessive.equals(withoutPunctuation, ignoreCase = true)) {
       variants.add(withoutPossessive)
     }
     val withoutLeadingThe = withoutPossessive.replace(Regex("^the\\s+", RegexOption.IGNORE_CASE), "").trim()
     if (withoutLeadingThe.isNotBlank() && !withoutLeadingThe.equals(withoutPossessive, ignoreCase = true)) {
       variants.add(withoutLeadingThe)
     }
+    if (clean.contains(":")) {
+      val beforeColon = clean.substringBefore(":").replace(whitespaceRegex, " ").trim()
+      if (beforeColon.length >= 3 && !beforeColon.equals(clean, ignoreCase = true)) {
+        variants.add(beforeColon)
+      }
+    }
     return variants.distinct()
   }
 
-  /**
-   * Fast 5-second OkHttp probe against WordPress REST search endpoint:
-   * `https://www.faselhd.cc/wp-json/wp/v2/search?search=<query>&per_page=10`
-   */
-  private fun tryFaselHdWpRestSearch5s(
-    query: String,
-    baseOrigin: String = "https://www.faselhd.cc"
-  ): List<SearchResultItem> {
-    val results = mutableListOf<SearchResultItem>()
-    val seenUrls = mutableSetOf<String>()
-    try {
-      val encoded = URLEncoder.encode(query.trim(), "UTF-8")
-      val restUrl = "${baseOrigin.trimEnd('/')}/wp-json/wp/v2/search?search=$encoded&per_page=10"
-      val cookieHeader = safeGetWebViewCookie(restUrl).ifBlank { safeGetWebViewCookie("$baseOrigin/") }
-      val reqBuilder = Request.Builder()
-        .url(restUrl)
-        .header("User-Agent", FASEL_HD_FIXED_USER_AGENT)
-        .header("Referer", "${baseOrigin.trimEnd('/')}/")
-        .header("Accept", "application/json,text/plain,*/*")
-        .header("Accept-Language", "ar,en-US;q=0.9,en;q=0.8")
-      if (cookieHeader.isNotBlank()) {
-        reqBuilder.header("Cookie", cookieHeader)
-      }
-      fastManifestClient.newCall(reqBuilder.build()).execute().use { resp ->
-        if (resp.code == 200) {
-          val body = resp.body?.string().orEmpty().trim()
-          if (body.startsWith("[")) {
-            val arr = JSONArray(body)
-            for (i in 0 until arr.length()) {
-              val obj = arr.optJSONObject(i) ?: continue
-              val rawUrl = obj.optString("url", "").trim()
-              if (!rawUrl.startsWith("http") || !seenUrls.add(rawUrl)) continue
-              val rawTitle = cleanHtmlEntities(
-                Jsoup.parse(obj.optString("title", "")).text().trim()
-              )
-              if (rawTitle.isBlank()) continue
-              val decodedHref = try { java.net.URLDecoder.decode(rawUrl, "UTF-8") } catch (_: Exception) { rawUrl }
-              val lowerHref = decodedHref.lowercase()
-              val isSeries = lowerHref.contains("/seasons/") ||
-                lowerHref.contains("/series/") ||
-                lowerHref.contains("/episodes/") ||
-                rawTitle.contains("مسلسل") ||
-                rawTitle.contains("الموسم")
-              val year = Regex("\\b(19|20)\\d{2}\\b").find(rawTitle)?.value.orEmpty()
-              results.add(
-                SearchResultItem(
-                  id = "fasel_wp_${seenUrls.size}_${rawUrl.hashCode()}",
-                  title = rawTitle,
-                  url = rawUrl,
-                  portal = StreamingPortal.FASEL_HD,
-                  posterUrl = "https://images.unsplash.com/photo-1489599849927-2ee91cede3ba?w=400&q=80",
-                  type = if (isSeries) "مسلسل (Fasel hd)" else "فيلم (Fasel hd)",
-                  year = year,
-                  quality = if (isSeries) "مسلسل" else "HD",
-                  rating = "8.2"
-                )
-              )
-            }
-          }
-        }
-      }
-    } catch (_: Exception) {}
-    return results
-  }
-
-  /**
-   * Lightweight Discovery Fallback on Android 7 (SDK <= 25) via OkHttp + Jsoup on DuckDuckGo HTML:
-   * `https://html.duckduckgo.com/html/?q=site:faselhd.cc+<query>`
-   */
-  private fun fetchFaselHdDuckDuckGoSdk25Fallback(query: String): List<SearchResultItem> {
-    val results = mutableListOf<SearchResultItem>()
-    val seenUrls = mutableSetOf<String>()
-    val queryVariants = buildList {
-      add(query.trim())
-      addAll(buildFaselHdFallbackQueries(query))
-    }.filter { it.isNotBlank() }.distinct()
-
-    val searchTemplates = listOf(
-      { q: String -> "https://html.duckduckgo.com/html/?q=" + URLEncoder.encode("$q فاصل إعلاني", "UTF-8") },
-      { q: String -> "https://html.duckduckgo.com/html/?q=" + URLEncoder.encode("faselhd $q", "UTF-8") },
-      { q: String -> "https://lite.duckduckgo.com/lite/?q=" + URLEncoder.encode("faselhd $q فاصل إعلاني", "UTF-8") }
-    )
-
-    for (q in queryVariants.take(2)) {
-      if (results.size >= 8) break
-      for (buildSearchUrl in searchTemplates) {
-        if (results.size >= 10) break
-        try {
-          val targetSearchUrl = buildSearchUrl(q)
-          val req = Request.Builder()
-            .url(targetSearchUrl)
-            .header("User-Agent", FASEL_HD_FIXED_USER_AGENT)
-            .header("Referer", "https://duckduckgo.com/")
-            .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
-            .header("Accept-Language", "ar,en-US;q=0.9,en;q=0.8")
-            .build()
-          fastScraperClient.newCall(req).execute().use { resp ->
-            if (resp.code in 200..299) {
-              val html = resp.body?.string().orEmpty()
-              if (html.isNotBlank()) {
-                val doc = Jsoup.parse(html, targetSearchUrl)
-                val anchors = doc.select("a.result__a, a.result-link, a.result__url, div.result a[href], a[href]")
-                for (a in anchors) {
-                  if (results.size >= 16) break
-                  val rawHref = a.attr("href").trim()
-                  if (rawHref.isBlank()) continue
-                  val unwrappedUrl = when {
-                    rawHref.contains("uddg=") -> {
-                      val encPart = rawHref.substringAfter("uddg=").substringBefore("&")
-                      try { java.net.URLDecoder.decode(encPart, "UTF-8").trim() } catch (_: Exception) { "" }
-                    }
-                    rawHref.startsWith("http") -> rawHref
-                    rawHref.startsWith("//") -> "https:$rawHref"
-                    else -> ""
-                  }
-                  if (!unwrappedUrl.startsWith("http")) continue
-                  val lowerUrl = unwrappedUrl.lowercase()
-                  if (!lowerUrl.contains("faselhd")) continue
-                  if (lowerUrl.contains("?s=") ||
-                    lowerUrl.contains("/tag/") ||
-                    lowerUrl.contains("/category/") ||
-                    lowerUrl.contains("/actor/") ||
-                    lowerUrl.contains("/page/") ||
-                    lowerUrl.contains("duckduckgo.com") ||
-                    Regex("https?://(?:www\\.)?faselhds?\\.[a-z0-9]+/?$").matches(lowerUrl)
-                  ) continue
-
-                  val normalizedUrl = unwrappedUrl
-                    .replace(Regex("https?://(?:www\\.)?faselhds?\\.[a-z0-9]+", RegexOption.IGNORE_CASE), "https://www.faselhd.cc")
-                    .substringBefore("#")
-                    .trim()
-                  if (!seenUrls.add(normalizedUrl)) continue
-
-                  val rawAnchorText = cleanHtmlEntities(a.text().replace(whitespaceRegex, " ").trim())
-                  val cleanedTitle = rawAnchorText
-                    .replace(Regex("\\s*[-|•]\\s*(?:فاصل إعلاني|فاصل اعلاني|FaselHD|Fasel\\s*hd).*$", RegexOption.IGNORE_CASE), "")
-                    .trim()
-                    .ifBlank { TvPreferencesRepository.extractReadableTitleFromWatchUrl(normalizedUrl) }
-                  if (cleanedTitle.isBlank() || TvPreferencesRepository.isGenericPortalOrAppTitle(cleanedTitle)) continue
-
-                  val decodedHref = try { java.net.URLDecoder.decode(normalizedUrl, "UTF-8") } catch (_: Exception) { normalizedUrl }
-                  val decLower = decodedHref.lowercase()
-                  val isSeries = decLower.contains("/seasons/") ||
-                    decLower.contains("/series/") ||
-                    decLower.contains("/episodes/") ||
-                    decLower.contains("/recent_series/") ||
-                    cleanedTitle.contains("مسلسل") ||
-                    cleanedTitle.contains("الموسم") ||
-                    cleanedTitle.contains("حلقة")
-                  val year = Regex("\\b(19|20)\\d{2}\\b").find(cleanedTitle)?.value.orEmpty()
-
-                  results.add(
-                    SearchResultItem(
-                      id = "fasel_ddg_${seenUrls.size}_${normalizedUrl.hashCode()}",
-                      title = cleanedTitle,
-                      url = normalizedUrl,
-                      portal = StreamingPortal.FASEL_HD,
-                      posterUrl = "https://images.unsplash.com/photo-1489599849927-2ee91cede3ba?w=400&q=80",
-                      type = if (isSeries) "مسلسل (Fasel hd)" else "فيلم (Fasel hd)",
-                      year = year,
-                      quality = if (isSeries) "مسلسل" else "HD",
-                      rating = "8.2"
-                    )
-                  )
-                }
-              }
-            }
-          }
-        } catch (e: Exception) {
-          AppDiagnosticsLogger.log("FaselHD", "SDK25 fallback error for '$q': ${e.message}")
-        }
-      }
-    }
-    AppDiagnosticsLogger.log("FaselHD", "[FASEL_SDK25_FALLBACK] count=${results.size}")
-    return results
-  }
-
   private suspend fun searchFaselHd(query: String, mediaType: String? = null): List<SearchResultItem> = withContext(Dispatchers.IO) {
+    com.example.AppRuntimeMemoryGuard.appContext?.let { logFaselWebViewInfoOnce(it) }
+    lastFaselHdFetchFailed = false
     val cleanQuery = query.trim()
     if (cleanQuery.isBlank()) return@withContext emptyList()
 
@@ -1699,7 +1683,7 @@ class SearchAndSubtitlesService {
           rawPoster.startsWith("//") -> "https:$rawPoster"
           rawPoster.startsWith("/") -> resolveRelativeUrl(liveOrigin, rawPoster)
           rawPoster.isNotBlank() -> resolveRelativeUrl(liveOrigin, rawPoster)
-          else -> "https://images.unsplash.com/photo-1489599849927-2ee91cede3ba?w=400&q=80"
+          else -> ""
         }
 
         val qualityText = cleanHtmlEntities(
@@ -1736,15 +1720,27 @@ class SearchAndSubtitlesService {
             year = year,
             quality = qualityText.ifBlank { if (isSeries) "مسلسل" else "HD" },
             description = genresText,
-            rating = rating.ifBlank { "8.2" }
+            rating = rating
           )
         )
       }
     }
 
     try {
-      val searchUrl = "${baseOrigin.trimEnd('/')}/?s=${URLEncoder.encode(cleanQuery, "UTF-8")}"
+      // Strip colons/dashes attached to words (e.g. "Dexter: Resurrection" -> "Dexter Resurrection")
+      // so WordPress SQL LIKE '%word%' matches FaselHD titles stored without colons.
+      val primaryWpQuery = cleanQuery
+        .replace(Regex("[:\\-–—]+"), " ")
+        .replace(whitespaceRegex, " ")
+        .trim()
+        .ifBlank { cleanQuery }
+      val searchUrl = "${baseOrigin.trimEnd('/')}/?s=${URLEncoder.encode(primaryWpQuery, "UTF-8")}"
       val cookieHeader = safeGetWebViewCookie(searchUrl).ifBlank { safeGetWebViewCookie("$baseOrigin/") }
+      val webViewUa = resolveFaselHdUserAgent(com.example.AppRuntimeMemoryGuard.appContext)
+      AppDiagnosticsLogger.log(
+        "FaselHD",
+        "[FASEL_UA] webview=$webViewUa okhttp=$FASEL_HD_FIXED_USER_AGENT same=${webViewUa == FASEL_HD_FIXED_USER_AGENT}"
+      )
 
       // Step 2a: Lightweight 5-second OkHttp request on https://www.faselhd.cc/?s=<query> with saved cookies & unified User-Agent
       var okHttpSucceeded = false
@@ -1768,58 +1764,51 @@ class SearchAndSubtitlesService {
         }
       } catch (_: Exception) {}
 
-      // Step 2b: Fast 5-second WordPress REST search endpoint https://www.faselhd.cc/wp-json/wp/v2/search?search=<query>&per_page=10
-      if (results.isEmpty()) {
-        val wpRestItems = tryFaselHdWpRestSearch5s(cleanQuery, baseOrigin)
-        if (wpRestItems.isNotEmpty()) {
-          okHttpSucceeded = true
-          for (item in wpRestItems) {
-            if (seenUrls.add(item.url)) {
-              results.add(item)
-            }
-          }
-        }
-      }
-
-      // Step 2c: Headless WebView (with onConsoleMessage CSP Fast-Fail & 6s timeout on SDK <= 25)
-      val isSdk25OrLower = android.os.Build.VERSION.SDK_INT <= android.os.Build.VERSION_CODES.N_MR1
+      // Step 2c: Headless WebView with full 25s timeout and 1 automatic retry
       if (results.isEmpty() && !okHttpSucceeded) {
-        val renderedHtml = fetchRenderedHtmlViaHeadlessWebView(
+        val renderedHtml = fetchFaselHdRenderedHtmlWithRetry(
           targetUrl = searchUrl,
           refererUrl = "$baseOrigin/",
-          timeoutMs = if (isSdk25OrLower) 7_000L else 22_000L
+          attempts = 2
         )
         if (renderedHtml.isNotBlank() && !isFaselHdChallengeHtml(200, renderedHtml)) {
           parseCardsFromHtml(renderedHtml, searchUrl)
         }
-      }
-
-      // Retry normalized query if Cloudflare cleared but 0 matches were returned
-      if (results.isEmpty() && !lastHeadlessChallengeAborted) {
-        for (altQuery in buildFaselHdFallbackQueries(cleanQuery).take(1)) {
-          val altWp = tryFaselHdWpRestSearch5s(altQuery, baseOrigin)
-          if (altWp.isNotEmpty()) {
-            for (item in altWp) {
-              if (seenUrls.add(item.url)) results.add(item)
-            }
-          } else if (!isSdk25OrLower) {
-            val altUrl = "${baseOrigin.trimEnd('/')}/?s=${URLEncoder.encode(altQuery, "UTF-8")}"
-            val (altHtml, altResolved) = fetchFaselHdHtmlWithFallback(altUrl, "$baseOrigin/")
-            if (altHtml.isNotBlank()) {
-              parseCardsFromHtml(altHtml, altResolved)
-            }
+        // If headless WebView just acquired cf_clearance cookie during the challenge,
+        // immediately perform a fast 5s OkHttp follow-up request with the fresh cookie so the FIRST search succeeds!
+        if (results.isEmpty()) {
+          val freshCookie = safeGetWebViewCookie(searchUrl).ifBlank { safeGetWebViewCookie("$baseOrigin/") }
+          if (freshCookie.contains("cf_clearance")) {
+            try {
+              val retryReq = Request.Builder()
+                .url(normalizeHttpUrlForFetch(searchUrl))
+                .header("User-Agent", FASEL_HD_FIXED_USER_AGENT)
+                .header("Referer", "$baseOrigin/")
+                .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+                .header("Accept-Language", "ar,en-US;q=0.9,en;q=0.8")
+                .header("Cookie", freshCookie)
+                .build()
+              fastManifestClient.newCall(retryReq).execute().use { resp ->
+                val retryBody = resp.body?.string().orEmpty()
+                val retryFinalUrl = resp.request.url.toString().ifBlank { searchUrl }
+                if (!isFaselHdChallengeHtml(resp.code, retryBody)) {
+                  parseCardsFromHtml(retryBody, retryFinalUrl)
+                }
+              }
+            } catch (_: Exception) {}
           }
-          if (results.isNotEmpty()) break
         }
       }
 
-      // Step 2d: If OkHttp failed and WebView Fast-Fail occurred on SDK <= 25, execute Discovery Fallback via DuckDuckGo HTML
-      if (results.isEmpty() && (isSdk25OrLower || lastHeadlessChallengeAborted)) {
-        val ddgFallback = fetchFaselHdDuckDuckGoSdk25Fallback(cleanQuery)
-        for (item in ddgFallback) {
-          if (seenUrls.add(item.url)) {
-            results.add(item)
+      // Retry normalized fallback queries if 0 matches were returned
+      if (results.isEmpty()) {
+        for (altQuery in buildFaselHdFallbackQueries(cleanQuery).filter { !it.equals(primaryWpQuery, ignoreCase = true) }.take(2)) {
+          val altUrl = "${baseOrigin.trimEnd('/')}/?s=${URLEncoder.encode(altQuery, "UTF-8")}"
+          val (altHtml, altResolved) = fetchFaselHdHtmlWithFallback(altUrl, "$baseOrigin/")
+          if (altHtml.isNotBlank()) {
+            parseCardsFromHtml(altHtml, altResolved)
           }
+          if (results.isNotEmpty()) break
         }
       }
 
@@ -1830,6 +1819,8 @@ class SearchAndSubtitlesService {
     } catch (e: Exception) {
       AppDiagnosticsLogger.log("FaselHD", "Search failed for '$cleanQuery': ${e.message}", isError = true)
     }
+
+    lastFaselHdFetchFailed = results.isEmpty()
 
     when {
       mediaType.equals("movie", ignoreCase = true) -> {
@@ -1862,7 +1853,7 @@ class SearchAndSubtitlesService {
         type = "توب سينما (TopCinema)",
         quality = "1080p Full HD",
         year = "2025",
-        rating = "8.5"
+        rating = ""
       ),
       SearchResultItem(
         id = "tc_direct_2",
@@ -1873,7 +1864,7 @@ class SearchAndSubtitlesService {
         type = "مسلسل / حلقات",
         quality = "720p / 480p",
         year = "2025",
-        rating = "8.3"
+        rating = ""
       )
     )
   }
@@ -1890,7 +1881,7 @@ class SearchAndSubtitlesService {
         type = "ووتش سيريز (WatchSeries)",
         quality = "HD 1080p",
         year = "2025",
-        rating = "8.4"
+        rating = ""
       )
     )
   }
@@ -2137,8 +2128,7 @@ class SearchAndSubtitlesService {
 
           val qualityBadge = el.selectFirst(".label.quality, .quality, span.badge-quality")?.text()?.trim()
             ?.takeIf { it.isNotBlank() } ?: "FHD • 720p"
-          val ratingBadge = el.selectFirst(".label.rating, .rating")?.text()?.trim()
-            ?.takeIf { it.isNotBlank() } ?: "8.5"
+          val ratingBadge = el.selectFirst(".label.rating, .rating")?.text()?.trim().orEmpty()
           val yearMatch = Regex("\\b(19\\d{2}|20\\d{2})\\b").find(
             "${el.text()} $rawTitle"
           )?.value ?: "2025"
@@ -3357,8 +3347,9 @@ class SearchAndSubtitlesService {
       )
     }
 
-    // FaselHD resolves /video_player?player_token=... via WebView + stream interceptor (leave direct stream fields empty)
-    if (portal == StreamingPortal.FASEL_HD || StreamingPortal.belongsToPortalDomain(normalizedWatchUrl, StreamingPortal.FASEL_HD)) {
+    // FaselHD resolves /video_player?player_token=... via WebView + stream interceptor (only when the URL actually belongs to FaselHD domain)
+    val isFaselDomainUrl = StreamingPortal.belongsToPortalDomain(normalizedWatchUrl, StreamingPortal.FASEL_HD)
+    if (isFaselDomainUrl) {
       return@withContext scrapeFaselHdStructure(
         pageUrl = normalizedWatchUrl,
         titleHint = titleHint,
@@ -4856,7 +4847,7 @@ class SearchAndSubtitlesService {
       val m3u8Url = normalizeExtractedMediaUrl(m3u8Matcher.group(1)?.trim() ?: "")
       if (m3u8Url.isNotBlank() && hasDirectMediaPathExtension(m3u8Url)) {
         val hlsQuals = if (fetchManifest) fetchHlsMasterQualities(m3u8Url, embedUrl, userAgentOverride) else emptyList()
-        val allQuals = if (hlsQuals.isNotEmpty()) hlsQuals else buildQualityListWithAuto(extractedQualities)
+        val allQuals = buildQualityListWithAuto(if (hlsQuals.isNotEmpty()) hlsQuals else extractedQualities)
         return DirectStreamResolution(
           primaryStreamUrl = m3u8Url,
           refererUrl = embedUrl,
@@ -4899,7 +4890,7 @@ class SearchAndSubtitlesService {
         return DirectStreamResolution(
           primaryStreamUrl = foundUrl,
           refererUrl = embedUrl,
-          detectedQualities = if (hlsQuals.isNotEmpty()) hlsQuals else buildQualityListWithAuto(extractedQualities)
+          detectedQualities = buildQualityListWithAuto(if (hlsQuals.isNotEmpty()) hlsQuals else extractedQualities)
         )
       }
     }
@@ -4914,7 +4905,7 @@ class SearchAndSubtitlesService {
       return DirectStreamResolution(
         primaryStreamUrl = unwrapped,
         refererUrl = effectiveRef,
-        detectedQualities = if (hlsQuals.isNotEmpty()) hlsQuals else buildQualityListWithAuto(extractedQualities)
+        detectedQualities = buildQualityListWithAuto(if (hlsQuals.isNotEmpty()) hlsQuals else extractedQualities)
       )
     }
 
@@ -4993,9 +4984,10 @@ class SearchAndSubtitlesService {
             for (i in lines.indices) {
               val line = lines[i].trim()
               if (line.startsWith("#EXT-X-STREAM-INF", ignoreCase = true)) {
-                val resMatch = Regex("RESOLUTION=\\d+x(\\d+)", RegexOption.IGNORE_CASE).find(line)
+                val resMatch = Regex("RESOLUTION=(\\d+)x(\\d+)", RegexOption.IGNORE_CASE).find(line)
                 val nameMatch = Regex("NAME=\"?([0-9]{3,4})p?\"?", RegexOption.IGNORE_CASE).find(line)
-                val height = resMatch?.groupValues?.get(1)?.toIntOrNull()
+                val width = resMatch?.groupValues?.get(1)?.toIntOrNull() ?: 0
+                val height = resMatch?.groupValues?.get(2)?.toIntOrNull()
                   ?: nameMatch?.groupValues?.get(1)?.toIntOrNull()
                   ?: 0
 
@@ -5009,10 +5001,15 @@ class SearchAndSubtitlesService {
                 }
 
                 if (height > 0 && seenHeights.add(height)) {
+                  val badgeLabel = when {
+                    (width >= 1900 && height in 750..1080) || height >= 1080 -> "${height}p FHD"
+                    (width >= 1200 && height in 500..720) || height >= 720 -> "${height}p HD"
+                    else -> formatQualityBadge(height)
+                  }
                   qualities.add(
                     VideoQualityOption(
                       id = height.toString(),
-                      label = formatQualityBadge(height),
+                      label = badgeLabel,
                       height = height,
                       streamUrl = variantUrl
                     )
@@ -5037,59 +5034,7 @@ class SearchAndSubtitlesService {
       )
     }
 
-    // Fallback for VidTube / StreamWish / FileMoon `.urlset` or `_[lnhx]/index-v1-a1.m3u8` CDN URLs
-    if (qualities.isEmpty()) {
-      val urlsetMatch = Regex("_((?:,[lnhx])+),\\.urlset/master\\.m3u8", RegexOption.IGNORE_CASE).find(m3u8Url)
-      if (urlsetMatch != null) {
-        val tiers = urlsetMatch.groupValues[1].split(",").map { it.trim().lowercase() }.filter { it.isNotEmpty() }
-        val tierMap = mapOf(
-          "x" to 1080,
-          "h" to 720,
-          "n" to 480,
-          "l" to 360
-        )
-        for (tier in tiers) {
-          val h = tierMap[tier] ?: continue
-          if (seenHeights.add(h)) {
-            val variantUrl = m3u8Url.replace(
-              urlsetMatch.value,
-              "_$tier/index-v1-a1.m3u8"
-            )
-            qualities.add(
-              VideoQualityOption(
-                id = h.toString(),
-                label = formatQualityBadge(h),
-                height = h,
-                streamUrl = variantUrl
-              )
-            )
-          }
-        }
-      } else {
-        val singleTierMatch = Regex("_([lnhx])/index-v1-a1\\.m3u8", RegexOption.IGNORE_CASE).find(m3u8Url)
-        if (singleTierMatch != null) {
-          val activeTier = singleTierMatch.groupValues[1].lowercase()
-          val h = when (activeTier) {
-            "x" -> 1080
-            "h" -> 720
-            "n" -> 480
-            else -> 360
-          }
-          if (seenHeights.add(h)) {
-            qualities.add(
-              VideoQualityOption(
-                id = h.toString(),
-                label = formatQualityBadge(h),
-                height = h,
-                streamUrl = m3u8Url
-              )
-            )
-          }
-        }
-      }
-    }
-
-    return buildQualityListWithAuto(qualities)
+    return qualities.sortedByDescending { it.height }
   }
 
   private fun resolveManifestVariantUrl(masterUrl: String, variantLine: String): String {
@@ -5103,19 +5048,70 @@ class SearchAndSubtitlesService {
   }
 
   private fun buildQualityListWithAuto(detected: List<VideoQualityOption>): List<VideoQualityOption> {
-    if (detected.isEmpty()) return emptyList()
+    if (detected.isEmpty()) {
+      return listOf(
+        VideoQualityOption(
+          id = TvPreferencesRepository.QUALITY_AUTO,
+          label = "تلقائي",
+          height = 0,
+          streamUrl = "",
+          isAuto = true
+        )
+      )
+    }
     val sorted = detected.sortedByDescending { it.height }
-    val result = mutableListOf(
+    return listOf(
       VideoQualityOption(
-        id = "auto",
-        label = "تلقائي Auto (${sorted.first().height}p)",
+        id = TvPreferencesRepository.QUALITY_AUTO,
+        label = "تلقائي (أعلى ${sorted.first().height}p)",
         height = 0,
         streamUrl = "",
         isAuto = true
       )
-    )
-    result.addAll(sorted)
-    return result
+    ) + sorted
+  }
+
+  internal fun deriveMasterPlaylistCandidates(m3u8Url: String): List<String> {
+    val trimmed = m3u8Url.trim()
+    val pathPart = trimmed.substringBefore('?')
+    val querySuffix = if (trimmed.contains('?')) "?" + trimmed.substringAfter('?') else ""
+    if (pathPart.endsWith("/master.m3u8", ignoreCase = true) ||
+        pathPart.contains(".urlset/master.m3u8", ignoreCase = true)
+    ) {
+      return emptyList()
+    }
+    val tierMatch = Regex("^(.*)_([lnhx])/index-[^/?#]+\\.m3u8$", RegexOption.IGNORE_CASE).find(pathPart)
+    if (tierMatch != null) {
+      val prefix = tierMatch.groupValues[1]
+      return listOf(
+        "${prefix}_,l,n,h,x,.urlset/master.m3u8$querySuffix",
+        "${prefix}_,l,n,h,.urlset/master.m3u8$querySuffix",
+        "${prefix}_,n,h,x,.urlset/master.m3u8$querySuffix",
+        "${prefix}_,l,h,.urlset/master.m3u8$querySuffix"
+      )
+    }
+    val parentDir = pathPart.substringBeforeLast('/', "")
+    if (parentDir.isNotBlank() && !pathPart.substringAfterLast('/').equals("master.m3u8", ignoreCase = true)) {
+      return listOf("$parentDir/master.m3u8$querySuffix")
+    }
+    return emptyList()
+  }
+
+  internal suspend fun resolveMasterPlaylistUrl(
+    m3u8Url: String,
+    refererUrl: String,
+    userAgentOverride: String = desktopUserAgent
+  ): String = withContext(Dispatchers.IO) {
+    val direct = fetchHlsMasterQualities(m3u8Url, refererUrl, userAgentOverride)
+    if (direct.isNotEmpty()) return@withContext m3u8Url
+    for (candidate in deriveMasterPlaylistCandidates(m3u8Url)) {
+      val quals = fetchHlsMasterQualities(candidate, refererUrl, userAgentOverride)
+      if (quals.isNotEmpty()) {
+        AppDiagnosticsLogger.log("HLSParser", "[MASTER_UPGRADE] $m3u8Url -> $candidate (${quals.size} variants)")
+        return@withContext candidate
+      }
+    }
+    m3u8Url
   }
 
   private fun formatQualityBadge(height: Int): String {
@@ -6485,6 +6481,9 @@ class SearchAndSubtitlesService {
 
     @Volatile
     var lastAkwamSearchFetchFailed: Boolean = false
+
+    @Volatile
+    var lastFaselHdFetchFailed: Boolean = false
 
     fun resolveSearchPortals(mediaType: String? = null): List<StreamingPortal> {
       return when (mediaType?.trim()?.lowercase()) {
