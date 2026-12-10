@@ -252,6 +252,9 @@ private tailrec fun Context.findActivity(): Activity? = when (this) {
   else -> null
 }
 
+private val JS_SUBTITLE_TIME_PUMP_START = """(function(){if(window.__stp)return;function f(d){var v=d.querySelector('video');if(v)return v;var a=d.querySelectorAll('iframe');for(var i=0;i<a.length;i++){try{var s=a[i].contentDocument||(a[i].contentWindow&&a[i].contentWindow.document);if(s){var w=s.querySelector('video');if(w)return w}}catch(e){}}return null}window.__stp=setInterval(function(){try{var v=f(document);if(!v)return;if(window.AndroidTvBridge&&typeof window.AndroidTvBridge.onVideoTimeMs==='function')window.AndroidTvBridge.onVideoTimeMs(String(Math.round(v.currentTime*1000)))}catch(e){}},200)})();"""
+private val JS_SUBTITLE_TIME_PUMP_STOP = """(function(){try{if(window.__stp)clearInterval(window.__stp);window.__stp=null}catch(e){}})();"""
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun MainScreen(
@@ -964,6 +967,13 @@ fun MainScreen(
     webViewHasPlayableVideoRef.set(webPlayableVideoDetected)
   }
   val failedNativeStreamUrls = remember { mutableSetOf<String>() }
+  val capturedNativeStreamUrls = remember { LinkedHashSet<String>() }
+  fun recordNativeStreamCandidate(u: String) {
+    val c = u.trim(); val p = c.substringBefore('?').substringBefore('#').lowercase()
+    if (!c.startsWith("http") || (!p.endsWith(".m3u8") && !p.endsWith(".mp4")) || capturedNativeStreamUrls.contains(c)) return
+    if (capturedNativeStreamUrls.size >= 8) capturedNativeStreamUrls.firstOrNull()?.let { capturedNativeStreamUrls.remove(it) }
+    capturedNativeStreamUrls.add(c)
+  }
   val failedServerEmbedUrls = remember { mutableSetOf<String>() }
 
   // Standardized Episode Display Title (`Silo S01E01` / `Lost S04E15` / `Movie (2024)`)
@@ -3579,9 +3589,11 @@ fun MainScreen(
                       webVideoCurrentTimeMs = (curSec * 1000f).toLong()
                     }
                   },
+                  onVideoTimeMs = { t -> post { val ms = t?.trim()?.toDoubleOrNull()?.toLong() ?: 0L; if (ms > 0L) webVideoCurrentTimeMs = ms } },
                   onCenterClickFiltered = { _, _ -> },
                   onVideoDetected = { url ->
                     post {
+                      recordNativeStreamCandidate(url)
                       onStreamUrlIntercepted(
                         url = url,
                         headers = mapOf(
@@ -3716,6 +3728,7 @@ fun MainScreen(
                     } else {
                       applyWebViewVideoIsolationCss(webViewRef, currentVideoResizeMode)
                     }
+                    if (activeSubtitleItem != null) webViewRef?.evaluateJavascript(JS_SUBTITLE_TIME_PUMP_START, null)
                   }
                 },
                 onRenderProcessGoneCallback = {
@@ -3769,6 +3782,7 @@ fun MainScreen(
                 },
                 onVideoDetectedCallback = { url, headers ->
                   post {
+                    recordNativeStreamCandidate(url)
                     onStreamUrlIntercepted(
                       url = url,
                       headers = headers,
@@ -4241,6 +4255,13 @@ fun MainScreen(
                           )
                         } catch (_: Throwable) {}
                       }
+                      if (curSec > 1.0 && hasPlayable && !isHomeActive && !isWebPageMode && playNativeVideoUrl == null && preferNativePlayer && !userManuallyDismissedNativePlayer) {
+                        val pick = capturedNativeStreamUrls.lastOrNull { it.contains(".m3u8", true) && !failedNativeStreamUrls.contains(it) }
+                        if (pick != null) {
+                          pendingWebResumeSeekMs = posMs
+                          onStreamUrlIntercepted(pick, mapOf("Referer" to activeEmbedRefererUrl.ifBlank { currentUrl }), "WebView-PostStart")
+                        }
+                      }
                       if (durSec > 0.0) {
                         val durMs = (durSec * 1000.0).toLong().coerceAtLeast(0L)
                         webVideoDurationMs = durMs
@@ -4336,6 +4357,12 @@ fun MainScreen(
               else 2_500L
             )
           }
+        }
+
+        val pumpOn = isWebViewMounted && !showPrimaryNativePlayer && !isGeneralBrowserSession && activeSubtitleItem != null
+        DisposableEffect(pumpOn, webViewServerLoadNonce, currentUrl) {
+          try { if (pumpOn) webViewRef?.evaluateJavascript(JS_SUBTITLE_TIME_PUMP_START, null) } catch (_: Throwable) {}
+          onDispose { try { webViewRef?.evaluateJavascript(JS_SUBTITLE_TIME_PUMP_STOP, null) } catch (_: Throwable) {} }
         }
 
         fun evaluateOnWebViewVideo(actionJsBody: String) {

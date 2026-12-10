@@ -7,6 +7,7 @@ import android.os.Build
 import android.os.Message
 import android.view.View
 import android.view.ViewGroup
+import android.webkit.JavascriptInterface
 import android.webkit.JsResult
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.SslErrorHandler
@@ -2145,7 +2146,9 @@ open class TvPlayerBridge(
   private val onVideoDetected: (String) -> Unit = {},
   private val onQualitiesDetected: (List<Int>) -> Unit = {},
   private val onAdBlocked: (String) -> Unit = {},
-  private val onServerIssueDetected: (url: String, isHumanCheck: Boolean, reason: String) -> Unit = { _, _, _ -> }
+  private val onServerIssueDetected: (url: String, isHumanCheck: Boolean, reason: String) -> Unit = { _, _, _ -> },
+  private val onVideoTimeUpdateMs: (String?) -> Unit = {},
+  private val onVideoTimeMs: (String?) -> Unit = onVideoTimeUpdateMs
 ) {
   @android.webkit.JavascriptInterface
   open fun onAdBlocked(reason: String) {
@@ -2181,6 +2184,11 @@ open class TvPlayerBridge(
   @android.webkit.JavascriptInterface
   open fun onVideoFinished() {
     this.onVideoEnded.invoke()
+  }
+
+  @JavascriptInterface
+  fun onVideoTimeMs(rawValue: String?) {
+    try { onVideoTimeMs.invoke(rawValue) } catch (_: Throwable) {}
   }
 
   @android.webkit.JavascriptInterface
