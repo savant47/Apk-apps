@@ -70,12 +70,21 @@ class SearchAndSubtitlesService {
       .build()
   }
 
-  // Ultra-fast 5s hard-timeout client for HLS master playlist quality parsing & lightweight catalog fetches
+  // Ultra-fast 5s hard-timeout client for lightweight catalog fetches
   private val fastManifestClient: OkHttpClient by lazy {
     httpClient.newBuilder()
       .connectTimeout(4, TimeUnit.SECONDS)
       .readTimeout(5, TimeUnit.SECONDS)
       .callTimeout(5, TimeUnit.SECONDS)
+      .build()
+  }
+
+  // Dedicated 8s connect/read, 10s call OkHttpClient for HLS master manifest probing only
+  private val hlsManifestProbeClient: OkHttpClient by lazy {
+    httpClient.newBuilder()
+      .connectTimeout(8, TimeUnit.SECONDS)
+      .readTimeout(8, TimeUnit.SECONDS)
+      .callTimeout(10, TimeUnit.SECONDS)
       .build()
   }
 
@@ -4976,62 +4985,78 @@ class SearchAndSubtitlesService {
         reqBuilder.header("Cookie", cookieHeader)
       }
 
-      fastManifestClient.newCall(reqBuilder.build()).execute().use { resp ->
-        if (resp.isSuccessful) {
-          val manifest = resp.body?.string() ?: ""
-          if (manifest.contains("#EXTM3U")) {
-            val lines = manifest.lines()
-            for (i in lines.indices) {
-              val line = lines[i].trim()
-              if (line.startsWith("#EXT-X-STREAM-INF", ignoreCase = true)) {
-                val resMatch = Regex("RESOLUTION=(\\d+)x(\\d+)", RegexOption.IGNORE_CASE).find(line)
-                val nameMatch = Regex("NAME=\"?([0-9]{3,4})p?\"?", RegexOption.IGNORE_CASE).find(line)
-                val width = resMatch?.groupValues?.get(1)?.toIntOrNull() ?: 0
-                val height = resMatch?.groupValues?.get(2)?.toIntOrNull()
-                  ?: nameMatch?.groupValues?.get(1)?.toIntOrNull()
-                  ?: 0
-
-                var variantUrl = ""
-                for (j in (i + 1) until minOf(i + 4, lines.size)) {
-                  val nextLine = lines[j].trim()
-                  if (nextLine.isNotBlank() && !nextLine.startsWith("#")) {
-                    variantUrl = resolveManifestVariantUrl(m3u8Url, nextLine)
-                    break
-                  }
-                }
-
-                if (height > 0 && seenHeights.add(height)) {
-                  val badgeLabel = when {
-                    (width >= 1900 && height in 750..1080) || height >= 1080 -> "${height}p FHD"
-                    (width >= 1200 && height in 500..720) || height >= 720 -> "${height}p HD"
-                    else -> formatQualityBadge(height)
-                  }
-                  qualities.add(
-                    VideoQualityOption(
-                      id = height.toString(),
-                      label = badgeLabel,
-                      height = height,
-                      streamUrl = variantUrl
-                    )
-                  )
-                }
-              }
-            }
-          }
-        } else {
+      hlsManifestProbeClient.newCall(reqBuilder.build()).execute().use { resp ->
+        if (!resp.isSuccessful) {
           AppDiagnosticsLogger.log(
             "HLSParser",
-            "Master playlist HTTP ${resp.code} for $m3u8Url (Referer: $refererUrl)",
+            "[HLSParser] manifest failed HTTP ${resp.code}",
             isError = true
           )
+          return emptyList()
+        }
+        val manifest = resp.body?.string() ?: ""
+        if (!manifest.contains("#EXTM3U")) {
+          AppDiagnosticsLogger.log(
+            "HLSParser",
+            "[HLSParser] manifest failed malformed playlist",
+            isError = true
+          )
+          return emptyList()
+        }
+        val lines = manifest.lines()
+        for (i in lines.indices) {
+          val line = lines[i].trim()
+          if (line.startsWith("#EXT-X-STREAM-INF", ignoreCase = true)) {
+            val resMatch = Regex("RESOLUTION=(\\d+)x(\\d+)", RegexOption.IGNORE_CASE).find(line)
+            val nameMatch = Regex("NAME=\"?([0-9]{3,4})p?\"?", RegexOption.IGNORE_CASE).find(line)
+            val width = resMatch?.groupValues?.get(1)?.toIntOrNull() ?: 0
+            val height = resMatch?.groupValues?.get(2)?.toIntOrNull()
+              ?: nameMatch?.groupValues?.get(1)?.toIntOrNull()
+              ?: 0
+
+            var variantUrl = ""
+            for (j in (i + 1) until minOf(i + 4, lines.size)) {
+              val nextLine = lines[j].trim()
+              if (nextLine.isNotBlank() && !nextLine.startsWith("#")) {
+                variantUrl = resolveManifestVariantUrl(m3u8Url, nextLine)
+                break
+              }
+            }
+
+            if (height > 0 && seenHeights.add(height)) {
+              val badgeLabel = when {
+                (width >= 1900 && height in 750..1080) || height >= 1080 -> "${height}p FHD"
+                (width >= 1200 && height in 500..720) || height >= 720 -> "${height}p HD"
+                else -> formatQualityBadge(height)
+              }
+              qualities.add(
+                VideoQualityOption(
+                  id = height.toString(),
+                  label = badgeLabel,
+                  height = height,
+                  streamUrl = variantUrl
+                )
+              )
+            }
+          }
         }
       }
     } catch (e: Exception) {
       AppDiagnosticsLogger.log(
         "HLSParser",
-        "Exception fetching HLS manifest: ${e.message}",
+        "[HLSParser] manifest failed ${e.message ?: e.javaClass.simpleName}",
         isError = true
       )
+      return emptyList()
+    }
+
+    if (qualities.isEmpty()) {
+      AppDiagnosticsLogger.log(
+        "HLSParser",
+        "[HLSParser] manifest failed no stream-inf qualities",
+        isError = true
+      )
+      return emptyList()
     }
 
     return qualities.sortedByDescending { it.height }

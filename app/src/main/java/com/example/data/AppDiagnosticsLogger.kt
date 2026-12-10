@@ -53,8 +53,23 @@ object AppDiagnosticsLogger {
   @Volatile var streamReferer: String = ""
   @Volatile var detectedQualitiesSummary: String = "لم يتم التقاط جودات بعد"
   @Volatile var selectedQualityId: String = "lowest"
+  var selectedQuality: String
+    get() = selectedQualityId
+    set(value) { selectedQualityId = value }
   @Volatile var actualPlayingResolution: String = "غير محدد"
   @Volatile var lastPlayerError: String = "لا توجد أخطاء"
+
+  fun updatePlayerStatus(
+    selectedQuality: String? = null,
+    actualResolution: String? = null
+  ) {
+    if (!selectedQuality.isNullOrBlank()) {
+      selectedQualityId = selectedQuality
+    }
+    if (!actualResolution.isNullOrBlank()) {
+      actualPlayingResolution = actualResolution
+    }
+  }
 
   private val urlPattern = Regex("""https?://[^\s"'<>)\]]+""", RegexOption.IGNORE_CASE)
   private val authHeaderPattern = Regex("""(?i)\b(Authorization\s*[:=]\s*(?:Bearer\s+)?)([^\s,"'}\]]+)""")

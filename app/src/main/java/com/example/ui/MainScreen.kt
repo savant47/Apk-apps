@@ -1134,7 +1134,9 @@ fun MainScreen(
     AppDiagnosticsLogger.detectedQualitiesSummary =
       if (detectedVideoQualities.isEmpty()) "تلقائي فقط (لم يتم رصد جودات فرعية بعد)"
       else detectedVideoQualities.joinToString(" , ") { it.label }
-    AppDiagnosticsLogger.selectedQualityId = currentVideoQuality
+    if (playNativeVideoUrl == null) {
+      AppDiagnosticsLogger.selectedQualityId = currentVideoQuality
+    }
   }
 
   // CRITICAL FOR 1GB RAM TV STICKS (SDK 28): NEVER call WebSettings.getDefaultUserAgent(context)
@@ -1847,6 +1849,7 @@ fun MainScreen(
     webViewPageModeRef.set(false)
     webViewHasPlayableVideoRef.set(false)
     webViewActiveUrlRef.set(cleanTargetUrl)
+    detectedVideoQualities = emptyList()
     if (resetNativePlayer) {
       playNativeVideoUrl = null
       detectedVideoUrl = null
@@ -3723,7 +3726,7 @@ fun MainScreen(
                         }
                       }
                     }
-                    if (isWebPageMode || !webPlayableVideoDetected) {
+                    if (isWebPageMode) {
                       applyWebViewPageModeCss(webViewRef)
                     } else {
                       applyWebViewVideoIsolationCss(webViewRef, currentVideoResizeMode)
@@ -6284,30 +6287,51 @@ fun MainScreen(
               webViewStatusBannerMessage = akwamStatus
               Toast.makeText(context, akwamStatus, Toast.LENGTH_LONG).show()
             } else {
-              // Do NOT silently jump servers when custom player fails: open the current page in Page Mode
-              // with a compact "سيرفر تاني" / "خروج" bar so the user can play directly on the page or switch manually.
               preferNativePlayer = false
               detectedVideoUrl = null
-              val pageUrlToOpen = activeEmbedRefererUrl.takeIf {
-                it.startsWith("http") && !it.endsWith(".mp4", ignoreCase = true) && !it.endsWith(".m3u8", ignoreCase = true)
-              } ?: currentUrl.takeIf {
-                it.startsWith("http") && !it.endsWith(".mp4", ignoreCase = true) && !it.endsWith(".m3u8", ignoreCase = true)
-              } ?: activeWatchPageUrl.ifBlank { activePortal.homeUrl }
-              val currentSrvEntry = seriesStructure.watchServers.firstOrNull {
-                it.name == activeServerName || it.embedUrl == pageUrlToOpen
+              detectedVideoQualities = emptyList()
+              fun isCleanHttpEmbedUrl(candidate: String): Boolean {
+                val t = candidate.trim()
+                if (!t.startsWith("http", ignoreCase = true)) return false
+                val pathOnly = t.substringBefore('?').substringBefore('#').lowercase()
+                return !pathOnly.endsWith(".mp4") && !pathOnly.endsWith(".m3u8") && !pathOnly.endsWith(".ts")
               }
+              val streamRefererUrl = detectedVideoHeaders["Referer"]
+                ?: detectedVideoHeaders["referer"]
+                ?: AppDiagnosticsLogger.streamReferer
+              val currentSrvEntry = seriesStructure.watchServers.firstOrNull {
+                it.name == activeServerName || it.embedUrl == activeEmbedRefererUrl
+              }
+              val embedUrlToOpen = listOf(
+                activeEmbedRefererUrl,
+                streamRefererUrl,
+                currentSrvEntry?.embedUrl.orEmpty(),
+                seriesStructure.bestCleanPlayerUrl,
+                seriesStructure.directStreamReferer,
+                currentUrl
+              ).firstOrNull { candidate ->
+                isCleanHttpEmbedUrl(candidate) &&
+                  (candidate != activeWatchPageUrl || activeWatchPageUrl.isBlank())
+              } ?: listOf(
+                activeEmbedRefererUrl,
+                streamRefererUrl,
+                currentUrl,
+                activeWatchPageUrl,
+                activePortal.homeUrl
+              ).firstOrNull { isCleanHttpEmbedUrl(it) }
+                ?: activeWatchPageUrl.ifBlank { activePortal.homeUrl }
+              isWebPageMode = false
+              webViewPageModeRef.set(false)
+              showEmbedNoVideoBar = false
               loadServerIntoWebView(
                 targetWebView = webViewRef,
-                targetServerUrl = pageUrlToOpen,
+                targetServerUrl = embedUrlToOpen,
                 isDirectEmbed = currentSrvEntry?.isDirectEmbed ?: isCurrentUrlDirectEmbed,
                 portalRefererPageUrl = activeWatchPageUrl.ifBlank { activePortal.homeUrl },
                 resetNativePlayer = false,
                 forceReload = true
               )
-              enterWebPageMode(
-                reason = "Custom player failed -> Page Mode",
-                noVideoDetected = true
-              )
+              applyWebViewVideoIsolationCss(webViewRef, currentVideoResizeMode)
             }
           },
           modifier = Modifier.fillMaxSize()

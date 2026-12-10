@@ -32,6 +32,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -180,6 +182,7 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 
 @OptIn(UnstableApi::class)
+@kotlin.OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun NativeTvExoPlayer(
   videoUrl: String,
@@ -382,11 +385,28 @@ fun NativeTvExoPlayer(
       .build()
   }
 
+  var sessionExplicitQualityId by remember { mutableStateOf<String?>(null) }
+  var hasReloadedForExplicitQuality by remember(videoUrl) { mutableStateOf(false) }
+
+  fun resolveEffectiveSessionQualityId(candidateId: String): String {
+    val norm = TvPreferencesRepository.normalizeQualityId(candidateId)
+    val explicit = sessionExplicitQualityId
+    return if (
+      norm == TvPreferencesRepository.QUALITY_LOWEST &&
+      !explicit.isNullOrBlank() &&
+      explicit != TvPreferencesRepository.QUALITY_LOWEST
+    ) {
+      explicit
+    } else {
+      norm
+    }
+  }
+
   fun applyPrePrepareConstraints(
     builder: DefaultTrackSelector.Parameters.Builder,
     targetQualityId: String
   ) {
-    val normalized = TvPreferencesRepository.normalizeQualityId(targetQualityId)
+    val normalized = resolveEffectiveSessionQualityId(targetQualityId)
     builder.clearOverridesOfType(C.TRACK_TYPE_VIDEO)
     builder.setExceedVideoConstraintsIfNecessary(true)
     when {
@@ -408,19 +428,11 @@ fun NativeTvExoPlayer(
       else -> {
         val targetHeight = normalized.toIntOrNull()
         if (targetHeight != null && targetHeight > 0) {
-          val maxWidth = when {
-            targetHeight <= 240 -> 480
-            targetHeight <= 360 -> 680
-            targetHeight <= 480 -> 960
-            targetHeight <= 720 -> 1440
-            targetHeight <= 1080 -> 2160
-            else -> Int.MAX_VALUE
-          }
           builder
             .setForceLowestBitrate(false)
             .setAllowVideoMixedMimeTypeAdaptiveness(false)
             .setAllowVideoNonSeamlessAdaptiveness(false)
-            .setMaxVideoSize(maxWidth, targetHeight + 45)
+            .setMaxVideoSize(Int.MAX_VALUE, targetHeight + 45)
             .setMinVideoSize(0, 0)
             .setMaxVideoBitrate(Int.MAX_VALUE)
         } else {
@@ -731,20 +743,35 @@ fun NativeTvExoPlayer(
   }
 
   var lastTrackOverrideSignature by remember(videoUrl) { mutableStateOf("") }
+  var hasCompletedInitialQualityEffect by remember { mutableStateOf(false) }
 
   fun applyQualityToTrackSelector(
     targetQualityId: String,
     tracksOverride: Tracks? = null
   ) {
-    val normalized = TvPreferencesRepository.normalizeQualityId(targetQualityId)
+    val rawNormalized = TvPreferencesRepository.normalizeQualityId(targetQualityId)
+    val isExplicitSessionAction = (tracksOverride == null && hasCompletedInitialQualityEffect) ||
+      (rawNormalized != TvPreferencesRepository.QUALITY_LOWEST && rawNormalized != TvPreferencesRepository.QUALITY_AUTO)
+    if (isExplicitSessionAction) {
+      if (sessionExplicitQualityId != rawNormalized) {
+        hasReloadedForExplicitQuality = false
+      }
+      sessionExplicitQualityId = rawNormalized
+    }
+    val normalized = if (tracksOverride == null && hasCompletedInitialQualityEffect) {
+      rawNormalized
+    } else {
+      resolveEffectiveSessionQualityId(rawNormalized)
+    }
+
     val paramsBuilder = trackSelector.buildUponParameters()
     applyPrePrepareConstraints(paramsBuilder, normalized)
 
-    val currentTracks = tracksOverride ?: try { player.currentTracks } catch (_: Throwable) { Tracks.EMPTY }
     var appliedExplicitOverride = false
     var chosenHeight = 0
 
     if (normalized == TvPreferencesRepository.QUALITY_LOWEST) {
+      val currentTracks = tracksOverride ?: try { player.currentTracks } catch (_: Throwable) { Tracks.EMPTY }
       // Find the absolute lowest positive resolution available across all video track groups
       var minHeight = Int.MAX_VALUE
       for (group in currentTracks.groups) {
@@ -783,34 +810,97 @@ fun NativeTvExoPlayer(
           .setAllowVideoNonSeamlessAdaptiveness(false)
           .setMinVideoSize(0, (minHeight - 20).coerceAtLeast(0))
           .setMaxVideoSize(Int.MAX_VALUE, minHeight + 20)
+        AppDiagnosticsLogger.updatePlayerStatus(selectedQuality = "${chosenHeight}p")
       }
-      AppDiagnosticsLogger.log(
-        "ExoPlayerQuality",
-        "Applied Data Saver LOWEST quality (chosen=${if (chosenHeight > 0) "${chosenHeight}p" else "<=480p pre-cap"}, explicitOverride=$appliedExplicitOverride)"
-      )
+      val finalParams = paramsBuilder.build()
+      player.trackSelectionParameters = finalParams
+      if (isExplicitSessionAction) {
+        AppDiagnosticsLogger.log(
+          "ExoPlayerQuality",
+          "[ExoPlayerQuality] explicit switch to $normalized chosen=$chosenHeight"
+        )
+      } else {
+        AppDiagnosticsLogger.log(
+          "ExoPlayerQuality",
+          "Applied Data Saver LOWEST quality (chosen=${if (chosenHeight > 0) "${chosenHeight}p" else "<=480p pre-cap"}, explicitOverride=$appliedExplicitOverride)"
+        )
+      }
     } else if (normalized != TvPreferencesRepository.QUALITY_AUTO) {
       val targetHeight = normalized.toIntOrNull()
       if (targetHeight != null && targetHeight > 0) {
-        // Pick the closest available resolution NOT exceeding targetHeight (or lowest available if all exceed)
-        val allHeights = mutableListOf<Int>()
-        for (group in currentTracks.groups) {
-          if (group.type == C.TRACK_TYPE_VIDEO && group.length > 0) {
-            for (i in 0 until group.length) {
-              val h = group.getTrackFormat(i).height
-              if (h in 100..2160) allHeights.add(h)
+        // 1) Widen first: setMaxVideoSize(Int.MAX_VALUE, targetHeight + 45), setMinVideoSize(0, 0), setForceLowestBitrate(false), then assign player.trackSelectionParameters = params
+        val widenedParams = trackSelector.buildUponParameters()
+          .clearOverridesOfType(C.TRACK_TYPE_VIDEO)
+          .setExceedVideoConstraintsIfNecessary(true)
+          .setForceLowestBitrate(false)
+          .setMaxVideoBitrate(Int.MAX_VALUE)
+          .setMaxVideoSize(Int.MAX_VALUE, targetHeight + 45)
+          .setMinVideoSize(0, 0)
+          .build()
+        player.trackSelectionParameters = widenedParams
+
+        // 2) Re-read player.currentTracks and look for a video track within targetHeight +/- 45
+        fun readEffectiveTracks(): Tracks {
+          val live = try { player.currentTracks } catch (_: Throwable) { Tracks.EMPTY }
+          return if (live.groups.isNotEmpty()) live else (tracksOverride ?: Tracks.EMPTY)
+        }
+
+        fun collectAvailableVideoHeights(t: Tracks): List<Int> {
+          val list = mutableListOf<Int>()
+          for (group in t.groups) {
+            if (group.type == C.TRACK_TYPE_VIDEO && group.length > 0) {
+              for (i in 0 until group.length) {
+                val h = group.getTrackFormat(i).height
+                if (h in 100..4320) list.add(h)
+              }
             }
           }
+          return list
         }
+
+        var refreshedTracks = readEffectiveTracks()
+        var allHeights = collectAvailableVideoHeights(refreshedTracks)
+        var matchedWithinWindow = allHeights
+          .filter { it in (targetHeight - 45)..(targetHeight + 45) }
+          .minByOrNull { abs(it - targetHeight) }
+
+        // 3) If none matches and this selection has not reloaded yet (one boolean flag, never loop):
+        // save currentPosition, setMediaItem(currentMediaItem, position), prepare(), re-apply once.
+        if (matchedWithinWindow == null && !hasReloadedForExplicitQuality && (tracksOverride == null || refreshedTracks.groups.isNotEmpty())) {
+          val currentItem = try { player.currentMediaItem } catch (_: Throwable) { null }
+          if (currentItem != null) {
+            hasReloadedForExplicitQuality = true
+            val position = maxOf(
+              lastKnownGoodPositionMs,
+              try { player.currentPosition.coerceAtLeast(0L) } catch (_: Throwable) { 0L }
+            )
+            lastTrackOverrideSignature = ""
+            try {
+              player.setMediaItem(currentItem, position)
+              player.prepare()
+              player.playWhenReady = !showResumePrompt && !latestExternalPause
+              player.trackSelectionParameters = widenedParams
+            } catch (_: Throwable) {}
+            refreshedTracks = readEffectiveTracks()
+            allHeights = collectAvailableVideoHeights(refreshedTracks)
+            matchedWithinWindow = allHeights
+              .filter { it in (targetHeight - 45)..(targetHeight + 45) }
+              .minByOrNull { abs(it - targetHeight) }
+          }
+        }
+
+        // If still none, TrackSelectionOverride the closest real track.
         if (allHeights.isNotEmpty()) {
-          val notExceeding = allHeights.filter { it <= targetHeight + 45 }.maxOrNull()
-          val bestMatchHeight = notExceeding ?: allHeights.minOrNull() ?: targetHeight
+          val bestMatchHeight = matchedWithinWindow
+            ?: allHeights.minByOrNull { abs(it - targetHeight) }
+            ?: targetHeight
           chosenHeight = bestMatchHeight
-          for (group in currentTracks.groups) {
+          for (group in refreshedTracks.groups) {
             if (group.type == C.TRACK_TYPE_VIDEO && group.length > 0) {
               val matchingIndices = mutableListOf<Int>()
               for (i in 0 until group.length) {
                 val h = group.getTrackFormat(i).height
-                if (h in (bestMatchHeight - 30)..(bestMatchHeight + 30)) {
+                if (h in (bestMatchHeight - 45)..(bestMatchHeight + 45)) {
                   matchingIndices.add(i)
                 }
               }
@@ -827,12 +917,19 @@ fun NativeTvExoPlayer(
             .setForceLowestBitrate(false)
             .setAllowVideoMixedMimeTypeAdaptiveness(false)
             .setAllowVideoNonSeamlessAdaptiveness(false)
-            .setMinVideoSize(0, (bestMatchHeight - 30).coerceAtLeast(0))
-            .setMaxVideoSize(Int.MAX_VALUE, bestMatchHeight + 30)
+            .setMinVideoSize(0, 0)
+            .setMaxVideoSize(Int.MAX_VALUE, maxOf(targetHeight, bestMatchHeight) + 45)
+            .setMaxVideoBitrate(Int.MAX_VALUE)
+          player.trackSelectionParameters = paramsBuilder.build()
+        } else {
+          chosenHeight = targetHeight
         }
+
+        val realChosenHeight = if (chosenHeight > 0) chosenHeight else targetHeight
+        AppDiagnosticsLogger.updatePlayerStatus(selectedQuality = "${realChosenHeight}p")
         AppDiagnosticsLogger.log(
           "ExoPlayerQuality",
-          "Applied saved quality ${targetHeight}p (matched=${if (chosenHeight > 0) "${chosenHeight}p" else "pre-cap"}, explicitOverride=$appliedExplicitOverride)"
+          "[ExoPlayerQuality] explicit switch to $normalized chosen=$realChosenHeight"
         )
       }
     } else {
@@ -842,18 +939,29 @@ fun NativeTvExoPlayer(
         .setAllowVideoNonSeamlessAdaptiveness(true)
         .clearVideoSizeConstraints()
         .setMaxVideoBitrate(Int.MAX_VALUE)
-      AppDiagnosticsLogger.log("ExoPlayerQuality", "Applied Auto quality selection")
+      player.trackSelectionParameters = paramsBuilder.build()
+      val currentVideoH = try { player.videoSize.height } catch (_: Throwable) { 0 }
+      if (currentVideoH > 0) {
+        chosenHeight = currentVideoH
+        AppDiagnosticsLogger.updatePlayerStatus(selectedQuality = "${currentVideoH}p")
+      }
+      if (isExplicitSessionAction) {
+        AppDiagnosticsLogger.log(
+          "ExoPlayerQuality",
+          "[ExoPlayerQuality] explicit switch to $normalized chosen=$chosenHeight"
+        )
+      } else {
+        AppDiagnosticsLogger.log("ExoPlayerQuality", "Applied Auto quality selection")
+      }
     }
-
-    trackSelector.setParameters(paramsBuilder)
   }
 
   // Dynamically apply the user's selected quality whenever selectedQuality changes
   LaunchedEffect(selectedQuality) {
-    val normalized = TvPreferencesRepository.normalizeQualityId(selectedQuality)
-    AppDiagnosticsLogger.selectedQualityId = normalized
+    val effectiveNormalized = resolveEffectiveSessionQualityId(selectedQuality)
     lastTrackOverrideSignature = ""
-    applyQualityToTrackSelector(normalized)
+    applyQualityToTrackSelector(effectiveNormalized)
+    hasCompletedInitialQualityEffect = true
   }
 
   // Listen to tracks, actual resolution, and playback errors
@@ -902,14 +1010,14 @@ fun NativeTvExoPlayer(
             "Detected real video tracks: ${sorted.joinToString { "${it}p" }}"
           )
           onQualitiesDetected(options)
-          val normalizedPref = TvPreferencesRepository.normalizeQualityId(latestSelectedQuality)
+          val normalizedPref = resolveEffectiveSessionQualityId(latestSelectedQuality)
           val sig = "$normalizedPref|${sorted.joinToString(",")}"
           if (normalizedPref != TvPreferencesRepository.QUALITY_AUTO && lastTrackOverrideSignature != sig) {
             lastTrackOverrideSignature = sig
             applyQualityToTrackSelector(normalizedPref, tracks)
             val requested = normalizedPref.toIntOrNull()
-            if (requested != null && sorted.none { it in (requested - 30)..(requested + 30) }) {
-              val actual = sorted.filter { it <= requested + 45 }.maxOrNull() ?: sorted.minOrNull() ?: requested
+            if (requested != null && sorted.none { it in (requested - 45)..(requested + 45) }) {
+              val actual = sorted.minByOrNull { abs(it - requested) } ?: requested
               latestOnQualityUnavailable(requested, actual)
               AppDiagnosticsLogger.log(
                 "ExoPlayerQuality",
@@ -923,8 +1031,11 @@ fun NativeTvExoPlayer(
       override fun onVideoSizeChanged(videoSize: VideoSize) {
         if (videoSize.width > 0 && videoSize.height > 0) {
           actualVideoResolution = "${videoSize.height}p"
-          AppDiagnosticsLogger.actualPlayingResolution =
-            "${videoSize.width}x${videoSize.height} (${videoSize.height}p)"
+          val formattedRes = "${videoSize.width}x${videoSize.height} (${videoSize.height}p)"
+          AppDiagnosticsLogger.updatePlayerStatus(
+            selectedQuality = "${videoSize.height}p",
+            actualResolution = formattedRes
+          )
           AppDiagnosticsLogger.log(
             "ExoPlayerVideo",
             "Playing resolution: ${videoSize.width}x${videoSize.height}"
@@ -2603,12 +2714,10 @@ fun NativeTvExoPlayer(
                 )
 
                 // Video Quality Chips
-                Row(
-                  modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
+                FlowRow(
+                  modifier = Modifier.fillMaxWidth(),
                   horizontalArrangement = Arrangement.spacedBy(6.dp),
-                  verticalAlignment = Alignment.CenterVertically
+                  verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                   effectiveQualityList.forEachIndexed { qIdx, qOpt ->
                     val normalizedSelected = TvPreferencesRepository.normalizeQualityId(selectedQuality)
@@ -2807,11 +2916,10 @@ fun NativeTvExoPlayer(
                 }
 
                 // Audio Boost Presets (100% - 400%)
-                Row(
-                  modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                  horizontalArrangement = Arrangement.spacedBy(5.dp)
+                FlowRow(
+                  modifier = Modifier.fillMaxWidth(),
+                  horizontalArrangement = Arrangement.spacedBy(6.dp),
+                  verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                   listOf(100, 150, 200, 300, 400).forEach { preset ->
                     val isSelected = currentAudioBoostPercent == preset
@@ -2847,9 +2955,10 @@ fun NativeTvExoPlayer(
                 }
 
                 // Aspect Ratio Selector (ملء / تمديد / ملاءمة)
-                Row(
+                FlowRow(
                   modifier = Modifier.fillMaxWidth(),
-                  horizontalArrangement = Arrangement.spacedBy(6.dp)
+                  horizontalArrangement = Arrangement.spacedBy(6.dp),
+                  verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                   val resizeOptions = listOf(
                     TvPreferencesRepository.RESIZE_MODE_FIT to "ملاءمة",
