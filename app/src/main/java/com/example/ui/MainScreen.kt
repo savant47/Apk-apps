@@ -228,7 +228,21 @@ private data class EpisodeScrapeRequest(
   val preferredServerName: String = "",
   val preferredServerIndex: Int = -1,
   val preferredServerEmbedUrl: String = "",
-  val preferredQualityId: String = ""
+  val preferredQualityId: String = "",
+  val showPrePlayQualitySheet: Boolean = false
+)
+
+private data class PrePlayQualitySheetState(
+  val title: String,
+  val portal: StreamingPortal,
+  val serverName: String,
+  val streamUrl: String,
+  val refererUrl: String,
+  val watchPageUrl: String,
+  val showKey: String,
+  val selectedQualityId: String,
+  val availableQualities: List<VideoQualityOption>,
+  val isProbingQualities: Boolean
 )
 
 private data class PendingWebViewLoad(
@@ -290,6 +304,8 @@ fun MainScreen(
   var showGuideDialog by remember { mutableStateOf(false) }
   var showSubtitlesDialog by remember { mutableStateOf(false) }
   var showQualityDialog by remember { mutableStateOf(false) }
+  var prePlayQualitySheet by remember { mutableStateOf<PrePlayQualitySheetState?>(null) }
+  var prePlayManifestProbeJob by remember { mutableStateOf<Job?>(null) }
   var showUpdateDialog by remember { mutableStateOf(false) }
   var showDiagnosticsDialog by remember { mutableStateOf(false) }
   var showAccountDialog by remember { mutableStateOf(false) }
@@ -1301,11 +1317,188 @@ fun MainScreen(
     hardDestroyWebView("stopBackgroundWebViewVideo -> freeing Chromium RAM")
   }
 
+  fun dismissPrePlayQualitySheet(returnToHome: Boolean = true) {
+    prePlayManifestProbeJob?.cancel()
+    prePlayManifestProbeJob = null
+    prePlayQualitySheet = null
+    if (returnToHome) {
+      isHomeActive = true
+    }
+  }
+
+  fun openPrePlayQualitySheet(
+    title: String,
+    portal: StreamingPortal,
+    serverName: String,
+    streamUrl: String,
+    refererUrl: String,
+    watchPageUrl: String,
+    showKey: String,
+    initialQualities: List<VideoQualityOption>,
+    initialSelectedQualityId: String
+  ) {
+    prePlayManifestProbeJob?.cancel()
+    prePlayManifestProbeJob = null
+    hardDestroyWebView("Opening pre-play quality picker for direct stream")
+
+    val combinedInitial = (initialQualities + detectedVideoQualities)
+      .filter {
+        it.height > 0 &&
+          it.id != TvPreferencesRepository.QUALITY_AUTO &&
+          it.id != TvPreferencesRepository.QUALITY_LOWEST &&
+          !it.isAuto
+      }
+      .distinctBy { it.height }
+      .sortedByDescending { it.height }
+    if (combinedInitial.isNotEmpty()) {
+      mergeDetectedQualities(combinedInitial)
+    }
+
+    val normalizedSelected = TvPreferencesRepository.normalizeQualityId(
+      initialSelectedQualityId.ifBlank { currentVideoQuality }
+    )
+    val isHlsManifest = streamUrl.lowercase().substringBefore('?').substringBefore('#').endsWith(".m3u8") ||
+      streamUrl.contains(".m3u8", ignoreCase = true)
+
+    prePlayQualitySheet = PrePlayQualitySheetState(
+      title = title.ifBlank { portal.displayNameArabic },
+      portal = portal,
+      serverName = serverName,
+      streamUrl = streamUrl,
+      refererUrl = refererUrl,
+      watchPageUrl = watchPageUrl,
+      showKey = showKey,
+      selectedQualityId = normalizedSelected,
+      availableQualities = combinedInitial,
+      isProbingQualities = isHlsManifest
+    )
+
+    if (isHlsManifest) {
+      val probeStreamUrl = streamUrl
+      prePlayManifestProbeJob = scope.launch {
+        val probed = runCatching {
+          searchService.parseHlsQualitiesFromManifest(
+            m3u8Url = probeStreamUrl,
+            refererUrl = refererUrl,
+            userAgentOverride = desktopChromeUa
+          )
+        }.getOrDefault(emptyList())
+        val currentSheet = prePlayQualitySheet
+        if (currentSheet != null && currentSheet.streamUrl == probeStreamUrl) {
+          val mergedReal = (probed + currentSheet.availableQualities)
+            .filter {
+              it.height > 0 &&
+                it.id != TvPreferencesRepository.QUALITY_AUTO &&
+                it.id != TvPreferencesRepository.QUALITY_LOWEST &&
+                !it.isAuto
+            }
+            .distinctBy { it.height }
+            .sortedByDescending { it.height }
+          if (mergedReal.isNotEmpty()) {
+            mergeDetectedQualities(mergedReal)
+          }
+          prePlayQualitySheet = currentSheet.copy(
+            availableQualities = mergedReal,
+            isProbingQualities = false
+          )
+        }
+      }
+    }
+  }
+
+  fun launchPlaybackFromPrePlaySheet(sheet: PrePlayQualitySheetState) {
+    prePlayManifestProbeJob?.cancel()
+    prePlayManifestProbeJob = null
+    prePlayQualitySheet = null
+
+    val normalizedId = TvPreferencesRepository.normalizeQualityId(sheet.selectedQualityId)
+    repository.setPreferredQuality(normalizedId)
+    AppDiagnosticsLogger.selectedQualityId = normalizedId
+    if (sheet.showKey.isNotBlank()) {
+      repository.saveShowPlaybackOverride(
+        showTitle = sheet.showKey,
+        qualityId = normalizedId,
+        portalId = sheet.portal.id
+      )
+    }
+
+    val isAdaptiveManifest = sheet.streamUrl.contains(".m3u8", ignoreCase = true) ||
+      sheet.streamUrl.contains(".mpd", ignoreCase = true) ||
+      sheet.streamUrl.contains(".urlset", ignoreCase = true)
+
+    val numericVariants = sheet.availableQualities.filter { it.height > 0 && it.streamUrl.startsWith("http") }
+    val finalStreamUrl = if (isAdaptiveManifest || numericVariants.isEmpty()) {
+      sheet.streamUrl
+    } else {
+      when (normalizedId) {
+        TvPreferencesRepository.QUALITY_LOWEST -> {
+          numericVariants.minByOrNull { it.height }?.streamUrl ?: sheet.streamUrl
+        }
+        TvPreferencesRepository.QUALITY_AUTO -> {
+          if (sheet.portal == StreamingPortal.AKWAM) {
+            numericVariants.firstOrNull { it.height == 720 }?.streamUrl
+              ?: numericVariants.firstOrNull { it.height == 480 }?.streamUrl
+              ?: numericVariants.firstOrNull { it.height == 360 }?.streamUrl
+              ?: numericVariants.firstOrNull { it.height == 1080 }?.streamUrl
+              ?: sheet.streamUrl
+          } else {
+            numericVariants.maxByOrNull { it.height }?.streamUrl ?: sheet.streamUrl
+          }
+        }
+        else -> {
+          val targetH = normalizedId.toIntOrNull()
+          if (targetH != null) {
+            (numericVariants.firstOrNull { it.height == targetH }
+              ?: numericVariants.filter { it.height <= targetH + 45 }.maxByOrNull { it.height }
+              ?: numericVariants.minByOrNull { it.height })?.streamUrl ?: sheet.streamUrl
+          } else {
+            sheet.streamUrl
+          }
+        }
+      }
+    }
+
+    if (sheet.availableQualities.isNotEmpty()) {
+      mergeDetectedQualities(sheet.availableQualities)
+    }
+    activeEmbedRefererUrl = sheet.refererUrl
+    detectedVideoUrl = finalStreamUrl
+    detectedVideoHeaders = mapOf(
+      "Referer" to sheet.refererUrl,
+      "User-Agent" to desktopChromeUa
+    )
+    val watchUrlForMem = sheet.watchPageUrl.ifBlank { activeWatchPageUrl.ifBlank { currentUrl } }
+    if (watchUrlForMem.startsWith("http", ignoreCase = true)) {
+      val srvIdx = seriesStructure.watchServers.indexOfFirst {
+        it.name == sheet.serverName || it.embedUrl == sheet.refererUrl
+      }
+      repository.updateHistoryPlaybackMemory(
+        watchUrl = watchUrlForMem,
+        portal = sheet.portal,
+        title = sheet.title,
+        seasonNumber = if (seriesStructure.isSeries) seriesStructure.selectedSeasonNumber else 0,
+        episodeNumber = if (seriesStructure.isSeries) seriesStructure.currentEpisodeNumber else 0,
+        isSeries = seriesStructure.isSeries,
+        serverName = sheet.serverName,
+        serverIndex = srvIdx,
+        serverEmbedUrl = sheet.refererUrl.ifBlank { finalStreamUrl },
+        qualityId = normalizedId,
+        positionMs = pendingWebResumeSeekMs
+      )
+    }
+    webViewStatusBannerMessage = null
+    hardDestroyWebView("Pre-play quality sheet confirmed playback")
+    playNativeVideoUrl = finalStreamUrl
+  }
+
   // Ensure zero background WebView/portal execution whenever returning to Home or starting Native ExoPlayer
   LaunchedEffect(isHomeActive) {
     if (isHomeActive) {
       activeServerSelectionJob?.cancel()
       activeServerSelectionJob = null
+      prePlayManifestProbeJob?.cancel()
+      prePlayManifestProbeJob = null
+      prePlayQualitySheet = null
       activeEpisodeScrapeRequest = null
       inFlightScrapeKeyRef.set(null)
       lastResolvedScrapeKeyRef.set(null)
@@ -1423,7 +1616,11 @@ fun MainScreen(
       standardizedMediaInfo.cleanTitle.ifBlank { seriesStructure.seriesTitle.ifBlank { pageTitle.ifBlank { lastSearchQuery } } }
     ).ifBlank { seriesStructure.seriesTitle.ifBlank { pageTitle } }
     if (showKeyForQuality.isNotBlank()) {
-      repository.saveShowPlaybackOverride(showKeyForQuality, qualityId = normalizedId)
+      repository.saveShowPlaybackOverride(
+        showTitle = showKeyForQuality,
+        qualityId = normalizedId,
+        portalId = activePortal.id
+      )
     }
     val watchUrlForMemory = activeWatchPageUrl.ifBlank { currentUrl }
     if (!isGeneralBrowserSession && watchUrlForMemory.startsWith("http", ignoreCase = true)) {
@@ -2004,7 +2201,8 @@ fun MainScreen(
     preferredServerName: String = "",
     preferredServerIndex: Int = -1,
     preferredServerEmbedUrl: String = "",
-    preferredQualityId: String = ""
+    preferredQualityId: String = "",
+    showPrePlayQualitySheet: Boolean = false
   ) {
     val normalizedKey = "${portal.id}|${targetUrl.trim().trimEnd('/').lowercase()}|s${selectedSeasonNum}e${selectedEpisodeNum}"
     if (!force && (inFlightScrapeKeyRef.get() == normalizedKey || lastResolvedScrapeKeyRef.get() == normalizedKey)) {
@@ -2018,6 +2216,16 @@ fun MainScreen(
     }
     // Always assign a monotonically increasing nonce so late/superseded scrapes NEVER overwrite newer playback!
     scrapeForceNonce += 1L
+
+    prePlayManifestProbeJob?.cancel()
+    prePlayManifestProbeJob = null
+    prePlayQualitySheet = null
+    if (portal != activePortal) {
+      activeServerName = ""
+      AppDiagnosticsLogger.activeServerName = ""
+      activeEmbedRefererUrl = ""
+      seriesStructure = ScrapedSeriesStructure()
+    }
 
     isScrapingSeries = true
     detectedVideoUrl = null
@@ -2055,7 +2263,8 @@ fun MainScreen(
       preferredServerName = preferredServerName,
       preferredServerIndex = preferredServerIndex,
       preferredServerEmbedUrl = preferredServerEmbedUrl,
-      preferredQualityId = normalizedPrefQuality
+      preferredQualityId = normalizedPrefQuality,
+      showPrePlayQualitySheet = showPrePlayQualitySheet
     )
   }
 
@@ -2074,9 +2283,11 @@ fun MainScreen(
     preferredServerName: String = "",
     preferredServerIndex: Int = -1,
     preferredServerEmbedUrl: String = "",
-    preferredQualityId: String = ""
+    preferredQualityId: String = "",
+    showPrePlayQualitySheet: Boolean = false
   ) {
     val targetPortal = portal ?: activePortal
+    val isSwitchingPortal = portal != null && portal != activePortal
     val cleanUrl = if (isGeneralBrowser) {
       url.trim()
     } else {
@@ -2092,12 +2303,16 @@ fun MainScreen(
 
     activeServerSelectionJob?.cancel()
     activeServerSelectionJob = null
+    prePlayManifestProbeJob?.cancel()
+    prePlayManifestProbeJob = null
+    prePlayQualitySheet = null
     currentUrl = cleanUrl
     if (!isEmbedTarget) {
       activeWatchPageUrl = cleanUrl
     }
-    activeEmbedRefererUrl = cleanUrl
+    activeEmbedRefererUrl = if (isSwitchingPortal && !isEmbedTarget) "" else cleanUrl
     activeServerName = ""
+    AppDiagnosticsLogger.activeServerName = ""
     isCurrentUrlDirectEmbed = isEmbedTarget
     isGeneralBrowserSession = isGeneralBrowser
     preferNativePlayer = !isGeneralBrowser
@@ -2123,16 +2338,24 @@ fun MainScreen(
         activeSubtitleItem = null
         searchService.clearCachedEmbedSubtitles()
       }
-      seriesStructure = seriesStructure.copy(
-        selectedSeasonNumber = if (selectedEpisodeNum > 0) selectedSeasonNum.coerceAtLeast(1) else seriesStructure.selectedSeasonNumber,
-        currentSeason = if (selectedEpisodeNum > 0) selectedSeasonNum.coerceAtLeast(1) else seriesStructure.currentSeason,
-        currentEpisodeNumber = if (selectedEpisodeNum > 0) selectedEpisodeNum else seriesStructure.currentEpisodeNumber,
-        directStreamUrl = "",
-        directStreamReferer = "",
-        bestCleanPlayerUrl = "",
-        watchServers = emptyList(),
-        detectedQualities = emptyList()
-      )
+      seriesStructure = if (isSwitchingPortal) {
+        ScrapedSeriesStructure(
+          selectedSeasonNumber = if (selectedEpisodeNum > 0) selectedSeasonNum.coerceAtLeast(1) else 1,
+          currentSeason = if (selectedEpisodeNum > 0) selectedSeasonNum.coerceAtLeast(1) else 1,
+          currentEpisodeNumber = if (selectedEpisodeNum > 0) selectedEpisodeNum else 0
+        )
+      } else {
+        seriesStructure.copy(
+          selectedSeasonNumber = if (selectedEpisodeNum > 0) selectedSeasonNum.coerceAtLeast(1) else seriesStructure.selectedSeasonNumber,
+          currentSeason = if (selectedEpisodeNum > 0) selectedSeasonNum.coerceAtLeast(1) else seriesStructure.currentSeason,
+          currentEpisodeNumber = if (selectedEpisodeNum > 0) selectedEpisodeNum else seriesStructure.currentEpisodeNumber,
+          directStreamUrl = "",
+          directStreamReferer = "",
+          bestCleanPlayerUrl = "",
+          watchServers = emptyList(),
+          detectedQualities = emptyList()
+        )
+      }
     }
     if (title != null) {
       val sanitizedNavTitle = TvPreferencesRepository.sanitizeRealMediaTitle(
@@ -2219,7 +2442,8 @@ fun MainScreen(
         preferredServerName = preferredServerName,
         preferredServerIndex = preferredServerIndex,
         preferredServerEmbedUrl = preferredServerEmbedUrl,
-        preferredQualityId = effectiveNavQualityId
+        preferredQualityId = effectiveNavQualityId,
+        showPrePlayQualitySheet = showPrePlayQualitySheet
       )
     }
   }
@@ -2303,9 +2527,9 @@ fun MainScreen(
 
     val restoredQualityId = TvPreferencesRepository.normalizeQualityId(
       entry.qualityId.ifBlank {
-        repository.getShowPreferredQuality(entry.title).orEmpty()
+        repository.getShowPreferredQuality(entry.title, portalId = targetPortal.id)
       }.ifBlank {
-        if (cleanShowTitle.isNotBlank()) repository.getShowPreferredQuality(cleanShowTitle).orEmpty() else ""
+        if (cleanShowTitle.isNotBlank()) repository.getShowPreferredQuality(cleanShowTitle, portalId = targetPortal.id) else ""
       }.ifBlank {
         repository.getPreferredQuality()
       }
@@ -2603,15 +2827,55 @@ fun MainScreen(
         canonicalTitle.ifBlank { req.titleHint.ifBlank { pageTitle } }
       ).ifBlank { canonicalTitle.ifBlank { req.titleHint } }
       val savedShowQualityId = req.preferredQualityId.takeIf { it.isNotBlank() }
-        ?: if (rememberedShowKey.isNotBlank()) repository.getShowPreferredQuality(rememberedShowKey) else null
-      val savedShowServerName = req.preferredServerName.ifBlank {
-        if (rememberedShowKey.isNotBlank()) repository.getShowPreferredServer(rememberedShowKey).orEmpty() else ""
+        ?: if (rememberedShowKey.isNotBlank()) {
+          repository.getShowPreferredQuality(rememberedShowKey, portalId = req.portal.id).takeIf { it.isNotBlank() }
+        } else {
+          null
+        }
+      val availablePortalServerNames = scraped.watchServers.map { it.name }.filter { it.isNotBlank() }
+      val rawPortalSavedServer = req.preferredServerName.trim().ifBlank {
+        if (rememberedShowKey.isNotBlank()) {
+          repository.getShowPreferredServer(
+            showTitle = rememberedShowKey,
+            portalId = req.portal.id,
+            availableServerNames = availablePortalServerNames
+          )
+        } else {
+          ""
+        }
       }
+      val rawSavedServerForLog = req.preferredServerName.trim().ifBlank {
+        if (rememberedShowKey.isNotBlank()) {
+          repository.getShowPreferredServer(
+            showTitle = rememberedShowKey,
+            portalId = req.portal.id,
+            availableServerNames = null
+          ).ifBlank { rawPortalSavedServer }
+        } else {
+          ""
+        }
+      }
+      // Strictly ignore any saved server name that does not exist in the current portal's server list.
+      val savedShowServerName = rawPortalSavedServer.takeIf { saved ->
+        saved.isNotBlank() && availablePortalServerNames.any { it.equals(saved, ignoreCase = true) }
+      }.orEmpty()
+
+      var serverScopeLogged = false
+      fun logServerScopeOnce(appliedSavedServerName: String) {
+        if (!serverScopeLogged) {
+          serverScopeLogged = true
+          AppDiagnosticsLogger.log(
+            "ServerScope",
+            "[ServerScope] portal=${req.portal.id} saved=${rawSavedServerForLog.ifBlank { "none" }} applied=${appliedSavedServerName.trim().ifBlank { "none" }}"
+          )
+        }
+      }
+
       val preferredQualityStreamUrl = savedShowQualityId?.let { qId ->
         scraped.detectedQualities.firstOrNull { it.id.equals(qId, ignoreCase = true) }?.streamUrl
       }?.takeIf { it.isNotBlank() }
 
-      // Match saved server by name, embedUrl, or index from Continue Watching memory
+      // Match saved server strictly within this portal's scraped server list.
       val preferredMemoryServer = scraped.watchServers.firstOrNull { srv ->
         (req.preferredServerEmbedUrl.isNotBlank() && srv.embedUrl.equals(req.preferredServerEmbedUrl, ignoreCase = true)) ||
           (savedShowServerName.isNotBlank() && srv.name.equals(savedShowServerName, ignoreCase = true))
@@ -2619,7 +2883,9 @@ fun MainScreen(
         scraped.watchServers[idx]
       }
 
-      // If the scraper resolved a direct .m3u8 / .mp4 stream URL, kill any WebView and launch NativeTvExoPlayer!
+      val shouldShowPrePlaySheet = req.showPrePlayQualitySheet && req.portal != StreamingPortal.WATCH_SERIES
+
+      // If the scraper resolved a direct .m3u8 / .mp4 stream URL, kill any WebView and launch NativeTvExoPlayer (or Pre-Play Quality Sheet)!
       if (scraped.directStreamUrl.isNotBlank()) {
         val chosenDirectUrl = preferredQualityStreamUrl
           ?: selectPreferredDirectStreamUrl(scraped.directStreamUrl, scraped.detectedQualities, req.portal)
@@ -2633,11 +2899,17 @@ fun MainScreen(
         val bestServer = preferredMemoryServer
           ?: scraped.watchServers.firstOrNull { it.embedUrl == chosenDirectUrl || it.embedUrl == scraped.bestCleanPlayerUrl }
           ?: scraped.watchServers.firstOrNull()
-        val bestServerIdx = if (bestServer != null) scraped.watchServers.indexOf(bestServer) else req.preferredServerIndex
-        activeServerName = bestServer?.name ?: req.preferredServerName.ifBlank {
-          activeServerName.ifBlank {
-            if (req.portal == StreamingPortal.AKWAM) "أكوام مباشر • 720p" else "سيرفر مباشر"
-          }
+        val bestServerIdx = if (bestServer != null) scraped.watchServers.indexOf(bestServer) else -1
+        val appliedSavedName = if (preferredMemoryServer != null && bestServer == preferredMemoryServer) {
+          preferredMemoryServer.name
+        } else {
+          ""
+        }
+        logServerScopeOnce(appliedSavedName)
+        activeServerName = bestServer?.name ?: if (req.portal == StreamingPortal.AKWAM) {
+          "أكوام مباشر • 720p"
+        } else {
+          "سيرفر مباشر"
         }
         AppDiagnosticsLogger.activeServerName = activeServerName
         activeEmbedRefererUrl = streamReferer
@@ -2660,10 +2932,25 @@ fun MainScreen(
           positionMs = pendingWebResumeSeekMs
         )
         if (preferNativePlayer || req.portal == StreamingPortal.AKWAM) {
-          hardDestroyWebView("Direct stream resolved by scraper")
-          playNativeVideoUrl = chosenDirectUrl
+          if (shouldShowPrePlaySheet) {
+            openPrePlayQualitySheet(
+              title = pageTitle.ifBlank { canonicalTitle },
+              portal = req.portal,
+              serverName = activeServerName,
+              streamUrl = chosenDirectUrl,
+              refererUrl = streamReferer,
+              watchPageUrl = resolvedPortalWatchUrl,
+              showKey = rememberedShowKey,
+              initialQualities = scraped.detectedQualities,
+              initialSelectedQualityId = savedShowQualityId ?: currentVideoQuality
+            )
+          } else {
+            hardDestroyWebView("Direct stream resolved by scraper")
+            playNativeVideoUrl = chosenDirectUrl
+          }
         }
       } else if (req.portal == StreamingPortal.AKWAM) {
+        logServerScopeOnce("")
         // Strictly NO WebView for Akwam: show clear Arabic status message when episode/season is missing or source is down
         hardDestroyWebView("Akwam is direct-ExoPlayer only (no WebView)")
         val rawAkwamStatus = SearchAndSubtitlesService.lastAkwamStatusMessage?.trim().orEmpty()
@@ -2692,9 +2979,10 @@ fun MainScreen(
           ?: candidatePool.firstOrNull { it.embedUrl.isNotBlank() }
           ?: scraped.watchServers.firstOrNull { it.embedUrl == scraped.bestCleanPlayerUrl }
         val chosenServerUrl = bestServer?.embedUrl?.takeIf { it.isNotBlank() } ?: scraped.bestCleanPlayerUrl
-        val chosenServerIdx = if (bestServer != null) scraped.watchServers.indexOf(bestServer) else req.preferredServerIndex
+        val chosenServerIdx = if (bestServer != null) scraped.watchServers.indexOf(bestServer) else -1
         val isDirect = bestServer?.isDirectEmbed ?: (chosenServerUrl != resolvedPortalWatchUrl)
-        val resolvedName = bestServer?.name ?: req.preferredServerName.ifBlank { "تلقائي" }
+        val resolvedName = bestServer?.name ?: "تلقائي"
+        logServerScopeOnce(rememberedServer?.name.orEmpty())
         activeServerName = resolvedName
         AppDiagnosticsLogger.activeServerName = resolvedName
         repository.updateHistoryPlaybackMemory(
@@ -2728,8 +3016,22 @@ fun MainScreen(
                 mergeDetectedQualities(resolution.detectedQualities)
               }
               webViewStatusBannerMessage = null
-              hardDestroyWebView("Saved TopCinema server resolved direct stream")
-              playNativeVideoUrl = chosenDirect
+              if (shouldShowPrePlaySheet) {
+                openPrePlayQualitySheet(
+                  title = pageTitle.ifBlank { canonicalTitle },
+                  portal = req.portal,
+                  serverName = resolvedName,
+                  streamUrl = chosenDirect,
+                  refererUrl = activeEmbedRefererUrl,
+                  watchPageUrl = resolvedPortalWatchUrl,
+                  showKey = rememberedShowKey,
+                  initialQualities = resolution.detectedQualities,
+                  initialSelectedQualityId = savedShowQualityId ?: currentVideoQuality
+                )
+              } else {
+                hardDestroyWebView("Saved TopCinema server resolved direct stream")
+                playNativeVideoUrl = chosenDirect
+              }
             } else {
               val fallbackEmbed = resolution.refererUrl.takeIf { it.startsWith("http") }
                 ?: candidatePool.firstOrNull { it.embedUrl != chosenServerUrl && it.embedUrl.startsWith("http") }?.embedUrl
@@ -2762,8 +3064,9 @@ fun MainScreen(
         scraped.watchServers.isEmpty() &&
         scraped.bestCleanPlayerUrl.isBlank()
       ) {
+        logServerScopeOnce("")
         if (req.preferredServerEmbedUrl.startsWith("http")) {
-          activeServerName = req.preferredServerName.ifBlank { "سيرفر محفوظ" }
+          activeServerName = "سيرفر محفوظ"
           AppDiagnosticsLogger.activeServerName = activeServerName
           loadServerIntoWebView(
             targetWebView = webViewRef,
@@ -3104,7 +3407,10 @@ fun MainScreen(
         cursorY = y
       },
       onBackHandled = {
-        if (showSettingsDialog) {
+        if (prePlayQualitySheet != null) {
+          dismissPrePlayQualitySheet(returnToHome = true)
+          true
+        } else if (showSettingsDialog) {
           showSettingsDialog = false
           true
         } else if (showAccountDialog) {
@@ -3183,6 +3489,7 @@ fun MainScreen(
         showGuideDialog ||
         showSubtitlesDialog ||
         showQualityDialog ||
+        prePlayQualitySheet != null ||
         showAdBlockDialog
       // NEVER let WebView TvKeyHandler intercept D-Pad keys on Home Dashboard, Native ExoPlayer, or any open modal dialog!
       if (isHomeActive || playNativeVideoUrl != null || !isWebViewMounted || anyModalOpen) {
@@ -3197,7 +3504,9 @@ fun MainScreen(
   }
 
   BackHandler {
-    if (showSettingsDialog) {
+    if (prePlayQualitySheet != null) {
+      dismissPrePlayQualitySheet(returnToHome = true)
+    } else if (showSettingsDialog) {
       showSettingsDialog = false
     } else if (showAccountDialog) {
       showAccountDialog = false
@@ -5464,7 +5773,11 @@ fun MainScreen(
                                   standardizedMediaInfo.cleanTitle.ifBlank { seriesStructure.seriesTitle.ifBlank { lastSearchQuery } }
                                 )
                                 if (gearShowKey.isNotBlank()) {
-                                  repository.setShowPreferredServer(gearShowKey, srv.name)
+                                  repository.setShowPreferredServer(
+                                    showTitle = gearShowKey,
+                                    serverName = srv.name,
+                                    portalId = activePortal.id
+                                  )
                                 }
                                 val chosenIdx = seriesStructure.watchServers.indexOfFirst {
                                   it.embedUrl == srv.embedUrl && it.name == srv.name
@@ -5876,7 +6189,11 @@ fun MainScreen(
                                 )
                                 if (webFavPinnedServer.isNotBlank()) {
                                   val favShowKey = SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix(favTitle).ifBlank { favTitle }
-                                  repository.saveShowPlaybackOverride(favShowKey, serverName = webFavPinnedServer)
+                                  repository.saveShowPlaybackOverride(
+                                    showTitle = favShowKey,
+                                    serverName = webFavPinnedServer,
+                                    portalId = activePortal.id
+                                  )
                                 }
                                 val favMsg = if (webFavPinnedServer.isNotBlank()) {
                                   "تمت الإضافة إلى المفضلة (سيرفر: $webFavPinnedServer)"
@@ -6225,7 +6542,11 @@ fun MainScreen(
                 )
                 if (pinnedServer.isNotBlank()) {
                   val favShowKey = SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix(favTitle).ifBlank { favTitle }
-                  repository.saveShowPlaybackOverride(favShowKey, serverName = pinnedServer)
+                  repository.saveShowPlaybackOverride(
+                    showTitle = favShowKey,
+                    serverName = pinnedServer,
+                    portalId = activePortal.id
+                  )
                 }
                 val favMsg = if (pinnedServer.isNotBlank()) {
                   "تمت الإضافة إلى المفضلة (سيرفر: $pinnedServer)"
@@ -6530,7 +6851,11 @@ fun MainScreen(
                             )
                             if (pinnedServer.isNotBlank()) {
                               val favShowKey = SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix(favTitle).ifBlank { favTitle }
-                              repository.saveShowPlaybackOverride(favShowKey, serverName = pinnedServer)
+                              repository.saveShowPlaybackOverride(
+                                showTitle = favShowKey,
+                                serverName = pinnedServer,
+                                portalId = activePortal.id
+                              )
                             }
                             val favMsg = if (pinnedServer.isNotBlank()) {
                               "تمت الإضافة إلى المفضلة (سيرفر: $pinnedServer)"
@@ -6739,7 +7064,8 @@ fun MainScreen(
                     selectedSeasonNum = targetSeason,
                     selectedEpisodeNum = targetEpisode,
                     isMovieHint = targetIsMovie,
-                    resumeSeekMs = targetResumeMs
+                    resumeSeekMs = targetResumeMs,
+                    showPrePlayQualitySheet = (portal != StreamingPortal.WATCH_SERIES)
                   )
                 },
                 onCloseSearch = {
@@ -6999,7 +7325,11 @@ fun MainScreen(
               activeEmbedRefererUrl = server.embedUrl
               activeServerName = server.name
               if (activeShowKeyForMemory.isNotBlank()) {
-                repository.setShowPreferredServer(activeShowKeyForMemory, server.name)
+                repository.setShowPreferredServer(
+                  showTitle = activeShowKeyForMemory,
+                  serverName = server.name,
+                  portalId = activePortal.id
+                )
               }
               val chosenIdx = seriesStructure.watchServers.indexOfFirst {
                 it.embedUrl == server.embedUrl && it.name == server.name
@@ -7182,7 +7512,11 @@ fun MainScreen(
             },
             onSelectQuality = { option ->
               if (activeShowKeyForMemory.isNotBlank()) {
-                repository.saveShowPlaybackOverride(activeShowKeyForMemory, qualityId = option.id)
+                repository.saveShowPlaybackOverride(
+                  showTitle = activeShowKeyForMemory,
+                  qualityId = option.id,
+                  portalId = activePortal.id
+                )
               }
               applyVideoQualityInPlayer(option.id, option.label, option.streamUrl)
             },
@@ -7324,7 +7658,11 @@ fun MainScreen(
         showFavoritesDialog = false
         if (bookmark.preferredServerName.isNotBlank()) {
           val favShowKey = SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix(bookmark.title).ifBlank { bookmark.title }
-          repository.saveShowPlaybackOverride(favShowKey, serverName = bookmark.preferredServerName)
+          repository.saveShowPlaybackOverride(
+            showTitle = favShowKey,
+            serverName = bookmark.preferredServerName,
+            portalId = bookmark.portal.id
+          )
         }
         navigateTo(
           url = bookmark.url,
@@ -7446,6 +7784,144 @@ fun MainScreen(
       },
       onDismiss = { showAccountDialog = false }
     )
+  }
+
+  prePlayQualitySheet?.let { sheet ->
+    val realQualities = sheet.availableQualities
+      .filter {
+        it.height > 0 &&
+          it.id != TvPreferencesRepository.QUALITY_AUTO &&
+          it.id != TvPreferencesRepository.QUALITY_LOWEST &&
+          !it.isAuto
+      }
+      .distinctBy { it.height }
+      .sortedByDescending { it.height }
+    val normalizedSelected = TvPreferencesRepository.normalizeQualityId(sheet.selectedQualityId)
+    val sheetSubtitle = buildString {
+      append(sheet.portal.displayNameArabic)
+      if (sheet.serverName.isNotBlank()) {
+        append(" • ")
+        append(sheet.serverName)
+      }
+    }
+
+    AppBottomSheetContainer(
+      title = sheet.title,
+      subtitle = sheetSubtitle,
+      onDismiss = { dismissPrePlayQualitySheet(returnToHome = true) },
+      testTag = "pre_play_quality_sheet"
+    ) {
+      Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+      ) {
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.SpaceBetween,
+          verticalAlignment = Alignment.CenterVertically
+        ) {
+          Text(
+            text = "اختر الجودة قبل التشغيل",
+            color = AppColors.TextSecondary,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.SemiBold
+          )
+          if (sheet.isProbingQualities) {
+            Row(
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+              CircularProgressIndicator(
+                color = AppColors.Accent,
+                strokeWidth = 2.dp,
+                modifier = Modifier.size(14.dp)
+              )
+              Text(
+                text = "جاري جلب الجودات...",
+                color = AppColors.TextSecondary,
+                fontSize = 11.5.sp
+              )
+            }
+          }
+        }
+
+        val chipOptions = buildList {
+          addAll(
+            realQualities.map { variant ->
+              variant.height.toString() to "${variant.height}p"
+            }
+          )
+          add(TvPreferencesRepository.QUALITY_LOWEST to "توفير الباقة")
+          add(TvPreferencesRepository.QUALITY_AUTO to "تلقائي")
+        }
+
+        FlowRow(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+          verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+          chipOptions.forEach { (optionId, optionLabel) ->
+            val isSelected = normalizedSelected == optionId
+            val chipInteraction = remember { MutableInteractionSource() }
+            val isChipFocused by chipInteraction.collectIsFocusedAsState()
+            Surface(
+              onClick = {
+                prePlayQualitySheet = sheet.copy(selectedQualityId = optionId)
+              },
+              interactionSource = chipInteraction,
+              color = when {
+                isSelected -> AppColors.Accent
+                isChipFocused -> AppColors.SurfaceAlt
+                else -> AppColors.Background
+              },
+              shape = AppRadius.PillShape,
+              border = BorderStroke(
+                width = if (isSelected || isChipFocused) 2.dp else 1.dp,
+                color = if (isSelected || isChipFocused) AppColors.Accent else AppColors.Border
+              ),
+              modifier = Modifier
+                .heightIn(min = 42.dp)
+                .focusable(interactionSource = chipInteraction)
+                .testTag("preplay_quality_chip_$optionId")
+            ) {
+              Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
+              ) {
+                Text(
+                  text = optionLabel.toWesternDigits(),
+                  color = if (isSelected) AppColors.OnAccent else AppColors.TextPrimary,
+                  fontSize = 13.sp,
+                  fontWeight = FontWeight.Bold,
+                  maxLines = 1,
+                  softWrap = false
+                )
+              }
+            }
+          }
+        }
+
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.spacedBy(10.dp),
+          verticalAlignment = Alignment.CenterVertically
+        ) {
+          AppPrimaryButton(
+            text = "تشغيل",
+            icon = AppIcons.Play,
+            enabled = true,
+            onClick = { launchPlaybackFromPrePlaySheet(sheet) },
+            modifier = Modifier.weight(1f),
+            testTag = "btn_preplay_start"
+          )
+          AppOutlineButton(
+            text = "إلغاء",
+            onClick = { dismissPrePlayQualitySheet(returnToHome = true) },
+            testTag = "btn_preplay_cancel"
+          )
+        }
+      }
+    }
   }
 
   if (showSettingsDialog) {

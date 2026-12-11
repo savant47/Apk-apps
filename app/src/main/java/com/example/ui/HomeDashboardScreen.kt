@@ -609,7 +609,15 @@ fun MovieSearchScreen(
   pendingTargetLabel: String? = null,
   modifier: Modifier = Modifier
 ) {
-  BackHandler { onCloseSearch() }
+  var showAllPortal by remember { mutableStateOf<StreamingPortal?>(null) }
+
+  BackHandler {
+    if (showAllPortal != null) {
+      showAllPortal = null
+    } else {
+      onCloseSearch()
+    }
+  }
 
   val context = LocalContext.current
   val scope = rememberCoroutineScope()
@@ -677,6 +685,7 @@ fun MovieSearchScreen(
   LaunchedEffect(requestNonce) {
     if (requestNonce != lastExternalNonce) {
       lastExternalNonce = requestNonce
+      showAllPortal = null
       val nextClean = initialQuery.trim()
       val nextType = initialMediaType?.trim()?.lowercase()?.ifBlank { null }
       queryInput = nextClean
@@ -707,6 +716,7 @@ fun MovieSearchScreen(
   fun submitSearch(rawQuery: String, mediaTypeOverride: String? = activeMediaType) {
     val clean = rawQuery.trim()
     if (clean.isBlank()) return
+    showAllPortal = null
     val normalizedType = mediaTypeOverride?.trim()?.lowercase()?.ifBlank { null }
     repository.addSearchHistory(clean, portal = null, mediaType = normalizedType)
     queryInput = clean
@@ -894,6 +904,7 @@ fun MovieSearchScreen(
                             inFlightSearchKey = null
                             queryInput = ""
                             submittedQuery = ""
+                            showAllPortal = null
                             isSearching = false
                             hasSearched = false
                             searchingPortals = emptySet()
@@ -1161,6 +1172,9 @@ fun MovieSearchScreen(
                         submittedQuery,
                         portalResultsMap
                       )
+                    },
+                    onShowAll = {
+                      showAllPortal = portal
                     }
                   )
                 }
@@ -1219,6 +1233,43 @@ fun MovieSearchScreen(
             }
           }
         }
+      }
+
+      showAllPortal?.let { expandedPortal ->
+        val expandedResults = portalResultsMap[expandedPortal].orEmpty()
+        ProviderShowAllScreen(
+          portal = expandedPortal,
+          query = submittedQuery,
+          results = expandedResults,
+          isCompactMobile = isCompactMobile,
+          onBack = { showAllPortal = null },
+          onItemClick = { item ->
+            showAllPortal = null
+            onLaunchResultWithSources(
+              item.url,
+              expandedPortal,
+              item.title,
+              submittedQuery,
+              portalResultsMap
+            )
+          },
+          onItemLongClick = { item ->
+            activeCardMenu = HomeCardMenuState(
+              title = item.title,
+              subtitle = expandedPortal.displayNameArabic,
+              actions = listOf(
+                AppMenuAction(
+                  label = "إضافة للمفضلة",
+                  icon = AppIcons.Bookmark,
+                  onClick = {
+                    repository.addBookmark(item.title, item.url, expandedPortal)
+                    Toast.makeText(context, "تمت الإضافة للمفضلة", Toast.LENGTH_SHORT).show()
+                  }
+                )
+              )
+            )
+          }
+        )
       }
 
       activeCardMenu?.let { menu ->
@@ -1938,6 +1989,7 @@ fun UniformPosterCard(
   rowHeaderTitle: String = "",
   rankNumber: Int? = null,
   cardWidth: Dp = 136.dp,
+  titleMaxLines: Int = 1,
   onFocused: () -> Unit = {},
   onClick: () -> Unit,
   onLongClick: (() -> Unit)? = null,
@@ -2066,8 +2118,10 @@ fun UniformPosterCard(
       text = title.toWesternDigits(),
       color = if (isFocused) AppColors.Accent else AppColors.TextPrimary,
       fontSize = 13.5.sp,
+      lineHeight = if (titleMaxLines > 1) 17.sp else 18.sp,
       fontWeight = FontWeight.SemiBold,
-      maxLines = 1,
+      maxLines = titleMaxLines,
+      softWrap = true,
       overflow = TextOverflow.Ellipsis,
       modifier = Modifier.fillMaxWidth()
     )
@@ -2087,7 +2141,8 @@ fun PortalResultsSection(
   spellingSuggestion: String? = null,
   onSearchSuggestion: ((String) -> Unit)? = null,
   onRetryPortalSearch: (() -> Unit)? = null,
-  onLaunchManualUrl: ((String) -> Unit)? = null
+  onLaunchManualUrl: ((String) -> Unit)? = null,
+  onShowAll: (() -> Unit)? = null
 ) {
   val portalRowState = rememberLazyListState()
   val portalRowScope = rememberCoroutineScope()
@@ -2141,6 +2196,39 @@ fun PortalResultsSection(
           maxLines = 1,
           softWrap = false
         )
+
+        if (results.isNotEmpty() && onShowAll != null) {
+          val showAllInteraction = remember { MutableInteractionSource() }
+          val isShowAllFocused by showAllInteraction.collectIsFocusedAsState()
+          Surface(
+            onClick = onShowAll,
+            interactionSource = showAllInteraction,
+            color = if (isShowAllFocused) AppColors.Accent else AppColors.SurfaceAlt,
+            shape = AppRadius.ButtonShape,
+            border = BorderStroke(
+              width = if (isShowAllFocused) 2.dp else 1.dp,
+              color = if (isShowAllFocused) AppColors.AccentFocus else AppColors.Border
+            ),
+            modifier = Modifier
+              .heightIn(min = 36.dp)
+              .focusable(interactionSource = showAllInteraction)
+              .testTag("btn_show_all_${portal.id}")
+          ) {
+            Box(
+              contentAlignment = Alignment.Center,
+              modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+            ) {
+              Text(
+                text = "عرض الكل",
+                color = if (isShowAllFocused) AppColors.OnAccent else AppColors.Accent,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                softWrap = false
+              )
+            }
+          }
+        }
 
         if (results.size > 8) {
           val prevInteraction = remember { MutableInteractionSource() }
@@ -2346,6 +2434,7 @@ fun PortalResultsSection(
             rowHeaderTitle = portal.displayNameArabic,
             rankNumber = null,
             cardWidth = posterWidth,
+            titleMaxLines = 3,
             onClick = { onItemClick(item) },
             onLongClick = onItemLongClick?.let { cb -> { cb(item) } },
             testTag = "result_card_${item.id}"
@@ -2376,10 +2465,163 @@ fun PortalResultsSection(
             rowHeaderTitle = portal.displayNameArabic,
             rankNumber = null,
             cardWidth = posterWidth,
+            titleMaxLines = 3,
             onClick = { onItemClick(item) },
             onLongClick = onItemLongClick?.let { cb -> { cb(item) } },
             testTag = "result_card_${item.id}"
           )
+        }
+      }
+    }
+  }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun ProviderShowAllScreen(
+  portal: StreamingPortal,
+  query: String,
+  results: List<SearchResultItem>,
+  isCompactMobile: Boolean,
+  onBack: () -> Unit,
+  onItemClick: (SearchResultItem) -> Unit,
+  onItemLongClick: ((SearchResultItem) -> Unit)? = null
+) {
+  BackHandler(onBack = onBack)
+
+  val listState = rememberLazyListState()
+  val scope = rememberCoroutineScope()
+  val dragSlopPx = with(LocalDensity.current) { 8.dp.toPx() }
+
+  Column(
+    modifier = Modifier
+      .fillMaxSize()
+      .background(AppColors.Background)
+      .testTag("provider_show_all_screen_${portal.id}")
+  ) {
+    AppFullScreenHeader(
+      title = "${portal.displayNameArabic} (${results.size})".toWesternDigits(),
+      subtitle = query.trim().takeIf { it.isNotBlank() },
+      onBack = onBack,
+      testTag = "provider_show_all_header_${portal.id}"
+    )
+
+    LazyColumn(
+      state = listState,
+      modifier = Modifier
+        .weight(1f)
+        .fillMaxWidth()
+        .focusGroup()
+        .mouseVerticalDragScroll(
+          listState = listState,
+          scope = scope,
+          dragSlopPx = dragSlopPx
+        ),
+      contentPadding = PaddingValues(
+        horizontal = if (isCompactMobile) 14.dp else 20.dp,
+        vertical = 12.dp
+      ),
+      verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+      itemsIndexed(results, key = { idx, item -> "${item.id}_$idx" }) { idx, item ->
+        val rowInteraction = remember { MutableInteractionSource() }
+        val isRowFocused by rowInteraction.collectIsFocusedAsState()
+        val cleanRating = remember(item.rating) {
+          item.rating.trim().removePrefix("★").removePrefix("⭐").trim()
+        }
+        val validRating = remember(cleanRating) {
+          val parsed = cleanRating.toDoubleOrNull()
+          if (parsed != null && parsed in 1.0..10.0) cleanRating else ""
+        }
+        val cleanYear = item.year.trim()
+
+        Row(
+          modifier = Modifier
+            .fillMaxWidth()
+            .clip(AppRadius.CardShape)
+            .background(if (isRowFocused) AppColors.SurfaceAlt else AppColors.Surface)
+            .border(
+              width = if (isRowFocused) 2.dp else 1.dp,
+              color = if (isRowFocused) AppColors.AccentFocus else AppColors.Border,
+              shape = AppRadius.CardShape
+            )
+            .combinedClickable(
+              interactionSource = rowInteraction,
+              indication = null,
+              onClick = { onItemClick(item) },
+              onLongClick = onItemLongClick?.let { cb -> { cb(item) } }
+            )
+            .focusable(interactionSource = rowInteraction)
+            .padding(10.dp)
+            .testTag("show_all_row_${portal.id}_$idx"),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+          Box(
+            modifier = Modifier
+              .width(64.dp)
+              .aspectRatio(2f / 3f)
+              .clip(AppRadius.ButtonShape)
+              .background(AppColors.Background)
+              .border(1.dp, AppColors.Border, AppRadius.ButtonShape)
+          ) {
+            PosterArtworkBox(
+              title = item.title,
+              posterUrl = item.posterUrl
+            )
+          }
+
+          Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+          ) {
+            Text(
+              text = item.title.toWesternDigits(),
+              color = if (isRowFocused) AppColors.Accent else AppColors.TextPrimary,
+              fontSize = 14.5.sp,
+              lineHeight = 19.sp,
+              fontWeight = FontWeight.Bold,
+              maxLines = 3,
+              softWrap = true,
+              overflow = TextOverflow.Ellipsis
+            )
+
+            Row(
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+              Text(
+                text = portal.displayNameArabic,
+                color = AppColors.Accent,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                softWrap = false
+              )
+
+              if (cleanYear.isNotBlank()) {
+                Text(
+                  text = cleanYear.toWesternDigits(),
+                  color = AppColors.TextSecondary,
+                  fontSize = 12.sp,
+                  fontWeight = FontWeight.Medium,
+                  maxLines = 1,
+                  softWrap = false
+                )
+              }
+
+              if (validRating.isNotBlank()) {
+                Text(
+                  text = "★ $validRating".toWesternDigits(),
+                  color = AppColors.RatingAmber,
+                  fontSize = 12.sp,
+                  fontWeight = FontWeight.SemiBold,
+                  maxLines = 1,
+                  softWrap = false
+                )
+              }
+            }
+          }
         }
       }
     }

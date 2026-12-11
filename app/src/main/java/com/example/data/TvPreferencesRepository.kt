@@ -886,13 +886,35 @@ class TvPreferencesRepository(context: Context) {
     return map
   }
 
-  fun setShowPreferredServer(showTitle: String, serverName: String) {
-    saveShowPlaybackOverride(showTitle, serverName = serverName)
+  private fun normalizeOverridePortalId(portalId: String): String {
+    val trimmed = portalId.trim().lowercase()
+    if (trimmed.isBlank()) return ""
+    return StreamingPortal.fromId(trimmed).id.lowercase()
+  }
+
+  private fun buildScopedShowOverrideKey(showTitle: String, portalId: String): String {
+    val contentKey = buildNormalizedContentKey(showTitle, null, null, isSeries = false)
+    val normalizedPortalId = normalizeOverridePortalId(portalId)
+    if (contentKey.isBlank() || normalizedPortalId.isBlank()) return ""
+    return "$normalizedPortalId|$contentKey"
+  }
+
+  fun setShowPreferredServer(
+    showTitle: String,
+    serverName: String,
+    portalId: String = getActivePortal().id
+  ) {
+    saveShowPlaybackOverride(showTitle, serverName = serverName, portalId = portalId)
   }
 
   @Synchronized
-  fun saveShowPlaybackOverride(showTitle: String, serverName: String? = null, qualityId: String? = null) {
-    val key = buildNormalizedContentKey(showTitle, null, null, isSeries = false)
+  fun saveShowPlaybackOverride(
+    showTitle: String,
+    serverName: String? = null,
+    qualityId: String? = null,
+    portalId: String = getActivePortal().id
+  ) {
+    val key = buildScopedShowOverrideKey(showTitle, portalId)
     if (key.isBlank()) return
     val map = loadShowOverridesMap()
     val prev = map[key] ?: ("" to "")
@@ -912,16 +934,50 @@ class TvPreferencesRepository(context: Context) {
     prefs.edit().putString(KEY_SHOW_OVERRIDES_JSON, root.toString()).apply()
   }
 
-  fun getShowPreferredServer(showTitle: String): String {
-    val key = buildNormalizedContentKey(showTitle, null, null, isSeries = false)
-    if (key.isBlank()) return ""
-    return loadShowOverridesMap()[key]?.first.orEmpty()
+  fun getShowPreferredServer(
+    showTitle: String,
+    portalId: String = getActivePortal().id,
+    availableServerNames: List<String>? = null
+  ): String {
+    val contentKey = buildNormalizedContentKey(showTitle, null, null, isSeries = false)
+    val normalizedPortalId = normalizeOverridePortalId(portalId)
+    if (contentKey.isBlank() || normalizedPortalId.isBlank()) return ""
+    val map = loadShowOverridesMap()
+    val scopedKey = "$normalizedPortalId|$contentKey"
+    val scopedEntry = map[scopedKey]
+    if (scopedEntry != null) {
+      val scopedServer = scopedEntry.first.trim()
+      if (availableServerNames != null && scopedServer.isNotBlank()) {
+        return if (availableServerNames.any { it.equals(scopedServer, ignoreCase = true) }) scopedServer else ""
+      }
+      return scopedServer
+    }
+    // Backward compatibility: if the scoped key is missing, read the old unscoped key once
+    // and use it only when that server name exists in the current portal's server list.
+    val legacyServer = map[contentKey]?.first?.trim().orEmpty()
+    if (legacyServer.isNotBlank() && availableServerNames != null) {
+      val matchedInCurrentPortal = availableServerNames.firstOrNull {
+        it.equals(legacyServer, ignoreCase = true)
+      }
+      if (!matchedInCurrentPortal.isNullOrBlank()) {
+        saveShowPlaybackOverride(
+          showTitle = showTitle,
+          serverName = matchedInCurrentPortal,
+          portalId = normalizedPortalId
+        )
+        return matchedInCurrentPortal
+      }
+    }
+    return ""
   }
 
-  fun getShowPreferredQuality(showTitle: String): String {
-    val key = buildNormalizedContentKey(showTitle, null, null, isSeries = false)
-    if (key.isBlank()) return ""
-    return loadShowOverridesMap()[key]?.second.orEmpty()
+  fun getShowPreferredQuality(
+    showTitle: String,
+    portalId: String = getActivePortal().id
+  ): String {
+    val scopedKey = buildScopedShowOverrideKey(showTitle, portalId)
+    if (scopedKey.isBlank()) return ""
+    return loadShowOverridesMap()[scopedKey]?.second.orEmpty()
   }
 
   // =========================================================================

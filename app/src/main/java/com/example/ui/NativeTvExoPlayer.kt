@@ -385,7 +385,7 @@ fun NativeTvExoPlayer(
       .build()
   }
 
-  var sessionExplicitQualityId by remember { mutableStateOf<String?>(null) }
+  var sessionExplicitQualityId by remember(videoUrl) { mutableStateOf<String?>(null) }
   var hasReloadedForExplicitQuality by remember(videoUrl) { mutableStateOf(false) }
 
   fun resolveEffectiveSessionQualityId(candidateId: String): String {
@@ -743,7 +743,7 @@ fun NativeTvExoPlayer(
   }
 
   var lastTrackOverrideSignature by remember(videoUrl) { mutableStateOf("") }
-  var hasCompletedInitialQualityEffect by remember { mutableStateOf(false) }
+  var hasCompletedInitialQualityEffect by remember(videoUrl) { mutableStateOf(false) }
 
   fun applyQualityToTrackSelector(
     targetQualityId: String,
@@ -957,7 +957,7 @@ fun NativeTvExoPlayer(
   }
 
   // Dynamically apply the user's selected quality whenever selectedQuality changes
-  LaunchedEffect(selectedQuality) {
+  LaunchedEffect(selectedQuality, videoUrl) {
     val effectiveNormalized = resolveEffectiveSessionQualityId(selectedQuality)
     lastTrackOverrideSignature = ""
     applyQualityToTrackSelector(effectiveNormalized)
