@@ -270,6 +270,78 @@ private tailrec fun Context.findActivity(): Activity? = when (this) {
 private val JS_SUBTITLE_TIME_PUMP_START = """(function(){if(window.__stp)return;function f(d){var v=d.querySelector('video');if(v)return v;var a=d.querySelectorAll('iframe');for(var i=0;i<a.length;i++){try{var s=a[i].contentDocument||(a[i].contentWindow&&a[i].contentWindow.document);if(s){var w=s.querySelector('video');if(w)return w}}catch(e){}}return null}window.__stp=setInterval(function(){try{var v=f(document);if(!v)return;if(window.AndroidTvBridge&&typeof window.AndroidTvBridge.onVideoTimeMs==='function')window.AndroidTvBridge.onVideoTimeMs(String(Math.round(v.currentTime*1000)))}catch(e){}},200)})();"""
 private val JS_SUBTITLE_TIME_PUMP_STOP = """(function(){try{if(window.__stp)clearInterval(window.__stp);window.__stp=null}catch(e){}})();"""
 
+private fun applyWebViewVideoIsolationCss(wv: WebView?, resizeMode: String) {
+  if (wv == null) return
+  val cssObjectFit = when (TvPreferencesRepository.normalizeVideoResizeMode(resizeMode)) {
+    TvPreferencesRepository.RESIZE_MODE_STRETCH -> "fill"
+    TvPreferencesRepository.RESIZE_MODE_FILL -> "cover"
+    else -> "contain"
+  }
+  val js = """
+    (function() {
+      try {
+        var applyToDoc = function(doc) {
+          if (!doc) return;
+          var head = doc.head || doc.documentElement;
+          if (!head) return;
+          var oldPage = doc.getElementById('asser-page-mode-css');
+          if (oldPage) oldPage.remove();
+          var oldClean = doc.getElementById('asser-clean-player-css');
+          if (oldClean) oldClean.remove();
+          var s = doc.getElementById('asser-video-focus-css');
+          if (!s) {
+            s = doc.createElement('style');
+            s.id = 'asser-video-focus-css';
+            head.appendChild(s);
+          }
+          s.textContent =
+            'header, nav, footer, .navbar, #header, #footer, .site-header, .site-footer, ' +
+            '.breadcrumb, .breadcrumbs, #comments, .comments-area, .share-buttons, .social-share, ' +
+            'aside, .sidebar, .Single--Sidebar, .related--posts, .allepcont, .seasons--episodes, ' +
+            '.jwplayer.jw-state-playing .jw-preview, .jwplayer.jw-state-playing .jw-poster ' +
+            '{ display: none !important; } ' +
+            'html, body { width: 100% !important; height: 100% !important; min-height: 100% !important; margin: 0 !important; padding: 0 !important; background: #000 !important; overflow: auto !important; } ' +
+            'video, .jw-video { display: block !important; opacity: 1 !important; visibility: visible !important; z-index: 2 !important; background: transparent !important; }';
+          var vids = doc.querySelectorAll('video');
+          for (var i = 0; i < vids.length; i++) {
+            var v = vids[i];
+            v.style.setProperty('display', 'block', 'important');
+            v.style.setProperty('opacity', '1', 'important');
+            v.style.setProperty('visibility', 'visible', 'important');
+            v.style.setProperty('width', '100%', 'important');
+            v.style.setProperty('height', '100%', 'important');
+            v.style.setProperty('min-height', '220px', 'important');
+            v.style.setProperty('max-width', 'none', 'important');
+            v.style.setProperty('max-height', 'none', 'important');
+            v.style.setProperty('object-fit', '$cssObjectFit', 'important');
+            var p = v.parentElement;
+            var depth = 0;
+            while (p && p !== doc.body && depth < 6) {
+              p.style.setProperty('display', 'block', 'important');
+              p.style.setProperty('opacity', '1', 'important');
+              p.style.setProperty('visibility', 'visible', 'important');
+              p.style.setProperty('width', '100%', 'important');
+              p.style.setProperty('height', '100%', 'important');
+              p.style.setProperty('max-width', 'none', 'important');
+              p.style.setProperty('min-height', '100%', 'important');
+              p = p.parentElement;
+              depth++;
+            }
+          }
+        };
+        applyToDoc(document);
+        var ifs = document.querySelectorAll('iframe');
+        for (var j = 0; j < ifs.length; j++) {
+          try { applyToDoc(ifs[j].contentDocument || (ifs[j].contentWindow && ifs[j].contentWindow.document)); } catch(e) {}
+        }
+      } catch(e) {}
+    })();
+  """.trimIndent()
+  try {
+    wv.evaluateJavascript(js, null)
+  } catch (_: Throwable) {}
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun MainScreen(
@@ -3944,78 +4016,6 @@ fun MainScreen(
           var ifs = document.querySelectorAll('iframe');
           for (var i = 0; i < ifs.length; i++) {
             try { applyToDoc(ifs[i].contentDocument || (ifs[i].contentWindow && ifs[i].contentWindow.document)); } catch(e) {}
-          }
-        } catch(e) {}
-      })();
-    """.trimIndent()
-    try {
-      wv.evaluateJavascript(js, null)
-    } catch (_: Throwable) {}
-  }
-
-  fun applyWebViewVideoIsolationCss(wv: WebView?, resizeMode: String) {
-    if (wv == null) return
-    val cssObjectFit = when (TvPreferencesRepository.normalizeVideoResizeMode(resizeMode)) {
-      TvPreferencesRepository.RESIZE_MODE_STRETCH -> "fill"
-      TvPreferencesRepository.RESIZE_MODE_FILL -> "cover"
-      else -> "contain"
-    }
-    val js = """
-      (function() {
-        try {
-          var applyToDoc = function(doc) {
-            if (!doc) return;
-            var head = doc.head || doc.documentElement;
-            if (!head) return;
-            var oldPage = doc.getElementById('asser-page-mode-css');
-            if (oldPage) oldPage.remove();
-            var oldClean = doc.getElementById('asser-clean-player-css');
-            if (oldClean) oldClean.remove();
-            var s = doc.getElementById('asser-video-focus-css');
-            if (!s) {
-              s = doc.createElement('style');
-              s.id = 'asser-video-focus-css';
-              head.appendChild(s);
-            }
-            s.textContent =
-              'header, nav, footer, .navbar, #header, #footer, .site-header, .site-footer, ' +
-              '.breadcrumb, .breadcrumbs, #comments, .comments-area, .share-buttons, .social-share, ' +
-              'aside, .sidebar, .Single--Sidebar, .related--posts, .allepcont, .seasons--episodes, ' +
-              '.jwplayer.jw-state-playing .jw-preview, .jwplayer.jw-state-playing .jw-poster ' +
-              '{ display: none !important; } ' +
-              'html, body { width: 100% !important; height: 100% !important; min-height: 100% !important; margin: 0 !important; padding: 0 !important; background: #000 !important; overflow: auto !important; } ' +
-              'video, .jw-video { display: block !important; opacity: 1 !important; visibility: visible !important; z-index: 2 !important; background: transparent !important; }';
-            var vids = doc.querySelectorAll('video');
-            for (var i = 0; i < vids.length; i++) {
-              var v = vids[i];
-              v.style.setProperty('display', 'block', 'important');
-              v.style.setProperty('opacity', '1', 'important');
-              v.style.setProperty('visibility', 'visible', 'important');
-              v.style.setProperty('width', '100%', 'important');
-              v.style.setProperty('height', '100%', 'important');
-              v.style.setProperty('min-height', '220px', 'important');
-              v.style.setProperty('max-width', 'none', 'important');
-              v.style.setProperty('max-height', 'none', 'important');
-              v.style.setProperty('object-fit', '$cssObjectFit', 'important');
-              var p = v.parentElement;
-              var depth = 0;
-              while (p && p !== doc.body && depth < 6) {
-                p.style.setProperty('display', 'block', 'important');
-                p.style.setProperty('opacity', '1', 'important');
-                p.style.setProperty('visibility', 'visible', 'important');
-                p.style.setProperty('width', '100%', 'important');
-                p.style.setProperty('height', '100%', 'important');
-                p.style.setProperty('max-width', 'none', 'important');
-                p.style.setProperty('min-height', '100%', 'important');
-                p = p.parentElement;
-                depth++;
-              }
-            }
-          };
-          applyToDoc(document);
-          var ifs = document.querySelectorAll('iframe');
-          for (var j = 0; j < ifs.length; j++) {
-            try { applyToDoc(ifs[j].contentDocument || (ifs[j].contentWindow && ifs[j].contentWindow.document)); } catch(e) {}
           }
         } catch(e) {}
       })();
