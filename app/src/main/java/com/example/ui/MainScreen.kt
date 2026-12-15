@@ -270,6 +270,84 @@ private tailrec fun Context.findActivity(): Activity? = when (this) {
 private val JS_SUBTITLE_TIME_PUMP_START = """(function(){if(window.__stp)return;function f(d){var v=d.querySelector('video');if(v)return v;var a=d.querySelectorAll('iframe');for(var i=0;i<a.length;i++){try{var s=a[i].contentDocument||(a[i].contentWindow&&a[i].contentWindow.document);if(s){var w=s.querySelector('video');if(w)return w}}catch(e){}}return null}window.__stp=setInterval(function(){try{var v=f(document);if(!v)return;if(window.AndroidTvBridge&&typeof window.AndroidTvBridge.onVideoTimeMs==='function')window.AndroidTvBridge.onVideoTimeMs(String(Math.round(v.currentTime*1000)))}catch(e){}},200)})();"""
 private val JS_SUBTITLE_TIME_PUMP_STOP = """(function(){try{if(window.__stp)clearInterval(window.__stp);window.__stp=null}catch(e){}})();"""
 
+private fun extractRecoveryHostForLog(rawUrl: String?): String {
+  val trimmed = rawUrl?.trim().orEmpty()
+  if (trimmed.isBlank()) return "none"
+  return try {
+    Uri.parse(trimmed).host?.takeIf { it.isNotBlank() }
+      ?: trimmed.substringAfter("://", "").substringBefore('/').substringBefore('?').ifBlank { "unknown" }
+  } catch (_: Throwable) {
+    "unknown"
+  }
+}
+
+private fun isLikelyMasterPlaylistUrl(rawUrl: String): Boolean {
+  val path = rawUrl.trim().substringBefore('?').substringBefore('#').lowercase()
+  if (path.isBlank()) return false
+  return path.contains("master.m3u8") ||
+    path.contains(".urlset") ||
+    path.contains("/playlist.m3u8") ||
+    path.contains("manifest.mpd")
+}
+
+private fun isLikelySingleVariantChildPlaylistUrl(rawUrl: String): Boolean {
+  val path = rawUrl.trim().substringBefore('?').substringBefore('#').lowercase()
+  if (!path.contains(".m3u8") || isLikelyMasterPlaylistUrl(rawUrl)) return false
+  return path.contains("index-") ||
+    path.contains("chunklist") ||
+    path.contains("prog_index") ||
+    Regex("_[lnhxo]/[^/]*\\.m3u8$").containsMatchIn(path) ||
+    Regex("/\\d{3,4}p/[^/]*\\.m3u8$").containsMatchIn(path)
+}
+
+private fun extractRenditionSignature(rawUrl: String): String {
+  val trimmed = rawUrl.trim()
+  if (!trimmed.startsWith("http", ignoreCase = true)) return ""
+  val rawPath = try {
+    Uri.parse(trimmed).path.orEmpty()
+  } catch (_: Throwable) {
+    trimmed.substringAfter("://", "").substringAfter('/', "").let { if (it.isNotEmpty()) "/$it" else "" }
+  }
+  val cleanPath = rawPath
+    .substringBefore('?')
+    .substringBefore('#')
+    .trim()
+    .trimEnd('/')
+    .lowercase()
+  if (cleanPath.isBlank()) return ""
+  val kind = when {
+    isLikelyMasterPlaylistUrl(trimmed) -> "master"
+    isLikelySingleVariantChildPlaylistUrl(trimmed) -> "child"
+    else -> "stream"
+  }
+  return "$kind:$cleanPath"
+}
+
+private fun buildSourceBoundHeaders(refererUrl: String, userAgent: String): Map<String, String> {
+  val cleanRef = refererUrl.trim()
+  val headers = LinkedHashMap<String, String>()
+  if (cleanRef.isNotBlank()) {
+    headers["Referer"] = cleanRef
+    val origin = try {
+      val uri = Uri.parse(cleanRef)
+      if (!uri.scheme.isNullOrBlank() && !uri.host.isNullOrBlank()) {
+        "${uri.scheme}://${uri.host}"
+      } else {
+        ""
+      }
+    } catch (_: Throwable) {
+      ""
+    }
+    if (origin.isNotBlank()) {
+      headers["Origin"] = origin
+    }
+  }
+  if (userAgent.isNotBlank()) {
+    headers["User-Agent"] = userAgent
+  }
+  return headers
+}
+
 private fun applyWebViewVideoIsolationCss(wv: WebView?, resizeMode: String) {
   if (wv == null) return
   val cssObjectFit = when (TvPreferencesRepository.normalizeVideoResizeMode(resizeMode)) {
@@ -1057,6 +1135,7 @@ fun MainScreen(
   }
   val failedNativeStreamUrls = remember { mutableSetOf<String>() }
   val failedNativeMediaPaths = remember { mutableSetOf<String>() }
+  val failedRenditionKeys = remember { mutableSetOf<String>() }
   val capturedNativeStreamUrls = remember { LinkedHashSet<String>() }
   fun extractCanonicalMediaPath(rawUrl: String): String {
     val trimmed = rawUrl.trim()
@@ -1094,10 +1173,26 @@ fun MainScreen(
     }
     return "/" + baseSegments.joinToString("/")
   }
-  fun markNativeStreamFailed(rawUrl: String) {
+  fun markRenditionOnlyFailed(rawUrl: String) {
     val trimmed = rawUrl.trim()
     if (trimmed.isBlank()) return
     failedNativeStreamUrls.add(trimmed)
+    val renditionSig = extractRenditionSignature(trimmed)
+    if (renditionSig.isNotBlank()) {
+      failedRenditionKeys.add(renditionSig)
+    }
+  }
+  fun isSameFailedRendition(rawUrl: String?): Boolean {
+    val trimmed = rawUrl?.trim().orEmpty()
+    if (trimmed.isBlank()) return false
+    if (failedNativeStreamUrls.contains(trimmed)) return true
+    val renditionSig = extractRenditionSignature(trimmed)
+    return renditionSig.isNotBlank() && failedRenditionKeys.contains(renditionSig)
+  }
+  fun markNativeStreamFailed(rawUrl: String) {
+    val trimmed = rawUrl.trim()
+    if (trimmed.isBlank()) return
+    markRenditionOnlyFailed(trimmed)
     val canonical = extractCanonicalMediaPath(trimmed)
     if (canonical.isNotBlank()) {
       failedNativeMediaPaths.add(canonical)
@@ -1106,7 +1201,10 @@ fun MainScreen(
   fun isNativeStreamFailed(rawUrl: String?): Boolean {
     val trimmed = rawUrl?.trim().orEmpty()
     if (trimmed.isBlank()) return false
-    if (failedNativeStreamUrls.contains(trimmed)) return true
+    if (isSameFailedRendition(trimmed)) return true
+    // Do not accidentally reject a master playlist offering genuinely different renditions
+    // solely because it shares a media ID with a failed single-variant child rendition.
+    if (isLikelyMasterPlaylistUrl(trimmed)) return false
     val canonical = extractCanonicalMediaPath(trimmed)
     return canonical.isNotBlank() && failedNativeMediaPaths.contains(canonical)
   }
@@ -1120,7 +1218,32 @@ fun MainScreen(
   val failedServerNames = remember { mutableSetOf<String>() }
   val okHttpRefreshedServerKeys = remember { mutableSetOf<String>() }
   var recoveryResumePosMs by remember { mutableLongStateOf(0L) }
+  var recoveryCapturedSeekPosMs by remember { mutableLongStateOf(0L) }
+  var activeRecoveryAttemptId by remember { mutableLongStateOf(0L) }
+  var recoveryAttemptCounter by remember { mutableLongStateOf(0L) }
+  var activeRecoveryEpisodeKey by remember { mutableStateOf("") }
+  var hasPerformedEpisodeReResolve by remember { mutableStateOf(false) }
+  val handledRecoveryAttemptIds = remember { mutableSetOf<Long>() }
   var cdnRecoveryJob by remember { mutableStateOf<Job?>(null) }
+
+  fun resetEpisodeRecoveryState(clearFailedSets: Boolean) {
+    cdnRecoveryJob?.cancel()
+    cdnRecoveryJob = null
+    activeRecoveryAttemptId = 0L
+    recoveryResumePosMs = 0L
+    recoveryCapturedSeekPosMs = 0L
+    hasPerformedEpisodeReResolve = false
+    handledRecoveryAttemptIds.clear()
+    if (clearFailedSets) {
+      activeRecoveryEpisodeKey = ""
+      failedNativeStreamUrls.clear()
+      failedNativeMediaPaths.clear()
+      failedRenditionKeys.clear()
+      failedServerEmbedUrls.clear()
+      failedServerNames.clear()
+      okHttpRefreshedServerKeys.clear()
+    }
+  }
 
   // Standardized Episode Display Title (`Silo S01E01` / `Lost S04E15` / `Movie (2024)`)
   // Backed by derivedStateOf so movablePlayerBox (movableContentOf) ALWAYS observes live updates
@@ -1626,14 +1749,7 @@ fun MainScreen(
     if (isHomeActive) {
       activeServerSelectionJob?.cancel()
       activeServerSelectionJob = null
-      cdnRecoveryJob?.cancel()
-      cdnRecoveryJob = null
-      recoveryResumePosMs = 0L
-      failedNativeStreamUrls.clear()
-      failedNativeMediaPaths.clear()
-      failedServerEmbedUrls.clear()
-      failedServerNames.clear()
-      okHttpRefreshedServerKeys.clear()
+      resetEpisodeRecoveryState(clearFailedSets = true)
       prePlayManifestProbeJob?.cancel()
       prePlayManifestProbeJob = null
       prePlayQualitySheet = null
@@ -1946,7 +2062,7 @@ fun MainScreen(
     if (isNativeStreamFailed(url) || isNativeStreamFailed(resolvedUrl)) {
       AppDiagnosticsLogger.log(
         "WebViewInterceptor",
-        "[WebViewInterceptor] skipped failed media path=${extractCanonicalMediaPath(resolvedUrl).ifBlank { resolvedUrl }} ($sourceTag)"
+        "[WebViewInterceptor] skipped failed rendition host=${extractRecoveryHostForLog(resolvedUrl)} ($sourceTag)"
       )
       return
     }
@@ -2331,27 +2447,49 @@ fun MainScreen(
   }
 
   fun handleCdnHttpRecovery(
+    fromAttemptId: Long,
     httpStatusCode: Int,
+    reason: String,
     failedUrl: String,
     failurePosMs: Long
   ) {
     if (isHomeActive || isGeneralBrowserSession) return
-    val capturedPosMs = failurePosMs.coerceAtLeast(0L)
-    if (failedUrl.isNotBlank()) {
-      failedNativeStreamUrls.add(failedUrl.trim())
+    // Ignore stale callbacks from superseded/cancelled recovery attempts
+    if (fromAttemptId > 0L && fromAttemptId != activeRecoveryAttemptId) return
+    // Guarantee player error + watchdog firing for the same attempt advance recovery only once
+    if (fromAttemptId > 0L && !handledRecoveryAttemptIds.add(fromAttemptId)) return
+
+    val expectedEpisodeKey = episodeSubKey
+    if (activeRecoveryEpisodeKey != expectedEpisodeKey) {
+      activeRecoveryEpisodeKey = expectedEpisodeKey
+      hasPerformedEpisodeReResolve = false
+      recoveryCapturedSeekPosMs = 0L
+      handledRecoveryAttemptIds.clear()
     }
+
+    // Preserve captured in-memory seek position across every recovery handoff; never revert to old saved resume
+    val capturedPosMs = if (failurePosMs > 0L) failurePosMs else recoveryCapturedSeekPosMs
+    recoveryCapturedSeekPosMs = capturedPosMs
     recoveryResumePosMs = capturedPosMs
     pendingWebResumeSeekMs = capturedPosMs
 
-    val currentServer = seriesStructure.watchServers.firstOrNull { srv ->
+    if (failedUrl.isNotBlank()) {
+      markRenditionOnlyFailed(failedUrl)
+    }
+
+    val currentSrvIdx = seriesStructure.watchServers.indexOfFirst { srv ->
       (activeServerName.isNotBlank() && srv.name.equals(activeServerName, ignoreCase = true)) ||
         (activeEmbedRefererUrl.isNotBlank() && srv.embedUrl.equals(activeEmbedRefererUrl, ignoreCase = true)) ||
         (currentUrl.isNotBlank() && srv.embedUrl.equals(currentUrl, ignoreCase = true))
     }
-    val currentServerKey = (currentServer?.embedUrl?.ifBlank { currentServer.name }
-      ?: activeServerName.ifBlank { activeEmbedRefererUrl.ifBlank { failedUrl } })
-      .trim().lowercase()
+    val currentServer = if (currentSrvIdx >= 0) seriesStructure.watchServers[currentSrvIdx] else null
+    val currentServerLabel = activeServerName.ifBlank { currentServer?.name.orEmpty() }
     val refererPage = activeWatchPageUrl.ifBlank { activePortal.homeUrl }
+    val reasonLabel = when {
+      reason == "stall_before_ready" || reason == "stall_after_ready" -> "توقف التحميل"
+      httpStatusCode > 0 -> "HTTP $httpStatusCode"
+      else -> reason
+    }
 
     fun isDirectPreferredServer(srv: ScrapedWatchServer): Boolean {
       val u = srv.embedUrl.lowercase()
@@ -2363,16 +2501,15 @@ fun MainScreen(
 
     cdnRecoveryJob?.cancel()
     cdnRecoveryJob = scope.launch {
-      // Tier 2: Re-resolve the current server via OkHttp ONCE (no background WebView) to get a fresh token/URL
-      val canReResolveViaOkHttp = currentServerKey.isNotBlank() &&
-        !okHttpRefreshedServerKeys.contains(currentServerKey) &&
+      // Stage 1: Strictly ONE same-episode re-resolution via OkHttp (never restarts on host/token change)
+      val canReResolveOnce = !hasPerformedEpisodeReResolve &&
         (currentServer != null || activeWatchPageUrl.startsWith("http", ignoreCase = true))
 
-      if (canReResolveViaOkHttp) {
-        okHttpRefreshedServerKeys.add(currentServerKey)
+      if (canReResolveOnce) {
+        hasPerformedEpisodeReResolve = true
         AppDiagnosticsLogger.log(
           "ExoPlayerRecovery",
-          "[ExoPlayerRecovery] re-resolving via OkHttp after HTTP $httpStatusCode at pos=${capturedPosMs}ms"
+          "[ExoPlayerRecovery] attempt=$fromAttemptId reason=$reason stage=re_resolve_start server=#$currentSrvIdx($currentServerLabel) host=${extractRecoveryHostForLog(failedUrl)} pos=${capturedPosMs}ms"
         )
         var freshDirectUrl = ""
         var freshReferer = activeEmbedRefererUrl.ifBlank { refererPage }
@@ -2427,29 +2564,41 @@ fun MainScreen(
           }
         }
 
-        if (freshDirectUrl.isNotBlank() &&
-          freshDirectUrl != failedUrl &&
-          !failedNativeStreamUrls.contains(freshDirectUrl)
-        ) {
-          activeEmbedRefererUrl = freshReferer
-          detectedVideoUrl = freshDirectUrl
-          detectedVideoHeaders = mapOf(
-            "Referer" to freshReferer,
-            "User-Agent" to desktopChromeUa
-          )
-          if (freshQualities.isNotEmpty()) {
-            mergeDetectedQualities(freshQualities)
+        if (!isActive || isHomeActive || episodeSubKey != expectedEpisodeKey) return@launch
+
+        if (freshDirectUrl.isNotBlank()) {
+          if (isSameFailedRendition(freshDirectUrl)) {
+            AppDiagnosticsLogger.log(
+              "ExoPlayerRecovery",
+              "[ExoPlayerRecovery] attempt=$fromAttemptId reason=skip_same_failed_rendition stage=re_resolve server=#$currentSrvIdx($currentServerLabel) host=${extractRecoveryHostForLog(freshDirectUrl)} pos=${capturedPosMs}ms"
+            )
+          } else {
+            val nextAttemptId = ++recoveryAttemptCounter
+            activeRecoveryAttemptId = nextAttemptId
+            activeEmbedRefererUrl = freshReferer
+            detectedVideoUrl = freshDirectUrl
+            detectedVideoHeaders = buildSourceBoundHeaders(freshReferer, desktopChromeUa)
+            if (isLikelySingleVariantChildPlaylistUrl(freshDirectUrl)) {
+              detectedVideoQualities = emptyList()
+            } else if (freshQualities.isNotEmpty()) {
+              mergeDetectedQualities(freshQualities)
+            }
+            recoveryCapturedSeekPosMs = capturedPosMs
+            recoveryResumePosMs = capturedPosMs
+            pendingWebResumeSeekMs = capturedPosMs
+            webViewStatusBannerMessage = null
+            AppDiagnosticsLogger.log(
+              "ExoPlayerRecovery",
+              "[ExoPlayerRecovery] attempt=$nextAttemptId reason=$reason stage=re_resolve_load server=#$currentSrvIdx($currentServerLabel) host=${extractRecoveryHostForLog(freshDirectUrl)} pos=${capturedPosMs}ms"
+            )
+            hardDestroyWebView("Tier-2 OkHttp fresh-token recovery")
+            playNativeVideoUrl = freshDirectUrl
+            return@launch
           }
-          recoveryResumePosMs = capturedPosMs
-          pendingWebResumeSeekMs = capturedPosMs
-          webViewStatusBannerMessage = null
-          hardDestroyWebView("Tier-2 OkHttp fresh-token recovery")
-          playNativeVideoUrl = freshDirectUrl
-          return@launch
         }
       }
 
-      // Tier 3: Mark failed stream canonical path + failed server, and switch automatically to next untried server
+      // Stage 2: Mark failed rendition + current server failed, then advance through untried eligible servers
       markNativeStreamFailed(failedUrl)
       detectedVideoUrl?.let { markNativeStreamFailed(it) }
       currentServer?.embedUrl?.trim()?.lowercase()?.takeIf { it.isNotBlank() }?.let { failedServerEmbedUrls.add(it) }
@@ -2459,8 +2608,8 @@ fun MainScreen(
       currentServer?.name?.trim()?.lowercase()?.takeIf { it.isNotBlank() }?.let { failedServerNames.add(it) }
       SearchAndSubtitlesService.recordServerFailure(
         embedUrl = currentServer?.embedUrl ?: activeEmbedRefererUrl.ifBlank { failedUrl },
-        serverName = activeServerName,
-        reason = "HTTP $httpStatusCode at pos=${capturedPosMs}ms"
+        serverName = currentServerLabel,
+        reason = "$reason at pos=${capturedPosMs}ms"
       )
 
       val untriedServers = seriesStructure.watchServers.filter { srv ->
@@ -2474,40 +2623,12 @@ fun MainScreen(
         untriedServers.filterNot { isDirectPreferredServer(it) }
 
       for (nextServer in orderedCandidates) {
+        if (!isActive || isHomeActive || episodeSubKey != expectedEpisodeKey) return@launch
         val normNextUrl = nextServer.embedUrl.trim().lowercase()
         val normNextName = nextServer.name.trim().lowercase()
-        AppDiagnosticsLogger.log(
-          "ExoPlayerRecovery",
-          "[ExoPlayerRecovery] switching to next server=${nextServer.name} at pos=${capturedPosMs}ms"
-        )
-        Toast.makeText(
-          context,
-          "تعذر السيرفر الحالي (HTTP $httpStatusCode) — جاري التبديل إلى ${nextServer.name}",
-          Toast.LENGTH_SHORT
-        ).show()
-
-        activeServerName = nextServer.name
-        AppDiagnosticsLogger.activeServerName = nextServer.name
-        activeEmbedRefererUrl = nextServer.embedUrl
-        detectedVideoQualities = emptyList()
-        recoveryResumePosMs = capturedPosMs
-        pendingWebResumeSeekMs = capturedPosMs
-
         val nextIdx = seriesStructure.watchServers.indexOfFirst {
           it.embedUrl == nextServer.embedUrl && it.name == nextServer.name
         }
-        repository.updateHistoryPlaybackMemory(
-          watchUrl = activeWatchPageUrl.ifBlank { currentUrl },
-          portal = activePortal,
-          title = seriesStructure.seriesTitle.ifBlank { pageTitle.ifBlank { lastSearchQuery } },
-          seasonNumber = if (seriesStructure.isSeries) seriesStructure.selectedSeasonNumber else 0,
-          episodeNumber = if (seriesStructure.isSeries) seriesStructure.currentEpisodeNumber else 0,
-          isSeries = seriesStructure.isSeries,
-          serverName = nextServer.name,
-          serverIndex = nextIdx,
-          serverEmbedUrl = nextServer.embedUrl,
-          positionMs = capturedPosMs
-        )
 
         val resolution = runCatching {
           searchService.extractDirectStreamFromServer(
@@ -2520,6 +2641,8 @@ fun MainScreen(
           )
         }.getOrNull()
 
+        if (!isActive || isHomeActive || episodeSubKey != expectedEpisodeKey) return@launch
+
         val resolvedPrimary = resolution?.primaryStreamUrl.orEmpty()
         if (resolvedPrimary.isNotBlank()) {
           val chosenUrl = if (activePortal == StreamingPortal.AKWAM && nextServer.embedUrl.contains(".mp4", ignoreCase = true)) {
@@ -2528,69 +2651,84 @@ fun MainScreen(
             selectPreferredDirectStreamUrl(resolvedPrimary, resolution?.detectedQualities.orEmpty(), activePortal)
           }
           if (!isNativeStreamFailed(chosenUrl)) {
+            val nextAttemptId = ++recoveryAttemptCounter
+            activeRecoveryAttemptId = nextAttemptId
             val nextReferer = if (activePortal == StreamingPortal.AKWAM) {
               "${com.example.model.AKWAM_BASE_URL}/"
             } else {
               resolution?.refererUrl?.ifBlank { nextServer.embedUrl } ?: nextServer.embedUrl
             }
-            activeEmbedRefererUrl = nextReferer
-            detectedVideoUrl = chosenUrl
-            detectedVideoHeaders = mapOf(
-              "Referer" to nextReferer,
-              "User-Agent" to desktopChromeUa
+            AppDiagnosticsLogger.log(
+              "ExoPlayerRecovery",
+              "[ExoPlayerRecovery] attempt=$nextAttemptId reason=$reason stage=next_server_load server=#$nextIdx(${nextServer.name}) host=${extractRecoveryHostForLog(chosenUrl)} pos=${capturedPosMs}ms"
             )
-            if (!resolution?.detectedQualities.isNullOrEmpty()) {
-              mergeDetectedQualities(resolution!!.detectedQualities)
+            Toast.makeText(
+              context,
+              "تعذر السيرفر الحالي ($reasonLabel) — جاري التبديل إلى ${nextServer.name}",
+              Toast.LENGTH_SHORT
+            ).show()
+
+            activeServerName = nextServer.name
+            AppDiagnosticsLogger.activeServerName = nextServer.name
+            activeEmbedRefererUrl = nextReferer
+            detectedVideoQualities = emptyList()
+            recoveryCapturedSeekPosMs = capturedPosMs
+            recoveryResumePosMs = capturedPosMs
+            pendingWebResumeSeekMs = capturedPosMs
+
+            repository.updateHistoryPlaybackMemory(
+              watchUrl = activeWatchPageUrl.ifBlank { currentUrl },
+              portal = activePortal,
+              title = seriesStructure.seriesTitle.ifBlank { pageTitle.ifBlank { lastSearchQuery } },
+              seasonNumber = if (seriesStructure.isSeries) seriesStructure.selectedSeasonNumber else 0,
+              episodeNumber = if (seriesStructure.isSeries) seriesStructure.currentEpisodeNumber else 0,
+              isSeries = seriesStructure.isSeries,
+              serverName = nextServer.name,
+              serverIndex = nextIdx,
+              serverEmbedUrl = nextServer.embedUrl,
+              positionMs = capturedPosMs
+            )
+
+            detectedVideoUrl = chosenUrl
+            detectedVideoHeaders = buildSourceBoundHeaders(nextReferer, desktopChromeUa)
+            val resolvedQualities = resolution?.detectedQualities.orEmpty()
+            if (!isLikelySingleVariantChildPlaylistUrl(chosenUrl) && resolvedQualities.isNotEmpty()) {
+              mergeDetectedQualities(resolvedQualities)
             }
             webViewStatusBannerMessage = null
             preferNativePlayer = true
             hardDestroyWebView("Tier-3 next-server failover resolved direct stream")
             playNativeVideoUrl = chosenUrl
             return@launch
-          }
-        }
-
-        if (activePortal != StreamingPortal.AKWAM) {
-          val embedFallbackUrl = resolution?.refererUrl?.takeIf {
-            it.startsWith("http", ignoreCase = true) && !it.endsWith(".m3u8", true) && !it.endsWith(".mp4", true)
-          } ?: nextServer.embedUrl.takeIf {
-            it.startsWith("http", ignoreCase = true) && !it.endsWith(".m3u8", true) && !it.endsWith(".mp4", true)
-          }
-          if (!embedFallbackUrl.isNullOrBlank()) {
-            preferNativePlayer = false
-            playNativeVideoUrl = null
-            detectedVideoUrl = null
-            webViewStatusBannerMessage = null
-            loadServerIntoWebView(
-              targetWebView = webViewRef,
-              targetServerUrl = embedFallbackUrl,
-              isDirectEmbed = nextServer.isDirectEmbed,
-              portalRefererPageUrl = refererPage,
-              resetNativePlayer = false,
-              forceReload = true
+          } else {
+            AppDiagnosticsLogger.log(
+              "ExoPlayerRecovery",
+              "[ExoPlayerRecovery] attempt=$fromAttemptId reason=skip_failed_rendition stage=next_server server=#$nextIdx(${nextServer.name}) host=${extractRecoveryHostForLog(chosenUrl)} pos=${capturedPosMs}ms"
             )
-            applyWebViewVideoIsolationCss(webViewRef, currentVideoResizeMode)
-            return@launch
           }
         }
 
-        // Candidate could not produce a playable stream; mark it failed and continue to next server
+        // Candidate did not yield a playable new direct stream; mark it failed and try next server
         failedServerEmbedUrls.add(normNextUrl)
         if (normNextName.isNotBlank()) failedServerNames.add(normNextName)
       }
 
-      // Tier 5: All servers exhausted — clear error message and open/highlight server list
+      if (!isActive || isHomeActive || episodeSubKey != expectedEpisodeKey) return@launch
+
+      // Stage 3: All untried eligible servers exhausted — show existing error and leave manual selection available
+      activeRecoveryAttemptId = 0L
       playNativeVideoUrl = null
       detectedVideoUrl = null
       preferNativePlayer = false
       recoveryResumePosMs = 0L
-      hardDestroyWebView("All servers exhausted after HTTP $httpStatusCode")
-      val exhaustedMessage = "تعذر تشغيل جميع السيرفرات المتاحة (HTTP $httpStatusCode) — اختر سيرفراً آخر يدوياً"
+      recoveryCapturedSeekPosMs = 0L
+      hardDestroyWebView("All servers exhausted after $reasonLabel")
+      val exhaustedMessage = "تعذر تشغيل جميع السيرفرات المتاحة ($reasonLabel) — اختر سيرفراً آخر يدوياً"
       webViewStatusBannerMessage = exhaustedMessage
       AppDiagnosticsLogger.activePlayerMode = "تعذر التشغيل (جميع السيرفرات)"
       AppDiagnosticsLogger.log(
         "ExoPlayerRecovery",
-        "[ExoPlayerRecovery] all servers exhausted after HTTP $httpStatusCode at pos=${capturedPosMs}ms — opening server list",
+        "[ExoPlayerRecovery] attempt=$fromAttemptId reason=$reason stage=exhausted server=#$currentSrvIdx($currentServerLabel) host=${extractRecoveryHostForLog(failedUrl)} pos=${capturedPosMs}ms",
         isError = true
       )
       Toast.makeText(context, exhaustedMessage, Toast.LENGTH_LONG).show()
@@ -2627,9 +2765,7 @@ fun MainScreen(
     // Always assign a monotonically increasing nonce so late/superseded scrapes NEVER overwrite newer playback!
     scrapeForceNonce += 1L
 
-    cdnRecoveryJob?.cancel()
-    cdnRecoveryJob = null
-    recoveryResumePosMs = 0L
+    resetEpisodeRecoveryState(clearFailedSets = true)
     prePlayManifestProbeJob?.cancel()
     prePlayManifestProbeJob = null
     prePlayQualitySheet = null
@@ -2648,11 +2784,6 @@ fun MainScreen(
     AppDiagnosticsLogger.extractedStreamUrl = ""
     userManuallyDismissedNativePlayer = false
     webViewStatusBannerMessage = null
-    failedNativeStreamUrls.clear()
-    failedNativeMediaPaths.clear()
-    failedServerEmbedUrls.clear()
-    failedServerNames.clear()
-    okHttpRefreshedServerKeys.clear()
 
     val pureShowHint = SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix(
       titleHint.ifBlank { seriesStructure.seriesTitle.ifBlank { lastSearchQuery.ifBlank { pageTitle } } }
@@ -2719,9 +2850,7 @@ fun MainScreen(
 
     activeServerSelectionJob?.cancel()
     activeServerSelectionJob = null
-    cdnRecoveryJob?.cancel()
-    cdnRecoveryJob = null
-    recoveryResumePosMs = 0L
+    resetEpisodeRecoveryState(clearFailedSets = true)
     prePlayManifestProbeJob?.cancel()
     prePlayManifestProbeJob = null
     prePlayQualitySheet = null
@@ -2742,11 +2871,6 @@ fun MainScreen(
     pendingWebResumeSeekMs = resumeSeekMs
     showWebVolumePopover = false
     webViewStatusBannerMessage = null
-    failedNativeStreamUrls.clear()
-    failedNativeMediaPaths.clear()
-    failedServerEmbedUrls.clear()
-    failedServerNames.clear()
-    okHttpRefreshedServerKeys.clear()
     faselVisibleRescrapeUrlRef.set(null)
     detectedVideoUrl = null
     detectedVideoHeaders = emptyMap()
@@ -6115,9 +6239,7 @@ fun MainScreen(
                             Surface(
                               onClick = {
                                 showWebGearSettingsSheet = false
-                                cdnRecoveryJob?.cancel()
-                                cdnRecoveryJob = null
-                                recoveryResumePosMs = 0L
+                                resetEpisodeRecoveryState(clearFailedSets = false)
                                 userManuallyDismissedNativePlayer = false
                                 preferNativePlayer = true
                                 activeEmbedRefererUrl = srv.embedUrl
@@ -6746,6 +6868,10 @@ fun MainScreen(
           ""
         }
         val isCurrentEpWatchedInPlayer = currentEpWatchedKey.isNotBlank() && watchedEpisodes.contains(currentEpWatchedKey)
+        val activeSrvIdxForPlayer = seriesStructure.watchServers.indexOfFirst {
+          (activeServerName.isNotBlank() && it.name.equals(activeServerName, ignoreCase = true)) ||
+            (activeEmbedRefererUrl.isNotBlank() && it.embedUrl.equals(activeEmbedRefererUrl, ignoreCase = true))
+        }
 
         NativeTvExoPlayer(
           videoUrl = playNativeVideoUrl ?: "",
@@ -6911,7 +7037,18 @@ fun MainScreen(
             }
           },
           onQualitiesDetected = { exoQualities ->
-            mergeDetectedQualities(exoQualities)
+            val activeUrlNow = playNativeVideoUrl.orEmpty()
+            val concreteHeightsCount = exoQualities.count {
+              it.height > 0 && !it.isAuto &&
+                it.id != TvPreferencesRepository.QUALITY_AUTO &&
+                it.id != TvPreferencesRepository.QUALITY_LOWEST
+            }
+            if (isLikelySingleVariantChildPlaylistUrl(activeUrlNow) && concreteHeightsCount == 1) {
+              detectedVideoQualities = exoQualities
+              AppDiagnosticsLogger.detectedQualitiesSummary = exoQualities.joinToString { it.label }
+            } else {
+              mergeDetectedQualities(exoQualities)
+            }
           },
           onQualityUnavailable = { requested, actual ->
             Toast.makeText(
@@ -6945,8 +7082,17 @@ fun MainScreen(
             }
           },
           recoveryResumePositionMs = recoveryResumePosMs,
-          onCdnHttpRecoveryRequested = { httpStatusCode, failedUrl, failurePosMs ->
-            handleCdnHttpRecovery(httpStatusCode, failedUrl, failurePosMs)
+          recoveryAttemptId = activeRecoveryAttemptId,
+          recoveryEpisodeKey = episodeSubKey,
+          activeServerIndex = activeSrvIdxForPlayer,
+          activeServerName = activeServerName,
+          onCdnHttpRecoveryRequested = { attemptId, httpStatusCode, reason, failedUrl, failurePosMs ->
+            handleCdnHttpRecovery(attemptId, httpStatusCode, reason, failedUrl, failurePosMs)
+          },
+          onRecoveryPlaybackConfirmed = { confirmedAttemptId ->
+            if (confirmedAttemptId == activeRecoveryAttemptId) {
+              recoveryResumePosMs = 0L
+            }
           },
           onFallbackToWebPlayer = {
             val failedPlayUrl = playNativeVideoUrl.orEmpty()
@@ -7677,9 +7823,7 @@ fun MainScreen(
             onOpenDiagnostics = { showDiagnosticsDialog = true },
             onOpenUpdate = { showUpdateDialog = true },
             onSelectWatchServer = { server ->
-              cdnRecoveryJob?.cancel()
-              cdnRecoveryJob = null
-              recoveryResumePosMs = 0L
+              resetEpisodeRecoveryState(clearFailedSets = false)
               userManuallyDismissedNativePlayer = false
               preferNativePlayer = true
               activeEmbedRefererUrl = server.embedUrl

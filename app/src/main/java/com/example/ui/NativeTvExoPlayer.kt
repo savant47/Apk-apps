@@ -182,6 +182,45 @@ import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
+private fun extractHostForRecoveryLog(rawUrl: String?): String {
+  val trimmed = rawUrl?.trim().orEmpty()
+  if (trimmed.isBlank()) return "none"
+  return try {
+    Uri.parse(trimmed).host?.takeIf { it.isNotBlank() }
+      ?: trimmed.substringAfter("://", "").substringBefore('/').substringBefore('?').ifBlank { "unknown" }
+  } catch (_: Throwable) {
+    "unknown"
+  }
+}
+
+private fun isSingleVariantChildPlaylistUrl(rawUrl: String): Boolean {
+  val path = rawUrl.trim().substringBefore('?').substringBefore('#').lowercase()
+  if (!path.contains(".m3u8")) return false
+  if (path.contains("master.m3u8") ||
+    path.contains(".urlset") ||
+    path.contains("/playlist.m3u8") ||
+    path.contains(".mpd")
+  ) {
+    return false
+  }
+  return path.contains("index-") ||
+    path.contains("chunklist") ||
+    path.contains("prog_index") ||
+    Regex("_[lnhxo]/[^/]*\\.m3u8$").containsMatchIn(path) ||
+    Regex("/\\d{3,4}p/[^/]*\\.m3u8$").containsMatchIn(path)
+}
+
+private fun pickLiveSupportedAlternateHeight(
+  supportedHeights: Collection<Int>,
+  failingHeight: Int
+): Int? {
+  val distinctSorted = supportedHeights.filter { it in 140..2160 }.distinct().sorted()
+  if (distinctSorted.size < 2 || failingHeight <= 0) return null
+  val others = distinctSorted.filter { h -> abs(h - failingHeight) > 45 }
+  if (others.isEmpty()) return null
+  return others.firstOrNull { it > failingHeight } ?: others.lastOrNull()
+}
+
 @OptIn(UnstableApi::class)
 @kotlin.OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -231,7 +270,12 @@ fun NativeTvExoPlayer(
   isFavorite: Boolean = false,
   onToggleFavorite: (() -> Unit)? = null,
   recoveryResumePositionMs: Long = 0L,
-  onCdnHttpRecoveryRequested: ((httpStatusCode: Int, failedUrl: String, failurePosMs: Long) -> Unit)? = null,
+  recoveryAttemptId: Long = 0L,
+  recoveryEpisodeKey: String = "",
+  activeServerIndex: Int = -1,
+  activeServerName: String = "",
+  onCdnHttpRecoveryRequested: ((attemptId: Long, httpStatusCode: Int, reason: String, failedUrl: String, failurePosMs: Long) -> Unit)? = null,
+  onRecoveryPlaybackConfirmed: ((attemptId: Long) -> Unit)? = null,
   onFallbackToWebPlayer: () -> Unit = onDismiss
 ) {
   val context = LocalContext.current
@@ -242,6 +286,7 @@ fun NativeTvExoPlayer(
     true
   }
 
+  val latestVideoUrl by rememberUpdatedState(videoUrl)
   val latestSelectedQuality by rememberUpdatedState(selectedQuality)
   val latestAvailableQualities by rememberUpdatedState(availableQualities)
   val latestOnSelectQualityOption by rememberUpdatedState(onSelectQualityOption)
@@ -253,7 +298,12 @@ fun NativeTvExoPlayer(
   val latestOnAutoMarkWatched by rememberUpdatedState(onAutoMarkWatched)
   val latestOnScrobbleEvent by rememberUpdatedState(onScrobbleEvent)
   val latestOnQualityUnavailable by rememberUpdatedState(onQualityUnavailable)
+  val latestRecoveryAttemptId by rememberUpdatedState(recoveryAttemptId)
+  val latestRecoveryEpisodeKey by rememberUpdatedState(recoveryEpisodeKey)
+  val latestActiveServerIndex by rememberUpdatedState(activeServerIndex)
+  val latestActiveServerName by rememberUpdatedState(activeServerName)
   val latestOnCdnHttpRecoveryRequested by rememberUpdatedState(onCdnHttpRecoveryRequested)
+  val latestOnRecoveryPlaybackConfirmed by rememberUpdatedState(onRecoveryPlaybackConfirmed)
   val latestOnFallbackToWebPlayer by rememberUpdatedState(onFallbackToWebPlayer)
 
   var currentAudioBoostPercent by remember { mutableIntStateOf(CleanAudioBoostMath.clampBoostPercent(audioBoostPercent)) }
@@ -294,12 +344,50 @@ fun NativeTvExoPlayer(
   var currentPlaybackPosMs by remember(videoUrl) { mutableLongStateOf(0L) }
   var lastKnownGoodPositionMs by remember(videoUrl) { mutableLongStateOf(recoveryResumePositionMs.coerceAtLeast(0L)) }
   var detectedTrackHeights by remember(videoUrl) { mutableStateOf<List<Int>>(emptyList()) }
+  var confirmedSingleVariantTrackHeight by remember(videoUrl) { mutableIntStateOf(0) }
   var currentActiveVideoHeight by remember(videoUrl) { mutableIntStateOf(0) }
-  var lastAltTrackEscapePosBucket by remember(videoUrl) { mutableLongStateOf(-1L) }
+  var hasTriedAlternateTrackForLoad by remember(videoUrl, recoveryAttemptId) { mutableStateOf(false) }
+  var pendingAltTrackTargetHeight by remember(videoUrl, recoveryAttemptId) { mutableIntStateOf(0) }
+  var pendingAltTrackSourceHeight by remember(videoUrl, recoveryAttemptId) { mutableIntStateOf(0) }
+  var pendingAltTrackHttpCode by remember(videoUrl, recoveryAttemptId) { mutableIntStateOf(0) }
+  var pendingAltTrackFailurePosMs by remember(videoUrl, recoveryAttemptId) { mutableLongStateOf(0L) }
+  var pendingAltTrackAttemptKey by remember(videoUrl, recoveryAttemptId) { mutableStateOf("") }
+  var pendingAltTrackConfirmed by remember(videoUrl, recoveryAttemptId) { mutableStateOf(false) }
+  var pendingAltTrackNonce by remember(videoUrl, recoveryAttemptId) { mutableIntStateOf(0) }
+  var userPausedDuringRecovery by remember(videoUrl, recoveryAttemptId, recoveryEpisodeKey) { mutableStateOf(false) }
+  val escalatedRecoveryAttemptKeys = remember(recoveryEpisodeKey) {
+    java.util.Collections.synchronizedSet(mutableSetOf<String>())
+  }
   var playerViewRef by remember { mutableStateOf<PlayerView?>(null) }
   var isPlayerReleased by remember { mutableStateOf(false) }
   var wasPlayingBeforeExternalPause by remember { mutableStateOf(false) }
   val latestExternalPause by rememberUpdatedState(externalPause)
+
+  fun currentRecoveryAttemptKey(): String =
+    if (latestRecoveryAttemptId > 0L) {
+      "${latestRecoveryEpisodeKey}|rec=${latestRecoveryAttemptId}"
+    } else {
+      "${latestRecoveryEpisodeKey}|url=${latestVideoUrl}"
+    }
+
+  fun escalateRecoveryOnce(
+    httpStatusCode: Int,
+    reason: String,
+    failurePosMs: Long,
+    expectedAttemptKey: String = currentRecoveryAttemptKey(),
+    expectedAttemptId: Long = latestRecoveryAttemptId
+  ) {
+    if (isPlayerReleased) return
+    if (expectedAttemptKey != currentRecoveryAttemptKey()) return
+    if (!escalatedRecoveryAttemptKeys.add(expectedAttemptKey)) return
+    val recoveryCb = latestOnCdnHttpRecoveryRequested
+    if (recoveryCb != null) {
+      recoveryCb(expectedAttemptId, httpStatusCode, reason, latestVideoUrl, failurePosMs.coerceAtLeast(0L))
+    } else {
+      AppDiagnosticsLogger.activePlayerMode = "WebView Fallback (بسبب $reason)"
+      latestOnFallbackToWebPlayer()
+    }
+  }
 
   LaunchedEffect(selectedResizeMode) {
     activeResizeMode = TvPreferencesRepository.normalizeVideoResizeMode(selectedResizeMode)
@@ -313,18 +401,18 @@ fun NativeTvExoPlayer(
   }
 
   // Cross-Source & Cross-Device (Trakt) Resume Playback State
-  var activeRecoverySeekMs by remember(videoUrl, recoveryResumePositionMs) {
+  var activeRecoverySeekMs by remember(videoUrl, recoveryResumePositionMs, recoveryAttemptId) {
     mutableLongStateOf(recoveryResumePositionMs.coerceAtLeast(0L))
   }
-  var hasAppliedRecoverySeek by remember(videoUrl, recoveryResumePositionMs) { mutableStateOf(false) }
+  var hasAppliedRecoverySeek by remember(videoUrl, recoveryResumePositionMs, recoveryAttemptId) { mutableStateOf(false) }
   var effectiveResumePositionMs by remember(contentKey, savedResumePositionMs, savedResumePercent) {
     mutableLongStateOf(savedResumePositionMs.coerceAtLeast(0L))
   }
-  var hasHandledPercentResume by remember(contentKey, savedResumePercent, recoveryResumePositionMs) {
-    mutableStateOf(recoveryResumePositionMs > 0L)
+  var hasHandledPercentResume by remember(contentKey, savedResumePercent, recoveryResumePositionMs, recoveryAttemptId) {
+    mutableStateOf(recoveryResumePositionMs > 0L || recoveryAttemptId > 0L)
   }
-  var showResumePrompt by remember(contentKey, savedResumePositionMs, savedResumePercent, recoveryResumePositionMs) {
-    mutableStateOf(recoveryResumePositionMs <= 0L && contentKey.isNotBlank() && savedResumePositionMs > 15_000L)
+  var showResumePrompt by remember(contentKey, savedResumePositionMs, savedResumePercent, recoveryResumePositionMs, recoveryAttemptId) {
+    mutableStateOf(recoveryResumePositionMs <= 0L && recoveryAttemptId <= 0L && contentKey.isNotBlank() && savedResumePositionMs > 15_000L)
   }
   var pendingResumeSeekMs by remember(contentKey) { mutableLongStateOf(0L) }
   var lastProgressSaveWallMs by remember(contentKey) { mutableLongStateOf(0L) }
@@ -332,14 +420,16 @@ fun NativeTvExoPlayer(
   var lastScrobbleCheckpointPct by remember(contentKey) { mutableFloatStateOf(-1f) }
   val resumeButtonFocusRequester = remember { FocusRequester() }
 
-  LaunchedEffect(recoveryResumePositionMs) {
-    if (recoveryResumePositionMs > 0L) {
+  LaunchedEffect(recoveryResumePositionMs, recoveryAttemptId) {
+    if (recoveryResumePositionMs > 0L || recoveryAttemptId > 0L) {
       showResumePrompt = false
       hasHandledPercentResume = true
       pendingResumeSeekMs = 0L
-      activeRecoverySeekMs = recoveryResumePositionMs
-      hasAppliedRecoverySeek = false
-      lastKnownGoodPositionMs = recoveryResumePositionMs
+      if (recoveryResumePositionMs > 0L) {
+        activeRecoverySeekMs = recoveryResumePositionMs
+        hasAppliedRecoverySeek = false
+        lastKnownGoodPositionMs = recoveryResumePositionMs
+      }
     }
   }
 
@@ -1002,20 +1092,73 @@ fun NativeTvExoPlayer(
   DisposableEffect(player, videoUrl) {
     val listener = object : Player.Listener {
       override fun onTracksChanged(tracks: Tracks) {
-        val heights = mutableSetOf<Int>()
+        val supportedHeights = mutableSetOf<Int>()
+        val selectedSupportedHeights = mutableSetOf<Int>()
+        val allHeights = mutableSetOf<Int>()
         for (group in tracks.groups) {
           if (group.type == C.TRACK_TYPE_VIDEO) {
             for (i in 0 until group.length) {
               val fmt = group.getTrackFormat(i)
               if (fmt.height in 140..2160) {
-                heights.add(fmt.height)
+                allHeights.add(fmt.height)
+                if (group.isTrackSupported(i)) {
+                  supportedHeights.add(fmt.height)
+                  if (group.isTrackSelected(i)) {
+                    selectedSupportedHeights.add(fmt.height)
+                  }
+                }
               }
             }
           }
         }
-        if (heights.isNotEmpty()) {
-          val sorted = heights.sortedDescending()
+        val effectiveHeights = if (supportedHeights.isNotEmpty()) supportedHeights else allHeights
+        if (effectiveHeights.isNotEmpty()) {
+          val sorted = effectiveHeights.sortedDescending()
           detectedTrackHeights = sorted
+          val isConfirmedChildSingleVariant = isSingleVariantChildPlaylistUrl(videoUrl) && sorted.size == 1
+          confirmedSingleVariantTrackHeight = if (isConfirmedChildSingleVariant) sorted.first() else 0
+
+          if (pendingAltTrackTargetHeight > 0 && !pendingAltTrackConfirmed) {
+            val targetH = pendingAltTrackTargetHeight
+            val sourceH = pendingAltTrackSourceHeight
+            val confirmedMatch = selectedSupportedHeights.firstOrNull { h ->
+              h in (targetH - 45)..(targetH + 45) && (sourceH <= 0 || abs(h - sourceH) > 45)
+            }
+            if (confirmedMatch != null) {
+              pendingAltTrackConfirmed = true
+              AppDiagnosticsLogger.log(
+                "ExoPlayerRecovery",
+                "[ExoPlayerRecovery] attempt=$latestRecoveryAttemptId reason=alt_track_confirmed_tracks server=#$latestActiveServerIndex($latestActiveServerName) host=${extractHostForRecoveryLog(videoUrl)} pos=${pendingAltTrackFailurePosMs}ms track=${confirmedMatch}p"
+              )
+            } else {
+              val targetSupportedInTracks = supportedHeights.any { h ->
+                h in (targetH - 45)..(targetH + 45) && (sourceH <= 0 || abs(h - sourceH) > 45)
+              }
+              val stuckOnFailingTrack = selectedSupportedHeights.isNotEmpty() &&
+                selectedSupportedHeights.all { h -> sourceH > 0 && abs(h - sourceH) <= 45 } &&
+                (!targetSupportedInTracks || playerPlaybackState == Player.STATE_READY)
+              if (!targetSupportedInTracks || stuckOnFailingTrack) {
+                val errCode = pendingAltTrackHttpCode
+                val failPos = pendingAltTrackFailurePosMs
+                val expKey = pendingAltTrackAttemptKey
+                pendingAltTrackTargetHeight = 0
+                AppDiagnosticsLogger.log(
+                  "ExoPlayerRecovery",
+                  "[ExoPlayerRecovery] attempt=$latestRecoveryAttemptId reason=alt_track_unconfirmed server=#$latestActiveServerIndex($latestActiveServerName) host=${extractHostForRecoveryLog(videoUrl)} pos=${failPos}ms requested=${targetH}p supported=${supportedHeights.sorted().joinToString(",")}",
+                  isError = true
+                )
+                escalateRecoveryOnce(
+                  httpStatusCode = errCode,
+                  reason = "alt_track_unconfirmed",
+                  failurePosMs = failPos,
+                  expectedAttemptKey = expKey,
+                  expectedAttemptId = latestRecoveryAttemptId
+                )
+                return
+              }
+            }
+          }
+
           val lowestHeight = sorted.last()
           val options = mutableListOf(
             VideoQualityOption(
@@ -1067,6 +1210,34 @@ fun NativeTvExoPlayer(
         if (videoSize.width > 0 && videoSize.height > 0) {
           currentActiveVideoHeight = videoSize.height
           actualVideoResolution = "${videoSize.height}p"
+          if (pendingAltTrackTargetHeight > 0 && !pendingAltTrackConfirmed) {
+            val targetH = pendingAltTrackTargetHeight
+            val sourceH = pendingAltTrackSourceHeight
+            if (videoSize.height in (targetH - 45)..(targetH + 45) && (sourceH <= 0 || abs(videoSize.height - sourceH) > 45)) {
+              pendingAltTrackConfirmed = true
+              AppDiagnosticsLogger.log(
+                "ExoPlayerRecovery",
+                "[ExoPlayerRecovery] attempt=$latestRecoveryAttemptId reason=alt_track_confirmed_size server=#$latestActiveServerIndex($latestActiveServerName) host=${extractHostForRecoveryLog(videoUrl)} pos=${pendingAltTrackFailurePosMs}ms track=${videoSize.height}p"
+              )
+            } else if (sourceH > 0 && abs(videoSize.height - sourceH) <= 45) {
+              val errCode = pendingAltTrackHttpCode
+              val failPos = pendingAltTrackFailurePosMs
+              val expKey = pendingAltTrackAttemptKey
+              pendingAltTrackTargetHeight = 0
+              AppDiagnosticsLogger.log(
+                "ExoPlayerRecovery",
+                "[ExoPlayerRecovery] attempt=$latestRecoveryAttemptId reason=alt_track_unconfirmed server=#$latestActiveServerIndex($latestActiveServerName) host=${extractHostForRecoveryLog(videoUrl)} pos=${failPos}ms requested=${targetH}p actual=${videoSize.height}p",
+                isError = true
+              )
+              escalateRecoveryOnce(
+                httpStatusCode = errCode,
+                reason = "alt_track_unconfirmed",
+                failurePosMs = failPos,
+                expectedAttemptKey = expKey,
+                expectedAttemptId = latestRecoveryAttemptId
+              )
+            }
+          }
           val formattedRes = "${videoSize.width}x${videoSize.height} (${videoSize.height}p)"
           AppDiagnosticsLogger.updatePlayerStatus(
             selectedQuality = "${videoSize.height}p",
@@ -1147,7 +1318,7 @@ fun NativeTvExoPlayer(
             player.playWhenReady = !latestExternalPause
             AppDiagnosticsLogger.log(
               "ExoPlayerRecovery",
-              "[ExoPlayerRecovery] STATE_READY resumed at recovery pos=${targetRecoveryMs}ms (playerPos=${currentPosNow}ms, savedResume=${savedResumePositionMs}ms ignored)"
+              "[ExoPlayerRecovery] attempt=$latestRecoveryAttemptId reason=state_ready_resume server=#$latestActiveServerIndex($latestActiveServerName) host=${extractHostForRecoveryLog(videoUrl)} pos=${targetRecoveryMs}ms (playerPos=${currentPosNow}ms, savedResume=${savedResumePositionMs}ms ignored)"
             )
           } else if (pendingResumeSeekMs > 0L) {
             val targetMs = pendingResumeSeekMs
@@ -1201,6 +1372,14 @@ fun NativeTvExoPlayer(
 
       private var lastScrobbleAction: String = ""
       private var lastScrobbleAtMs: Long = 0L
+
+      override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+        if (!playWhenReady && reason == Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST) {
+          userPausedDuringRecovery = true
+        } else if (playWhenReady && reason == Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST) {
+          userPausedDuringRecovery = false
+        }
+      }
 
       override fun onIsPlayingChanged(isPlaying: Boolean) {
         isPlayerActivelyPlaying = isPlaying
@@ -1274,7 +1453,9 @@ fun NativeTvExoPlayer(
           error.errorCode == PlaybackException.ERROR_CODE_DECODER_INIT_FAILED
         val maxRetries = when {
           isHttp429 && failurePosMs == 0L -> 0
+          isCdnHttpError && latestRecoveryAttemptId > 0L -> 0 // recovery load already failed after policy retry; escalate immediately
           isCdnHttpError -> 1 // attempt 0 -> at most 1 quick retry -> immediate recovery
+          latestRecoveryAttemptId > 0L -> 0 // bounded recovery load: escalate instead of stalling on retries
           isUnexpectedEof -> 4
           isSurfaceOrDecoderFailure -> 3
           else -> 1
@@ -1291,42 +1472,41 @@ fun NativeTvExoPlayer(
           }
           retryAttempt += 1
         } else if (isCdnHttpError) {
-          // Tier 1 recovery: Alternate rendition escape (once per stall position window)
-          val posBucket = failurePosMs / 10_000L
-          val allRealHeights = buildSet {
-            addAll(detectedTrackHeights)
-            try {
-              for (group in player.currentTracks.groups) {
-                if (group.type == C.TRACK_TYPE_VIDEO) {
-                  for (i in 0 until group.length) {
+          // Tier 1 recovery: choose alternate rendition ONLY from supported video tracks in player.currentTracks
+          val liveSupportedHeights = mutableSetOf<Int>()
+          var liveSelectedHeight = 0
+          try {
+            for (group in player.currentTracks.groups) {
+              if (group.type == C.TRACK_TYPE_VIDEO) {
+                for (i in 0 until group.length) {
+                  if (group.isTrackSupported(i)) {
                     val h = group.getTrackFormat(i).height
-                    if (h in 140..2160) add(h)
+                    if (h in 140..2160) {
+                      liveSupportedHeights.add(h)
+                      if (group.isTrackSelected(i)) {
+                        liveSelectedHeight = h
+                      }
+                    }
                   }
                 }
               }
-            } catch (_: Throwable) {}
-            for (q in latestAvailableQualities) {
-              if (q.height in 140..2160 &&
-                !q.isAuto &&
-                q.id != TvPreferencesRepository.QUALITY_AUTO &&
-                q.id != TvPreferencesRepository.QUALITY_LOWEST
-              ) {
-                add(q.height)
-              }
             }
-          }.sorted()
-          val failingHeight = currentActiveVideoHeight.takeIf { it > 0 }
-            ?: resolveEffectiveSessionQualityId(latestSelectedQuality).toIntOrNull()
-            ?: allRealHeights.firstOrNull()
+          } catch (_: Throwable) {}
+          val failingHeight = liveSelectedHeight.takeIf { it > 0 }
+            ?: currentActiveVideoHeight.takeIf { it > 0 }
+            ?: liveSupportedHeights.firstOrNull()
             ?: 0
-          val alternateHeight = allRealHeights
-            .filter { h -> failingHeight <= 0 || abs(h - failingHeight) > 45 }
-            .let { others ->
-              others.firstOrNull { it > failingHeight } ?: others.lastOrNull()
-            }
+          val alternateHeight = pickLiveSupportedAlternateHeight(liveSupportedHeights, failingHeight)
 
-          if (alternateHeight != null && lastAltTrackEscapePosBucket != posBucket) {
-            lastAltTrackEscapePosBucket = posBucket
+          if (alternateHeight != null && !hasTriedAlternateTrackForLoad) {
+            hasTriedAlternateTrackForLoad = true
+            pendingAltTrackTargetHeight = alternateHeight
+            pendingAltTrackSourceHeight = failingHeight
+            pendingAltTrackHttpCode = httpStatusCode
+            pendingAltTrackFailurePosMs = failurePosMs
+            pendingAltTrackAttemptKey = currentRecoveryAttemptKey()
+            pendingAltTrackConfirmed = false
+            pendingAltTrackNonce += 1
             pendingResumeSeekMs = 0L
             showResumePrompt = false
             activeRecoverySeekMs = failurePosMs
@@ -1334,48 +1514,50 @@ fun NativeTvExoPlayer(
             lastKnownGoodPositionMs = failurePosMs
             AppDiagnosticsLogger.log(
               "ExoPlayerRecovery",
-              "[ExoPlayerRecovery] HTTP $httpStatusCode at pos=${failurePosMs}ms, trying alternate track=${alternateHeight}p"
+              "[ExoPlayerRecovery] attempt=$latestRecoveryAttemptId reason=http_${httpStatusCode}_try_alt_track server=#$latestActiveServerIndex($latestActiveServerName) host=${extractHostForRecoveryLog(videoUrl)} pos=${failurePosMs}ms from=${failingHeight}p to=${alternateHeight}p"
             )
-            val isAdaptiveStream = videoUrl.contains(".m3u8", ignoreCase = true) ||
-              videoUrl.contains(".mpd", ignoreCase = true) ||
-              videoUrl.contains(".urlset", ignoreCase = true)
-            val altMp4Option = if (!isAdaptiveStream) {
-              latestAvailableQualities.firstOrNull {
-                it.height == alternateHeight && it.streamUrl.startsWith("http") && it.streamUrl != videoUrl
-              }
-            } else {
-              null
-            }
             sessionExplicitQualityId = alternateHeight.toString()
             hasReloadedForExplicitQuality = true
             lastTrackOverrideSignature = ""
-            if (altMp4Option != null) {
-              latestOnSelectQualityOption(altMp4Option)
-            } else {
-              try {
-                applyQualityToTrackSelector(alternateHeight.toString())
-                player.stop()
-                player.seekTo(failurePosMs)
-                player.prepare()
-                player.playWhenReady = !latestExternalPause
-              } catch (_: Throwable) {
-                val recoveryCb = latestOnCdnHttpRecoveryRequested
-                if (recoveryCb != null) {
-                  recoveryCb(httpStatusCode, videoUrl, failurePosMs)
-                } else {
-                  latestOnFallbackToWebPlayer()
-                }
-              }
+            try {
+              applyQualityToTrackSelector(alternateHeight.toString())
+              player.stop()
+              player.seekTo(failurePosMs)
+              player.prepare()
+              player.playWhenReady = !latestExternalPause
+            } catch (_: Throwable) {
+              pendingAltTrackTargetHeight = 0
+              escalateRecoveryOnce(
+                httpStatusCode = httpStatusCode,
+                reason = "http_$httpStatusCode",
+                failurePosMs = failurePosMs
+              )
             }
           } else {
-            val recoveryCb = latestOnCdnHttpRecoveryRequested
-            if (recoveryCb != null) {
-              recoveryCb(httpStatusCode, videoUrl, failurePosMs)
-            } else {
-              AppDiagnosticsLogger.activePlayerMode = "WebView Fallback (بسبب $httpCode)"
-              latestOnFallbackToWebPlayer()
-            }
+            pendingAltTrackTargetHeight = 0
+            AppDiagnosticsLogger.log(
+              "ExoPlayerRecovery",
+              "[ExoPlayerRecovery] attempt=$latestRecoveryAttemptId reason=http_${httpStatusCode}_no_live_alt server=#$latestActiveServerIndex($latestActiveServerName) host=${extractHostForRecoveryLog(videoUrl)} pos=${failurePosMs}ms liveTracks=${liveSupportedHeights.sorted().joinToString(",")}",
+              isError = true
+            )
+            escalateRecoveryOnce(
+              httpStatusCode = httpStatusCode,
+              reason = "http_$httpStatusCode",
+              failurePosMs = failurePosMs
+            )
           }
+        } else if (latestRecoveryAttemptId > 0L) {
+          pendingAltTrackTargetHeight = 0
+          AppDiagnosticsLogger.log(
+            "ExoPlayerRecovery",
+            "[ExoPlayerRecovery] attempt=$latestRecoveryAttemptId reason=recovery_error_${error.errorCodeName.lowercase()} server=#$latestActiveServerIndex($latestActiveServerName) host=${extractHostForRecoveryLog(videoUrl)} pos=${failurePosMs}ms",
+            isError = true
+          )
+          escalateRecoveryOnce(
+            httpStatusCode = httpStatusCode,
+            reason = "recovery_error_${error.errorCodeName.lowercase()}",
+            failurePosMs = failurePosMs
+          )
         } else {
           AppDiagnosticsLogger.activePlayerMode = "WebView Fallback (بسبب $httpCode)"
           latestOnFallbackToWebPlayer()
@@ -1385,6 +1567,132 @@ fun NativeTvExoPlayer(
     player.addListener(listener)
     onDispose {
       player.removeListener(listener)
+    }
+  }
+
+  // Single Bounded Recovery Watchdog keyed to active episode and recovery attempt (not positive resume position):
+  // - For live alternate-track attempts: requires callback confirmation within 8s
+  // - Must reach STATE_READY within 15s
+  // - After STATE_READY, must advance >= 500ms within 10s while playback is requested
+  // Cancels cleanly on manual server switch, episode change, user pause, playback end, or release.
+  LaunchedEffect(recoveryEpisodeKey, recoveryAttemptId, pendingAltTrackNonce, videoUrl, isPlayerReleased) {
+    val watchingAltTrack = pendingAltTrackNonce > 0 && pendingAltTrackTargetHeight > 0
+    val watchingRecoveryLoad = recoveryAttemptId > 0L
+    if ((!watchingRecoveryLoad && !watchingAltTrack) || videoUrl.isBlank() || isPlayerReleased) {
+      return@LaunchedEffect
+    }
+    val attemptKey = if (watchingAltTrack && pendingAltTrackAttemptKey.isNotBlank()) {
+      pendingAltTrackAttemptKey
+    } else if (recoveryAttemptId > 0L) {
+      "${recoveryEpisodeKey}|rec=${recoveryAttemptId}"
+    } else {
+      currentRecoveryAttemptKey()
+    }
+    val targetAltHeight = if (watchingAltTrack) pendingAltTrackTargetHeight else 0
+    val altHttpCode = if (watchingAltTrack) pendingAltTrackHttpCode else 0
+    val altFailPosMs = if (watchingAltTrack) pendingAltTrackFailurePosMs else 0L
+    val loadStartElapsedMs = android.os.SystemClock.elapsedRealtime()
+    var reachedReady = false
+    var readyBaselineAnchored = false
+    var readyBaselineElapsedMs = 0L
+    var readyBaselinePosMs = 0L
+    var readyFirstSeenElapsedMs = 0L
+
+    while (!isPlayerReleased) {
+      delay(500L)
+      if (isPlayerReleased || userPausedDuringRecovery || latestExternalPause || showResumePrompt) {
+        return@LaunchedEffect
+      }
+      val nowElapsed = android.os.SystemClock.elapsedRealtime()
+      val state = try { player.playbackState } catch (_: Throwable) { Player.STATE_IDLE }
+      val playRequested = try { player.playWhenReady } catch (_: Throwable) { false }
+      if (state == Player.STATE_ENDED) {
+        return@LaunchedEffect
+      }
+      if (targetAltHeight > 0 && !pendingAltTrackConfirmed && (nowElapsed - loadStartElapsedMs) >= 8_000L) {
+        pendingAltTrackTargetHeight = 0
+        val seekPos = maxOf(altFailPosMs, lastKnownGoodPositionMs, activeRecoverySeekMs, currentPlaybackPosMs)
+        AppDiagnosticsLogger.log(
+          "ExoPlayerRecovery",
+          "[ExoPlayerRecovery] attempt=$recoveryAttemptId reason=alt_track_unconfirmed_timeout server=#$latestActiveServerIndex($latestActiveServerName) host=${extractHostForRecoveryLog(videoUrl)} pos=${seekPos}ms requested=${targetAltHeight}p",
+          isError = true
+        )
+        escalateRecoveryOnce(
+          httpStatusCode = altHttpCode,
+          reason = "alt_track_unconfirmed",
+          failurePosMs = seekPos,
+          expectedAttemptKey = attemptKey,
+          expectedAttemptId = recoveryAttemptId
+        )
+        return@LaunchedEffect
+      }
+      if (!reachedReady) {
+        if (state == Player.STATE_READY) {
+          reachedReady = true
+          readyFirstSeenElapsedMs = nowElapsed
+        } else if (nowElapsed - loadStartElapsedMs >= 15_000L) {
+          pendingAltTrackTargetHeight = 0
+          val curPos = try { player.currentPosition.coerceAtLeast(0L) } catch (_: Throwable) { 0L }
+          val seekPos = maxOf(curPos, lastKnownGoodPositionMs, activeRecoverySeekMs, currentPlaybackPosMs)
+          AppDiagnosticsLogger.log(
+            "ExoPlayerRecovery",
+            "[ExoPlayerRecovery] attempt=$recoveryAttemptId reason=stall_before_ready server=#$latestActiveServerIndex($latestActiveServerName) host=${extractHostForRecoveryLog(videoUrl)} pos=${seekPos}ms elapsed=${nowElapsed - loadStartElapsedMs}ms",
+            isError = true
+          )
+          escalateRecoveryOnce(
+            httpStatusCode = 0,
+            reason = "stall_before_ready",
+            failurePosMs = seekPos,
+            expectedAttemptKey = attemptKey,
+            expectedAttemptId = recoveryAttemptId
+          )
+          return@LaunchedEffect
+        }
+      } else {
+        if (!playRequested) {
+          return@LaunchedEffect
+        }
+        val curPos = try { player.currentPosition.coerceAtLeast(0L) } catch (_: Throwable) { 0L }
+        if (!readyBaselineAnchored) {
+          val waitingForSeek = activeRecoverySeekMs > 0L &&
+            !hasAppliedRecoverySeek &&
+            (nowElapsed - readyFirstSeenElapsedMs) < 2_000L
+          if (!waitingForSeek) {
+            readyBaselineAnchored = true
+            readyBaselinePosMs = curPos
+            readyBaselineElapsedMs = nowElapsed
+          }
+        } else {
+          val advancedMs = curPos - readyBaselinePosMs
+          if (advancedMs >= 500L) {
+            AppDiagnosticsLogger.log(
+              "ExoPlayerRecovery",
+              "[ExoPlayerRecovery] attempt=$recoveryAttemptId reason=playback_advanced server=#$latestActiveServerIndex($latestActiveServerName) host=${extractHostForRecoveryLog(videoUrl)} pos=${curPos}ms delta=${advancedMs}ms"
+            )
+            if (recoveryAttemptId > 0L) {
+              latestOnRecoveryPlaybackConfirmed?.invoke(recoveryAttemptId)
+            }
+            return@LaunchedEffect
+          }
+          if (nowElapsed - readyBaselineElapsedMs >= 10_000L) {
+            pendingAltTrackTargetHeight = 0
+            val seekPos = maxOf(curPos, lastKnownGoodPositionMs, activeRecoverySeekMs, currentPlaybackPosMs)
+            AppDiagnosticsLogger.log(
+              "ExoPlayerRecovery",
+              "[ExoPlayerRecovery] attempt=$recoveryAttemptId reason=stall_after_ready server=#$latestActiveServerIndex($latestActiveServerName) host=${extractHostForRecoveryLog(videoUrl)} pos=${seekPos}ms delta=${advancedMs.coerceAtLeast(0L)}ms",
+              isError = true
+            )
+            escalateRecoveryOnce(
+              httpStatusCode = 0,
+              reason = "stall_after_ready",
+              failurePosMs = seekPos,
+              expectedAttemptKey = attemptKey,
+              expectedAttemptId = recoveryAttemptId
+            )
+            return@LaunchedEffect
+          }
+        }
+      }
     }
   }
 
@@ -1755,8 +2063,35 @@ fun NativeTvExoPlayer(
     }
   }
 
-  val effectiveQualityList = remember(availableQualities, actualVideoResolution) {
-    if (availableQualities.isNotEmpty()) {
+  val effectiveQualityList = remember(availableQualities, actualVideoResolution, confirmedSingleVariantTrackHeight, videoUrl) {
+    if (confirmedSingleVariantTrackHeight > 0 && isSingleVariantChildPlaylistUrl(videoUrl)) {
+      val h = confirmedSingleVariantTrackHeight
+      val badge = when {
+        h >= 1000 -> "${h}p FHD"
+        h >= 680 -> "${h}p HD"
+        h >= 440 -> "${h}p SD"
+        else -> "${h}p توفير"
+      }
+      listOf(
+        VideoQualityOption(
+          id = TvPreferencesRepository.QUALITY_LOWEST,
+          label = "توفير ${h}p",
+          height = 0,
+          isAuto = false
+        ),
+        VideoQualityOption(
+          id = TvPreferencesRepository.QUALITY_AUTO,
+          label = "تلقائي ${h}p",
+          height = 0,
+          isAuto = true
+        ),
+        VideoQualityOption(
+          id = h.toString(),
+          label = badge,
+          height = h
+        )
+      )
+    } else if (availableQualities.isNotEmpty()) {
       val hasLowest = availableQualities.any { it.id == TvPreferencesRepository.QUALITY_LOWEST }
       if (hasLowest) {
         availableQualities
