@@ -1664,7 +1664,7 @@ fun NativeTvExoPlayer(
           }
         } else {
           val advancedMs = curPos - readyBaselinePosMs
-          if (advancedMs >= 500L) {
+          if (advancedMs >= 500L && (targetAltHeight == 0 || pendingAltTrackConfirmed)) {
             AppDiagnosticsLogger.log(
               "ExoPlayerRecovery",
               "[ExoPlayerRecovery] attempt=$recoveryAttemptId reason=playback_advanced server=#$latestActiveServerIndex($latestActiveServerName) host=${extractHostForRecoveryLog(videoUrl)} pos=${curPos}ms delta=${advancedMs}ms"

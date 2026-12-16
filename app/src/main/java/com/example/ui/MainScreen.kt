@@ -2454,11 +2454,6 @@ fun MainScreen(
     failurePosMs: Long
   ) {
     if (isHomeActive || isGeneralBrowserSession) return
-    // Ignore stale callbacks from superseded/cancelled recovery attempts
-    if (fromAttemptId > 0L && fromAttemptId != activeRecoveryAttemptId) return
-    // Guarantee player error + watchdog firing for the same attempt advance recovery only once
-    if (fromAttemptId > 0L && !handledRecoveryAttemptIds.add(fromAttemptId)) return
-
     val expectedEpisodeKey = episodeSubKey
     if (activeRecoveryEpisodeKey != expectedEpisodeKey) {
       activeRecoveryEpisodeKey = expectedEpisodeKey
@@ -2466,6 +2461,10 @@ fun MainScreen(
       recoveryCapturedSeekPosMs = 0L
       handledRecoveryAttemptIds.clear()
     }
+    // Ignore stale callbacks from superseded/cancelled recovery attempts
+    if (fromAttemptId != activeRecoveryAttemptId) return
+    // Guarantee player error + watchdog firing for the same attempt advance recovery only once
+    if (!handledRecoveryAttemptIds.add(fromAttemptId)) return
 
     // Preserve captured in-memory seek position across every recovery handoff; never revert to old saved resume
     val capturedPosMs = if (failurePosMs > 0L) failurePosMs else recoveryCapturedSeekPosMs
