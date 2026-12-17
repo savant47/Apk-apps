@@ -49,13 +49,16 @@ import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -956,8 +959,8 @@ fun PlayerToolbarCapsuleButton(
 }
 
 /**
- * Compact, zero-glare dark capsule clock & date overlay in the top-right corner of the player.
- * Background #880F1115 with 1.dp #2A313E border, clear font, no GPU-heavy blur shadow.
+ * Large, transparent typographic clock & date overlay for TV readability (56" TV),
+ * rendered with crisp semi-transparent white text and subtle dark drop shadow without any capsule box.
  */
 @Composable
 fun PlayerOsClockOverlay(
@@ -978,33 +981,48 @@ fun PlayerOsClockOverlay(
   }
 
   if (currentTime.isNotBlank()) {
-    Row(
-      modifier = modifier
-        .padding(horizontal = 4.dp, vertical = 2.dp)
-        .clip(AppRadius.CapsuleShape)
-        .background(AppColors.ClockCapsuleBg, AppRadius.CapsuleShape)
-        .border(1.dp, AppColors.Border, AppRadius.CapsuleShape)
-        .padding(horizontal = 10.dp, vertical = 4.dp),
-      verticalAlignment = Alignment.CenterVertically,
-      horizontalArrangement = Arrangement.spacedBy(6.dp)
-    ) {
-      Text(
-        text = currentTime.toWesternDigits(),
-        color = AppColors.TextPrimary,
-        fontSize = 11.5.sp,
-        fontWeight = FontWeight.Bold
+    val timeShadow = remember {
+      Shadow(
+        color = Color.Black.copy(alpha = 0.85f),
+        offset = Offset(1.5f, 1.5f),
+        blurRadius = 5f
       )
-      Text(
-        text = "•",
-        color = AppColors.Border,
-        fontSize = 10.sp
+    }
+    val dateShadow = remember {
+      Shadow(
+        color = Color.Black.copy(alpha = 0.85f),
+        offset = Offset(1f, 1f),
+        blurRadius = 4f
       )
-      Text(
-        text = currentDate.toWesternDigits(),
-        color = AppColors.TextSecondary,
-        fontSize = 10.5.sp,
-        fontWeight = FontWeight.Medium
-      )
+    }
+
+    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+      Column(
+        modifier = modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+        horizontalAlignment = Alignment.End
+      ) {
+        Text(
+          text = currentTime.toWesternDigits(),
+          color = Color.White.copy(alpha = 0.90f),
+          fontSize = 22.sp,
+          lineHeight = 24.sp,
+          fontWeight = FontWeight.ExtraBold,
+          letterSpacing = 0.5.sp,
+          maxLines = 1,
+          softWrap = false,
+          style = TextStyle(shadow = timeShadow)
+        )
+        Text(
+          text = currentDate.toWesternDigits(),
+          color = Color.White.copy(alpha = 0.78f),
+          fontSize = 12.5.sp,
+          lineHeight = 14.sp,
+          fontWeight = FontWeight.SemiBold,
+          maxLines = 1,
+          softWrap = false,
+          style = TextStyle(shadow = dateShadow)
+        )
+      }
     }
   }
 }

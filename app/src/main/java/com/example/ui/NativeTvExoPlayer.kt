@@ -2240,7 +2240,7 @@ fun NativeTvExoPlayer(
       .pointerInput(videoUrl) {
         awaitPointerEventScope {
           while (true) {
-            val event = awaitPointerEvent(PointerEventPass.Initial)
+            val event = awaitPointerEvent(PointerEventPass.Final)
             if (event.type == PointerEventType.Press) {
               controllerAutoHideResetNonce += 1
               if (!isControllerVisible && videoUrl.isNotBlank()) {

@@ -4,6 +4,8 @@ import android.app.ActivityManager
 import android.content.Context
 import android.os.Build
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.LocalRippleConfiguration
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Shapes
 import androidx.compose.material3.darkColorScheme
@@ -132,6 +134,7 @@ private val AppDarkColorScheme =
     onError = AppColors.TextPrimary,
   )
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MyApplicationTheme(
   darkTheme: Boolean = true,
@@ -143,7 +146,10 @@ fun MyApplicationTheme(
   val isSystemLowRam = Build.VERSION.SDK_INT <= Build.VERSION_CODES.N_MR1 ||
     ((context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager)?.isLowRamDevice == true)
   val effectiveLightweightMode = lightweightMode || isSystemLowRam
-  CompositionLocalProvider(LocalLightweightMode provides effectiveLightweightMode) {
+  CompositionLocalProvider(
+    LocalLightweightMode provides effectiveLightweightMode,
+    LocalRippleConfiguration provides null
+  ) {
     MaterialTheme(
       colorScheme = AppDarkColorScheme,
       typography = Typography,

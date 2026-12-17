@@ -17,8 +17,7 @@ import kotlin.math.roundToInt
 @Composable
 fun VirtualMouseOverlay(
   controlMode: ControlMode,
-  cursorX: Float,
-  cursorY: Float,
+  getCursorOffset: () -> IntOffset,
   modifier: Modifier = Modifier
 ) {
   if (controlMode != ControlMode.VIRTUAL_MOUSE) return
@@ -29,8 +28,8 @@ fun VirtualMouseOverlay(
 
   Canvas(
     modifier = modifier
+      .offset { getCursorOffset() }
       .size(36.dp)
-      .offset { IntOffset(cursorX.roundToInt(), cursorY.roundToInt()) }
   ) {
     val path = Path().apply {
       moveTo(0f, 0f)

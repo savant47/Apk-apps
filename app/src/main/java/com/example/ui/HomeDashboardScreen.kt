@@ -1,5 +1,6 @@
 package com.example.ui
 
+import android.graphics.Bitmap
 import android.os.Build
 import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
@@ -9,8 +10,6 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.focusable
-import androidx.compose.foundation.gestures.animateScrollBy
-import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -68,14 +67,11 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventType
-import androidx.compose.ui.input.pointer.PointerType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
@@ -108,12 +104,10 @@ import com.example.ui.theme.LocalLightweightMode
 import com.example.ui.theme.formatWestern
 import com.example.ui.theme.toWesternDigits
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlin.math.abs
 
 private data class HomeCardMenuState(
   val title: String,
@@ -272,18 +266,12 @@ fun HomeDashboardScreen(
     ) {
       val isCompactMobile = displayMode == AppDisplayMode.MOBILE || maxWidth < 720.dp
       val posterWidth = if (isCompactMobile) 128.dp else 148.dp
-      val mainDragSlopPx = with(LocalDensity.current) { 8.dp.toPx() }
 
       LazyColumn(
         state = listState,
         modifier = Modifier
           .fillMaxSize()
-          .focusGroup()
-          .mouseVerticalDragScroll(
-            listState = listState,
-            scope = scope,
-            dragSlopPx = mainDragSlopPx
-          ),
+          .focusGroup(),
         contentPadding = PaddingValues(
           horizontal = if (isCompactMobile) 14.dp else 20.dp,
           vertical = 16.dp
@@ -821,7 +809,6 @@ fun MovieSearchScreen(
     ) {
       val isCompactMobile = displayMode == AppDisplayMode.MOBILE || maxWidth < 720.dp
       val posterWidth = if (isCompactMobile) 128.dp else 148.dp
-      val mainDragSlopPx = with(LocalDensity.current) { 8.dp.toPx() }
 
       Column(modifier = Modifier.fillMaxSize()) {
         AppFullScreenHeader(
@@ -836,12 +823,7 @@ fun MovieSearchScreen(
           modifier = Modifier
             .weight(1f)
             .fillMaxWidth()
-            .focusGroup()
-            .mouseVerticalDragScroll(
-              listState = resultsListState,
-              scope = scope,
-              dragSlopPx = mainDragSlopPx
-            ),
+            .focusGroup(),
           contentPadding = PaddingValues(
             horizontal = if (isCompactMobile) 14.dp else 20.dp,
             vertical = 16.dp
@@ -1593,7 +1575,6 @@ fun ContinueWatchingSection(
 ) {
   val scope = rememberCoroutineScope()
   val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
-  val dragSlopPx = with(LocalDensity.current) { 8.dp.toPx() }
   val validHistory = remember(history) { history.filter { it.url.isNotBlank() } }
 
   Column(
@@ -1607,14 +1588,14 @@ fun ContinueWatchingSection(
       onScrollPrev = {
         scope.launch {
           runCatching {
-            rowState.animateScrollToItem((rowState.firstVisibleItemIndex - 4).coerceAtLeast(0))
+            rowState.scrollToItem((rowState.firstVisibleItemIndex - 4).coerceAtLeast(0))
           }
         }
       },
       onScrollNext = {
         scope.launch {
           runCatching {
-            rowState.animateScrollToItem(
+            rowState.scrollToItem(
               (rowState.firstVisibleItemIndex + 4).coerceAtMost((validHistory.size - 1).coerceAtLeast(0))
             )
           }
@@ -1628,11 +1609,9 @@ fun ContinueWatchingSection(
       modifier = Modifier
         .fillMaxWidth()
         .focusGroup()
-        .mouseHorizontalDragScroll(
+        .mouseWheelHorizontalScroll(
           listState = rowState,
-          scope = scope,
-          isRtl = isRtl,
-          dragSlopPx = dragSlopPx
+          isRtl = isRtl
         )
     ) {
       items(validHistory, key = { it.id }) { entry ->
@@ -1767,7 +1746,6 @@ private fun HomeUpNextPosterRow(
 ) {
   val scope = rememberCoroutineScope()
   val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
-  val dragSlopPx = with(LocalDensity.current) { 8.dp.toPx() }
 
   Column(
     modifier = Modifier.fillMaxWidth(),
@@ -1778,14 +1756,14 @@ private fun HomeUpNextPosterRow(
       onScrollPrev = {
         scope.launch {
           runCatching {
-            rowState.animateScrollToItem((rowState.firstVisibleItemIndex - 4).coerceAtLeast(0))
+            rowState.scrollToItem((rowState.firstVisibleItemIndex - 4).coerceAtLeast(0))
           }
         }
       },
       onScrollNext = {
         scope.launch {
           runCatching {
-            rowState.animateScrollToItem(
+            rowState.scrollToItem(
               (rowState.firstVisibleItemIndex + 4).coerceAtMost((items.size - 1).coerceAtLeast(0))
             )
           }
@@ -1799,11 +1777,9 @@ private fun HomeUpNextPosterRow(
       modifier = Modifier
         .fillMaxWidth()
         .focusGroup()
-        .mouseHorizontalDragScroll(
+        .mouseWheelHorizontalScroll(
           listState = rowState,
-          scope = scope,
-          isRtl = isRtl,
-          dragSlopPx = dragSlopPx
+          isRtl = isRtl
         )
     ) {
       items(items, key = { it.id }) { item ->
@@ -1836,8 +1812,6 @@ private fun HomePosterRow(
 ) {
   val rowScope = rememberCoroutineScope()
   val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
-  val dragSlopPx = with(LocalDensity.current) { 8.dp.toPx() }
-  val lightweight = LocalLightweightMode.current
 
   Column(
     modifier = Modifier.fillMaxWidth(),
@@ -1848,14 +1822,14 @@ private fun HomePosterRow(
       onScrollPrev = {
         rowScope.launch {
           runCatching {
-            rowListState.animateScrollToItem((rowListState.firstVisibleItemIndex - 4).coerceAtLeast(0))
+            rowListState.scrollToItem((rowListState.firstVisibleItemIndex - 4).coerceAtLeast(0))
           }
         }
       },
       onScrollNext = {
         rowScope.launch {
           runCatching {
-            rowListState.animateScrollToItem(
+            rowListState.scrollToItem(
               (rowListState.firstVisibleItemIndex + 4).coerceAtMost((items.size - 1).coerceAtLeast(0))
             )
           }
@@ -1869,11 +1843,9 @@ private fun HomePosterRow(
       modifier = Modifier
         .fillMaxWidth()
         .focusGroup()
-        .mouseHorizontalDragScroll(
+        .mouseWheelHorizontalScroll(
           listState = rowListState,
-          scope = rowScope,
-          isRtl = isRtl,
-          dragSlopPx = dragSlopPx
+          isRtl = isRtl
         )
     ) {
       itemsIndexed(items, key = { _, it -> it.id }) { index, media ->
@@ -1883,15 +1855,7 @@ private fun HomePosterRow(
           cornerChipText = media.rating.trim().toWesternDigits(),
           rankNumber = if (showRankChip) index + 1 else null,
           cardWidth = posterWidth,
-          onFocused = {
-            if (!lightweight) {
-              rowScope.launch {
-                try {
-                  rowListState.animateScrollToItem((index - 1).coerceAtLeast(0))
-                } catch (_: Throwable) {}
-              }
-            }
-          },
+          onFocused = {},
           onClick = { onItemClick(media) },
           onLongClick = { onItemLongClick(media) },
           testTag = "catalog_card_${media.id}"
@@ -1908,16 +1872,18 @@ private fun PosterArtworkBox(
   modifier: Modifier = Modifier
 ) {
   val context = LocalContext.current
+  val lightweight = LocalLightweightMode.current
   val isStockOrBlank = remember(posterUrl) {
     posterUrl.isBlank() || posterUrl.contains("images.unsplash.com", ignoreCase = true)
   }
   var imageLoadFailed by remember(posterUrl) { mutableStateOf(false) }
 
-  val imageRequest = remember(posterUrl, isStockOrBlank) {
+  val imageRequest = remember(posterUrl, isStockOrBlank, lightweight) {
     if (!isStockOrBlank) {
       ImageRequest.Builder(context)
         .data(posterUrl)
         .size(200, 300)
+        .bitmapConfig(if (lightweight) Bitmap.Config.RGB_565 else Bitmap.Config.ARGB_8888)
         .allowHardware(Build.VERSION.SDK_INT > Build.VERSION_CODES.P)
         .crossfade(false)
         .build()
@@ -1937,11 +1903,7 @@ private fun PosterArtworkBox(
       Box(
         modifier = Modifier
           .fillMaxSize()
-          .background(
-            Brush.verticalGradient(
-              listOf(AppColors.SurfaceAlt, AppColors.Surface)
-            )
-          )
+          .background(AppColors.SurfaceAlt)
           .padding(horizontal = 12.dp),
         contentAlignment = Alignment.Center
       ) {
@@ -2237,7 +2199,7 @@ fun PortalResultsSection(
             onClick = {
               portalRowScope.launch {
                 runCatching {
-                  portalRowState.animateScrollToItem(
+                  portalRowState.scrollToItem(
                     (portalRowState.firstVisibleItemIndex - 4).coerceAtLeast(0)
                   )
                 }
@@ -2271,7 +2233,7 @@ fun PortalResultsSection(
             onClick = {
               portalRowScope.launch {
                 runCatching {
-                  portalRowState.animateScrollToItem(
+                  portalRowState.scrollToItem(
                     (portalRowState.firstVisibleItemIndex + 4).coerceAtMost((results.size - 1).coerceAtLeast(0))
                   )
                 }
@@ -2333,13 +2295,13 @@ fun PortalResultsSection(
         }
       }
     } else if (results.isEmpty()) {
-      val isFaselFetchFailure = portal == StreamingPortal.FASEL_HD &&
+      val isAkwamFetchFailure = portal == StreamingPortal.AKWAM &&
         !isPortalSearching &&
-        SearchAndSubtitlesService.lastFaselHdFetchFailed
-      val emptyPortalMessage = when {
-        isFaselFetchFailure -> "تعذر الوصول إلى Fasel hd — اضغط لإعادة المحاولة"
-        portal == StreamingPortal.AKWAM && SearchAndSubtitlesService.lastAkwamSearchFetchFailed -> "تعذر الاتصال بالمصدر حاليا"
-        else -> "لا توجد نتائج في ${portal.displayNameArabic}"
+        SearchAndSubtitlesService.lastAkwamSearchFetchFailed
+      val emptyPortalMessage = if (isAkwamFetchFailure) {
+        "تعذر الاتصال بالمصدر حاليا"
+      } else {
+        "لا توجد نتائج في ${portal.displayNameArabic}"
       }
       Surface(
         color = AppColors.Surface,
@@ -2379,7 +2341,7 @@ fun PortalResultsSection(
             )
           }
 
-          if (isFaselFetchFailure && onRetryPortalSearch != null) {
+          if (isAkwamFetchFailure && onRetryPortalSearch != null) {
             val retryInteraction = remember { MutableInteractionSource() }
             val isRetryFocused by retryInteraction.collectIsFocusedAsState()
             Surface(
@@ -2394,7 +2356,7 @@ fun PortalResultsSection(
               modifier = Modifier
                 .heightIn(min = 36.dp)
                 .focusable(interactionSource = retryInteraction)
-                .testTag("btn_retry_faselhd_search")
+                .testTag("btn_retry_akwam_search")
             ) {
               Row(
                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
@@ -2443,18 +2405,15 @@ fun PortalResultsSection(
       }
     } else {
       val portalIsRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
-      val portalDragSlopPx = with(LocalDensity.current) { 8.dp.toPx() }
       LazyRow(
         state = portalRowState,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
         modifier = Modifier
           .fillMaxWidth()
           .focusGroup()
-          .mouseHorizontalDragScroll(
+          .mouseWheelHorizontalScroll(
             listState = portalRowState,
-            scope = portalRowScope,
-            isRtl = portalIsRtl,
-            dragSlopPx = portalDragSlopPx
+            isRtl = portalIsRtl
           )
       ) {
         items(results, key = { it.id }) { item ->
@@ -2490,8 +2449,6 @@ private fun ProviderShowAllScreen(
   BackHandler(onBack = onBack)
 
   val listState = rememberLazyListState()
-  val scope = rememberCoroutineScope()
-  val dragSlopPx = with(LocalDensity.current) { 8.dp.toPx() }
 
   Column(
     modifier = Modifier
@@ -2511,12 +2468,7 @@ private fun ProviderShowAllScreen(
       modifier = Modifier
         .weight(1f)
         .fillMaxWidth()
-        .focusGroup()
-        .mouseVerticalDragScroll(
-          listState = listState,
-          scope = scope,
-          dragSlopPx = dragSlopPx
-        ),
+        .focusGroup(),
       contentPadding = PaddingValues(
         horizontal = if (isCompactMobile) 14.dp else 20.dp,
         vertical = 12.dp
@@ -2783,156 +2735,19 @@ fun SourcesManagementDialog(
   }
 }
 
-private fun Modifier.mouseHorizontalDragScroll(
+private fun Modifier.mouseWheelHorizontalScroll(
   listState: LazyListState,
-  scope: CoroutineScope,
-  isRtl: Boolean,
-  dragSlopPx: Float
-): Modifier = this
-  .pointerInput(listState, isRtl) {
-    awaitPointerEventScope {
-      while (true) {
-        val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
-        if (down.type == PointerType.Touch) continue
-        val pointerId = down.id
-        var prevX = down.position.x
-        var prevY = down.position.y
-        var totalDx = 0f
-        var totalDy = 0f
-        var isDraggingHorizontally = false
-        var abortedForVertical = false
-        var lastDeltaX = 0f
-
-        while (true) {
-          val event = awaitPointerEvent(pass = PointerEventPass.Initial)
-          val change = event.changes.firstOrNull { it.id == pointerId } ?: break
-          if (!change.pressed) {
-            if (isDraggingHorizontally) {
-              change.consume()
-              val momentum = (if (isRtl) lastDeltaX else -lastDeltaX) * 4.5f
-              if (abs(momentum) > 12f) {
-                scope.launch {
-                  try {
-                    listState.animateScrollBy(momentum.coerceIn(-900f, 900f))
-                  } catch (_: Throwable) {}
-                }
-              }
-            }
-            break
-          }
-          if (change.isConsumed && !isDraggingHorizontally) {
-            abortedForVertical = true
-            break
-          }
-          val dx = change.position.x - prevX
-          val dy = change.position.y - prevY
-          prevX = change.position.x
-          prevY = change.position.y
-          totalDx += dx
-          totalDy += dy
-
-          if (!isDraggingHorizontally && !abortedForVertical) {
-            val absX = abs(totalDx)
-            val absY = abs(totalDy)
-            if (absX > dragSlopPx && absX >= absY * 1.1f) {
-              isDraggingHorizontally = true
-              val initialDelta = if (isRtl) totalDx else -totalDx
-              listState.dispatchRawDelta(initialDelta)
-              lastDeltaX = dx
-              change.consume()
-            } else if (absY > dragSlopPx && absY > absX * 1.15f) {
-              abortedForVertical = true
-              break
-            }
-          } else if (isDraggingHorizontally) {
-            if (dx != 0f) {
-              val scrollDelta = if (isRtl) dx else -dx
-              listState.dispatchRawDelta(scrollDelta)
-              lastDeltaX = dx
-            }
-            change.consume()
-          }
-        }
-      }
-    }
-  }
-  .pointerInput(listState, isRtl) {
-    awaitPointerEventScope {
-      while (true) {
-        val event = awaitPointerEvent(pass = PointerEventPass.Main)
-        if (event.type == PointerEventType.Scroll) {
-          val scrollX = event.changes.firstOrNull()?.scrollDelta?.x ?: 0f
-          if (scrollX != 0f) {
-            val stepPx = (if (isRtl) -scrollX else scrollX) * 90f
-            listState.dispatchRawDelta(stepPx)
-            event.changes.forEach { it.consume() }
-          }
-        }
-      }
-    }
-  }
-
-private fun Modifier.mouseVerticalDragScroll(
-  listState: LazyListState,
-  scope: CoroutineScope,
-  dragSlopPx: Float
-): Modifier = this.pointerInput(listState) {
+  isRtl: Boolean
+): Modifier = this.pointerInput(listState, isRtl) {
   awaitPointerEventScope {
     while (true) {
-      val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
-      if (down.type == PointerType.Touch) continue
-      val pointerId = down.id
-      var prevX = down.position.x
-      var prevY = down.position.y
-      var totalDx = 0f
-      var totalDy = 0f
-      var isDraggingVertically = false
-      var abortedForHorizontal = false
-      var lastDeltaY = 0f
-
-      while (true) {
-        val event = awaitPointerEvent(pass = PointerEventPass.Initial)
-        val change = event.changes.firstOrNull { it.id == pointerId } ?: break
-        if (!change.pressed) {
-          if (isDraggingVertically) {
-            change.consume()
-            val momentum = -lastDeltaY * 4.5f
-            if (abs(momentum) > 12f) {
-              scope.launch {
-                try {
-                  listState.animateScrollBy(momentum.coerceIn(-900f, 900f))
-                } catch (_: Throwable) {}
-              }
-            }
-          }
-          break
-        }
-        val dx = change.position.x - prevX
-        val dy = change.position.y - prevY
-        prevX = change.position.x
-        prevY = change.position.y
-        totalDx += dx
-        totalDy += dy
-
-        if (!isDraggingVertically && !abortedForHorizontal) {
-          val absX = abs(totalDx)
-          val absY = abs(totalDy)
-          if (absY > dragSlopPx && absY > absX * 1.25f) {
-            isDraggingVertically = true
-            listState.dispatchRawDelta(-totalDy)
-            lastDeltaY = dy
-            change.consume()
-          } else if (absX > dragSlopPx && absX >= absY) {
-            abortedForHorizontal = true
-            break
-          }
-        } else if (isDraggingVertically) {
-          if (dy != 0f) {
-            listState.dispatchRawDelta(-dy)
-            lastDeltaY = dy
-          }
-          change.consume()
-        }
+      val event = awaitPointerEvent(pass = PointerEventPass.Main)
+      if (event.type != PointerEventType.Scroll) continue
+      val scrollX = event.changes.firstOrNull()?.scrollDelta?.x ?: 0f
+      if (scrollX != 0f) {
+        val stepPx = (if (isRtl) -scrollX else scrollX) * 90f
+        listState.dispatchRawDelta(stepPx)
+        event.changes.forEach { it.consume() }
       }
     }
   }

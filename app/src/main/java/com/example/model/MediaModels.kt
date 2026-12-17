@@ -80,7 +80,8 @@ data class ScrapedSeriesStructure(
 )
 
 enum class SubtitleSourceFilter(val titleArabic: String, val id: String) {
-  ALL("الكل (OpenSubtitles + Addic7ed)", "all"),
+  ALL("الكل (SubDL + OpenSubtitles + Addic7ed)", "all"),
+  SUBDL("SubDL.com", "subdl"),
   OPEN_SUBTITLES("OpenSubtitles.org", "opensubtitles"),
   ADDIC7ED("Addic7ed.com", "addic7ed");
 

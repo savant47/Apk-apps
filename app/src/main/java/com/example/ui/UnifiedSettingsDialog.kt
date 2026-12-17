@@ -88,6 +88,9 @@ fun UnifiedSettingsDialog(
   val traktKeysVersion by repository.traktKeysVersionFlow.collectAsState()
   val isLightweightMode by repository.lightweightModeFlow.collectAsState()
   val sportsSources by repository.sportsSourcesFlow.collectAsState()
+  val showBrowserTab by repository.showBrowserTabFlow.collectAsState()
+  val showTraktTab by repository.showTraktTabFlow.collectAsState()
+  val showMatchesTab by repository.showMatchesTabFlow.collectAsState()
 
   // Admin lock state
   var isAdminUnlocked by remember { mutableStateOf(false) }
@@ -380,6 +383,55 @@ fun UnifiedSettingsDialog(
                   },
                   showDivider = false,
                   testTag = "settings_row_lightweight_mode"
+                )
+              }
+            }
+
+            // =================================================================
+            // GROUP 1B: التبويبات الرئيسية (Home pinned, others toggleable)
+            // =================================================================
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+              AppGroupLabel(text = "التبويبات الرئيسية", modifier = Modifier.padding(horizontal = 4.dp))
+              AppCardContainer {
+                AppListRow(
+                  icon = AppIcons.Tv,
+                  iconTint = AppColors.Accent,
+                  title = "Asser TV (الصفحة الرئيسية)",
+                  subtitle = "ثابتة دائماً ولا يمكن إلغاؤها",
+                  badgeText = "أساسي",
+                  isActive = true,
+                  testTag = "settings_row_tab_home_locked"
+                )
+                AppListRow(
+                  icon = AppIcons.Globe,
+                  title = "تبويب المتصفح",
+                  subtitle = "إظهار أو إخفاء تبويب المتصفح وبحث جوجل",
+                  checked = showBrowserTab,
+                  onCheckedChange = { visible ->
+                    repository.setBrowserTabVisible(visible)
+                  },
+                  testTag = "settings_row_tab_browser"
+                )
+                AppListRow(
+                  icon = AppIcons.Trakt,
+                  title = "تبويب Trakt",
+                  subtitle = "عند الإخفاء تستمر مزامنة Trakt تلقائياً في الخلفية",
+                  checked = showTraktTab,
+                  onCheckedChange = { visible ->
+                    repository.setTraktTabVisible(visible)
+                  },
+                  testTag = "settings_row_tab_trakt"
+                )
+                AppListRow(
+                  icon = AppIcons.Football,
+                  title = "تبويب المباريات",
+                  subtitle = "إظهار أو إخفاء تبويب جدول المباريات والبث المباشر",
+                  checked = showMatchesTab,
+                  onCheckedChange = { visible ->
+                    repository.setMatchesTabVisible(visible)
+                  },
+                  showDivider = false,
+                  testTag = "settings_row_tab_matches"
                 )
               }
             }

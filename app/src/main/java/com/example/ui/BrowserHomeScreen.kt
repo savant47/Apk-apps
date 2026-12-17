@@ -85,6 +85,9 @@ fun AppMainTabSwitcherBar(
   onOpenSettings: () -> Unit = {},
   onTraktSyncNow: () -> Unit = {},
   isSyncingTrakt: Boolean = false,
+  showBrowserTab: Boolean = true,
+  showTraktTab: Boolean = true,
+  showMatchesTab: Boolean = true,
   modifier: Modifier = Modifier
 ) {
   Column(
@@ -184,7 +187,7 @@ fun AppMainTabSwitcherBar(
       }
     }
 
-    // 2. Four Navigation Tabs directly under Top Bar (~25% shorter height for TV & mobile comfort)
+    // 2. Navigation Tabs directly under Top Bar (Asser TV Home is permanently pinned; others toggleable)
     Row(
       modifier = Modifier
         .fillMaxWidth()
@@ -193,15 +196,17 @@ fun AppMainTabSwitcherBar(
       horizontalArrangement = Arrangement.spacedBy(6.dp),
       verticalAlignment = Alignment.CenterVertically
     ) {
-      MainModeTabItem(
-        title = "المتصفح",
-        subtitle = "بحث جوجل",
-        icon = AppIcons.Globe,
-        isSelected = selectedTab == AppMainTab.BROWSER,
-        onClick = { onSelectTab(AppMainTab.BROWSER) },
-        testTag = "tab_asser_browser",
-        modifier = Modifier.weight(1f)
-      )
+      if (showBrowserTab) {
+        MainModeTabItem(
+          title = "المتصفح",
+          subtitle = "بحث جوجل",
+          icon = AppIcons.Globe,
+          isSelected = selectedTab == AppMainTab.BROWSER,
+          onClick = { onSelectTab(AppMainTab.BROWSER) },
+          testTag = "tab_asser_browser",
+          modifier = Modifier.weight(1f)
+        )
+      }
 
       MainModeTabItem(
         title = "Asser TV",
@@ -213,25 +218,29 @@ fun AppMainTabSwitcherBar(
         modifier = Modifier.weight(1f)
       )
 
-      MainModeTabItem(
-        title = "Trakt",
-        subtitle = "متابعة الحلقات",
-        icon = AppIcons.Trakt,
-        isSelected = selectedTab == AppMainTab.TRAKT,
-        onClick = { onSelectTab(AppMainTab.TRAKT) },
-        testTag = "tab_trakt",
-        modifier = Modifier.weight(1f)
-      )
+      if (showTraktTab) {
+        MainModeTabItem(
+          title = "Trakt",
+          subtitle = "متابعة الحلقات",
+          icon = AppIcons.Trakt,
+          isSelected = selectedTab == AppMainTab.TRAKT,
+          onClick = { onSelectTab(AppMainTab.TRAKT) },
+          testTag = "tab_trakt",
+          modifier = Modifier.weight(1f)
+        )
+      }
 
-      MainModeTabItem(
-        title = "المباريات",
-        subtitle = "بث مباشر",
-        icon = AppIcons.Football,
-        isSelected = selectedTab == AppMainTab.MATCHES,
-        onClick = { onSelectTab(AppMainTab.MATCHES) },
-        testTag = "tab_matches",
-        modifier = Modifier.weight(1f)
-      )
+      if (showMatchesTab) {
+        MainModeTabItem(
+          title = "المباريات",
+          subtitle = "بث مباشر",
+          icon = AppIcons.Football,
+          isSelected = selectedTab == AppMainTab.MATCHES,
+          onClick = { onSelectTab(AppMainTab.MATCHES) },
+          testTag = "tab_matches",
+          modifier = Modifier.weight(1f)
+        )
+      }
     }
 
     HorizontalDivider(color = AppColors.Border, thickness = 1.dp)

@@ -132,6 +132,8 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 import com.example.data.AppDiagnosticsLogger
 import com.example.data.AppDisplayMode
+import com.example.data.CloudSyncRepository
+import com.example.data.PlaybackProgressRecord
 import com.example.data.SearchAndSubtitlesService
 import com.example.data.TraktFullSyncResult
 import com.example.data.TraktSyncService
@@ -169,13 +171,18 @@ import com.example.ui.theme.CinemaSuccess
 import com.example.ui.theme.CinemaSurface
 import com.example.ui.theme.ClipboxWhite
 import com.example.ui.theme.toWesternDigits
+import com.google.firebase.Firebase
+import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.auth.auth
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import java.net.URLDecoder
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -440,6 +447,88 @@ fun MainScreen(
   )
   val accountRepository = remember { AccountAuthRepository(context.applicationContext) }
   val currentAccount by accountRepository.currentAccountFlow.collectAsState()
+  val cloudSyncRepository = remember { CloudSyncRepository(context.applicationContext) }
+  var currentGoogleUser by remember { mutableStateOf(Firebase.auth.currentUser) }
+  var cloudRestoredForUid by remember { mutableStateOf<String?>(null) }
+  var isCloudSyncing by remember { mutableStateOf(false) }
+  var lastCloudSyncStatus by remember { mutableStateOf("") }
+  val lastCloudProgressPushMsRef = remember { AtomicLong(0L) }
+  val lastCloudProgressPushKeyRef = remember { AtomicReference("") }
+
+  DisposableEffect(Unit) {
+    val listener = FirebaseAuth.AuthStateListener { auth ->
+      currentGoogleUser = auth.currentUser
+      if (auth.currentUser == null) {
+        cloudRestoredForUid = null
+        lastCloudSyncStatus = ""
+      }
+    }
+    Firebase.auth.addAuthStateListener(listener)
+    onDispose {
+      Firebase.auth.removeAuthStateListener(listener)
+    }
+  }
+
+  LaunchedEffect(Unit) {
+    cloudSyncRepository.attemptAutoSignIn(
+      context = context,
+      scope = scope,
+      onAuthSuccess = {
+        currentGoogleUser = Firebase.auth.currentUser
+      }
+    )
+  }
+
+  fun persistPlaybackProgressSynced(
+    contentKey: String,
+    displayTitle: String,
+    positionMs: Long,
+    durationMs: Long
+  ) {
+    repository.savePlaybackProgress(
+      contentKey = contentKey,
+      displayTitle = displayTitle,
+      positionMs = positionMs,
+      durationMs = durationMs
+    )
+    val uid = currentGoogleUser?.uid
+    if (uid != null && cloudRestoredForUid == uid) {
+      val completed = durationMs > 0L && positionMs >= (durationMs * 0.95).toLong()
+      if (completed) {
+        scope.launch {
+          cloudSyncRepository.deletePlaybackProgress(contentKey)
+        }
+      } else if (positionMs > 15_000L) {
+        val nowMs = System.currentTimeMillis()
+        val prevKey = lastCloudProgressPushKeyRef.get()
+        val prevMs = lastCloudProgressPushMsRef.get()
+        if (prevKey != contentKey || (nowMs - prevMs) >= 20_000L) {
+          lastCloudProgressPushKeyRef.set(contentKey)
+          lastCloudProgressPushMsRef.set(nowMs)
+          val record = PlaybackProgressRecord(
+            contentKey = contentKey,
+            displayTitle = displayTitle,
+            positionMs = positionMs,
+            durationMs = durationMs.coerceAtLeast(0L),
+            updatedAtMs = nowMs
+          )
+          scope.launch {
+            cloudSyncRepository.upsertPlaybackProgress(record)
+          }
+        }
+      }
+    }
+  }
+
+  fun clearPlaybackProgressSynced(contentKey: String) {
+    repository.clearPlaybackProgress(contentKey)
+    val uid = currentGoogleUser?.uid
+    if (uid != null && cloudRestoredForUid == uid) {
+      scope.launch {
+        cloudSyncRepository.deletePlaybackProgress(contentKey)
+      }
+    }
+  }
 
   // Matches Feature State (completely isolated from Movies/Series & Trakt)
   var selectedSportsMatch by remember { mutableStateOf<MergedSportsMatch?>(null) }
@@ -674,6 +763,12 @@ fun MainScreen(
 
   fun deleteContinueWatchingEntry(entryId: String) {
     val removed = repository.removeHistoryEntry(entryId)
+    val uid = currentGoogleUser?.uid
+    if (removed != null && uid != null && cloudRestoredForUid == uid) {
+      scope.launch {
+        cloudSyncRepository.deleteHistoryEntry(removed)
+      }
+    }
     val playbackId = removed?.traktPlaybackId ?: 0L
     if (playbackId > 0L && repository.isTraktConnected()) {
       scope.launch {
@@ -685,6 +780,12 @@ fun MainScreen(
 
   fun clearContinueWatchingHistory() {
     val removedPlaybackIds = repository.clearHistory()
+    val uid = currentGoogleUser?.uid
+    if (uid != null && cloudRestoredForUid == uid) {
+      scope.launch {
+        cloudSyncRepository.clearAllHistoryRemote()
+      }
+    }
     if (removedPlaybackIds.isNotEmpty() && repository.isTraktConnected()) {
       scope.launch {
         val creds = getValidTraktCredentials(forceRefresh = false) ?: return@launch
@@ -984,6 +1085,23 @@ fun MainScreen(
   var detectedVideoQualities by remember { mutableStateOf<List<VideoQualityOption>>(emptyList()) }
   var isHomeActive by remember { mutableStateOf(true) }
   var selectedMainTab by remember { mutableStateOf(AppMainTab.ASSER_TV) }
+  val showBrowserTab by repository.showBrowserTabFlow.collectAsState()
+  val showTraktTab by repository.showTraktTabFlow.collectAsState()
+  val showMatchesTab by repository.showMatchesTabFlow.collectAsState()
+  LaunchedEffect(selectedMainTab, showBrowserTab, showTraktTab, showMatchesTab) {
+    val isHidden = when (selectedMainTab) {
+      AppMainTab.BROWSER -> !showBrowserTab
+      AppMainTab.TRAKT -> !showTraktTab
+      AppMainTab.MATCHES -> !showMatchesTab
+      AppMainTab.ASSER_TV -> false
+    }
+    if (isHidden) {
+      if (selectedMainTab == AppMainTab.MATCHES) {
+        selectedSportsMatch = null
+      }
+      selectedMainTab = AppMainTab.ASSER_TV
+    }
+  }
   var isMovieSearchScreenOpen by remember { mutableStateOf(false) }
   var movieSearchInitialQuery by remember { mutableStateOf("") }
   var movieSearchMediaType by remember { mutableStateOf<String?>(null) }
@@ -1087,7 +1205,6 @@ fun MainScreen(
   val inFlightScrapeKeyRef = remember { AtomicReference<String?>(null) }
   val lastResolvedScrapeKeyRef = remember { AtomicReference<String?>(null) }
   val lastWebViewLoadedKeyRef = remember { AtomicReference<String?>(null) }
-  val faselVisibleRescrapeUrlRef = remember { AtomicReference<String?>(null) }
   var activeEpisodeScrapeRequest by remember { mutableStateOf<EpisodeScrapeRequest?>(null) }
   var scrapeForceNonce by remember { mutableLongStateOf(0L) }
   var activeServerSelectionJob by remember { mutableStateOf<Job?>(null) }
@@ -1109,6 +1226,108 @@ fun MainScreen(
   val clearSubtitleOnEpisodeChange by repository.clearSubtitleOnEpisodeChangeFlow.collectAsState()
   val audioBoostPercent by repository.audioBoostPercentFlow.collectAsState()
   val watchedEpisodes by repository.watchedEpisodesFlow.collectAsState()
+  val traktConnected by repository.traktConnectedFlow.collectAsState()
+  val traktUsername by repository.traktUsernameFlow.collectAsState()
+  val traktKeysVersion by repository.traktKeysVersionFlow.collectAsState()
+
+  suspend fun performFullCloudSync(showToast: Boolean) {
+    val uid = currentGoogleUser?.uid ?: return
+    if (isCloudSyncing) return
+    isCloudSyncing = true
+    try {
+      val restoreResult = cloudSyncRepository.restoreFromCloud(repository)
+      restoreResult.onSuccess { summary ->
+        cloudRestoredForUid = uid
+        if (summary.traktRestored && currentAccount != null) {
+          accountRepository.saveTraktConfigForCurrentAccount(
+            clientId = repository.getTraktClientId(),
+            clientSecret = repository.getTraktClientSecret(),
+            accessToken = repository.getTraktAccessToken(),
+            refreshToken = repository.getTraktRefreshToken(),
+            expiresAtMs = repository.getTraktTokenExpiresAtMs(),
+            traktUsername = repository.getTraktUsername()
+          )
+        }
+        if (repository.isTraktConnected()) {
+          cloudSyncRepository.syncTraktProfile(
+            clientId = repository.getTraktClientId(),
+            clientSecret = repository.getTraktClientSecret(),
+            accessToken = repository.getTraktAccessToken(),
+            refreshToken = repository.getTraktRefreshToken(),
+            expiresAtMs = repository.getTraktTokenExpiresAtMs(),
+            username = repository.getTraktUsername()
+          )
+          triggerFullTraktSync(showToast = false, forceRefresh = summary.traktRestored)
+        }
+        cloudSyncRepository.syncAppSettings(
+          showBrowserTab = repository.isBrowserTabVisible(),
+          showTraktTab = repository.isTraktTabVisible(),
+          showMatchesTab = repository.isMatchesTabVisible(),
+          watchedEpisodes = repository.watchedEpisodesFlow.value
+        )
+        for (entry in repository.historyFlow.value.take(25)) {
+          cloudSyncRepository.upsertHistoryEntry(entry)
+        }
+        lastCloudSyncStatus = buildString {
+          append("متزامن سحابياً ✓")
+          if (summary.traktRestored) append(" • تم استعادة Trakt")
+          if (summary.historyRestoredCount > 0) append(" • +${summary.historyRestoredCount} سجل")
+        }
+        if (showToast) {
+          Toast.makeText(context, lastCloudSyncStatus, Toast.LENGTH_SHORT).show()
+        }
+      }.onFailure { err ->
+        lastCloudSyncStatus = "تعذر المزامنة: ${err.localizedMessage ?: "تحقق من الاتصال"}"
+        if (showToast) {
+          Toast.makeText(context, lastCloudSyncStatus, Toast.LENGTH_LONG).show()
+        }
+      }
+    } finally {
+      isCloudSyncing = false
+    }
+  }
+
+  LaunchedEffect(currentGoogleUser?.uid) {
+    val uid = currentGoogleUser?.uid ?: return@LaunchedEffect
+    if (cloudRestoredForUid != uid) {
+      performFullCloudSync(showToast = false)
+    }
+  }
+
+  LaunchedEffect(currentGoogleUser?.uid, cloudRestoredForUid, traktConnected, traktUsername, traktKeysVersion) {
+    val uid = currentGoogleUser?.uid
+    if (uid == null || cloudRestoredForUid != uid) return@LaunchedEffect
+    delay(600L)
+    cloudSyncRepository.syncTraktProfile(
+      clientId = repository.getTraktClientId(),
+      clientSecret = repository.getTraktClientSecret(),
+      accessToken = repository.getTraktAccessToken(),
+      refreshToken = repository.getTraktRefreshToken(),
+      expiresAtMs = repository.getTraktTokenExpiresAtMs(),
+      username = repository.getTraktUsername()
+    )
+  }
+
+  LaunchedEffect(currentGoogleUser?.uid, cloudRestoredForUid, showBrowserTab, showTraktTab, showMatchesTab, watchedEpisodes) {
+    val uid = currentGoogleUser?.uid
+    if (uid == null || cloudRestoredForUid != uid) return@LaunchedEffect
+    delay(800L)
+    cloudSyncRepository.syncAppSettings(
+      showBrowserTab = showBrowserTab,
+      showTraktTab = showTraktTab,
+      showMatchesTab = showMatchesTab,
+      watchedEpisodes = watchedEpisodes
+    )
+  }
+
+  LaunchedEffect(currentGoogleUser?.uid, cloudRestoredForUid, history) {
+    val uid = currentGoogleUser?.uid
+    if (uid == null || cloudRestoredForUid != uid) return@LaunchedEffect
+    delay(1200L)
+    for (entry in history.take(20)) {
+      cloudSyncRepository.upsertHistoryEntry(entry)
+    }
+  }
   var webVideoCurrentTimeMs by remember { mutableStateOf(0L) }
   var webVideoDurationMs by remember { mutableLongStateOf(0L) }
   var isWebVideoPaused by remember { mutableStateOf(false) }
@@ -1419,9 +1638,6 @@ fun MainScreen(
 
   fun resolveWebViewUserAgent(targetUrl: String, mode: AppDisplayMode, isGeneral: Boolean): String {
     val lower = targetUrl.lowercase()
-    if (lower.contains("faselhd")) {
-      return SearchAndSubtitlesService.FASEL_HD_FIXED_USER_AGENT
-    }
     val needsNativeAndroidUa = isGeneral ||
       mode == AppDisplayMode.MOBILE ||
       isWebPageMode ||
@@ -2188,8 +2404,7 @@ fun MainScreen(
         lowerTarget.contains("autoembed.") ||
         lowerTarget.contains("2embed.") ||
         lowerTarget.contains("multiembed.") ||
-        lowerTarget.contains("superembed.") ||
-        (lowerTarget.contains("faselhd") && lowerTarget.contains("video_player"))
+        lowerTarget.contains("superembed.")
 
     if (isDirectEmbed && !isStandaloneGlobalEmbed) {
       val cleanIframeHtml = """
@@ -2249,11 +2464,7 @@ fun MainScreen(
       )
     } else {
       val mutableHeaders = java.util.HashMap<String, String>()
-      mutableHeaders["Referer"] = if (lowerTarget.contains("faselhd") && refererPage.startsWith("http")) {
-        refererPage
-      } else {
-        refererOrigin
-      }
+      mutableHeaders["Referer"] = refererOrigin
       wv.loadUrl(cleanTargetUrl, mutableHeaders)
     }
   }
@@ -2870,7 +3081,6 @@ fun MainScreen(
     pendingWebResumeSeekMs = resumeSeekMs
     showWebVolumePopover = false
     webViewStatusBannerMessage = null
-    faselVisibleRescrapeUrlRef.set(null)
     detectedVideoUrl = null
     detectedVideoHeaders = emptyMap()
     detectedVideoQualities = emptyList()
@@ -3144,8 +3354,7 @@ fun MainScreen(
 
     AppDiagnosticsLogger.recordBreadcrumb(context, "SCRAPE_START", "${req.portal.id}: ${req.targetUrl}")
     try {
-      // Allow slightly longer ceiling for FaselHD Cloudflare headless clearance while still bounded
-      val scrapeCeilingMs = if (req.portal == StreamingPortal.FASEL_HD) 30_000L else 24_000L
+      val scrapeCeilingMs = 24_000L
       val scraped = withTimeoutOrNull(scrapeCeilingMs) {
         searchService.scrapeSeasonsAndEpisodes(
           pageUrl = req.targetUrl,
@@ -3197,20 +3406,6 @@ fun MainScreen(
             targetServerUrl = req.preferredServerEmbedUrl,
             isDirectEmbed = true,
             portalRefererPageUrl = req.targetUrl.ifBlank { req.portal.homeUrl },
-            resetNativePlayer = true
-          )
-        } else if (req.portal == StreamingPortal.FASEL_HD &&
-          req.autoLoadBestEmbed &&
-          req.targetUrl.startsWith("http") &&
-          !req.targetUrl.contains("?s=")
-        ) {
-          AppDiagnosticsLogger.log("FaselHD", "Headless scrape timed out - opening page in visible WebView fallback")
-          webViewStatusBannerMessage = "جاري التحقق من صفحة Fasel hd..."
-          loadServerIntoWebView(
-            targetWebView = webViewRef,
-            targetServerUrl = req.targetUrl,
-            isDirectEmbed = false,
-            portalRefererPageUrl = req.portal.homeUrl,
             resetNativePlayer = true
           )
         } else {
@@ -3618,20 +3813,6 @@ fun MainScreen(
             targetServerUrl = req.preferredServerEmbedUrl,
             isDirectEmbed = true,
             portalRefererPageUrl = resolvedPortalWatchUrl,
-            resetNativePlayer = true
-          )
-        } else if (req.portal == StreamingPortal.FASEL_HD &&
-          req.autoLoadBestEmbed &&
-          req.targetUrl.startsWith("http") &&
-          !req.targetUrl.contains("?s=")
-        ) {
-          AppDiagnosticsLogger.log("FaselHD", "Headless scrape returned empty servers - opening page in visible WebView fallback")
-          webViewStatusBannerMessage = "جاري التحقق من صفحة Fasel hd..."
-          loadServerIntoWebView(
-            targetWebView = webViewRef,
-            targetServerUrl = req.targetUrl,
-            isDirectEmbed = false,
-            portalRefererPageUrl = req.portal.homeUrl,
             resetNativePlayer = true
           )
         } else {
@@ -4189,7 +4370,7 @@ fun MainScreen(
           if (!isGeneralBrowserSession) {
             awaitPointerEventScope {
               while (true) {
-                val event = awaitPointerEvent(PointerEventPass.Initial)
+                val event = awaitPointerEvent(PointerEventPass.Final)
                 if (event.type == PointerEventType.Press) {
                   isWebPlayerControlsVisible = true
                   webControlsAutoHideNonce += 1
@@ -4488,24 +4669,6 @@ fun MainScreen(
                         activeWatchPageUrl = StreamingPortal.sanitizePortalWatchUrl(url, detected)
                         val title = pageTitle.ifBlank { url }
                         repository.addHistory(title, activeWatchPageUrl, detected)
-                        if (detected == StreamingPortal.FASEL_HD &&
-                          seriesStructure.watchServers.isEmpty() &&
-                          !isScrapingSeries &&
-                          url.startsWith("http") &&
-                          !url.contains("?s=") &&
-                          faselVisibleRescrapeUrlRef.getAndSet(url) != url
-                        ) {
-                          AppDiagnosticsLogger.log("FaselHD", "Visible WebView loaded page - re-scraping seasons/episodes/servers")
-                          refreshSeriesSeasonsAndEpisodes(
-                            targetUrl = url,
-                            portal = StreamingPortal.FASEL_HD,
-                            titleHint = pageTitle,
-                            selectedSeasonNum = seriesStructure.selectedSeasonNumber.coerceAtLeast(1),
-                            selectedEpisodeNum = seriesStructure.currentEpisodeNumber,
-                            autoLoadBestEmbed = true,
-                            force = true
-                          )
-                        }
                       }
                     }
                     if (isWebPageMode) {
@@ -4647,18 +4810,15 @@ fun MainScreen(
                     combined.contains("mapple") ||
                     combined.contains("cloudflare") ||
                     combined.contains("challenges.cloudflare.com") ||
-                    combined.contains("faselhd") ||
-                    combined.contains("faselhdcdn") ||
                     combined.contains("gstatic")
                 }
 
-                private fun isFaselOrCloudflareNativeBypass(uri: Uri?): Boolean {
+                private fun isCloudflareNativeBypass(uri: Uri?): Boolean {
                   val urlLower = uri?.toString()?.lowercase().orEmpty()
                   val host = uri?.host?.lowercase().orEmpty()
                   return urlLower.contains("/cdn-cgi/") ||
                     host.contains("challenges.cloudflare.com") ||
                     host.contains("cloudflare") ||
-                    host.contains("faselhdcdn.com") ||
                     urlLower.contains("turnstile")
                 }
 
@@ -4681,21 +4841,6 @@ fun MainScreen(
                     webViewActiveUrlRef.set(url)
                   }
                   val urlLower = url.orEmpty().lowercase()
-                  if (urlLower.contains("faselhd")) {
-                    try {
-                      val cm = CookieManager.getInstance()
-                      val cookieStr = cm.getCookie(url) ?: cm.getCookie("https://www.faselhd.cc") ?: ""
-                      if (cookieStr.isNotBlank()) {
-                        repository.saveFaselHdCookies(
-                          cookieHeader = cookieStr,
-                          userAgent = SearchAndSubtitlesService.FASEL_HD_FIXED_USER_AGENT
-                        )
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-                          cm.flush()
-                        }
-                      }
-                    } catch (_: Throwable) {}
-                  }
                   val isStyledOrPageInteraction = webViewPageModeRef.get() ||
                     urlLower.contains("bingeapi") ||
                     urlLower.contains("watchseries") ||
@@ -4727,7 +4872,7 @@ fun MainScreen(
                   baseTvWebClient.onRenderProcessGone(view, detail)
 
                 override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
-                  if (isFaselOrCloudflareNativeBypass(request?.url)) {
+                  if (isCloudflareNativeBypass(request?.url)) {
                     return null
                   }
                   if (shouldBypassHeavyAssetBlocker(request?.url)) {
@@ -4739,7 +4884,7 @@ fun MainScreen(
                 @Deprecated("Deprecated in Java")
                 override fun shouldInterceptRequest(view: WebView?, url: String?): WebResourceResponse? {
                   val parsedUri = try { if (!url.isNullOrBlank()) Uri.parse(url) else null } catch (_: Exception) { null }
-                  if (isFaselOrCloudflareNativeBypass(parsedUri)) {
+                  if (isCloudflareNativeBypass(parsedUri)) {
                     return null
                   }
                   if (shouldBypassHeavyAssetBlocker(parsedUri)) {
@@ -4795,8 +4940,7 @@ fun MainScreen(
       if (displayMode == AppDisplayMode.TV && controlMode == ControlMode.VIRTUAL_MOUSE) {
         VirtualMouseOverlay(
           controlMode = controlMode,
-          cursorX = cursorX,
-          cursorY = cursorY,
+          getCursorOffset = { IntOffset(cursorX.roundToInt(), cursorY.roundToInt()) },
           modifier = Modifier.align(Alignment.TopStart)
         )
       }
@@ -5096,7 +5240,7 @@ fun MainScreen(
                             isSeries = seriesStructure.isSeries || epNumForKey != null
                           )
                           if (webContentKey.isNotBlank()) {
-                            repository.savePlaybackProgress(
+                            persistPlaybackProgressSynced(
                               contentKey = webContentKey,
                               displayTitle = standardizedMediaInfo.displayTitle.ifBlank { rawTitleForKey },
                               positionMs = posMs,
@@ -6912,7 +7056,7 @@ fun MainScreen(
           resumeFromTraktSync = resumeHint.fromTraktSync,
           onSavePlaybackProgress = { posMs, durMs ->
             if (activeContentKey.isNotBlank()) {
-              repository.savePlaybackProgress(
+              persistPlaybackProgressSynced(
                 contentKey = activeContentKey,
                 displayTitle = pageTitle.ifBlank { rawTitleForKey },
                 positionMs = posMs,
@@ -6938,7 +7082,7 @@ fun MainScreen(
           },
           onClearPlaybackProgress = {
             if (activeContentKey.isNotBlank()) {
-              repository.clearPlaybackProgress(activeContentKey)
+              clearPlaybackProgressSynced(activeContentKey)
             }
           },
           isFullscreen = isFullscreenVideo,
@@ -7435,7 +7579,10 @@ fun MainScreen(
           onOpenAccount = { showAccountDialog = true },
           onOpenSettings = { showSettingsDialog = true },
           onTraktSyncNow = { triggerFullTraktSync(showToast = true) },
-          isSyncingTrakt = isSyncingTrakt
+          isSyncingTrakt = isSyncingTrakt,
+          showBrowserTab = showBrowserTab,
+          showTraktTab = showTraktTab,
+          showMatchesTab = showMatchesTab
         )
 
         when (selectedMainTab) {
@@ -8255,6 +8402,22 @@ fun MainScreen(
   if (showAccountDialog) {
     AccountAuthDialog(
       accountRepository = accountRepository,
+      cloudSyncRepository = cloudSyncRepository,
+      googleUser = currentGoogleUser,
+      isCloudSyncing = isCloudSyncing,
+      lastCloudSyncStatus = lastCloudSyncStatus,
+      onGoogleSyncNow = {
+        scope.launch {
+          performFullCloudSync(showToast = true)
+        }
+      },
+      onGoogleSignInSuccess = {
+        currentGoogleUser = Firebase.auth.currentUser
+      },
+      onGoogleSignOut = {
+        cloudRestoredForUid = null
+        currentGoogleUser = Firebase.auth.currentUser
+      },
       onAccountAuthenticated = { acc: UserAccountEntity ->
         if (acc.traktClientId.isNotBlank() && acc.traktAccessToken.isNotBlank()) {
           repository.saveTraktOAuthCredentials(

@@ -58,6 +58,9 @@ fun TvNavBar(
   accountDisplayName: String = "",
   onOpenAccountDialog: () -> Unit = {},
   onOpenSettings: () -> Unit = onOpenModeDialog,
+  showBrowserTab: Boolean = true,
+  showTraktTab: Boolean = true,
+  showMatchesTab: Boolean = true,
   modifier: Modifier = Modifier
 ) {
   Box(
@@ -75,14 +78,16 @@ fun TvNavBar(
       horizontalArrangement = Arrangement.spacedBy(8.dp),
       verticalAlignment = Alignment.CenterVertically
     ) {
-      item {
-        TvNavFlatButton(
-          label = "المتصفح",
-          icon = AppIcons.Globe,
-          isActive = isHomeActive && selectedMainTab == AppMainTab.BROWSER,
-          onClick = onGoToBrowserHome,
-          testTag = "btn_nav_home"
-        )
+      if (showBrowserTab) {
+        item {
+          TvNavFlatButton(
+            label = "المتصفح",
+            icon = AppIcons.Globe,
+            isActive = isHomeActive && selectedMainTab == AppMainTab.BROWSER,
+            onClick = onGoToBrowserHome,
+            testTag = "btn_nav_home"
+          )
+        }
       }
 
       item {
@@ -95,24 +100,28 @@ fun TvNavBar(
         )
       }
 
-      item {
-        TvNavFlatButton(
-          label = "Trakt",
-          icon = AppIcons.Trakt,
-          isActive = isHomeActive && selectedMainTab == AppMainTab.TRAKT,
-          onClick = onGoToTrakt,
-          testTag = "btn_nav_trakt"
-        )
+      if (showTraktTab) {
+        item {
+          TvNavFlatButton(
+            label = "Trakt",
+            icon = AppIcons.Trakt,
+            isActive = isHomeActive && selectedMainTab == AppMainTab.TRAKT,
+            onClick = onGoToTrakt,
+            testTag = "btn_nav_trakt"
+          )
+        }
       }
 
-      item {
-        TvNavFlatButton(
-          label = "المباريات",
-          icon = AppIcons.Football,
-          isActive = isHomeActive && selectedMainTab == AppMainTab.MATCHES,
-          onClick = onGoToMatches,
-          testTag = "btn_nav_matches"
-        )
+      if (showMatchesTab) {
+        item {
+          TvNavFlatButton(
+            label = "المباريات",
+            icon = AppIcons.Football,
+            isActive = isHomeActive && selectedMainTab == AppMainTab.MATCHES,
+            onClick = onGoToMatches,
+            testTag = "btn_nav_matches"
+          )
+        }
       }
 
       items(StreamingPortal.values().filter { it.isEnabled }, key = { it.id }) { portal ->

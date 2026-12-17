@@ -20,12 +20,17 @@ import com.example.model.TraktPlaybackProgressItem
 import com.example.model.TraktWatchlistItem
 import com.example.model.UpNextItem
 import com.example.sports.SportsAdBlockPolicy
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
+import java.util.concurrent.Executors
 
 enum class AppDisplayMode(val arabicTitle: String, val subtitle: String) {
   MOBILE("📱 منظور الهاتف المحمول", "واجهة رأسية متناسقة تعمل باللمس ومصممة خصيصاً لشاشات الهواتف المحمولة"),
@@ -58,6 +63,11 @@ class TvPreferencesRepository(context: Context) {
 
   private val prefs: SharedPreferences =
     context.getSharedPreferences("cinema_tv_prefs", Context.MODE_PRIVATE)
+
+  private val diskWriteScope = CoroutineScope(
+    SupervisorJob() + Executors.newSingleThreadExecutor().asCoroutineDispatcher()
+  )
+  private val playbackProgressCache = LinkedHashMap<String, PlaybackProgressRecord>()
 
   private val _bookmarksFlow = MutableStateFlow<List<Bookmark>>(emptyList())
   val bookmarksFlow: StateFlow<List<Bookmark>> = _bookmarksFlow.asStateFlow()
@@ -99,6 +109,15 @@ class TvPreferencesRepository(context: Context) {
     android.os.Build.VERSION.SDK_INT <= android.os.Build.VERSION_CODES.N_MR1
   )
   val lightweightModeFlow: StateFlow<Boolean> = _lightweightModeFlow.asStateFlow()
+
+  private val _showBrowserTabFlow = MutableStateFlow(true)
+  val showBrowserTabFlow: StateFlow<Boolean> = _showBrowserTabFlow.asStateFlow()
+
+  private val _showTraktTabFlow = MutableStateFlow(true)
+  val showTraktTabFlow: StateFlow<Boolean> = _showTraktTabFlow.asStateFlow()
+
+  private val _showMatchesTabFlow = MutableStateFlow(true)
+  val showMatchesTabFlow: StateFlow<Boolean> = _showMatchesTabFlow.asStateFlow()
 
   private val _watchedEpisodesFlow = MutableStateFlow<Set<String>>(emptySet())
   val watchedEpisodesFlow: StateFlow<Set<String>> = _watchedEpisodesFlow.asStateFlow()
@@ -154,6 +173,7 @@ class TvPreferencesRepository(context: Context) {
   init {
     loadBookmarks()
     loadHistory()
+    loadAllPlaybackProgressLocked()
     loadDisplayMode()
     loadSubtitleStyle()
     loadPreferredQuality()
@@ -165,6 +185,9 @@ class TvPreferencesRepository(context: Context) {
     _audioBoostPercentFlow.value = prefs.getInt(KEY_AUDIO_BOOST_PERCENT, 100).coerceIn(0, 400)
     val defaultLightweight = android.os.Build.VERSION.SDK_INT <= android.os.Build.VERSION_CODES.N_MR1
     _lightweightModeFlow.value = prefs.getBoolean(KEY_LIGHTWEIGHT_MODE, defaultLightweight)
+    _showBrowserTabFlow.value = prefs.getBoolean(KEY_SHOW_BROWSER_TAB, true)
+    _showTraktTabFlow.value = prefs.getBoolean(KEY_SHOW_TRAKT_TAB, true)
+    _showMatchesTabFlow.value = prefs.getBoolean(KEY_SHOW_MATCHES_TAB, true)
     _traktUsernameFlow.value = prefs.getString(KEY_TRAKT_USERNAME, "") ?: ""
     _traktConnectedFlow.value = !(prefs.getString(KEY_TRAKT_ACCESS_TOKEN, "") ?: "").isBlank()
     _traktLastSyncMsFlow.value = prefs.getLong(KEY_TRAKT_LAST_SYNC_MS, 0L)
@@ -196,36 +219,10 @@ class TvPreferencesRepository(context: Context) {
   fun loadPortals() {
     for (portal in StreamingPortal.values()) {
       val prefix = "portal_${portal.id}"
-      val savedAr = prefs.getString("${prefix}_name_ar", portal.displayNameArabic) ?: portal.displayNameArabic
-      val savedEn = prefs.getString("${prefix}_name_en", portal.displayNameEnglish) ?: portal.displayNameEnglish
-      if (portal == StreamingPortal.FASEL_HD && savedAr == "فاصل إعلاني") {
-        portal.displayNameArabic = "Fasel hd"
-        portal.displayNameEnglish = "Fasel hd"
-        prefs.edit()
-          .putString("${prefix}_name_ar", "Fasel hd")
-          .putString("${prefix}_name_en", "Fasel hd")
-          .apply()
-      } else {
-        portal.displayNameArabic = savedAr
-        portal.displayNameEnglish = savedEn
-      }
-      val loadedHomeUrl = prefs.getString("${prefix}_home_url", portal.homeUrl) ?: portal.homeUrl
-      val loadedSearchUrl = prefs.getString("${prefix}_search_url", portal.searchBaseUrl) ?: portal.searchBaseUrl
-      if (portal == StreamingPortal.FASEL_HD) {
-        val cleanHome = loadedHomeUrl.substringBefore("?").substringBefore("/main").trimEnd('/').ifBlank { "https://www.faselhd.cc" } + "/"
-        val cleanSearch = "${cleanHome.trimEnd('/')}/?s="
-        portal.homeUrl = cleanHome
-        portal.searchBaseUrl = cleanSearch
-        if (loadedHomeUrl != cleanHome || loadedSearchUrl != cleanSearch) {
-          prefs.edit()
-            .putString("${prefix}_home_url", cleanHome)
-            .putString("${prefix}_search_url", cleanSearch)
-            .apply()
-        }
-      } else {
-        portal.homeUrl = loadedHomeUrl
-        portal.searchBaseUrl = loadedSearchUrl
-      }
+      portal.displayNameArabic = prefs.getString("${prefix}_name_ar", portal.displayNameArabic) ?: portal.displayNameArabic
+      portal.displayNameEnglish = prefs.getString("${prefix}_name_en", portal.displayNameEnglish) ?: portal.displayNameEnglish
+      portal.homeUrl = prefs.getString("${prefix}_home_url", portal.homeUrl) ?: portal.homeUrl
+      portal.searchBaseUrl = prefs.getString("${prefix}_search_url", portal.searchBaseUrl) ?: portal.searchBaseUrl
       portal.isEnabled = prefs.getBoolean("${prefix}_enabled", portal.isEnabled)
     }
   }
@@ -276,6 +273,27 @@ class TvPreferencesRepository(context: Context) {
 
   fun hasSelectedDisplayMode(): Boolean {
     return prefs.getBoolean(KEY_HAS_SELECTED_MODE, false)
+  }
+
+  fun isBrowserTabVisible(): Boolean = _showBrowserTabFlow.value
+
+  fun setBrowserTabVisible(visible: Boolean) {
+    _showBrowserTabFlow.value = visible
+    prefs.edit().putBoolean(KEY_SHOW_BROWSER_TAB, visible).apply()
+  }
+
+  fun isTraktTabVisible(): Boolean = _showTraktTabFlow.value
+
+  fun setTraktTabVisible(visible: Boolean) {
+    _showTraktTabFlow.value = visible
+    prefs.edit().putBoolean(KEY_SHOW_TRAKT_TAB, visible).apply()
+  }
+
+  fun isMatchesTabVisible(): Boolean = _showMatchesTabFlow.value
+
+  fun setMatchesTabVisible(visible: Boolean) {
+    _showMatchesTabFlow.value = visible
+    prefs.edit().putBoolean(KEY_SHOW_MATCHES_TAB, visible).apply()
   }
 
   private fun loadPreferredQuality() {
@@ -367,15 +385,17 @@ class TvPreferencesRepository(context: Context) {
   // =========================================================================
 
   private fun loadAllPlaybackProgressLocked(): MutableMap<String, PlaybackProgressRecord> {
-    val map = LinkedHashMap<String, PlaybackProgressRecord>()
-    val raw = prefs.getString(KEY_PLAYBACK_PROGRESS_JSON, null) ?: return map
+    if (playbackProgressCache.isNotEmpty()) {
+      return playbackProgressCache
+    }
+    val raw = prefs.getString(KEY_PLAYBACK_PROGRESS_JSON, null) ?: return playbackProgressCache
     try {
       val arr = JSONArray(raw)
       for (i in 0 until arr.length()) {
         val obj = arr.getJSONObject(i)
         val key = obj.optString("contentKey", "")
         if (key.isNotBlank()) {
-          map[key] = PlaybackProgressRecord(
+          playbackProgressCache[key] = PlaybackProgressRecord(
             contentKey = key,
             displayTitle = obj.optString("displayTitle", ""),
             positionMs = obj.optLong("positionMs", 0L),
@@ -385,26 +405,28 @@ class TvPreferencesRepository(context: Context) {
         }
       }
     } catch (_: Exception) {}
-    return map
+    return playbackProgressCache
   }
 
   private fun persistPlaybackProgressLocked(map: Map<String, PlaybackProgressRecord>) {
-    val sorted = map.values
+    val snapshot = map.values
       .sortedByDescending { it.updatedAtMs }
       .take(120)
-    val arr = JSONArray()
-    for (rec in sorted) {
-      arr.put(
-        JSONObject().apply {
-          put("contentKey", rec.contentKey)
-          put("displayTitle", rec.displayTitle)
-          put("positionMs", rec.positionMs)
-          put("durationMs", rec.durationMs)
-          put("updatedAtMs", rec.updatedAtMs)
-        }
-      )
+    diskWriteScope.launch {
+      val arr = JSONArray()
+      for (rec in snapshot) {
+        arr.put(
+          JSONObject().apply {
+            put("contentKey", rec.contentKey)
+            put("displayTitle", rec.displayTitle)
+            put("positionMs", rec.positionMs)
+            put("durationMs", rec.durationMs)
+            put("updatedAtMs", rec.updatedAtMs)
+          }
+        )
+      }
+      prefs.edit().putString(KEY_PLAYBACK_PROGRESS_JSON, arr.toString()).apply()
     }
-    prefs.edit().putString(KEY_PLAYBACK_PROGRESS_JSON, arr.toString()).apply()
   }
 
   @Synchronized
@@ -1081,6 +1103,9 @@ class TvPreferencesRepository(context: Context) {
       editor.putString(KEY_TRAKT_USERNAME, cleanUser)
     }
     editor.apply()
+    if (accessToken.isNotBlank() || refreshToken.isNotBlank()) {
+      _traktKeysVersionFlow.value = System.currentTimeMillis()
+    }
   }
 
   private fun isPlaceholderTraktValue(raw: String): Boolean {
@@ -1964,22 +1989,25 @@ class TvPreferencesRepository(context: Context) {
   }
 
   private fun saveBookmarks(list: List<Bookmark>) {
-    _bookmarksFlow.value = list
-    val jsonArray = JSONArray()
-    for (item in list) {
-      val obj = JSONObject().apply {
-        put("id", item.id)
-        put("title", item.title)
-        put("url", item.url)
-        put("portal", item.portal.id)
-        put("timestamp", item.timestamp)
-        if (item.preferredServerName.isNotBlank()) {
-          put("preferredServerName", item.preferredServerName)
+    val snapshot = list.toList()
+    _bookmarksFlow.value = snapshot
+    diskWriteScope.launch {
+      val jsonArray = JSONArray()
+      for (item in snapshot) {
+        val obj = JSONObject().apply {
+          put("id", item.id)
+          put("title", item.title)
+          put("url", item.url)
+          put("portal", item.portal.id)
+          put("timestamp", item.timestamp)
+          if (item.preferredServerName.isNotBlank()) {
+            put("preferredServerName", item.preferredServerName)
+          }
         }
+        jsonArray.put(obj)
       }
-      jsonArray.put(obj)
+      prefs.edit().putString(KEY_BOOKMARKS_JSON, jsonArray.toString()).apply()
     }
-    prefs.edit().putString(KEY_BOOKMARKS_JSON, jsonArray.toString()).apply()
   }
 
   private fun loadHistory() {
@@ -2077,37 +2105,39 @@ class TvPreferencesRepository(context: Context) {
   }
 
   private fun saveHistory(list: List<HistoryEntry>) {
-    val validList = list.filter { it.url.isNotBlank() }
+    val validList = list.filter { it.url.isNotBlank() }.toList()
     _historyFlow.value = validList
-    val jsonArray = JSONArray()
-    for (item in validList) {
-      val obj = JSONObject().apply {
-        put("id", item.id)
-        put("title", item.title)
-        put("url", item.url)
-        put("watchUrl", item.url)
-        put("portal", item.portal.id)
-        put("portalId", item.portal.id)
-        put("timestamp", item.timestamp)
-        put("seasonNumber", item.seasonNumber)
-        put("season", item.seasonNumber)
-        put("episodeNumber", item.episodeNumber)
-        put("episode", item.episodeNumber)
-        put("isSeries", item.isSeries)
-        put("serverName", item.serverName)
-        put("serverIndex", item.serverIndex)
-        put("serverEmbedUrl", item.serverEmbedUrl)
-        put("qualityId", item.qualityId)
-        put("positionMs", item.positionMs)
-        put("durationMs", item.durationMs)
-        put("fromTraktSync", item.fromTraktSync)
-        put("traktPlaybackId", item.traktPlaybackId)
-        put("traktProgressPercent", item.traktProgressPercent.toDouble())
-        put("traktRuntimeMinutes", item.traktRuntimeMinutes)
+    diskWriteScope.launch {
+      val jsonArray = JSONArray()
+      for (item in validList) {
+        val obj = JSONObject().apply {
+          put("id", item.id)
+          put("title", item.title)
+          put("url", item.url)
+          put("watchUrl", item.url)
+          put("portal", item.portal.id)
+          put("portalId", item.portal.id)
+          put("timestamp", item.timestamp)
+          put("seasonNumber", item.seasonNumber)
+          put("season", item.seasonNumber)
+          put("episodeNumber", item.episodeNumber)
+          put("episode", item.episodeNumber)
+          put("isSeries", item.isSeries)
+          put("serverName", item.serverName)
+          put("serverIndex", item.serverIndex)
+          put("serverEmbedUrl", item.serverEmbedUrl)
+          put("qualityId", item.qualityId)
+          put("positionMs", item.positionMs)
+          put("durationMs", item.durationMs)
+          put("fromTraktSync", item.fromTraktSync)
+          put("traktPlaybackId", item.traktPlaybackId)
+          put("traktProgressPercent", item.traktProgressPercent.toDouble())
+          put("traktRuntimeMinutes", item.traktRuntimeMinutes)
+        }
+        jsonArray.put(obj)
       }
-      jsonArray.put(obj)
+      prefs.edit().putString(KEY_HISTORY_JSON, jsonArray.toString()).apply()
     }
-    prefs.edit().putString(KEY_HISTORY_JSON, jsonArray.toString()).apply()
   }
 
   fun loadSearchHistory(): List<SearchHistoryEntry> {
@@ -2138,27 +2168,30 @@ class TvPreferencesRepository(context: Context) {
   fun getSearchHistory(): List<SearchHistoryEntry> = _searchHistoryFlow.value
 
   private fun saveSearchHistoryInternal(items: List<SearchHistoryEntry>) {
-    val arr = JSONArray()
-    for (item in items) {
-      val obj = JSONObject()
-      obj.put("query", item.query)
-      obj.put("ts", item.ts)
-      obj.put("portal", item.portal)
-      obj.put("mediaType", item.mediaType)
-      arr.put(obj)
+    val snapshot = items.toList()
+    _searchHistoryFlow.value = snapshot
+    diskWriteScope.launch {
+      val arr = JSONArray()
+      for (item in snapshot) {
+        val obj = JSONObject()
+        obj.put("query", item.query)
+        obj.put("ts", item.ts)
+        obj.put("portal", item.portal)
+        obj.put("mediaType", item.mediaType)
+        arr.put(obj)
+      }
+      prefs.edit().putString(KEY_SEARCH_HISTORY_JSON, arr.toString()).apply()
     }
-    prefs.edit().putString(KEY_SEARCH_HISTORY_JSON, arr.toString()).apply()
-    _searchHistoryFlow.value = items
     AppDiagnosticsLogger.log(
       "SearchHistory",
-      "[SEARCH_HISTORY] size=${items.size} top='${items.firstOrNull()?.query ?: "none"}'"
+      "[SEARCH_HISTORY] size=${snapshot.size} top='${snapshot.firstOrNull()?.query ?: "none"}'"
     )
   }
 
   fun addSearchHistory(query: String, portal: String? = null, mediaType: String? = null) {
     val clean = query.trim()
     if (clean.isBlank()) return
-    val current = loadSearchHistory().toMutableList()
+    val current = _searchHistoryFlow.value.toMutableList()
     current.removeAll { it.query.equals(clean, ignoreCase = true) }
     current.add(
       0,
@@ -2175,7 +2208,7 @@ class TvPreferencesRepository(context: Context) {
 
   fun deleteSearchHistoryEntry(query: String) {
     val clean = query.trim()
-    val current = loadSearchHistory().toMutableList()
+    val current = _searchHistoryFlow.value.toMutableList()
     current.removeAll { it.query.equals(clean, ignoreCase = true) }
     saveSearchHistoryInternal(current)
   }
@@ -2205,49 +2238,8 @@ class TvPreferencesRepository(context: Context) {
     prefs.edit().putString(KEY_GITHUB_TOKEN, token.trim()).apply()
   }
 
-  fun getSavedFaselHdCookies(): String {
-    val fromCookieManager = try {
-      android.webkit.CookieManager.getInstance().getCookie("https://www.faselhd.cc")?.trim().orEmpty()
-    } catch (_: Throwable) {
-      ""
-    }
-    val stored = prefs.getString(KEY_FASELHD_COOKIES, "")?.trim().orEmpty()
-    if (fromCookieManager.contains("cf_clearance")) {
-      if (fromCookieManager != stored) {
-        prefs.edit().putString(KEY_FASELHD_COOKIES, fromCookieManager).apply()
-      }
-      return fromCookieManager
-    }
-    return stored.ifBlank { fromCookieManager }
-  }
-
-  fun saveFaselHdCookies(cookieHeader: String, userAgent: String = SearchAndSubtitlesService.FASEL_HD_FIXED_USER_AGENT) {
-    val cleanCookie = cookieHeader.trim()
-    if (cleanCookie.isBlank()) return
-    prefs.edit()
-      .putString(KEY_FASELHD_COOKIES, cleanCookie)
-      .putString(KEY_FASELHD_USER_AGENT, userAgent.ifBlank { SearchAndSubtitlesService.FASEL_HD_FIXED_USER_AGENT })
-      .apply()
-    syncFaselHdCookiesToCookieManager(cleanCookie)
-  }
-
-  private fun syncFaselHdCookiesToCookieManager(cookieHeader: String) {
-    val clean = cookieHeader.trim()
-    if (clean.isBlank()) return
-    try {
-      val cm = android.webkit.CookieManager.getInstance()
-      cm.setAcceptCookie(true)
-      val pairs = clean.split(";").map { it.trim() }.filter { it.contains("=") }
-      for (pair in pairs) {
-        cm.setCookie("https://www.faselhd.cc", "$pair; Domain=.faselhd.cc; Path=/")
-        cm.setCookie("https://faselhd.cc", "$pair; Domain=.faselhd.cc; Path=/")
-      }
-      cm.flush()
-    } catch (_: Throwable) {}
-  }
-
   /**
-   * Exports all user data (history, bookmarks, display mode, portal configs, FaselHD cookies) to a backup JSON string.
+   * Exports all user data (history, bookmarks, display mode, portal configs) to a backup JSON string.
    */
   fun exportUserDataJson(): String {
     val root = JSONObject()
@@ -2275,9 +2267,9 @@ class TvPreferencesRepository(context: Context) {
     root.put("strict_iframe_sandbox", isStrictIframeSandboxEnabled())
     root.put("blocked_ads_count", _blockedAdsCountFlow.value)
     root.put("search_history", prefs.getString(KEY_SEARCH_HISTORY_JSON, "[]"))
-    val faselCookies = getSavedFaselHdCookies()
-    root.put("faselhd_cookies", faselCookies)
-    root.put("faselhd_user_agent", SearchAndSubtitlesService.FASEL_HD_FIXED_USER_AGENT)
+    root.put("show_browser_tab", _showBrowserTabFlow.value)
+    root.put("show_trakt_tab", _showTraktTabFlow.value)
+    root.put("show_matches_tab", _showMatchesTabFlow.value)
     return root.toString(2)
   }
 
@@ -2309,16 +2301,9 @@ class TvPreferencesRepository(context: Context) {
       if (root.has("strict_iframe_sandbox")) editor.putBoolean(KEY_STRICT_IFRAME_SANDBOX, root.getBoolean("strict_iframe_sandbox"))
       if (root.has("blocked_ads_count")) editor.putInt(KEY_BLOCKED_ADS_COUNT, root.getInt("blocked_ads_count").coerceAtLeast(0))
       if (root.has("search_history")) editor.putString(KEY_SEARCH_HISTORY_JSON, root.getString("search_history"))
-      val restoredFaselCookies = root.optString("faselhd_cookies", "").trim()
-      if (restoredFaselCookies.isNotBlank()) {
-        editor.putString(KEY_FASELHD_COOKIES, restoredFaselCookies)
-        editor.putString(
-          KEY_FASELHD_USER_AGENT,
-          root.optString("faselhd_user_agent", SearchAndSubtitlesService.FASEL_HD_FIXED_USER_AGENT)
-        )
-        SearchAndSubtitlesService.setCachedFaselHdCookies(restoredFaselCookies)
-        syncFaselHdCookiesToCookieManager(restoredFaselCookies)
-      }
+      if (root.has("show_browser_tab")) editor.putBoolean(KEY_SHOW_BROWSER_TAB, root.getBoolean("show_browser_tab"))
+      if (root.has("show_trakt_tab")) editor.putBoolean(KEY_SHOW_TRAKT_TAB, root.getBoolean("show_trakt_tab"))
+      if (root.has("show_matches_tab")) editor.putBoolean(KEY_SHOW_MATCHES_TAB, root.getBoolean("show_matches_tab"))
       editor.commit()
       loadBookmarks()
       loadHistory()
@@ -2332,10 +2317,141 @@ class TvPreferencesRepository(context: Context) {
       _audioBoostPercentFlow.value = prefs.getInt(KEY_AUDIO_BOOST_PERCENT, 100).coerceIn(0, 400)
       _strictIframeSandboxFlow.value = prefs.getBoolean(KEY_STRICT_IFRAME_SANDBOX, true)
       _blockedAdsCountFlow.value = prefs.getInt(KEY_BLOCKED_ADS_COUNT, 0).coerceAtLeast(0)
+      _showBrowserTabFlow.value = prefs.getBoolean(KEY_SHOW_BROWSER_TAB, true)
+      _showTraktTabFlow.value = prefs.getBoolean(KEY_SHOW_TRAKT_TAB, true)
+      _showMatchesTabFlow.value = prefs.getBoolean(KEY_SHOW_MATCHES_TAB, true)
       true
     } catch (_: Exception) {
       false
     }
+  }
+
+  // =========================================================================
+  // CLOUD SYNC SNAPSHOT & MERGE HELPERS (Firestore Restore)
+  // =========================================================================
+
+  @Synchronized
+  fun getAllPlaybackProgressSnapshot(): Map<String, PlaybackProgressRecord> {
+    return HashMap(loadAllPlaybackProgressLocked())
+  }
+
+  @Synchronized
+  fun applyCloudRestoredTraktProfile(
+    clientId: String,
+    clientSecret: String,
+    accessToken: String,
+    refreshToken: String,
+    expiresAtMs: Long,
+    username: String
+  ) {
+    if (accessToken.isBlank()) return
+    saveTraktOAuthCredentials(
+      clientId = clientId,
+      clientSecret = clientSecret,
+      accessToken = accessToken,
+      refreshToken = refreshToken,
+      expiresAtMs = expiresAtMs,
+      username = username
+    )
+    AppDiagnosticsLogger.log("CloudSync", "Restored Trakt profile from cloud (@${username.ifBlank { "user" }})")
+  }
+
+  @Synchronized
+  fun applyCloudRestoredSettings(
+    showBrowserTab: Boolean,
+    showTraktTab: Boolean,
+    showMatchesTab: Boolean,
+    cloudWatchedEpisodes: List<String>
+  ) {
+    setBrowserTabVisible(showBrowserTab)
+    setTraktTabVisible(showTraktTab)
+    setMatchesTabVisible(showMatchesTab)
+    if (cloudWatchedEpisodes.isNotEmpty()) {
+      val merged = _watchedEpisodesFlow.value.toMutableSet()
+      for (k in cloudWatchedEpisodes) {
+        val clean = k.trim()
+        if (clean.isNotBlank()) merged.add(clean)
+      }
+      _watchedEpisodesFlow.value = merged
+    }
+  }
+
+  @Synchronized
+  fun mergeCloudRestoredHistory(cloudEntries: List<HistoryEntry>): Int {
+    if (cloudEntries.isEmpty()) return 0
+    val current = _historyFlow.value.filter { it.url.isNotBlank() }.toMutableList()
+    var changedCount = 0
+
+    for (cloud in cloudEntries) {
+      val cleanUrl = cloud.url.trim()
+      if (cleanUrl.isBlank() || StreamingPortal.isEmbedIframeUrl(cleanUrl)) continue
+      val resolvedIsSeries = cloud.isSeries || cloud.seasonNumber > 0 || cloud.episodeNumber > 0
+      val cloudBaseKey = if (resolvedIsSeries) {
+        val stripped = SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix(cloud.title).ifBlank { cloud.title }
+        buildNormalizedContentKey(stripped, null, null, isSeries = false)
+      } else {
+        buildNormalizedContentKey(cloud.title, null, null, isSeries = false)
+      }
+
+      val matchIdx = current.indexOfFirst { existing ->
+        if (existing.url == cleanUrl) return@indexOfFirst true
+        val existingIsSeries = existing.isSeries || existing.seasonNumber > 0 || existing.episodeNumber > 0
+        if (resolvedIsSeries && existingIsSeries && cloudBaseKey.isNotBlank()) {
+          val existingBase = SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix(existing.title)
+            .ifBlank { existing.title }
+          val existingKey = buildNormalizedContentKey(existingBase, null, null, isSeries = false)
+          existingKey.isNotBlank() && existingKey == cloudBaseKey
+        } else {
+          false
+        }
+      }
+
+      if (matchIdx < 0) {
+        current.add(cloud.copy(url = cleanUrl, isSeries = resolvedIsSeries))
+        changedCount++
+      } else {
+        val existing = current[matchIdx]
+        if (cloud.timestamp > existing.timestamp) {
+          current[matchIdx] = cloud.copy(
+            id = existing.id,
+            url = cleanUrl,
+            isSeries = resolvedIsSeries,
+            fromTraktSync = existing.fromTraktSync,
+            traktPlaybackId = existing.traktPlaybackId,
+            traktProgressPercent = existing.traktProgressPercent,
+            traktRuntimeMinutes = existing.traktRuntimeMinutes
+          )
+          changedCount++
+        }
+      }
+    }
+
+    if (changedCount > 0) {
+      val sorted = current.sortedByDescending { it.timestamp }.take(40)
+      saveHistory(sorted)
+    }
+    return changedCount
+  }
+
+  @Synchronized
+  fun mergeCloudRestoredPlaybackProgress(cloudRecords: List<PlaybackProgressRecord>): Int {
+    if (cloudRecords.isEmpty()) return 0
+    val map = loadAllPlaybackProgressLocked()
+    var updatedCount = 0
+    for (rec in cloudRecords) {
+      val cleanKey = rec.contentKey.trim()
+      if (cleanKey.isBlank() || rec.positionMs <= 15_000L) continue
+      if (rec.durationMs > 0L && rec.positionMs >= (rec.durationMs * 0.95).toLong()) continue
+      val existing = map[cleanKey]
+      if (existing == null || rec.updatedAtMs > existing.updatedAtMs) {
+        map[cleanKey] = rec.copy(contentKey = cleanKey)
+        updatedCount++
+      }
+    }
+    if (updatedCount > 0) {
+      persistPlaybackProgressLocked(map)
+    }
+    return updatedCount
   }
 
   companion object {
@@ -2396,6 +2512,9 @@ class TvPreferencesRepository(context: Context) {
     private const val KEY_CLEAR_SUBTITLE_ON_EPISODE_CHANGE = "clear_subtitle_on_episode_change_v1"
     private const val KEY_VIDEO_RESIZE_MODE = "video_resize_mode_v1"
     private const val KEY_LIGHTWEIGHT_MODE = "lightweight_mode_v1"
+    private const val KEY_SHOW_BROWSER_TAB = "show_browser_tab_v1"
+    private const val KEY_SHOW_TRAKT_TAB = "show_trakt_tab_v1"
+    private const val KEY_SHOW_MATCHES_TAB = "show_matches_tab_v1"
     private const val KEY_SHOW_OVERRIDES_JSON = "show_server_quality_overrides_v1"
     private const val KEY_AD_BLOCK_DOMAINS_JSON = "ad_block_domains_json_v1"
     private const val KEY_SPORTS_SOURCES_JSON = "sports_sources_json_v1"
@@ -2403,8 +2522,6 @@ class TvPreferencesRepository(context: Context) {
     private const val SPORTS_SOURCES_SCHEMA_VERSION = 3
     private const val KEY_SPORTS_PREFERRED_QUALITY = "sports_preferred_quality_v1"
     private const val KEY_SPORTS_PREFERRED_LANG = "sports_preferred_lang_v1"
-    private const val KEY_FASELHD_COOKIES = "faselhd_cookies_v1"
-    private const val KEY_FASELHD_USER_AGENT = "faselhd_user_agent_v1"
     const val QUALITY_LOWEST = "lowest"
     const val QUALITY_AUTO = "auto"
     const val RESIZE_MODE_FILL = "fill"

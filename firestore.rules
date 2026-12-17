@@ -1,0 +1,197 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Default-Deny Safety Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidTraktProfile(data, userId) {
+      return data.userId is string && data.userId == userId &&
+             data.traktClientId is string && data.traktClientId.size() <= 256 &&
+             data.traktClientSecret is string && data.traktClientSecret.size() <= 256 &&
+             data.traktAccessToken is string && data.traktAccessToken.size() <= 1024 &&
+             data.traktRefreshToken is string && data.traktRefreshToken.size() <= 1024 &&
+             data.traktTokenExpiresAtMs is int && data.traktTokenExpiresAtMs >= 0 &&
+             data.traktUsername is string && data.traktUsername.size() <= 128;
+    }
+
+    function isValidAppSettings(data, userId) {
+      return data.userId is string && data.userId == userId &&
+             data.showBrowserTab is bool &&
+             data.showTraktTab is bool &&
+             data.showMatchesTab is bool &&
+             data.watchedEpisodes is list &&
+             data.watchedEpisodes.size() <= 1000 &&
+             (data.watchedEpisodes.size() == 0 || data.watchedEpisodes[0] is string);
+    }
+
+    function isValidWatchHistoryEntry(data, userId) {
+      return data.userId is string && data.userId == userId &&
+             data.title is string && data.title.size() >= 1 && data.title.size() <= 300 &&
+             data.url is string && data.url.size() >= 1 && data.url.size() <= 1024 &&
+             data.portalId is string && data.portalId.size() <= 64 &&
+             data.seasonNumber is int && data.seasonNumber >= 0 && data.seasonNumber <= 1000 &&
+             data.episodeNumber is int && data.episodeNumber >= 0 && data.episodeNumber <= 10000 &&
+             data.series is bool &&
+             data.serverName is string && data.serverName.size() <= 200 &&
+             data.serverIndex is int && data.serverIndex >= -1 && data.serverIndex <= 500 &&
+             data.serverEmbedUrl is string && data.serverEmbedUrl.size() <= 1024 &&
+             data.qualityId is string && data.qualityId.size() <= 32 &&
+             data.positionMs is int && data.positionMs >= 0 &&
+             data.durationMs is int && data.durationMs >= 0 &&
+             data.timestampMs is int && data.timestampMs >= 0;
+    }
+
+    function isValidPlaybackProgressEntry(data, userId) {
+      return data.userId is string && data.userId == userId &&
+             data.contentKey is string && data.contentKey.size() >= 1 && data.contentKey.size() <= 256 &&
+             data.displayTitle is string && data.displayTitle.size() <= 300 &&
+             data.positionMs is int && data.positionMs >= 0 &&
+             data.durationMs is int && data.durationMs >= 0 &&
+             data.updatedAtMs is int && data.updatedAtMs >= 0;
+    }
+
+    match /users/{userId}/sync_state/trakt_profile {
+      allow get: if isOwner(userId);
+      allow list: if isOwner(userId);
+      allow create: if isOwner(userId) &&
+                       incoming().keys().hasAll([
+                         'userId', 'traktClientId', 'traktClientSecret',
+                         'traktAccessToken', 'traktRefreshToken', 'traktTokenExpiresAtMs',
+                         'traktUsername', 'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'userId', 'traktClientId', 'traktClientSecret',
+                         'traktAccessToken', 'traktRefreshToken', 'traktTokenExpiresAtMs',
+                         'traktUsername', 'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().createdAt is timestamp && incoming().createdAt <= request.time &&
+                       incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
+                       isValidTraktProfile(incoming(), userId);
+      allow update: if isOwner(userId) &&
+                       isValidTraktProfile(incoming(), userId) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
+                       incoming().diff(existing()).affectedKeys().hasOnly([
+                         'traktClientId', 'traktClientSecret',
+                         'traktAccessToken', 'traktRefreshToken', 'traktTokenExpiresAtMs',
+                         'traktUsername', 'updatedAt'
+                       ]);
+      allow delete: if isOwner(userId);
+    }
+
+    match /users/{userId}/sync_state/app_settings {
+      allow get: if isOwner(userId);
+      allow list: if isOwner(userId);
+      allow create: if isOwner(userId) &&
+                       incoming().keys().hasAll([
+                         'userId', 'showBrowserTab', 'showTraktTab', 'showMatchesTab',
+                         'watchedEpisodes', 'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'userId', 'showBrowserTab', 'showTraktTab', 'showMatchesTab',
+                         'watchedEpisodes', 'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().createdAt is timestamp && incoming().createdAt <= request.time &&
+                       incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
+                       isValidAppSettings(incoming(), userId);
+      allow update: if isOwner(userId) &&
+                       isValidAppSettings(incoming(), userId) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
+                       incoming().diff(existing()).affectedKeys().hasOnly([
+                         'showBrowserTab', 'showTraktTab', 'showMatchesTab',
+                         'watchedEpisodes', 'updatedAt'
+                       ]);
+      allow delete: if isOwner(userId);
+    }
+
+    match /users/{userId}/watch_history/{historyId} {
+      allow get: if isOwner(userId) && isValidId(historyId);
+      allow list: if isOwner(userId);
+      allow create: if isOwner(userId) &&
+                       isValidId(historyId) &&
+                       incoming().keys().hasAll([
+                         'userId', 'title', 'url', 'portalId', 'seasonNumber',
+                         'episodeNumber', 'series', 'serverName', 'serverIndex',
+                         'serverEmbedUrl', 'qualityId', 'positionMs', 'durationMs',
+                         'timestampMs', 'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'userId', 'title', 'url', 'portalId', 'seasonNumber',
+                         'episodeNumber', 'series', 'serverName', 'serverIndex',
+                         'serverEmbedUrl', 'qualityId', 'positionMs', 'durationMs',
+                         'timestampMs', 'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().createdAt is timestamp && incoming().createdAt <= request.time &&
+                       incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
+                       isValidWatchHistoryEntry(incoming(), userId);
+      allow update: if isOwner(userId) &&
+                       isValidId(historyId) &&
+                       isValidWatchHistoryEntry(incoming(), userId) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
+                       incoming().diff(existing()).affectedKeys().hasOnly([
+                         'title', 'url', 'portalId', 'seasonNumber',
+                         'episodeNumber', 'series', 'serverName', 'serverIndex',
+                         'serverEmbedUrl', 'qualityId', 'positionMs', 'durationMs',
+                         'timestampMs', 'updatedAt'
+                       ]);
+      allow delete: if isOwner(userId) && isValidId(historyId);
+    }
+
+    match /users/{userId}/playback_progress/{progressId} {
+      allow get: if isOwner(userId) && isValidId(progressId);
+      allow list: if isOwner(userId);
+      allow create: if isOwner(userId) &&
+                       isValidId(progressId) &&
+                       incoming().keys().hasAll([
+                         'userId', 'contentKey', 'displayTitle', 'positionMs',
+                         'durationMs', 'updatedAtMs', 'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'userId', 'contentKey', 'displayTitle', 'positionMs',
+                         'durationMs', 'updatedAtMs', 'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().createdAt is timestamp && incoming().createdAt <= request.time &&
+                       incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
+                       isValidPlaybackProgressEntry(incoming(), userId);
+      allow update: if isOwner(userId) &&
+                       isValidId(progressId) &&
+                       isValidPlaybackProgressEntry(incoming(), userId) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
+                       incoming().diff(existing()).affectedKeys().hasOnly([
+                         'contentKey', 'displayTitle', 'positionMs',
+                         'durationMs', 'updatedAtMs', 'updatedAt'
+                       ]);
+      allow delete: if isOwner(userId) && isValidId(progressId);
+    }
+  }
+}
