@@ -63,15 +63,12 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.example.data.CloudSyncRepository
 import com.example.data.db.AccountAuthRepository
 import com.example.data.db.AuthActionResult
-import com.example.data.db.PasswordResetResult
 import com.example.data.db.UserAccountEntity
 import com.example.ui.theme.AppColors
 import com.example.ui.theme.AppRadius
 import com.example.ui.theme.toWesternDigits
-import com.google.firebase.auth.FirebaseUser
 import kotlinx.coroutines.launch
 
 /**
@@ -116,13 +113,6 @@ fun installAndroid7AccessibilityCrashShield(targetView: View?) {
 @Composable
 fun AccountAuthDialog(
   accountRepository: AccountAuthRepository,
-  cloudSyncRepository: CloudSyncRepository? = null,
-  googleUser: FirebaseUser? = null,
-  isCloudSyncing: Boolean = false,
-  lastCloudSyncStatus: String = "",
-  onGoogleSyncNow: () -> Unit = {},
-  onGoogleSignInSuccess: () -> Unit = {},
-  onGoogleSignOut: () -> Unit = {},
   onAccountAuthenticated: (UserAccountEntity) -> Unit,
   onAccountLoggedOut: () -> Unit,
   onDismiss: () -> Unit
@@ -131,19 +121,15 @@ fun AccountAuthDialog(
   val scope = rememberCoroutineScope()
   val currentAccount by accountRepository.currentAccountFlow.collectAsState()
   val allAccounts by accountRepository.allAccountsFlow.collectAsState(initial = emptyList())
-  var isGoogleAuthLoading by remember { mutableStateOf(false) }
-  var googleAuthError by remember { mutableStateOf<String?>(null) }
 
   var isRegisterMode by remember { mutableStateOf(false) }
   var isForgotPasswordMode by remember { mutableStateOf(false) }
-  var isLocalPasswordChangeExpanded by remember { mutableStateOf(false) }
   var emailInput by remember { mutableStateOf("") }
   var passwordInput by remember { mutableStateOf("") }
   var confirmPasswordInput by remember { mutableStateOf("") }
   var displayNameInput by remember { mutableStateOf("") }
   var showPassword by remember { mutableStateOf(false) }
   var errorMessage by remember { mutableStateOf<String?>(null) }
-  var confirmationMessage by remember { mutableStateOf<String?>(null) }
   var isSubmitting by remember { mutableStateOf(false) }
   var menuAccount by remember { mutableStateOf<UserAccountEntity?>(null) }
 
@@ -160,41 +146,14 @@ fun AccountAuthDialog(
     }
   })
 
-  fun requestFirebasePasswordResetEmail() {
-    if (isSubmitting) return
-    errorMessage = null
-    confirmationMessage = null
-    isSubmitting = true
-    scope.launch {
-      try {
-        when (val res = accountRepository.sendPasswordResetEmail(emailInput)) {
-          is PasswordResetResult.Success -> {
-            confirmationMessage = res.message
-            Toast.makeText(context, res.message, Toast.LENGTH_LONG).show()
-          }
-          is PasswordResetResult.Error -> {
-            errorMessage = res.message
-          }
-        }
-      } finally {
-        isSubmitting = false
-      }
-    }
-  }
-
   fun submitForm() {
     if (isSubmitting) return
-    if (isForgotPasswordMode && !isLocalPasswordChangeExpanded) {
-      requestFirebasePasswordResetEmail()
-      return
-    }
     errorMessage = null
-    confirmationMessage = null
     isSubmitting = true
     scope.launch {
       try {
         val result = when {
-          isForgotPasswordMode && isLocalPasswordChangeExpanded -> {
+          isForgotPasswordMode -> {
             accountRepository.resetAccountPassword(
               rawEmail = emailInput,
               newPassword = passwordInput,
@@ -231,7 +190,6 @@ fun AccountAuthDialog(
               Toast.LENGTH_SHORT
             ).show()
             isForgotPasswordMode = false
-            isLocalPasswordChangeExpanded = false
             onDismiss()
           }
           is AuthActionResult.Error -> {
@@ -279,8 +237,8 @@ fun AccountAuthDialog(
           .align(Alignment.TopCenter)
       ) {
         AppFullScreenHeader(
-          title = "الحسابات والمزامنة",
-          subtitle = "المزامنة السحابية عبر Google والحسابات المحلية",
+          title = "الحسابات",
+          subtitle = "تسجيل دخول محلي بالبريد وكلمة المرور",
           onBack = onDismiss,
           testTag = "account_header"
         )
@@ -292,187 +250,6 @@ fun AccountAuthDialog(
             .padding(horizontal = 16.dp, vertical = 14.dp),
           verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-          // Google Cloud Sync Card (saves Trakt link, watch history, playback progress & tabs)
-          if (cloudSyncRepository != null) {
-            AppCardContainer(
-              borderColor = if (googleUser != null) AppColors.Success else AppColors.Accent,
-              modifier = Modifier.testTag("google_cloud_sync_card")
-            ) {
-              Column(
-                modifier = Modifier
-                  .fillMaxWidth()
-                  .padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-              ) {
-                Row(
-                  modifier = Modifier.fillMaxWidth(),
-                  verticalAlignment = Alignment.CenterVertically,
-                  horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                  Icon(
-                    imageVector = AppIcons.Globe,
-                    contentDescription = null,
-                    tint = if (googleUser != null) AppColors.Success else AppColors.Accent,
-                    modifier = Modifier.size(22.dp)
-                  )
-                  Column(
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(2.dp)
-                  ) {
-                    Row(
-                      verticalAlignment = Alignment.CenterVertically,
-                      horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                      Text(
-                        text = "المزامنة السحابية (Google)",
-                        color = AppColors.TextPrimary,
-                        fontSize = 15.5.sp,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                      )
-                      if (googleUser != null) {
-                        Surface(
-                          color = AppColors.SurfaceAlt,
-                          shape = AppRadius.ChipShape,
-                          border = BorderStroke(1.dp, AppColors.Success)
-                        ) {
-                          Text(
-                            text = "متصل",
-                            color = AppColors.Success,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold,
-                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                          )
-                        }
-                      }
-                    }
-                    Text(
-                      text = if (googleUser != null) {
-                        val namePart = googleUser.displayName?.takeIf { it.isNotBlank() }
-                        val emailPart = googleUser.email?.takeIf { it.isNotBlank() }
-                        listOfNotNull(namePart, emailPart).joinToString(" • ").ifBlank { "حساب Google مرتبط" }
-                      } else {
-                        "سجّل الدخول بحساب Google لحفظ ربط Trakt وسجل المشاهدة تلقائياً عند مسح البرنامج أو تغيير الجهاز"
-                      },
-                      color = AppColors.TextSecondary,
-                      fontSize = 12.5.sp,
-                      maxLines = 2,
-                      overflow = TextOverflow.Ellipsis
-                    )
-                  }
-                }
-
-                if (lastCloudSyncStatus.isNotBlank() && googleUser != null) {
-                  Text(
-                    text = lastCloudSyncStatus.toWesternDigits(),
-                    color = AppColors.Accent,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium
-                  )
-                }
-
-                if (!googleAuthError.isNullOrBlank()) {
-                  Surface(
-                    color = AppColors.SurfaceAlt,
-                    shape = AppRadius.ButtonShape,
-                    border = BorderStroke(1.dp, AppColors.Danger),
-                    modifier = Modifier.fillMaxWidth()
-                  ) {
-                    Text(
-                      text = googleAuthError.orEmpty(),
-                      color = AppColors.Danger,
-                      fontSize = 12.5.sp,
-                      fontWeight = FontWeight.SemiBold,
-                      modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
-                    )
-                  }
-                }
-
-                if (googleUser == null) {
-                  if (isGoogleAuthLoading) {
-                    Box(
-                      modifier = Modifier
-                        .fillMaxWidth()
-                        .height(48.dp),
-                      contentAlignment = Alignment.Center
-                    ) {
-                      CircularProgressIndicator(
-                        color = AppColors.Accent,
-                        strokeWidth = 2.5.dp,
-                        modifier = Modifier.size(24.dp)
-                      )
-                    }
-                  } else {
-                    AppPrimaryButton(
-                      text = "تسجيل الدخول عبر Google",
-                      icon = AppIcons.Globe,
-                      onClick = {
-                        googleAuthError = null
-                        isGoogleAuthLoading = true
-                        cloudSyncRepository.signInWithGoogle(
-                          context = context,
-                          scope = scope,
-                          onAuthSuccess = {
-                            isGoogleAuthLoading = false
-                            googleAuthError = null
-                            onGoogleSignInSuccess()
-                            Toast.makeText(
-                              context,
-                              "تم ربط حساب Google للمزامنة السحابية ✓",
-                              Toast.LENGTH_SHORT
-                            ).show()
-                          },
-                          onAuthError = { msg ->
-                            isGoogleAuthLoading = false
-                            googleAuthError = msg
-                          },
-                          onAuthCancelled = {
-                            isGoogleAuthLoading = false
-                          }
-                        )
-                      },
-                      modifier = Modifier.fillMaxWidth(),
-                      testTag = "btn_google_cloud_signin"
-                    )
-                  }
-                } else {
-                  Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                  ) {
-                    AppPrimaryButton(
-                      text = if (isCloudSyncing) "جاري المزامنة..." else "مزامنة الآن",
-                      icon = AppIcons.Refresh,
-                      enabled = !isCloudSyncing,
-                      onClick = onGoogleSyncNow,
-                      modifier = Modifier.weight(1f),
-                      testTag = "btn_google_cloud_sync_now"
-                    )
-                    AppOutlineButton(
-                      text = "خروج Google",
-                      icon = AppIcons.LogOut,
-                      borderColor = AppColors.Danger,
-                      contentColor = AppColors.Danger,
-                      onClick = {
-                        cloudSyncRepository.signOut(
-                          context = context,
-                          scope = scope,
-                          onSignOutComplete = {
-                            onGoogleSignOut()
-                            Toast.makeText(context, "تم فصل حساب Google", Toast.LENGTH_SHORT).show()
-                          }
-                        )
-                      },
-                      testTag = "btn_google_cloud_signout"
-                    )
-                  }
-                }
-              }
-            }
-          }
-
           // Active Account Card (shown once)
           val active = currentAccount
           if (active != null) {
@@ -577,9 +354,7 @@ fun AccountAuthDialog(
                 onSelect = { index ->
                   isRegisterMode = index == 1
                   isForgotPasswordMode = false
-                  isLocalPasswordChangeExpanded = false
                   errorMessage = null
-                  confirmationMessage = null
                 },
                 testTagPrefix = "tab_account"
               )
@@ -606,7 +381,6 @@ fun AccountAuthDialog(
                 onValueChange = {
                   emailInput = it
                   errorMessage = null
-                  confirmationMessage = null
                 },
                 label = { Text("البريد الإلكتروني", fontSize = 13.sp) },
                 leadingIcon = {
@@ -615,14 +389,7 @@ fun AccountAuthDialog(
                 singleLine = true,
                 keyboardOptions = KeyboardOptions(
                   keyboardType = KeyboardType.Email,
-                  imeAction = if (isForgotPasswordMode && !isLocalPasswordChangeExpanded) ImeAction.Done else ImeAction.Next
-                ),
-                keyboardActions = KeyboardActions(
-                  onDone = {
-                    if (isForgotPasswordMode && !isLocalPasswordChangeExpanded) {
-                      requestFirebasePasswordResetEmail()
-                    }
-                  }
+                  imeAction = ImeAction.Next
                 ),
                 colors = fieldColors,
                 shape = AppRadius.ButtonShape,
@@ -631,10 +398,9 @@ fun AccountAuthDialog(
                   .testTag("input_account_email")
               )
 
-              if (!isForgotPasswordMode || isLocalPasswordChangeExpanded) {
-                // Keyed by showPassword so Android 7.1.2 (SDK 25) cleanly recreates the input node
-                // instead of firing in-place VisualTransformation accessibility events.
-                key(showPassword) {
+              // Keyed by showPassword so Android 7.1.2 (SDK 25) cleanly recreates the input node
+              // instead of firing in-place VisualTransformation accessibility events.
+              key(showPassword) {
                   OutlinedTextField(
                     value = passwordInput,
                     onValueChange = {
@@ -676,9 +442,8 @@ fun AccountAuthDialog(
                       .testTag("input_account_password")
                   )
                 }
-              }
 
-              if (isRegisterMode || (isForgotPasswordMode && isLocalPasswordChangeExpanded)) {
+              if (isRegisterMode || isForgotPasswordMode) {
                 key(showPassword) {
                   OutlinedTextField(
                     value = confirmPasswordInput,
@@ -713,9 +478,7 @@ fun AccountAuthDialog(
                   contentColor = if (isForgotPasswordMode) AppColors.Accent else AppColors.TextSecondary,
                   onClick = {
                     isForgotPasswordMode = !isForgotPasswordMode
-                    isLocalPasswordChangeExpanded = false
                     errorMessage = null
-                    confirmationMessage = null
                     if (emailInput.isBlank() && allAccounts.isNotEmpty()) {
                       emailInput = allAccounts.first().email
                     }
@@ -723,25 +486,6 @@ fun AccountAuthDialog(
                   modifier = Modifier.fillMaxWidth(),
                   testTag = "btn_account_forgot_password"
                 )
-              }
-
-              if (!confirmationMessage.isNullOrBlank()) {
-                Surface(
-                  color = AppColors.SurfaceAlt,
-                  shape = AppRadius.ButtonShape,
-                  border = BorderStroke(1.dp, AppColors.Success),
-                  modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("account_reset_confirmation_banner")
-                ) {
-                  Text(
-                    text = confirmationMessage.orEmpty(),
-                    color = AppColors.Success,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
-                  )
-                }
               }
 
               if (!errorMessage.isNullOrBlank()) {
@@ -779,31 +523,13 @@ fun AccountAuthDialog(
               } else {
                 AppPrimaryButton(
                   text = when {
-                    isForgotPasswordMode && !isLocalPasswordChangeExpanded -> "إرسال رابط استعادة كلمة المرور"
-                    isForgotPasswordMode && isLocalPasswordChangeExpanded -> "حفظ كلمة المرور الجديدة والدخول"
+                    isForgotPasswordMode -> "حفظ كلمة المرور الجديدة والدخول"
                     isRegisterMode -> "إنشاء الحساب والدخول"
                     else -> "دخول"
                   },
                   onClick = { submitForm() },
                   modifier = Modifier.fillMaxWidth(),
                   testTag = "btn_account_submit"
-                )
-              }
-
-              if (isForgotPasswordMode) {
-                AppOutlineButton(
-                  text = if (isLocalPasswordChangeExpanded) {
-                    "إرسال رابط عبر البريد الإلكتروني بدلاً من ذلك"
-                  } else {
-                    "تعيين كلمة مرور جديدة على هذا الجهاز مباشرة"
-                  },
-                  contentColor = AppColors.TextSecondary,
-                  onClick = {
-                    isLocalPasswordChangeExpanded = !isLocalPasswordChangeExpanded
-                    errorMessage = null
-                  },
-                  modifier = Modifier.fillMaxWidth(),
-                  testTag = "btn_toggle_local_password_reset"
                 )
               }
             }

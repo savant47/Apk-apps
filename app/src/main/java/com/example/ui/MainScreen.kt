@@ -132,8 +132,6 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 import com.example.data.AppDiagnosticsLogger
 import com.example.data.AppDisplayMode
-import com.example.data.CloudSyncRepository
-import com.example.data.PlaybackProgressRecord
 import com.example.data.SearchAndSubtitlesService
 import com.example.data.TraktFullSyncResult
 import com.example.data.TraktSyncService
@@ -171,18 +169,13 @@ import com.example.ui.theme.CinemaSuccess
 import com.example.ui.theme.CinemaSurface
 import com.example.ui.theme.ClipboxWhite
 import com.example.ui.theme.toWesternDigits
-import com.google.firebase.Firebase
-import com.google.firebase.auth.FirebaseAuth
-import com.google.firebase.auth.auth
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import java.net.URLDecoder
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -447,88 +440,6 @@ fun MainScreen(
   )
   val accountRepository = remember { AccountAuthRepository(context.applicationContext) }
   val currentAccount by accountRepository.currentAccountFlow.collectAsState()
-  val cloudSyncRepository = remember { CloudSyncRepository(context.applicationContext) }
-  var currentGoogleUser by remember { mutableStateOf(Firebase.auth.currentUser) }
-  var cloudRestoredForUid by remember { mutableStateOf<String?>(null) }
-  var isCloudSyncing by remember { mutableStateOf(false) }
-  var lastCloudSyncStatus by remember { mutableStateOf("") }
-  val lastCloudProgressPushMsRef = remember { AtomicLong(0L) }
-  val lastCloudProgressPushKeyRef = remember { AtomicReference("") }
-
-  DisposableEffect(Unit) {
-    val listener = FirebaseAuth.AuthStateListener { auth ->
-      currentGoogleUser = auth.currentUser
-      if (auth.currentUser == null) {
-        cloudRestoredForUid = null
-        lastCloudSyncStatus = ""
-      }
-    }
-    Firebase.auth.addAuthStateListener(listener)
-    onDispose {
-      Firebase.auth.removeAuthStateListener(listener)
-    }
-  }
-
-  LaunchedEffect(Unit) {
-    cloudSyncRepository.attemptAutoSignIn(
-      context = context,
-      scope = scope,
-      onAuthSuccess = {
-        currentGoogleUser = Firebase.auth.currentUser
-      }
-    )
-  }
-
-  fun persistPlaybackProgressSynced(
-    contentKey: String,
-    displayTitle: String,
-    positionMs: Long,
-    durationMs: Long
-  ) {
-    repository.savePlaybackProgress(
-      contentKey = contentKey,
-      displayTitle = displayTitle,
-      positionMs = positionMs,
-      durationMs = durationMs
-    )
-    val uid = currentGoogleUser?.uid
-    if (uid != null && cloudRestoredForUid == uid) {
-      val completed = durationMs > 0L && positionMs >= (durationMs * 0.95).toLong()
-      if (completed) {
-        scope.launch {
-          cloudSyncRepository.deletePlaybackProgress(contentKey)
-        }
-      } else if (positionMs > 15_000L) {
-        val nowMs = System.currentTimeMillis()
-        val prevKey = lastCloudProgressPushKeyRef.get()
-        val prevMs = lastCloudProgressPushMsRef.get()
-        if (prevKey != contentKey || (nowMs - prevMs) >= 20_000L) {
-          lastCloudProgressPushKeyRef.set(contentKey)
-          lastCloudProgressPushMsRef.set(nowMs)
-          val record = PlaybackProgressRecord(
-            contentKey = contentKey,
-            displayTitle = displayTitle,
-            positionMs = positionMs,
-            durationMs = durationMs.coerceAtLeast(0L),
-            updatedAtMs = nowMs
-          )
-          scope.launch {
-            cloudSyncRepository.upsertPlaybackProgress(record)
-          }
-        }
-      }
-    }
-  }
-
-  fun clearPlaybackProgressSynced(contentKey: String) {
-    repository.clearPlaybackProgress(contentKey)
-    val uid = currentGoogleUser?.uid
-    if (uid != null && cloudRestoredForUid == uid) {
-      scope.launch {
-        cloudSyncRepository.deletePlaybackProgress(contentKey)
-      }
-    }
-  }
 
   // Matches Feature State (completely isolated from Movies/Series & Trakt)
   var selectedSportsMatch by remember { mutableStateOf<MergedSportsMatch?>(null) }
@@ -763,12 +674,6 @@ fun MainScreen(
 
   fun deleteContinueWatchingEntry(entryId: String) {
     val removed = repository.removeHistoryEntry(entryId)
-    val uid = currentGoogleUser?.uid
-    if (removed != null && uid != null && cloudRestoredForUid == uid) {
-      scope.launch {
-        cloudSyncRepository.deleteHistoryEntry(removed)
-      }
-    }
     val playbackId = removed?.traktPlaybackId ?: 0L
     if (playbackId > 0L && repository.isTraktConnected()) {
       scope.launch {
@@ -780,12 +685,6 @@ fun MainScreen(
 
   fun clearContinueWatchingHistory() {
     val removedPlaybackIds = repository.clearHistory()
-    val uid = currentGoogleUser?.uid
-    if (uid != null && cloudRestoredForUid == uid) {
-      scope.launch {
-        cloudSyncRepository.clearAllHistoryRemote()
-      }
-    }
     if (removedPlaybackIds.isNotEmpty() && repository.isTraktConnected()) {
       scope.launch {
         val creds = getValidTraktCredentials(forceRefresh = false) ?: return@launch
@@ -1226,108 +1125,6 @@ fun MainScreen(
   val clearSubtitleOnEpisodeChange by repository.clearSubtitleOnEpisodeChangeFlow.collectAsState()
   val audioBoostPercent by repository.audioBoostPercentFlow.collectAsState()
   val watchedEpisodes by repository.watchedEpisodesFlow.collectAsState()
-  val traktConnected by repository.traktConnectedFlow.collectAsState()
-  val traktUsername by repository.traktUsernameFlow.collectAsState()
-  val traktKeysVersion by repository.traktKeysVersionFlow.collectAsState()
-
-  suspend fun performFullCloudSync(showToast: Boolean) {
-    val uid = currentGoogleUser?.uid ?: return
-    if (isCloudSyncing) return
-    isCloudSyncing = true
-    try {
-      val restoreResult = cloudSyncRepository.restoreFromCloud(repository)
-      restoreResult.onSuccess { summary ->
-        cloudRestoredForUid = uid
-        if (summary.traktRestored && currentAccount != null) {
-          accountRepository.saveTraktConfigForCurrentAccount(
-            clientId = repository.getTraktClientId(),
-            clientSecret = repository.getTraktClientSecret(),
-            accessToken = repository.getTraktAccessToken(),
-            refreshToken = repository.getTraktRefreshToken(),
-            expiresAtMs = repository.getTraktTokenExpiresAtMs(),
-            traktUsername = repository.getTraktUsername()
-          )
-        }
-        if (repository.isTraktConnected()) {
-          cloudSyncRepository.syncTraktProfile(
-            clientId = repository.getTraktClientId(),
-            clientSecret = repository.getTraktClientSecret(),
-            accessToken = repository.getTraktAccessToken(),
-            refreshToken = repository.getTraktRefreshToken(),
-            expiresAtMs = repository.getTraktTokenExpiresAtMs(),
-            username = repository.getTraktUsername()
-          )
-          triggerFullTraktSync(showToast = false, forceRefresh = summary.traktRestored)
-        }
-        cloudSyncRepository.syncAppSettings(
-          showBrowserTab = repository.isBrowserTabVisible(),
-          showTraktTab = repository.isTraktTabVisible(),
-          showMatchesTab = repository.isMatchesTabVisible(),
-          watchedEpisodes = repository.watchedEpisodesFlow.value
-        )
-        for (entry in repository.historyFlow.value.take(25)) {
-          cloudSyncRepository.upsertHistoryEntry(entry)
-        }
-        lastCloudSyncStatus = buildString {
-          append("متزامن سحابياً ✓")
-          if (summary.traktRestored) append(" • تم استعادة Trakt")
-          if (summary.historyRestoredCount > 0) append(" • +${summary.historyRestoredCount} سجل")
-        }
-        if (showToast) {
-          Toast.makeText(context, lastCloudSyncStatus, Toast.LENGTH_SHORT).show()
-        }
-      }.onFailure { err ->
-        lastCloudSyncStatus = "تعذر المزامنة: ${err.localizedMessage ?: "تحقق من الاتصال"}"
-        if (showToast) {
-          Toast.makeText(context, lastCloudSyncStatus, Toast.LENGTH_LONG).show()
-        }
-      }
-    } finally {
-      isCloudSyncing = false
-    }
-  }
-
-  LaunchedEffect(currentGoogleUser?.uid) {
-    val uid = currentGoogleUser?.uid ?: return@LaunchedEffect
-    if (cloudRestoredForUid != uid) {
-      performFullCloudSync(showToast = false)
-    }
-  }
-
-  LaunchedEffect(currentGoogleUser?.uid, cloudRestoredForUid, traktConnected, traktUsername, traktKeysVersion) {
-    val uid = currentGoogleUser?.uid
-    if (uid == null || cloudRestoredForUid != uid) return@LaunchedEffect
-    delay(600L)
-    cloudSyncRepository.syncTraktProfile(
-      clientId = repository.getTraktClientId(),
-      clientSecret = repository.getTraktClientSecret(),
-      accessToken = repository.getTraktAccessToken(),
-      refreshToken = repository.getTraktRefreshToken(),
-      expiresAtMs = repository.getTraktTokenExpiresAtMs(),
-      username = repository.getTraktUsername()
-    )
-  }
-
-  LaunchedEffect(currentGoogleUser?.uid, cloudRestoredForUid, showBrowserTab, showTraktTab, showMatchesTab, watchedEpisodes) {
-    val uid = currentGoogleUser?.uid
-    if (uid == null || cloudRestoredForUid != uid) return@LaunchedEffect
-    delay(800L)
-    cloudSyncRepository.syncAppSettings(
-      showBrowserTab = showBrowserTab,
-      showTraktTab = showTraktTab,
-      showMatchesTab = showMatchesTab,
-      watchedEpisodes = watchedEpisodes
-    )
-  }
-
-  LaunchedEffect(currentGoogleUser?.uid, cloudRestoredForUid, history) {
-    val uid = currentGoogleUser?.uid
-    if (uid == null || cloudRestoredForUid != uid) return@LaunchedEffect
-    delay(1200L)
-    for (entry in history.take(20)) {
-      cloudSyncRepository.upsertHistoryEntry(entry)
-    }
-  }
   var webVideoCurrentTimeMs by remember { mutableStateOf(0L) }
   var webVideoDurationMs by remember { mutableLongStateOf(0L) }
   var isWebVideoPaused by remember { mutableStateOf(false) }
@@ -5240,7 +5037,7 @@ fun MainScreen(
                             isSeries = seriesStructure.isSeries || epNumForKey != null
                           )
                           if (webContentKey.isNotBlank()) {
-                            persistPlaybackProgressSynced(
+                            repository.savePlaybackProgress(
                               contentKey = webContentKey,
                               displayTitle = standardizedMediaInfo.displayTitle.ifBlank { rawTitleForKey },
                               positionMs = posMs,
@@ -7056,7 +6853,7 @@ fun MainScreen(
           resumeFromTraktSync = resumeHint.fromTraktSync,
           onSavePlaybackProgress = { posMs, durMs ->
             if (activeContentKey.isNotBlank()) {
-              persistPlaybackProgressSynced(
+              repository.savePlaybackProgress(
                 contentKey = activeContentKey,
                 displayTitle = pageTitle.ifBlank { rawTitleForKey },
                 positionMs = posMs,
@@ -7082,7 +6879,7 @@ fun MainScreen(
           },
           onClearPlaybackProgress = {
             if (activeContentKey.isNotBlank()) {
-              clearPlaybackProgressSynced(activeContentKey)
+              repository.clearPlaybackProgress(activeContentKey)
             }
           },
           isFullscreen = isFullscreenVideo,
@@ -8402,22 +8199,6 @@ fun MainScreen(
   if (showAccountDialog) {
     AccountAuthDialog(
       accountRepository = accountRepository,
-      cloudSyncRepository = cloudSyncRepository,
-      googleUser = currentGoogleUser,
-      isCloudSyncing = isCloudSyncing,
-      lastCloudSyncStatus = lastCloudSyncStatus,
-      onGoogleSyncNow = {
-        scope.launch {
-          performFullCloudSync(showToast = true)
-        }
-      },
-      onGoogleSignInSuccess = {
-        currentGoogleUser = Firebase.auth.currentUser
-      },
-      onGoogleSignOut = {
-        cloudRestoredForUid = null
-        currentGoogleUser = Firebase.auth.currentUser
-      },
       onAccountAuthenticated = { acc: UserAccountEntity ->
         if (acc.traktClientId.isNotBlank() && acc.traktAccessToken.isNotBlank()) {
           repository.saveTraktOAuthCredentials(

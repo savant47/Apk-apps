@@ -13,10 +13,6 @@ import androidx.room.PrimaryKey
 import androidx.room.Query
 import androidx.room.Room
 import androidx.room.RoomDatabase
-import com.google.firebase.FirebaseApp
-import com.google.firebase.auth.FirebaseAuth
-import com.google.firebase.auth.FirebaseAuthInvalidCredentialsException
-import com.google.firebase.auth.FirebaseAuthInvalidUserException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -25,7 +21,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.CancellationException
 import java.security.GeneralSecurityException
@@ -37,7 +32,6 @@ import javax.crypto.Mac
 import javax.crypto.SecretKeyFactory
 import javax.crypto.spec.PBEKeySpec
 import javax.crypto.spec.SecretKeySpec
-import kotlin.coroutines.resume
 
 @Entity(
   tableName = "user_accounts",
@@ -313,11 +307,6 @@ sealed class AuthActionResult {
   data class Error(val message: String) : AuthActionResult()
 }
 
-sealed class PasswordResetResult {
-  data class Success(val message: String) : PasswordResetResult()
-  data class Error(val message: String) : PasswordResetResult()
-}
-
 class AccountAuthRepository(context: Context) {
   private val appContext = context.applicationContext
   private val dao: UserAccountDao = AsserTvDatabase.getInstance(appContext).userAccountDao()
@@ -471,82 +460,6 @@ class AccountAuthRepository(context: Context) {
     sessionPrefs.edit().putLong(KEY_ACTIVE_ACCOUNT_ID, updated.id).apply()
     _currentAccountFlow.value = updated
     AuthActionResult.Success(updated)
-  }
-
-  /**
-   * Sends a password reset email via Firebase Authentication's `sendPasswordResetEmail`.
-   * Returns a confirmation message telling the user to check their inbox on success,
-   * or a clear error message if the email is not registered or the request fails.
-   */
-  suspend fun sendPasswordResetEmail(
-    rawEmail: String
-  ): PasswordResetResult = withContext(Dispatchers.IO) {
-    val email = rawEmail.trim().lowercase()
-    if (email.isBlank() || !emailRegex.matches(email)) {
-      return@withContext PasswordResetResult.Error("يرجى إدخال بريد إلكتروني صحيح لإرسال رابط إعادة تعيين كلمة المرور")
-    }
-
-    val localAccount = try { dao.findByEmail(email) } catch (_: Throwable) { null }
-
-    try {
-      val firebaseApps = try { FirebaseApp.getApps(appContext) } catch (_: Throwable) { emptyList() }
-      val firebaseAuth = if (firebaseApps.isNotEmpty()) {
-        FirebaseAuth.getInstance()
-      } else {
-        try {
-          FirebaseApp.initializeApp(appContext)
-          FirebaseAuth.getInstance()
-        } catch (_: Throwable) {
-          null
-        }
-      }
-
-      if (firebaseAuth == null) {
-        if (localAccount == null) {
-          return@withContext PasswordResetResult.Error("هذا البريد الإلكتروني ($email) غير مسجل — يرجى التحقق من البريد أو إنشاء حساب جديد")
-        }
-        return@withContext PasswordResetResult.Error("خدمة البريد (Firebase Auth) غير مفعلة حالياً — يمكنك تعيين كلمة مرور جديدة مباشرة من الأسفل")
-      }
-
-      val firebaseError = suspendCancellableCoroutine<Throwable?> { cont ->
-        try {
-          firebaseAuth.sendPasswordResetEmail(email)
-            .addOnCompleteListener { task ->
-              if (cont.isActive) {
-                cont.resume(if (task.isSuccessful) null else (task.exception ?: Exception("فشل الطلب")))
-              }
-            }
-        } catch (t: Throwable) {
-          if (cont.isActive) cont.resume(t)
-        }
-      }
-
-      if (firebaseError == null) {
-        PasswordResetResult.Success(
-          "تم إرسال رابط إعادة تعيين كلمة المرور إلى $email بنجاح ✓ يرجى فحص صندوق الوارد (Check your inbox)."
-        )
-      } else {
-        val errMsg = when (firebaseError) {
-          is FirebaseAuthInvalidUserException ->
-            "هذا البريد الإلكتروني ($email) غير مسجل — يرجى التأكد من البريد الإلكتروني"
-          is FirebaseAuthInvalidCredentialsException ->
-            "صيغة البريد الإلكتروني غير صحيحة ($email)"
-          else -> {
-            val detail = firebaseError.localizedMessage?.take(120).orEmpty()
-            if (localAccount == null) {
-              "تعذر إرسال بريد استعادة كلمة المرور ($email غير مسجل أو فشل الاتصال: $detail)"
-            } else {
-              "فشل إرسال رابط استعادة كلمة المرور عبر Firebase: $detail"
-            }
-          }
-        }
-        PasswordResetResult.Error(errMsg)
-      }
-    } catch (e: Exception) {
-      PasswordResetResult.Error(
-        "فشل إرسال طلب استعادة كلمة المرور: ${e.localizedMessage ?: "تحقق من اتصال الإنترنت"}"
-      )
-    }
   }
 
   suspend fun resetAccountPassword(
