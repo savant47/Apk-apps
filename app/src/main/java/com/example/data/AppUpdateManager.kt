@@ -11,16 +11,26 @@ import android.os.Environment
 import android.provider.Settings
 import androidx.core.content.FileProvider
 import androidx.core.content.pm.PackageInfoCompat
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.BufferedOutputStream
+import java.io.EOFException
 import java.io.File
 import java.io.FileOutputStream
-import java.io.InputStream
+import java.io.IOException
+import java.io.InterruptedIOException
+import java.net.SocketException
+import java.net.SocketTimeoutException
 import java.security.MessageDigest
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 data class UpdateReleaseInfo(
@@ -66,10 +76,27 @@ sealed class UpdateDownloadState {
 
 class AppUpdateManager(private val context: Context) {
 
+  private companion object {
+    private const val DOWNLOAD_BUFFER_SIZE = 128 * 1024 // 128 KB I/O buffer
+    private const val PROGRESS_EMIT_INTERVAL_MS = 200L
+    private const val MAX_DOWNLOAD_RETRIES = 2
+    private const val RETRY_BASE_DELAY_MS = 750L
+  }
+
   private val httpClient = OkHttpClient.Builder()
+    .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
     .connectTimeout(15, TimeUnit.SECONDS)
     .readTimeout(30, TimeUnit.SECONDS)
+    .writeTimeout(15, TimeUnit.SECONDS)
     .followRedirects(true)
+    .followSslRedirects(true)
+    .retryOnConnectionFailure(true)
+    .build()
+
+  private val downloadClient = httpClient.newBuilder()
+    .connectTimeout(20, TimeUnit.SECONDS)
+    .readTimeout(45, TimeUnit.SECONDS)
+    .writeTimeout(20, TimeUnit.SECONDS)
     .build()
 
   /**
@@ -217,83 +244,164 @@ class AppUpdateManager(private val context: Context) {
     githubToken: String = "",
     onProgress: (progress: Float, downloadedMB: String, totalMB: String) -> Unit
   ): Result<File> = withContext(Dispatchers.IO) {
-    try {
-      val cleanToken = githubToken.trim()
-      val useApiAsset = cleanToken.isNotBlank() && apiAssetUrl.isNotBlank()
-      val targetUrl = if (useApiAsset) apiAssetUrl else downloadUrl
+    val cleanToken = githubToken.trim()
+    val useApiAsset = cleanToken.isNotBlank() && apiAssetUrl.isNotBlank()
+    val targetUrl = if (useApiAsset) apiAssetUrl else downloadUrl
 
-      val reqBuilder = Request.Builder()
-        .url(targetUrl)
-        .header("User-Agent", "Mozilla/5.0 (Linux; Android) AsserTV-Downloader")
-      if (useApiAsset) {
-        reqBuilder.header("Authorization", "Bearer $cleanToken")
-        reqBuilder.header("Accept", "application/octet-stream")
-      } else if (cleanToken.isNotBlank()) {
-        reqBuilder.header("Authorization", "Bearer $cleanToken")
-      }
+    val downloadDir = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
+      ?: context.cacheDir
 
-      val response = httpClient.newCall(reqBuilder.build()).execute()
-      if (!response.isSuccessful) {
-        return@withContext Result.failure(Exception("فشل تنزيل ملف التحديث (رمز الخطأ: ${response.code})."))
-      }
+    if (!downloadDir.exists()) {
+      downloadDir.mkdirs()
+    }
 
-      val responseBody = response.body
-        ?: return@withContext Result.failure(Exception("الملف المُنزّل فارغ."))
+    val outputFile = File(downloadDir, "AsserTV_Update.apk")
+    val tempFile = File(downloadDir, "AsserTV_Update.apk.tmp")
 
-      val totalBytes = responseBody.contentLength()
+    var lastError: Exception? = null
 
-      val downloadDir = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
-        ?: context.cacheDir
-
-      if (!downloadDir.exists()) {
-        downloadDir.mkdirs()
-      }
-
-      val outputFile = File(downloadDir, "AsserTV_Update.apk")
-      if (outputFile.exists()) {
-        outputFile.delete()
-      }
-
-      var inputStream: InputStream? = null
-      var outputStream: FileOutputStream? = null
-
+    for (attempt in 0..MAX_DOWNLOAD_RETRIES) {
+      var retryableHttpError = false
       try {
-        inputStream = responseBody.byteStream()
-        outputStream = FileOutputStream(outputFile)
-
-        val buffer = ByteArray(8192)
-        var bytesRead: Int
-        var totalBytesRead: Long = 0
-
-        while (inputStream.read(buffer).also { bytesRead = it } != -1) {
-          outputStream.write(buffer, 0, bytesRead)
-          totalBytesRead += bytesRead
-
-          if (totalBytes > 0) {
-            val progress = totalBytesRead.toFloat() / totalBytes.toFloat()
-            val downloadedMB = String.format("%.1f", totalBytesRead / (1024f * 1024f))
-            val totalMB = String.format("%.1f", totalBytes / (1024f * 1024f))
-            onProgress(progress, downloadedMB, totalMB)
-          } else {
-            val downloadedMB = String.format("%.1f", totalBytesRead / (1024f * 1024f))
-            onProgress(0.5f, downloadedMB, "غير معروف")
-          }
+        if (tempFile.exists()) {
+          tempFile.delete()
         }
 
-        outputStream.flush()
-      } finally {
-        inputStream?.close()
-        outputStream?.close()
-      }
+        val reqBuilder = Request.Builder()
+          .url(targetUrl)
+          .header("User-Agent", "Mozilla/5.0 (Linux; Android) AsserTV-Downloader")
+          .header("Accept-Encoding", "identity")
+        if (useApiAsset) {
+          reqBuilder.header("Authorization", "Bearer $cleanToken")
+          reqBuilder.header("Accept", "application/octet-stream")
+        } else if (cleanToken.isNotBlank()) {
+          reqBuilder.header("Authorization", "Bearer $cleanToken")
+        }
 
-      if (!outputFile.exists() || outputFile.length() == 0L) {
-        return@withContext Result.failure(Exception("فشل حفظ ملف الـ APK أو أن الملف تالف."))
-      }
+        downloadClient.newCall(reqBuilder.build()).execute().use { response ->
+          if (!response.isSuccessful) {
+            if (response.code == 408 || response.code == 429 || response.code >= 500) {
+              retryableHttpError = true
+              throw IOException("فشل تنزيل ملف التحديث (رمز الخطأ: ${response.code}).")
+            }
+            return@withContext Result.failure(Exception("فشل تنزيل ملف التحديث (رمز الخطأ: ${response.code})."))
+          }
 
-      Result.success(outputFile)
-    } catch (e: Exception) {
-      Result.failure(Exception("حدث خطأ أثناء تنزيل التحديث: ${e.localizedMessage}"))
+          val responseBody = response.body
+            ?: return@withContext Result.failure(Exception("الملف المُنزّل فارغ."))
+
+          val totalBytes = responseBody.contentLength()
+          val totalMBText = if (totalBytes > 0L) {
+            String.format(Locale.US, "%.1f", totalBytes / (1024f * 1024f))
+          } else {
+            "غير معروف"
+          }
+
+          val buffer = ByteArray(DOWNLOAD_BUFFER_SIZE)
+          var totalBytesRead = 0L
+          var lastEmittedPercent = -1
+          var lastEmitTimeNs = 0L
+
+          responseBody.byteStream().use { inputStream ->
+            BufferedOutputStream(FileOutputStream(tempFile), DOWNLOAD_BUFFER_SIZE).use { outputStream ->
+              var bytesRead: Int
+              while (inputStream.read(buffer).also { bytesRead = it } != -1) {
+                ensureActive()
+                outputStream.write(buffer, 0, bytesRead)
+                totalBytesRead += bytesRead
+
+                val nowNs = System.nanoTime()
+                val percent = if (totalBytes > 0L) {
+                  ((totalBytesRead * 100L) / totalBytes).toInt().coerceIn(0, 100)
+                } else {
+                  -1
+                }
+                val elapsedMs = (nowNs - lastEmitTimeNs) / 1_000_000L
+                val isFirstEmit = lastEmitTimeNs == 0L
+                val isComplete = totalBytes > 0L && totalBytesRead >= totalBytes
+                val percentChanged = percent >= 0 && percent > lastEmittedPercent
+
+                if (isFirstEmit || isComplete || percentChanged || elapsedMs >= PROGRESS_EMIT_INTERVAL_MS) {
+                  val progress = if (totalBytes > 0L) {
+                    (totalBytesRead.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
+                  } else {
+                    0.5f
+                  }
+                  val downloadedMB = String.format(Locale.US, "%.1f", totalBytesRead / (1024f * 1024f))
+                  onProgress(progress, downloadedMB, totalMBText)
+                  lastEmitTimeNs = nowNs
+                  if (percent >= 0) {
+                    lastEmittedPercent = percent
+                  }
+                }
+              }
+              outputStream.flush()
+            }
+          }
+
+          if (totalBytes > 0L && totalBytesRead < totalBytes) {
+            throw EOFException("Incomplete APK download: $totalBytesRead / $totalBytes bytes")
+          }
+
+          if (!tempFile.exists() || tempFile.length() == 0L) {
+            return@withContext Result.failure(Exception("فشل حفظ ملف الـ APK أو أن الملف تالف."))
+          }
+
+          if (outputFile.exists()) {
+            outputFile.delete()
+          }
+          if (!tempFile.renameTo(outputFile)) {
+            tempFile.copyTo(outputFile, overwrite = true)
+            tempFile.delete()
+          }
+
+          if (!outputFile.exists() || outputFile.length() == 0L) {
+            return@withContext Result.failure(Exception("فشل حفظ ملف الـ APK أو أن الملف تالف."))
+          }
+
+          if (totalBytes <= 0L || lastEmittedPercent < 100) {
+            val finalMB = String.format(Locale.US, "%.1f", totalBytesRead / (1024f * 1024f))
+            onProgress(1f, finalMB, if (totalBytes > 0L) totalMBText else finalMB)
+          }
+
+          return@withContext Result.success(outputFile)
+        }
+      } catch (ce: CancellationException) {
+        tempFile.delete()
+        throw ce
+      } catch (e: Exception) {
+        tempFile.delete()
+        lastError = e
+        if (attempt < MAX_DOWNLOAD_RETRIES && (retryableHttpError || isTransientDownloadError(e))) {
+          val delayMs = RETRY_BASE_DELAY_MS * (attempt + 1)
+          AppDiagnosticsLogger.log(
+            "AppUpdater",
+            "Download attempt ${attempt + 1} failed (${e.javaClass.simpleName}: ${e.message}); retrying in ${delayMs}ms"
+          )
+          delay(delayMs)
+        } else {
+          break
+        }
+      }
     }
+
+    Result.failure(Exception("حدث خطأ أثناء تنزيل التحديث: ${lastError?.localizedMessage ?: "تعذر إكمال التنزيل"}"))
+  }
+
+  private fun isTransientDownloadError(e: Throwable): Boolean {
+    if (e is SocketTimeoutException || e is SocketException || e is EOFException || e is InterruptedIOException) {
+      return true
+    }
+    if (e is IOException) {
+      val msg = e.message?.lowercase(Locale.US) ?: ""
+      return msg.contains("reset") ||
+        msg.contains("timeout") ||
+        msg.contains("timed out") ||
+        msg.contains("unexpected end") ||
+        msg.contains("broken pipe") ||
+        msg.contains("connection abort")
+    }
+    return false
   }
 
   @Suppress("DEPRECATION")

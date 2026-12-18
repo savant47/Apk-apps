@@ -43,13 +43,11 @@ jobs:
         id: version
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RUN_NUMBER: ${{ github.run_number }}
         run: |
           BASE_CODE=$(grep -E '^\s*(val\s+defaultVersionCode|versionCode)\s*=' app/build.gradle.kts | head -n 1 | grep -oE '[0-9]+' | tail -n 1 || true)
           BASE_NAME=$(grep -E '^\s*(val\s+defaultVersionName|versionName)\s*=' app/build.gradle.kts | head -n 1 | grep -oE '"[^"]+"' | tail -n 1 | tr -d '"' || true)
           BASE_CODE=${BASE_CODE:-195}
           BASE_NAME=${BASE_NAME:-1.0.195}
-          RUN_NUMBER=${RUN_NUMBER:-1}
 
           MAJOR_MINOR=$(echo "$BASE_NAME" | sed -E 's/^([0-9]+\.[0-9]+)\..*/\1/')
           if [ -z "$MAJOR_MINOR" ] || [ "$MAJOR_MINOR" = "$BASE_NAME" ]; then
@@ -71,15 +69,10 @@ jobs:
             fi
           done
 
-          NEXT_FROM_PUBLISHED=$((MAX_PUBLISHED + 1))
-          NEXT_FROM_RUN=$((BASE_CODE + RUN_NUMBER))
-
-          VERSION_CODE="$BASE_CODE"
-          if [ "$NEXT_FROM_PUBLISHED" -gt "$VERSION_CODE" ]; then
-            VERSION_CODE="$NEXT_FROM_PUBLISHED"
-          fi
-          if [ "$NEXT_FROM_RUN" -gt "$VERSION_CODE" ]; then
-            VERSION_CODE="$NEXT_FROM_RUN"
+          if [ "$MAX_PUBLISHED" -gt 0 ]; then
+            VERSION_CODE=$((MAX_PUBLISHED + 1))
+          else
+            VERSION_CODE=$((BASE_CODE + 1))
           fi
           VERSION_NAME="${MAJOR_MINOR}.${VERSION_CODE}"
 
@@ -92,7 +85,7 @@ jobs:
           echo "code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
           echo "name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
           echo "tag=v${VERSION_NAME}" >> "$GITHUB_OUTPUT"
-          echo "Baseline gradle: ${BASE_NAME} (${BASE_CODE}) | Run: #${RUN_NUMBER} | Max published: ${MAX_PUBLISHED} -> Using: v${VERSION_NAME} (versionCode=${VERSION_CODE})"
+          echo "Baseline gradle: ${BASE_NAME} (${BASE_CODE}) | Max published: ${MAX_PUBLISHED} -> Using: v${VERSION_NAME} (versionCode=${VERSION_CODE})"
 
       - name: Set up JDK 17 (No Cache to Save Storage Quota)
         uses: actions/setup-java@v4
