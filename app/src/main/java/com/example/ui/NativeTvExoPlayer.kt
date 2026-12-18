@@ -2575,7 +2575,7 @@ fun NativeTvExoPlayer(
             }
             view.isFocusable = !blockBackgroundFocus
             view.isFocusableInTouchMode = !blockBackgroundFocus
-            if (isResumeDialogVisible && view.isControllerVisible) {
+            if (isResumeDialogVisible && view.isControllerFullyVisible) {
               try {
                 view.hideController()
               } catch (_: Throwable) {}
