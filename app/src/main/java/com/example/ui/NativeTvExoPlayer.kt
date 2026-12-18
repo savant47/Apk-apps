@@ -26,7 +26,9 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.focusable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -97,6 +99,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
@@ -104,8 +107,10 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
@@ -181,6 +186,23 @@ import java.io.IOException
 import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 import kotlin.math.roundToInt
+
+internal const val RESUME_AUTO_COUNTDOWN_SECONDS = 10
+
+internal fun formatResumeCountdownButtonLabel(secondsRemaining: Int): String =
+  "استكمال (${secondsRemaining.coerceAtLeast(0)})".toWesternDigits()
+
+internal fun formatPlaybackTimestampMs(positionMs: Long): String {
+  val totalSec = (positionMs / 1000L).coerceAtLeast(0L)
+  val hours = totalSec / 3600L
+  val mins = (totalSec % 3600L) / 60L
+  val secs = totalSec % 60L
+  return if (hours > 0L) {
+    String.format(java.util.Locale.US, "%02d:%02d:%02d", hours, mins, secs)
+  } else {
+    String.format(java.util.Locale.US, "%02d:%02d", mins, secs)
+  }
+}
 
 private fun extractHostForRecoveryLog(rawUrl: String?): String {
   val trimmed = rawUrl?.trim().orEmpty()
@@ -425,11 +447,16 @@ fun NativeTvExoPlayer(
   var showResumePrompt by remember(contentKey, savedResumePositionMs, savedResumePercent, recoveryResumePositionMs, recoveryAttemptId) {
     mutableStateOf(recoveryResumePositionMs <= 0L && recoveryAttemptId <= 0L && contentKey.isNotBlank() && savedResumePositionMs > 15_000L)
   }
+  var resumeCountdownSeconds by remember(contentKey, savedResumePositionMs, savedResumePercent, recoveryResumePositionMs, recoveryAttemptId) {
+    mutableIntStateOf(RESUME_AUTO_COUNTDOWN_SECONDS)
+  }
   var pendingResumeSeekMs by remember(contentKey) { mutableLongStateOf(0L) }
   var lastProgressSaveWallMs by remember(contentKey) { mutableLongStateOf(0L) }
   var lastScrobbleCheckpointWallMs by remember(contentKey) { mutableLongStateOf(0L) }
   var lastScrobbleCheckpointPct by remember(contentKey) { mutableFloatStateOf(-1f) }
   val resumeButtonFocusRequester = remember { FocusRequester() }
+  val startOverButtonFocusRequester = remember { FocusRequester() }
+  val isResumeDialogVisible = showResumePrompt && effectiveResumePositionMs > 15_000L
 
   LaunchedEffect(recoveryResumePositionMs, recoveryAttemptId) {
     if (recoveryResumePositionMs > 0L || recoveryAttemptId > 0L) {
@@ -781,6 +808,82 @@ fun NativeTvExoPlayer(
         }
       }
     } catch (_: Throwable) {}
+  }
+
+  fun triggerResumeFromSavedPosition(isAuto: Boolean) {
+    val targetMs = effectiveResumePositionMs
+    val formattedTime = formatPlaybackTimestampMs(targetMs)
+    showResumePrompt = false
+    pendingResumeSeekMs = targetMs
+    lastKnownGoodPositionMs = targetMs
+    try {
+      if (player.playbackState == Player.STATE_READY || player.playbackState == Player.STATE_BUFFERING) {
+        player.seekTo(targetMs)
+        if (player.playbackState == Player.STATE_READY) {
+          pendingResumeSeekMs = 0L
+        }
+      }
+      player.playWhenReady = !latestExternalPause
+      if (!latestExternalPause) {
+        player.play()
+      }
+    } catch (_: Throwable) {}
+    AppDiagnosticsLogger.log(
+      "Resume",
+      if (isAuto) "Auto-resumed playback after ${RESUME_AUTO_COUNTDOWN_SECONDS}s countdown at $formattedTime ($contentKey)"
+      else "User resumed playback at $formattedTime ($contentKey)"
+    )
+  }
+
+  fun triggerStartOverFromBeginning() {
+    showResumePrompt = false
+    pendingResumeSeekMs = 0L
+    lastKnownGoodPositionMs = 0L
+    latestOnClearPlaybackProgress()
+    try {
+      player.seekTo(0L)
+      player.playWhenReady = !latestExternalPause
+      if (!latestExternalPause) {
+        player.play()
+      }
+    } catch (_: Throwable) {}
+    AppDiagnosticsLogger.log("Resume", "User chose Start Over ($contentKey)")
+  }
+
+  fun dismissResumePromptOnBack() {
+    showResumePrompt = false
+    pendingResumeSeekMs = 0L
+    try {
+      player.playWhenReady = !latestExternalPause
+      if (!latestExternalPause) {
+        player.play()
+      }
+    } catch (_: Throwable) {}
+    AppDiagnosticsLogger.log("Resume", "User dismissed resume prompt with Back ($contentKey)")
+  }
+
+  // Auto-Resume 10-second countdown timer: starts when dialog appears and auto-cancels on user action, Back, or dispose
+  LaunchedEffect(isResumeDialogVisible, contentKey, effectiveResumePositionMs, isPlayerReleased) {
+    if (!isResumeDialogVisible || isPlayerReleased) return@LaunchedEffect
+    resumeCountdownSeconds = RESUME_AUTO_COUNTDOWN_SECONDS
+    try {
+      player.playWhenReady = false
+      if (player.isPlaying) {
+        player.pause()
+      }
+    } catch (_: Throwable) {}
+    delay(80L)
+    requestFocusSafely(resumeButtonFocusRequester)
+    var remaining = RESUME_AUTO_COUNTDOWN_SECONDS
+    while (remaining > 0 && showResumePrompt && !isPlayerReleased) {
+      delay(1000L)
+      if (!showResumePrompt || isPlayerReleased) return@LaunchedEffect
+      remaining -= 1
+      resumeCountdownSeconds = remaining
+    }
+    if (remaining <= 0 && showResumePrompt && !isPlayerReleased) {
+      triggerResumeFromSavedPosition(isAuto = true)
+    }
   }
 
   // Auto-pause ExoPlayer when heavy modal dialogs (like Subtitles) open to prevent 1GB RAM/CPU freezes
@@ -1832,6 +1935,7 @@ fun NativeTvExoPlayer(
       playerViewRef = null
     }
     if (!isPlayerReleased) {
+      showResumePrompt = false
       isPlayerReleased = true
       try {
         audioBoostController.release()
@@ -2091,10 +2195,15 @@ fun NativeTvExoPlayer(
   BackHandler {
     if (showBottomVolumePopover) {
       showBottomVolumePopover = false
+    } else if (isResumeDialogVisible) {
+      dismissResumePromptOnBack()
     } else if (showQuickAudioPanel) {
       showQuickAudioPanel = false
     } else if (showGearSettingsMenu) {
       showGearSettingsMenu = false
+    } else if (showNextEpisodeCountdown) {
+      userCancelledNextEpisode = true
+      showNextEpisodeCountdown = false
     } else if (isFullscreen) {
       onToggleFullscreen()
     } else {
@@ -2176,9 +2285,11 @@ fun NativeTvExoPlayer(
   }
 
   val gearMenuFirstItemFocusRequester = remember { FocusRequester() }
+  val gearMenuCloseFocusRequester = remember { FocusRequester() }
+  val volumeSliderFocusRequester = remember { FocusRequester() }
 
   val isAnyOverlaySheetOrMenuOpen =
-    showGearSettingsMenu || showQuickAudioPanel || showResumePrompt || showNextEpisodeCountdown || isExternalOverlayOpen
+    showGearSettingsMenu || showQuickAudioPanel || isResumeDialogVisible || showNextEpisodeCountdown || isExternalOverlayOpen
 
   // Deterministic 3-second auto-hide timer keyed on media/episode identity & STATE_READY.
   // Hides controls after 3s of playback (including after auto-next and manual episode switches);
@@ -2293,8 +2404,8 @@ fun NativeTvExoPlayer(
         }
       }
       .onPreviewKeyEvent { keyEvent ->
-        // Open/close Gear Settings directly via TV Remote Menu or Settings key
-        if (keyEvent.key == Key.Menu || keyEvent.key == Key.Settings) {
+        // Open/close Gear Settings directly via TV Remote Menu or Settings key (blocked while Resume dialog is open)
+        if (!isResumeDialogVisible && (keyEvent.key == Key.Menu || keyEvent.key == Key.Settings)) {
           if (keyEvent.nativeKeyEvent.action == android.view.KeyEvent.ACTION_DOWN) {
             showGearSettingsMenu = !showGearSettingsMenu
             return@onPreviewKeyEvent true
@@ -2302,13 +2413,17 @@ fun NativeTvExoPlayer(
           return@onPreviewKeyEvent false
         }
         // Let the D-pad navigate freely inside Resume Playback, Quick Audio Panel, Gear Settings, Next Episode banner, or ExoPlayer built-in bottom controller
-        if (showResumePrompt || showQuickAudioPanel || showGearSettingsMenu || showNextEpisodeCountdown || isControllerVisible) {
-          if (isControllerVisible && keyEvent.nativeKeyEvent.action == android.view.KeyEvent.ACTION_DOWN) {
+        if (isResumeDialogVisible || showQuickAudioPanel || showGearSettingsMenu || showNextEpisodeCountdown || isControllerVisible) {
+          if (isControllerVisible && !isResumeDialogVisible && keyEvent.nativeKeyEvent.action == android.view.KeyEvent.ACTION_DOWN) {
             controllerAutoHideResetNonce += 1
           }
           if (keyEvent.key == Key.Back && keyEvent.nativeKeyEvent.action == android.view.KeyEvent.ACTION_DOWN) {
             if (showBottomVolumePopover) {
               showBottomVolumePopover = false
+              return@onPreviewKeyEvent true
+            }
+            if (isResumeDialogVisible) {
+              dismissResumePromptOnBack()
               return@onPreviewKeyEvent true
             }
             if (showQuickAudioPanel) {
@@ -2319,11 +2434,16 @@ fun NativeTvExoPlayer(
               showGearSettingsMenu = false
               return@onPreviewKeyEvent true
             }
+            if (showNextEpisodeCountdown) {
+              userCancelledNextEpisode = true
+              showNextEpisodeCountdown = false
+              return@onPreviewKeyEvent true
+            }
           }
           return@onPreviewKeyEvent false
         }
         when (keyEvent.key) {
-          Key.DirectionCenter, Key.Enter -> {
+          Key.DirectionCenter, Key.Enter, Key.NumPadEnter -> {
             if (keyEvent.nativeKeyEvent.action == android.view.KeyEvent.ACTION_DOWN) {
               if (player.isPlaying) {
                 player.pause()
@@ -2338,14 +2458,16 @@ fun NativeTvExoPlayer(
           }
           Key.DirectionLeft -> {
             if (keyEvent.nativeKeyEvent.action == android.view.KeyEvent.ACTION_DOWN) {
-              player.seekTo(maxOf(0, player.currentPosition - 10000))
+              player.seekTo(maxOf(0L, player.currentPosition - 10_000L))
               playerViewRef?.showController()
               true
             } else false
           }
           Key.DirectionRight -> {
             if (keyEvent.nativeKeyEvent.action == android.view.KeyEvent.ACTION_DOWN) {
-              player.seekTo(minOf(player.duration, player.currentPosition + 10000))
+              val dur = player.duration
+              val targetPos = if (dur > 0L) minOf(dur, player.currentPosition + 10_000L) else player.currentPosition + 10_000L
+              player.seekTo(targetPos)
               playerViewRef?.showController()
               true
             } else false
@@ -2360,10 +2482,15 @@ fun NativeTvExoPlayer(
             if (keyEvent.nativeKeyEvent.action == android.view.KeyEvent.ACTION_DOWN) {
               if (showBottomVolumePopover) {
                 showBottomVolumePopover = false
+              } else if (isResumeDialogVisible) {
+                dismissResumePromptOnBack()
               } else if (showQuickAudioPanel) {
                 showQuickAudioPanel = false
               } else if (showGearSettingsMenu) {
                 showGearSettingsMenu = false
+              } else if (showNextEpisodeCountdown) {
+                userCancelledNextEpisode = true
+                showNextEpisodeCountdown = false
               } else if (isFullscreen) {
                 onToggleFullscreen()
               } else {
@@ -2375,7 +2502,7 @@ fun NativeTvExoPlayer(
           else -> false
         }
       }
-      .focusable()
+      .focusable(enabled = !isAnyOverlaySheetOrMenuOpen)
   ) {
     if (videoUrl.isNotBlank()) {
       AndroidView(
@@ -2440,6 +2567,19 @@ fun NativeTvExoPlayer(
             if (view.player != player) {
               view.player = player
             }
+            val blockBackgroundFocus = isAnyOverlaySheetOrMenuOpen
+            view.descendantFocusability = if (blockBackgroundFocus) {
+              ViewGroup.FOCUS_BLOCK_DESCENDANTS
+            } else {
+              ViewGroup.FOCUS_AFTER_DESCENDANTS
+            }
+            view.isFocusable = !blockBackgroundFocus
+            view.isFocusableInTouchMode = !blockBackgroundFocus
+            if (isResumeDialogVisible && view.isControllerVisible) {
+              try {
+                view.hideController()
+              } catch (_: Throwable) {}
+            }
             applyResizeModeToPlayerView(
               view = view,
               mode = activeResizeMode,
@@ -2484,6 +2624,13 @@ fun NativeTvExoPlayer(
           .align(Alignment.BottomEnd)
           .padding(horizontal = 14.dp, vertical = if (isControllerVisible) 66.dp else 20.dp)
       ) {
+        val nextEpPlayFocusRequester = remember { FocusRequester() }
+        LaunchedEffect(showNextEpisodeCountdown, showGearSettingsMenu) {
+          if (showNextEpisodeCountdown && !showGearSettingsMenu) {
+            delay(80L)
+            requestFocusSafely(nextEpPlayFocusRequester)
+          }
+        }
         CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
           Surface(
             color = AppColors.Surface,
@@ -2491,6 +2638,7 @@ fun NativeTvExoPlayer(
             border = BorderStroke(1.dp, AppColors.Accent),
             modifier = Modifier
               .widthIn(min = 270.dp, max = 370.dp)
+              .focusGroup()
               .testTag("exo_next_episode_countdown_card")
           ) {
             Column(
@@ -2546,7 +2694,9 @@ fun NativeTvExoPlayer(
                     showNextEpisodeCountdown = false
                     onPlayNextEpisode()
                   },
-                  modifier = Modifier.weight(1f),
+                  modifier = Modifier
+                    .weight(1f)
+                    .focusRequester(nextEpPlayFocusRequester),
                   testTag = "btn_play_next_episode_now"
                 )
 
@@ -2593,13 +2743,19 @@ fun NativeTvExoPlayer(
           overflow = TextOverflow.Ellipsis
         )
         Spacer(modifier = Modifier.height(16.dp))
+        val fallbackBtnInteraction = remember { MutableInteractionSource() }
+        val isFallbackBtnFocused by fallbackBtnInteraction.collectIsFocusedAsState()
         Button(
           onClick = onFallbackToWebPlayer,
+          interactionSource = fallbackBtnInteraction,
           colors = ButtonDefaults.buttonColors(
-            containerColor = CinemaSurface,
+            containerColor = if (isFallbackBtnFocused) AppColors.SurfaceAlt else CinemaSurface,
             contentColor = Color.White
           ),
-          border = BorderStroke(1.dp, CinemaBorder),
+          border = BorderStroke(
+            width = if (isFallbackBtnFocused) 2.5.dp else 1.dp,
+            color = if (isFallbackBtnFocused) AppColors.AccentFocus else CinemaBorder
+          ),
           shape = RoundedCornerShape(50),
           contentPadding = PaddingValues(horizontal = 16.dp, vertical = 9.dp),
           modifier = Modifier.heightIn(min = 44.dp)
@@ -2851,6 +3007,10 @@ fun NativeTvExoPlayer(
                   )
 
                   if (showBottomVolumePopover) {
+                    LaunchedEffect(showBottomVolumePopover) {
+                      delay(60L)
+                      requestFocusSafely(volumeSliderFocusRequester)
+                    }
                     Popup(
                       popupPositionProvider = volumePopoverPositionProvider,
                       onDismissRequest = { showBottomVolumePopover = false },
@@ -2877,6 +3037,13 @@ fun NativeTvExoPlayer(
                                 .heightIn(min = 40.dp)
                                 .clip(AppRadius.ButtonShape)
                                 .background(if (isVolumeSliderFocused) AppColors.SurfaceAlt else Color.Transparent)
+                                .then(
+                                  if (isVolumeSliderFocused) {
+                                    Modifier.border(2.dp, AppColors.AccentFocus, AppRadius.ButtonShape)
+                                  } else {
+                                    Modifier
+                                  }
+                                )
                                 .onPreviewKeyEvent { keyEvent ->
                                   if (keyEvent.nativeKeyEvent.action == android.view.KeyEvent.ACTION_DOWN) {
                                     when (keyEvent.key) {
@@ -2897,6 +3064,7 @@ fun NativeTvExoPlayer(
                                   }
                                   false
                                 }
+                                .focusRequester(volumeSliderFocusRequester)
                                 .focusable(interactionSource = volumeSliderInteraction)
                                 .testTag("slider_player_top_volume_focus_box")
                             ) {
@@ -2914,6 +3082,7 @@ fun NativeTvExoPlayer(
                                 ),
                                 modifier = Modifier
                                   .fillMaxWidth()
+                                  .focusProperties { canFocus = false }
                                   .testTag("slider_player_top_volume")
                               )
                             }
@@ -3037,17 +3206,15 @@ fun NativeTvExoPlayer(
     // IN-PLAYER COMPACT SIDE DRAWER (السيرفرات والإعدادات ⚙️ — 4 منظمة في درج جانبي)
     // =========================================================================
     if (showGearSettingsMenu) {
-      LaunchedEffect(showGearSettingsMenu) {
-        delay(80L)
-        try {
-          gearMenuFirstItemFocusRequester.requestFocus()
-        } catch (_: Throwable) {}
-      }
-      Box(
+      TvOverlayFocusTrap(
+        initialFocusRequester = gearMenuFirstItemFocusRequester,
+        fallbackFocusRequester = gearMenuCloseFocusRequester,
         modifier = Modifier
           .fillMaxSize()
           .background(AppColors.Scrim)
-          .clickable { showGearSettingsMenu = false },
+          .pointerInput(Unit) {
+            detectTapGestures(onTap = { showGearSettingsMenu = false })
+          },
         contentAlignment = Alignment.CenterEnd
       ) {
         CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
@@ -3059,7 +3226,9 @@ fun NativeTvExoPlayer(
               .widthIn(min = 320.dp, max = 360.dp)
               .fillMaxWidth(0.88f)
               .padding(vertical = 6.dp)
-              .clickable(enabled = false) {}
+              .pointerInput(Unit) {
+                detectTapGestures(onTap = {})
+              }
               .testTag("exo_gear_settings_sheet")
           ) {
             Column(
@@ -3106,6 +3275,7 @@ fun NativeTvExoPlayer(
                   icon = AppIcons.Close,
                   contentDescription = "إغلاق",
                   onClick = { showGearSettingsMenu = false },
+                  modifier = Modifier.focusRequester(gearMenuCloseFocusRequester),
                   testTag = "btn_close_exo_gear_menu"
                 )
               }
@@ -3150,7 +3320,6 @@ fun NativeTvExoPlayer(
                       modifier = Modifier
                         .weight(1f)
                         .heightIn(min = 38.dp)
-                        .focusable(interactionSource = srvSheetInteraction)
                     ) {
                       Row(
                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 7.dp),
@@ -3192,7 +3361,6 @@ fun NativeTvExoPlayer(
                     modifier = Modifier
                       .weight(1f)
                       .heightIn(min = 38.dp)
-                      .focusable(interactionSource = webBtnInteraction)
                       .testTag("close_exo_player_button")
                   ) {
                     Row(
@@ -3359,11 +3527,17 @@ fun NativeTvExoPlayer(
                   )
                   quickColors.forEach { (argb, label) ->
                     val isSelected = subtitleStyle.textColorArgb == argb
+                    val colorInteraction = remember { MutableInteractionSource() }
+                    val isColorFocused by colorInteraction.collectIsFocusedAsState()
                     Surface(
                       onClick = { onUpdateSubtitleStyle(subtitleStyle.copy(textColorArgb = argb)) },
-                      color = if (isSelected) AppColors.AccentSubtle else AppColors.Surface,
+                      interactionSource = colorInteraction,
+                      color = if (isColorFocused || isSelected) AppColors.AccentSubtle else AppColors.Surface,
                       shape = AppRadius.ButtonShape,
-                      border = BorderStroke(1.dp, if (isSelected) Color(argb) else AppColors.Border),
+                      border = BorderStroke(
+                        width = if (isColorFocused) 2.dp else 1.dp,
+                        color = if (isColorFocused) AppColors.AccentFocus else if (isSelected) Color(argb) else AppColors.Border
+                      ),
                       modifier = Modifier.heightIn(min = 32.dp)
                     ) {
                       Row(
@@ -3390,18 +3564,24 @@ fun NativeTvExoPlayer(
                   val quickSizes = listOf(20f to "20", 28f to "28", 36f to "36", 48f to "48")
                   quickSizes.forEach { (sz, lbl) ->
                     val isSelected = subtitleStyle.fontSizeSp.toInt() == sz.toInt()
+                    val sizeInteraction = remember { MutableInteractionSource() }
+                    val isSizeFocused by sizeInteraction.collectIsFocusedAsState()
                     Surface(
                       onClick = { onUpdateSubtitleStyle(subtitleStyle.copy(fontSizeSp = sz)) },
-                      color = if (isSelected) AppColors.AccentSubtle else AppColors.Surface,
+                      interactionSource = sizeInteraction,
+                      color = if (isSizeFocused || isSelected) AppColors.AccentSubtle else AppColors.Surface,
                       shape = AppRadius.ButtonShape,
-                      border = BorderStroke(1.dp, if (isSelected) AppColors.Accent else AppColors.Border),
+                      border = BorderStroke(
+                        width = if (isSizeFocused) 2.dp else 1.dp,
+                        color = if (isSizeFocused) AppColors.AccentFocus else if (isSelected) AppColors.Accent else AppColors.Border
+                      ),
                       modifier = Modifier
                         .heightIn(min = 32.dp)
                         .testTag("exo_gear_sub_size_${sz.toInt()}")
                     ) {
                       Text(
                         text = lbl,
-                        color = if (isSelected) AppColors.Accent else AppColors.TextPrimary,
+                        color = if (isSizeFocused || isSelected) AppColors.Accent else AppColors.TextPrimary,
                         fontSize = 11.5.sp,
                         fontWeight = FontWeight.Bold,
                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)
@@ -3579,7 +3759,6 @@ fun NativeTvExoPlayer(
                       modifier = Modifier
                         .weight(1f)
                         .heightIn(min = 38.dp)
-                        .focusable(interactionSource = favBtnInteraction)
                         .testTag("exo_gear_favorite_button")
                     ) {
                       Row(
@@ -3623,7 +3802,6 @@ fun NativeTvExoPlayer(
                       modifier = Modifier
                         .weight(1f)
                         .heightIn(min = 38.dp)
-                        .focusable(interactionSource = epBtnInteraction)
                     ) {
                       Row(
                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 7.dp),
@@ -3743,11 +3921,17 @@ fun NativeTvExoPlayer(
                   modifier = Modifier.fillMaxWidth(),
                   horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
+                  val autoNextBtnInteraction = remember { MutableInteractionSource() }
+                  val isAutoNextBtnFocused by autoNextBtnInteraction.collectIsFocusedAsState()
                   Surface(
                     onClick = { onToggleAutoPlayNext(!isAutoPlayNextEnabled) },
-                    color = if (isAutoPlayNextEnabled) AppColors.AccentSubtle else AppColors.Surface,
+                    interactionSource = autoNextBtnInteraction,
+                    color = if (isAutoNextBtnFocused || isAutoPlayNextEnabled) AppColors.AccentSubtle else AppColors.Surface,
                     shape = AppRadius.ButtonShape,
-                    border = BorderStroke(1.dp, if (isAutoPlayNextEnabled) AppColors.Accent else AppColors.Border),
+                    border = BorderStroke(
+                      width = if (isAutoNextBtnFocused) 2.dp else 1.dp,
+                      color = if (isAutoNextBtnFocused) AppColors.AccentFocus else if (isAutoPlayNextEnabled) AppColors.Accent else AppColors.Border
+                    ),
                     modifier = Modifier
                       .weight(1f)
                       .heightIn(min = 36.dp)
@@ -3760,7 +3944,7 @@ fun NativeTvExoPlayer(
                     ) {
                       Text(
                         text = if (isAutoPlayNextEnabled) "التالية تلقائياً: مفعّل" else "التالية تلقائياً: متوقف",
-                        color = if (isAutoPlayNextEnabled) AppColors.Accent else AppColors.TextSecondary,
+                        color = if (isAutoNextBtnFocused || isAutoPlayNextEnabled) AppColors.Accent else AppColors.TextSecondary,
                         fontSize = 11.5.sp,
                         fontWeight = FontWeight.Bold,
                         maxLines = 1
@@ -3784,7 +3968,6 @@ fun NativeTvExoPlayer(
                     ),
                     modifier = Modifier
                       .heightIn(min = 36.dp)
-                      .focusable(interactionSource = diagBtnInteraction)
                       .testTag("exo_gear_diagnostics_button")
                   ) {
                     Row(
@@ -3815,26 +3998,11 @@ fun NativeTvExoPlayer(
       }
     }
     // =========================================================================
-    // CROSS-SOURCE RESUME PLAYBACK OVERLAY (D-Pad / TV Remote Friendly)
+    // CROSS-SOURCE RESUME PLAYBACK OVERLAY (D-Pad / TV Remote Friendly + 10s Auto-Resume)
     // =========================================================================
-    if (showResumePrompt && savedResumePositionMs > 15_000L) {
-      LaunchedEffect(showResumePrompt) {
-        delay(120L)
-        try {
-          resumeButtonFocusRequester.requestFocus()
-        } catch (_: Throwable) {}
-      }
-
+    if (isResumeDialogVisible) {
       val formattedTime = remember(effectiveResumePositionMs) {
-        val totalSec = (effectiveResumePositionMs / 1000L).coerceAtLeast(0L)
-        val hours = totalSec / 3600L
-        val mins = (totalSec % 3600L) / 60L
-        val secs = totalSec % 60L
-        if (hours > 0L) {
-          String.format("%02d:%02d:%02d", hours, mins, secs)
-        } else {
-          String.format("%02d:%02d", mins, secs)
-        }
+        formatPlaybackTimestampMs(effectiveResumePositionMs)
       }
 
       val resumeInteraction = remember { MutableInteractionSource() }
@@ -3842,10 +4010,15 @@ fun NativeTvExoPlayer(
       val startOverInteraction = remember { MutableInteractionSource() }
       val isStartOverFocused by startOverInteraction.collectIsFocusedAsState()
 
-      Box(
+      TvOverlayFocusTrap(
+        initialFocusRequester = resumeButtonFocusRequester,
+        fallbackFocusRequester = resumeButtonFocusRequester,
         modifier = Modifier
           .fillMaxSize()
-          .background(Color.Black.copy(alpha = 0.82f)),
+          .background(Color.Black.copy(alpha = 0.82f))
+          .pointerInput(Unit) {
+            detectTapGestures(onTap = {})
+          },
         contentAlignment = Alignment.Center
       ) {
         CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
@@ -3899,36 +4072,26 @@ fun NativeTvExoPlayer(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
               ) {
-                // Auto-focused primary Resume button
+                // Auto-focused primary Resume button with live 10s countdown
                 Surface(
-                  onClick = {
-                    showResumePrompt = false
-                    pendingResumeSeekMs = effectiveResumePositionMs
-                    lastKnownGoodPositionMs = effectiveResumePositionMs
-                    try {
-                      if (player.playbackState == Player.STATE_READY || player.playbackState == Player.STATE_BUFFERING) {
-                        player.seekTo(effectiveResumePositionMs)
-                        if (player.playbackState == Player.STATE_READY) {
-                          pendingResumeSeekMs = 0L
-                        }
-                      }
-                      player.playWhenReady = true
-                      player.play()
-                    } catch (_: Throwable) {}
-                    AppDiagnosticsLogger.log("Resume", "User resumed playback at $formattedTime ($contentKey)")
-                  },
+                  onClick = { triggerResumeFromSavedPosition(isAuto = false) },
                   interactionSource = resumeInteraction,
                   color = if (isResumeFocused) CinemaAccent else CinemaSuccess,
                   shape = RoundedCornerShape(10.dp),
                   border = BorderStroke(
-                    width = if (isResumeFocused) 2.5.dp else 1.dp,
+                    width = if (isResumeFocused) 3.dp else 1.5.dp,
                     color = if (isResumeFocused) Color.White else CinemaSuccess
                   ),
                   modifier = Modifier
                     .weight(1f)
                     .heightIn(min = 50.dp)
                     .focusRequester(resumeButtonFocusRequester)
-                    .focusable(interactionSource = resumeInteraction)
+                    .focusProperties {
+                      up = resumeButtonFocusRequester
+                      down = resumeButtonFocusRequester
+                      left = startOverButtonFocusRequester
+                      right = resumeButtonFocusRequester
+                    }
                     .testTag("btn_resume_playback")
                 ) {
                   Row(
@@ -3944,7 +4107,7 @@ fun NativeTvExoPlayer(
                     )
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(
-                      text = "استكمال",
+                      text = formatResumeCountdownButtonLabel(resumeCountdownSeconds),
                       color = Color.Black,
                       fontSize = 15.sp,
                       fontWeight = FontWeight.ExtraBold,
@@ -3956,29 +4119,24 @@ fun NativeTvExoPlayer(
 
                 // Secondary Start Over button
                 Surface(
-                  onClick = {
-                    showResumePrompt = false
-                    pendingResumeSeekMs = 0L
-                    lastKnownGoodPositionMs = 0L
-                    latestOnClearPlaybackProgress()
-                    try {
-                      player.seekTo(0L)
-                      player.playWhenReady = true
-                      player.play()
-                    } catch (_: Throwable) {}
-                    AppDiagnosticsLogger.log("Resume", "User chose Start Over ($contentKey)")
-                  },
+                  onClick = { triggerStartOverFromBeginning() },
                   interactionSource = startOverInteraction,
                   color = if (isStartOverFocused) ClipboxWhite else CinemaSurfaceVariant,
                   shape = RoundedCornerShape(10.dp),
                   border = BorderStroke(
-                    width = if (isStartOverFocused) 2.5.dp else 1.dp,
+                    width = if (isStartOverFocused) 3.dp else 1.dp,
                     color = if (isStartOverFocused) CinemaAccent else CinemaBorder
                   ),
                   modifier = Modifier
                     .weight(1f)
                     .heightIn(min = 50.dp)
-                    .focusable(interactionSource = startOverInteraction)
+                    .focusRequester(startOverButtonFocusRequester)
+                    .focusProperties {
+                      up = startOverButtonFocusRequester
+                      down = startOverButtonFocusRequester
+                      left = startOverButtonFocusRequester
+                      right = resumeButtonFocusRequester
+                    }
                     .testTag("btn_start_over_playback")
                 ) {
                   Row(
@@ -4117,7 +4275,6 @@ private fun PlayerCompactSquareBtn(
     ),
     modifier = Modifier
       .size(38.dp)
-      .focusable(interactionSource = interactionSource)
       .testTag(testTag)
   ) {
     Box(contentAlignment = Alignment.Center) {

@@ -27,6 +27,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
@@ -98,9 +99,16 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
@@ -129,6 +137,7 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.viewmodel.compose.viewModel
 import kotlin.math.abs
 import kotlin.math.roundToInt
+import kotlinx.coroutines.delay
 import com.example.data.AppDiagnosticsLogger
 import com.example.data.AppDisplayMode
 import com.example.data.SearchAndSubtitlesService
@@ -4971,7 +4980,32 @@ fun MainScreen(
             rootLayout.addView(fsContainer)
             rootLayout
           },
-          update = { _ -> },
+          update = { _ ->
+            val blockWebFocus = showSettingsDialog ||
+              showAccountDialog ||
+              showDiagnosticsDialog ||
+              showUpdateDialog ||
+              showDisplayModeDialog ||
+              showFavoritesDialog ||
+              showHistoryDialog ||
+              showGuideDialog ||
+              showSubtitlesDialog ||
+              showQualityDialog ||
+              prePlayQualitySheet != null ||
+              showAdBlockDialog ||
+              isWatchSidePanelOpen ||
+              showWebGearSettingsSheet ||
+              showWebVolumePopover
+            webViewRef?.let { wv ->
+              wv.descendantFocusability = if (blockWebFocus) {
+                ViewGroup.FOCUS_BLOCK_DESCENDANTS
+              } else {
+                ViewGroup.FOCUS_AFTER_DESCENDANTS
+              }
+              wv.isFocusable = !blockWebFocus
+              wv.isFocusableInTouchMode = !blockWebFocus
+            }
+          },
           modifier = Modifier.fillMaxSize()
         )
         }
@@ -5458,6 +5492,13 @@ fun MainScreen(
             )
 
             if (showWebVolumePopover) {
+              val webVolumeSliderFocusRequester = remember { FocusRequester() }
+              val webVolumeSliderInteraction = remember { MutableInteractionSource() }
+              val isWebVolumeSliderFocused by webVolumeSliderInteraction.collectIsFocusedAsState()
+              LaunchedEffect(showWebVolumePopover) {
+                delay(60L)
+                requestFocusSafely(webVolumeSliderFocusRequester)
+              }
               Popup(
                 popupPositionProvider = volumePopoverPositionProvider,
                 onDismissRequest = { showWebVolumePopover = false },
@@ -5477,24 +5518,69 @@ fun MainScreen(
                       verticalAlignment = Alignment.CenterVertically,
                       horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                      Slider(
-                        value = audioBoostPercent.toFloat().coerceIn(0f, 400f),
-                        onValueChange = { raw ->
-                          webControlsAutoHideNonce += 1
-                          val stepped = ((raw / 5f).roundToInt() * 5).coerceIn(0, 400)
-                          repository.setAudioBoostPercent(stepped)
-                          applyWebViewAudioBoost(stepped)
-                        },
-                        valueRange = 0f..400f,
-                        colors = SliderDefaults.colors(
-                          thumbColor = if (isMutedNow) AppColors.Danger else AppColors.Accent,
-                          activeTrackColor = if (isMutedNow) AppColors.Danger else AppColors.Accent,
-                          inactiveTrackColor = AppColors.Border
-                        ),
+                      Box(
+                        contentAlignment = Alignment.Center,
                         modifier = Modifier
                           .weight(1f)
-                          .testTag("slider_webview_volume_popover")
-                      )
+                          .heightIn(min = 40.dp)
+                          .clip(AppRadius.ButtonShape)
+                          .background(if (isWebVolumeSliderFocused) AppColors.SurfaceAlt else Color.Transparent)
+                          .then(
+                            if (isWebVolumeSliderFocused) {
+                              Modifier.border(2.dp, AppColors.AccentFocus, AppRadius.ButtonShape)
+                            } else {
+                              Modifier
+                            }
+                          )
+                          .onPreviewKeyEvent { keyEvent ->
+                            if (keyEvent.type == KeyEventType.KeyDown) {
+                              when (keyEvent.key) {
+                                Key.DirectionLeft -> {
+                                  webControlsAutoHideNonce += 1
+                                  val next = (audioBoostPercent - 5).coerceIn(0, 400)
+                                  repository.setAudioBoostPercent(next)
+                                  applyWebViewAudioBoost(next)
+                                  return@onPreviewKeyEvent true
+                                }
+                                Key.DirectionRight -> {
+                                  webControlsAutoHideNonce += 1
+                                  val next = (audioBoostPercent + 5).coerceIn(0, 400)
+                                  repository.setAudioBoostPercent(next)
+                                  applyWebViewAudioBoost(next)
+                                  return@onPreviewKeyEvent true
+                                }
+                                Key.Back -> {
+                                  showWebVolumePopover = false
+                                  return@onPreviewKeyEvent true
+                                }
+                                else -> Unit
+                              }
+                            }
+                            false
+                          }
+                          .focusRequester(webVolumeSliderFocusRequester)
+                          .focusable(interactionSource = webVolumeSliderInteraction)
+                      ) {
+                        Slider(
+                          value = audioBoostPercent.toFloat().coerceIn(0f, 400f),
+                          onValueChange = { raw ->
+                            webControlsAutoHideNonce += 1
+                            val stepped = ((raw / 5f).roundToInt() * 5).coerceIn(0, 400)
+                            repository.setAudioBoostPercent(stepped)
+                            applyWebViewAudioBoost(stepped)
+                          },
+                          valueRange = 0f..400f,
+                          colors = SliderDefaults.colors(
+                            thumbColor = if (isMutedNow) AppColors.Danger else AppColors.Accent,
+                            activeTrackColor = if (isMutedNow) AppColors.Danger else AppColors.Accent,
+                            inactiveTrackColor = AppColors.Border
+                          ),
+                          modifier = Modifier
+                            .fillMaxWidth()
+                            .focusProperties { canFocus = false }
+                            .testTag("slider_webview_volume_popover")
+                        )
+                      }
 
                       Text(
                         text = "${audioBoostPercent}%".toWesternDigits(),
@@ -5592,9 +5678,11 @@ fun MainScreen(
                         modifier = Modifier
                           .background(AppColors.ToolbarButtonBg, AppRadius.PillShape)
                           .border(1.dp, AppColors.Border, AppRadius.PillShape)
-                          .clickable {
-                            isWebPlayerControlsVisible = !isWebPlayerControlsVisible
-                            webControlsAutoHideNonce += 1
+                          .pointerInput(Unit) {
+                            detectTapGestures(onTap = {
+                              isWebPlayerControlsVisible = !isWebPlayerControlsVisible
+                              webControlsAutoHideNonce += 1
+                            })
                           }
                           .padding(horizontal = 10.dp, vertical = 5.dp)
                           .testTag("webview_top_left_episode_title_container")
@@ -5777,6 +5865,8 @@ fun MainScreen(
                   fontWeight = FontWeight.Bold
                 )
                 if (seriesStructure.watchServers.size > 1) {
+                  val nextSrvBannerInteraction = remember { MutableInteractionSource() }
+                  val isNextSrvBannerFocused by nextSrvBannerInteraction.collectIsFocusedAsState()
                   Surface(
                     onClick = {
                       handleServerFailureAndAdvance(
@@ -5785,8 +5875,10 @@ fun MainScreen(
                         detail = "Manual next server click"
                       )
                     },
+                    interactionSource = nextSrvBannerInteraction,
                     color = AppColors.Accent,
                     shape = AppRadius.ButtonShape,
+                    border = if (isNextSrvBannerFocused) BorderStroke(2.dp, Color.White) else null,
                     modifier = Modifier.testTag("btn_webview_status_next_server")
                   ) {
                     Text(
@@ -5899,76 +5991,42 @@ fun MainScreen(
                     horizontalArrangement = Arrangement.SpaceEvenly
                   ) {
                     // Play / Pause button
-                    Surface(
+                    WebPlayerFocusSquareBtn(
+                      icon = if (isWebVideoPaused) Icons.Default.PlayArrow else Icons.Default.Pause,
+                      contentDescription = if (isWebVideoPaused) "تشغيل" else "إيقاف مؤقت",
+                      isPrimaryAccent = true,
                       onClick = {
                         webControlsAutoHideNonce += 1
                         isWebVideoPaused = !isWebVideoPaused
                         evaluateOnWebViewVideo("if (v.paused) { v.play(); } else { v.pause(); }")
                       },
-                      color = AppColors.Accent,
-                      shape = AppRadius.ButtonShape,
-                      modifier = Modifier
-                        .size(48.dp)
-                        .testTag("btn_webview_play_pause")
-                    ) {
-                      Box(contentAlignment = Alignment.Center) {
-                        Icon(
-                          imageVector = if (isWebVideoPaused) Icons.Default.PlayArrow else Icons.Default.Pause,
-                          contentDescription = if (isWebVideoPaused) "تشغيل" else "إيقاف مؤقت",
-                          tint = Color.Black,
-                          modifier = Modifier.size(22.dp)
-                        )
-                      }
-                    }
+                      testTag = "btn_webview_play_pause"
+                    )
 
                     // -10s button
-                    Surface(
+                    WebPlayerFocusSquareBtn(
+                      icon = Icons.Default.Replay10,
+                      contentDescription = "رجوع 10 ثواني",
                       onClick = {
                         webControlsAutoHideNonce += 1
                         webVideoCurrentTimeMs = (webVideoCurrentTimeMs - 10_000L).coerceAtLeast(0L)
                         evaluateOnWebViewVideo("v.currentTime = Math.max(0, (v.currentTime || 0) - 10);")
                       },
-                      color = AppColors.SurfaceAlt,
-                      shape = AppRadius.ButtonShape,
-                      border = BorderStroke(1.dp, AppColors.Border),
-                      modifier = Modifier
-                        .size(48.dp)
-                        .testTag("btn_webview_rewind_10s")
-                    ) {
-                      Box(contentAlignment = Alignment.Center) {
-                        Icon(
-                          imageVector = Icons.Default.Replay10,
-                          contentDescription = "رجوع 10 ثواني",
-                          tint = AppColors.TextPrimary,
-                          modifier = Modifier.size(20.dp)
-                        )
-                      }
-                    }
+                      testTag = "btn_webview_rewind_10s"
+                    )
 
                     // +10s button
-                    Surface(
+                    WebPlayerFocusSquareBtn(
+                      icon = Icons.Default.Forward10,
+                      contentDescription = "تقديم 10 ثواني",
                       onClick = {
                         webControlsAutoHideNonce += 1
                         val maxDur = if (webVideoDurationMs > 0L) webVideoDurationMs else Long.MAX_VALUE
                         webVideoCurrentTimeMs = (webVideoCurrentTimeMs + 10_000L).coerceAtMost(maxDur)
                         evaluateOnWebViewVideo("v.currentTime = Math.min(v.duration || 999999, (v.currentTime || 0) + 10);")
                       },
-                      color = AppColors.SurfaceAlt,
-                      shape = AppRadius.ButtonShape,
-                      border = BorderStroke(1.dp, AppColors.Border),
-                      modifier = Modifier
-                        .size(48.dp)
-                        .testTag("btn_webview_forward_10s")
-                    ) {
-                      Box(contentAlignment = Alignment.Center) {
-                        Icon(
-                          imageVector = Icons.Default.Forward10,
-                          contentDescription = "تقديم 10 ثواني",
-                          tint = AppColors.TextPrimary,
-                          modifier = Modifier.size(20.dp)
-                        )
-                      }
-                    }
+                      testTag = "btn_webview_forward_10s"
+                    )
 
                     // Subtitles CC button right next to Speaker/Volume button
                     PlayerToolbarCapsuleButton(
@@ -5999,28 +6057,17 @@ fun MainScreen(
                     }
 
                     // Settings Gear (⚙️) button opening the unified settings sheet
-                    Surface(
+                    WebPlayerFocusSquareBtn(
+                      icon = Icons.Default.Settings,
+                      contentDescription = "إعدادات المشغل والسيرفرات",
+                      isAccentBorder = true,
                       onClick = {
                         webControlsAutoHideNonce += 1
                         showWebVolumePopover = false
                         showWebGearSettingsSheet = true
                       },
-                      color = AppColors.SurfaceAlt,
-                      shape = AppRadius.ButtonShape,
-                      border = BorderStroke(1.dp, AppColors.Accent),
-                      modifier = Modifier
-                        .size(48.dp)
-                        .testTag("btn_webview_bottom_settings_gear")
-                    ) {
-                      Box(contentAlignment = Alignment.Center) {
-                        Icon(
-                          imageVector = Icons.Default.Settings,
-                          contentDescription = "إعدادات المشغل والسيرفرات",
-                          tint = AppColors.Accent,
-                          modifier = Modifier.size(21.dp)
-                        )
-                      }
-                    }
+                      testTag = "btn_webview_bottom_settings_gear"
+                    )
                   }
                 }
               } else {
@@ -6032,76 +6079,42 @@ fun MainScreen(
                   horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                   // Play / Pause button
-                  Surface(
+                  WebPlayerFocusSquareBtn(
+                    icon = if (isWebVideoPaused) Icons.Default.PlayArrow else Icons.Default.Pause,
+                    contentDescription = if (isWebVideoPaused) "تشغيل" else "إيقاف مؤقت",
+                    isPrimaryAccent = true,
                     onClick = {
                       webControlsAutoHideNonce += 1
                       isWebVideoPaused = !isWebVideoPaused
                       evaluateOnWebViewVideo("if (v.paused) { v.play(); } else { v.pause(); }")
                     },
-                    color = AppColors.Accent,
-                    shape = AppRadius.ButtonShape,
-                    modifier = Modifier
-                      .size(48.dp)
-                      .testTag("btn_webview_play_pause")
-                  ) {
-                    Box(contentAlignment = Alignment.Center) {
-                      Icon(
-                        imageVector = if (isWebVideoPaused) Icons.Default.PlayArrow else Icons.Default.Pause,
-                        contentDescription = if (isWebVideoPaused) "تشغيل" else "إيقاف مؤقت",
-                        tint = Color.Black,
-                        modifier = Modifier.size(22.dp)
-                      )
-                    }
-                  }
+                    testTag = "btn_webview_play_pause"
+                  )
 
                   // -10s button
-                  Surface(
+                  WebPlayerFocusSquareBtn(
+                    icon = Icons.Default.Replay10,
+                    contentDescription = "رجوع 10 ثواني",
                     onClick = {
                       webControlsAutoHideNonce += 1
                       webVideoCurrentTimeMs = (webVideoCurrentTimeMs - 10_000L).coerceAtLeast(0L)
                       evaluateOnWebViewVideo("v.currentTime = Math.max(0, (v.currentTime || 0) - 10);")
                     },
-                    color = AppColors.SurfaceAlt,
-                    shape = AppRadius.ButtonShape,
-                    border = BorderStroke(1.dp, AppColors.Border),
-                    modifier = Modifier
-                      .size(48.dp)
-                      .testTag("btn_webview_rewind_10s")
-                  ) {
-                    Box(contentAlignment = Alignment.Center) {
-                      Icon(
-                        imageVector = Icons.Default.Replay10,
-                        contentDescription = "رجوع 10 ثواني",
-                        tint = AppColors.TextPrimary,
-                        modifier = Modifier.size(20.dp)
-                      )
-                    }
-                  }
+                    testTag = "btn_webview_rewind_10s"
+                  )
 
                   // +10s button
-                  Surface(
+                  WebPlayerFocusSquareBtn(
+                    icon = Icons.Default.Forward10,
+                    contentDescription = "تقديم 10 ثواني",
                     onClick = {
                       webControlsAutoHideNonce += 1
                       val maxDur = if (webVideoDurationMs > 0L) webVideoDurationMs else Long.MAX_VALUE
                       webVideoCurrentTimeMs = (webVideoCurrentTimeMs + 10_000L).coerceAtMost(maxDur)
                       evaluateOnWebViewVideo("v.currentTime = Math.min(v.duration || 999999, (v.currentTime || 0) + 10);")
                     },
-                    color = AppColors.SurfaceAlt,
-                    shape = AppRadius.ButtonShape,
-                    border = BorderStroke(1.dp, AppColors.Border),
-                    modifier = Modifier
-                      .size(48.dp)
-                      .testTag("btn_webview_forward_10s")
-                  ) {
-                    Box(contentAlignment = Alignment.Center) {
-                      Icon(
-                        imageVector = Icons.Default.Forward10,
-                        contentDescription = "تقديم 10 ثواني",
-                        tint = AppColors.TextPrimary,
-                        modifier = Modifier.size(20.dp)
-                      )
-                    }
-                  }
+                    testTag = "btn_webview_forward_10s"
+                  )
 
                   // Live Seekbar flanked by single-line non-wrapping timestamps
                   Row(
@@ -6177,28 +6190,17 @@ fun MainScreen(
                   }
 
                   // Settings Gear (⚙️) button opening the unified settings sheet
-                  Surface(
+                  WebPlayerFocusSquareBtn(
+                    icon = Icons.Default.Settings,
+                    contentDescription = "إعدادات المشغل والسيرفرات",
+                    isAccentBorder = true,
                     onClick = {
                       webControlsAutoHideNonce += 1
                       showWebVolumePopover = false
                       showWebGearSettingsSheet = true
                     },
-                    color = AppColors.SurfaceAlt,
-                    shape = AppRadius.ButtonShape,
-                    border = BorderStroke(1.dp, AppColors.Accent),
-                    modifier = Modifier
-                      .size(48.dp)
-                      .testTag("btn_webview_bottom_settings_gear")
-                  ) {
-                    Box(contentAlignment = Alignment.Center) {
-                      Icon(
-                        imageVector = Icons.Default.Settings,
-                        contentDescription = "إعدادات المشغل والسيرفرات",
-                        tint = AppColors.Accent,
-                        modifier = Modifier.size(21.dp)
-                      )
-                    }
-                  }
+                    testTag = "btn_webview_bottom_settings_gear"
+                  )
                 }
               }
             }
@@ -6233,6 +6235,8 @@ fun MainScreen(
                       verticalAlignment = Alignment.CenterVertically,
                       horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
+                      val switchSrvInteraction = remember { MutableInteractionSource() }
+                      val isSwitchSrvFocused by switchSrvInteraction.collectIsFocusedAsState()
                       Surface(
                         onClick = {
                           showWebVolumePopover = false
@@ -6252,8 +6256,10 @@ fun MainScreen(
                             SafeToast.show(context, "لا توجد سيرفرات بديلة متاحة حالياً")
                           }
                         },
+                        interactionSource = switchSrvInteraction,
                         color = AppColors.Accent,
                         shape = AppRadius.ButtonShape,
+                        border = if (isSwitchSrvFocused) BorderStroke(2.dp, Color.White) else null,
                         modifier = Modifier
                           .heightIn(min = 48.dp)
                           .testTag("btn_page_mode_switch_server")
@@ -6273,6 +6279,8 @@ fun MainScreen(
                         }
                       }
 
+                      val exitPageInteraction = remember { MutableInteractionSource() }
+                      val isExitPageFocused by exitPageInteraction.collectIsFocusedAsState()
                       Surface(
                         onClick = {
                           showWebVolumePopover = false
@@ -6282,9 +6290,13 @@ fun MainScreen(
                           hardDestroyWebView("Exit player from Page Mode")
                           isHomeActive = true
                         },
-                        color = AppColors.SurfaceAlt,
+                        interactionSource = exitPageInteraction,
+                        color = if (isExitPageFocused) AppColors.DangerSubtle else AppColors.SurfaceAlt,
                         shape = AppRadius.ButtonShape,
-                        border = BorderStroke(1.dp, AppColors.Danger.copy(alpha = 0.7f)),
+                        border = BorderStroke(
+                          width = if (isExitPageFocused) 2.dp else 1.dp,
+                          color = if (isExitPageFocused) AppColors.AccentFocus else AppColors.Danger.copy(alpha = 0.7f)
+                        ),
                         modifier = Modifier
                           .heightIn(min = 48.dp)
                           .testTag("btn_page_mode_exit_player")
@@ -6326,11 +6338,16 @@ fun MainScreen(
 
         // Compact Side Drawer (Servers & Settings) in WebView Mode (320dp-360dp right-aligned drawer, 4 compact sections)
         if (showWebGearSettingsSheet) {
-          Box(
+          val webGearCloseFocusRequester = remember { FocusRequester() }
+          TvOverlayFocusTrap(
+            initialFocusRequester = webGearCloseFocusRequester,
+            fallbackFocusRequester = webGearCloseFocusRequester,
             modifier = Modifier
               .fillMaxSize()
               .background(Color.Black.copy(alpha = 0.72f))
-              .clickable { showWebGearSettingsSheet = false },
+              .pointerInput(Unit) {
+                detectTapGestures(onTap = { showWebGearSettingsSheet = false })
+              },
             contentAlignment = Alignment.CenterEnd
           ) {
             CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
@@ -6342,7 +6359,9 @@ fun MainScreen(
                   .widthIn(min = 320.dp, max = 360.dp)
                   .fillMaxHeight()
                   .padding(vertical = 8.dp, horizontal = 8.dp)
-                  .clickable(enabled = false) {}
+                  .pointerInput(Unit) {
+                    detectTapGestures(onTap = {})
+                  }
                   .testTag("webview_gear_settings_sheet")
               ) {
                 Column(
@@ -6386,6 +6405,7 @@ fun MainScreen(
                       icon = AppIcons.Close,
                       contentDescription = "إغلاق",
                       onClick = { showWebGearSettingsSheet = false },
+                      modifier = Modifier.focusRequester(webGearCloseFocusRequester),
                       testTag = "btn_close_webview_gear_sheet"
                     )
                   }
@@ -6532,7 +6552,6 @@ fun MainScreen(
                               ),
                               modifier = Modifier
                                 .heightIn(min = 38.dp)
-                                .focusable(interactionSource = srvInteraction)
                                 .testTag("web_gear_srv_${srv.id}")
                             ) {
                               Box(
@@ -6552,6 +6571,8 @@ fun MainScreen(
                       }
 
                       // Compact Page Mode / Player Mode switch chip
+                      val pageModeToggleInteraction = remember { MutableInteractionSource() }
+                      val isPageModeToggleFocused by pageModeToggleInteraction.collectIsFocusedAsState()
                       Surface(
                         onClick = {
                           showWebGearSettingsSheet = false
@@ -6574,9 +6595,13 @@ fun MainScreen(
                             enterWebPageMode(reason = "Gear sheet toggle to Page Mode", noVideoDetected = false)
                           }
                         },
-                        color = if (isWebPageMode) AppColors.AccentSubtle else AppColors.SurfaceAlt,
+                        interactionSource = pageModeToggleInteraction,
+                        color = if (isPageModeToggleFocused || isWebPageMode) AppColors.AccentSubtle else AppColors.SurfaceAlt,
                         shape = AppRadius.ButtonShape,
-                        border = BorderStroke(1.dp, if (isWebPageMode) AppColors.Accent else AppColors.Border),
+                        border = BorderStroke(
+                          width = if (isPageModeToggleFocused) 2.dp else 1.dp,
+                          color = if (isPageModeToggleFocused) AppColors.AccentFocus else if (isWebPageMode) AppColors.Accent else AppColors.Border
+                        ),
                         modifier = Modifier
                           .fillMaxWidth()
                           .heightIn(min = 38.dp)
@@ -6691,14 +6716,20 @@ fun MainScreen(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                       ) {
+                        val subSheetInteraction = remember { MutableInteractionSource() }
+                        val isSubSheetFocused by subSheetInteraction.collectIsFocusedAsState()
                         Surface(
                           onClick = {
                             showWebGearSettingsSheet = false
                             showSubtitlesDialog = true
                           },
-                          color = AppColors.SurfaceAlt,
+                          interactionSource = subSheetInteraction,
+                          color = if (isSubSheetFocused) AppColors.AccentSubtle else AppColors.SurfaceAlt,
                           shape = AppRadius.ButtonShape,
-                          border = BorderStroke(1.dp, AppColors.Border),
+                          border = BorderStroke(
+                            width = if (isSubSheetFocused) 2.dp else 1.dp,
+                            color = if (isSubSheetFocused) AppColors.AccentFocus else AppColors.Border
+                          ),
                           modifier = Modifier
                             .weight(1f)
                             .heightIn(min = 38.dp)
@@ -6724,14 +6755,20 @@ fun MainScreen(
                           }
                         }
 
+                        val clearSubInteraction = remember { MutableInteractionSource() }
+                        val isClearSubFocused by clearSubInteraction.collectIsFocusedAsState()
                         Surface(
                           onClick = {
                             val nextVal = !clearSubtitleOnEpisodeChange
                             repository.setClearSubtitleOnEpisodeChangeEnabled(nextVal)
                           },
-                          color = if (clearSubtitleOnEpisodeChange) AppColors.AccentSubtle else AppColors.SurfaceAlt,
+                          interactionSource = clearSubInteraction,
+                          color = if (isClearSubFocused || clearSubtitleOnEpisodeChange) AppColors.AccentSubtle else AppColors.SurfaceAlt,
                           shape = AppRadius.ButtonShape,
-                          border = BorderStroke(1.dp, if (clearSubtitleOnEpisodeChange) AppColors.Accent else AppColors.Border),
+                          border = BorderStroke(
+                            width = if (isClearSubFocused) 2.dp else 1.dp,
+                            color = if (isClearSubFocused) AppColors.AccentFocus else if (clearSubtitleOnEpisodeChange) AppColors.Accent else AppColors.Border
+                          ),
                           modifier = Modifier
                             .heightIn(min = 38.dp)
                             .testTag("btn_toggle_clear_subtitle_on_episode_change")
@@ -6769,16 +6806,19 @@ fun MainScreen(
                       ) {
                         listOf(100, 150, 250, 400).forEach { preset ->
                           val isBoostSelected = audioBoostPercent == preset
+                          val webBoostInteraction = remember { MutableInteractionSource() }
+                          val isWebBoostFocused by webBoostInteraction.collectIsFocusedAsState()
                           Surface(
                             onClick = {
                               repository.setAudioBoostPercent(preset)
                               applyWebViewAudioBoost(preset)
                             },
-                            color = if (isBoostSelected) AppColors.AccentSubtle else AppColors.SurfaceAlt,
+                            interactionSource = webBoostInteraction,
+                            color = if (isWebBoostFocused || isBoostSelected) AppColors.AccentSubtle else AppColors.SurfaceAlt,
                             shape = AppRadius.ButtonShape,
                             border = BorderStroke(
-                              width = if (isBoostSelected) 2.dp else 1.dp,
-                              color = if (isBoostSelected) AppColors.Accent else AppColors.Border
+                              width = if (isWebBoostFocused || isBoostSelected) 2.dp else 1.dp,
+                              color = if (isWebBoostFocused) AppColors.AccentFocus else if (isBoostSelected) AppColors.Accent else AppColors.Border
                             ),
                             modifier = Modifier
                               .heightIn(min = 36.dp)
@@ -6790,7 +6830,7 @@ fun MainScreen(
                             ) {
                               Text(
                                 text = "${preset}%",
-                                color = if (isBoostSelected) AppColors.Accent else AppColors.TextPrimary,
+                                color = if (isWebBoostFocused || isBoostSelected) AppColors.Accent else AppColors.TextPrimary,
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.Bold
                               )
@@ -6809,16 +6849,19 @@ fun MainScreen(
                           TvPreferencesRepository.RESIZE_MODE_STRETCH to "تمديد"
                         ).forEach { (modeId, modeLabel) ->
                           val isModeSelected = webResizeNormalized == modeId
+                          val webModeInteraction = remember { MutableInteractionSource() }
+                          val isWebModeFocused by webModeInteraction.collectIsFocusedAsState()
                           Surface(
                             onClick = {
                               repository.setVideoResizeMode(modeId)
                               applyResizeModeToWebViewVideo(modeId)
                             },
-                            color = if (isModeSelected) AppColors.AccentSubtle else AppColors.SurfaceAlt,
+                            interactionSource = webModeInteraction,
+                            color = if (isWebModeFocused || isModeSelected) AppColors.AccentSubtle else AppColors.SurfaceAlt,
                             shape = AppRadius.ButtonShape,
                             border = BorderStroke(
-                              width = if (isModeSelected) 2.dp else 1.dp,
-                              color = if (isModeSelected) AppColors.Accent else AppColors.Border
+                              width = if (isWebModeFocused || isModeSelected) 2.dp else 1.dp,
+                              color = if (isWebModeFocused) AppColors.AccentFocus else if (isModeSelected) AppColors.Accent else AppColors.Border
                             ),
                             modifier = Modifier
                               .weight(1f)
@@ -6830,7 +6873,7 @@ fun MainScreen(
                             ) {
                               Text(
                                 text = modeLabel,
-                                color = if (isModeSelected) AppColors.Accent else AppColors.TextPrimary,
+                                color = if (isWebModeFocused || isModeSelected) AppColors.Accent else AppColors.TextPrimary,
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.Bold
                               )
@@ -6863,6 +6906,8 @@ fun MainScreen(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                       ) {
+                        val webFavInteraction = remember { MutableInteractionSource() }
+                        val isWebFavFocused by webFavInteraction.collectIsFocusedAsState()
                         Surface(
                           onClick = {
                             if (webFavTargetUrl.isNotBlank()) {
@@ -6899,9 +6944,13 @@ fun MainScreen(
                               }
                             }
                           },
-                          color = if (isWebMediaBookmarked) AppColors.AccentSubtle else AppColors.SurfaceAlt,
+                          interactionSource = webFavInteraction,
+                          color = if (isWebFavFocused || isWebMediaBookmarked) AppColors.AccentSubtle else AppColors.SurfaceAlt,
                           shape = AppRadius.ButtonShape,
-                          border = BorderStroke(1.dp, if (isWebMediaBookmarked) AppColors.Accent else AppColors.Border),
+                          border = BorderStroke(
+                            width = if (isWebFavFocused) 2.dp else 1.dp,
+                            color = if (isWebFavFocused) AppColors.AccentFocus else if (isWebMediaBookmarked) AppColors.Accent else AppColors.Border
+                          ),
                           modifier = Modifier
                             .weight(1f)
                             .heightIn(min = 38.dp)
@@ -6915,13 +6964,13 @@ fun MainScreen(
                             Icon(
                               imageVector = AppIcons.Bookmark,
                               contentDescription = if (isWebMediaBookmarked) "إزالة من المفضلة" else "إضافة إلى المفضلة",
-                              tint = if (isWebMediaBookmarked) AppColors.Accent else AppColors.TextSecondary,
+                              tint = if (isWebFavFocused || isWebMediaBookmarked) AppColors.Accent else AppColors.TextSecondary,
                               modifier = Modifier.size(16.dp)
                             )
                             Spacer(modifier = Modifier.width(6.dp))
                             Text(
                               text = if (isWebMediaBookmarked) "في المفضلة" else "إضافة للمفضلة",
-                              color = if (isWebMediaBookmarked) AppColors.Accent else AppColors.TextPrimary,
+                              color = if (isWebFavFocused || isWebMediaBookmarked) AppColors.Accent else AppColors.TextPrimary,
                               fontSize = 12.sp,
                               fontWeight = FontWeight.Bold,
                               maxLines = 1
@@ -6929,14 +6978,20 @@ fun MainScreen(
                           }
                         }
 
+                        val webEpSheetInteraction = remember { MutableInteractionSource() }
+                        val isWebEpSheetFocused by webEpSheetInteraction.collectIsFocusedAsState()
                         Surface(
                           onClick = {
                             showWebGearSettingsSheet = false
                             isWatchSidePanelOpen = true
                           },
-                          color = AppColors.SurfaceAlt,
+                          interactionSource = webEpSheetInteraction,
+                          color = if (isWebEpSheetFocused) AppColors.AccentSubtle else AppColors.SurfaceAlt,
                           shape = AppRadius.ButtonShape,
-                          border = BorderStroke(1.dp, AppColors.Border),
+                          border = BorderStroke(
+                            width = if (isWebEpSheetFocused) 2.dp else 1.dp,
+                            color = if (isWebEpSheetFocused) AppColors.AccentFocus else AppColors.Border
+                          ),
                           modifier = Modifier
                             .weight(1f)
                             .heightIn(min = 38.dp)
@@ -6955,7 +7010,7 @@ fun MainScreen(
                             Spacer(modifier = Modifier.width(6.dp))
                             Text(
                               text = "الحلقات والمواسم",
-                              color = AppColors.TextPrimary,
+                              color = if (isWebEpSheetFocused) AppColors.Accent else AppColors.TextPrimary,
                               fontSize = 12.sp,
                               fontWeight = FontWeight.Bold,
                               maxLines = 1
@@ -6965,6 +7020,8 @@ fun MainScreen(
                       }
 
                       // Toggle to show/hide top control bar in WebView mode
+                      val webBarToggleInteraction = remember { MutableInteractionSource() }
+                      val isWebBarToggleFocused by webBarToggleInteraction.collectIsFocusedAsState()
                       Surface(
                         onClick = {
                           val nextShow = !showAppBottomBarInWebView
@@ -6974,9 +7031,13 @@ fun MainScreen(
                             webControlsAutoHideNonce += 1
                           }
                         },
-                        color = if (showAppBottomBarInWebView) AppColors.AccentSubtle else AppColors.SurfaceAlt,
+                        interactionSource = webBarToggleInteraction,
+                        color = if (isWebBarToggleFocused || showAppBottomBarInWebView) AppColors.AccentSubtle else AppColors.SurfaceAlt,
                         shape = AppRadius.ButtonShape,
-                        border = BorderStroke(1.dp, if (showAppBottomBarInWebView) AppColors.Accent else AppColors.Border),
+                        border = BorderStroke(
+                          width = if (isWebBarToggleFocused) 2.dp else 1.dp,
+                          color = if (isWebBarToggleFocused) AppColors.AccentFocus else if (showAppBottomBarInWebView) AppColors.Accent else AppColors.Border
+                        ),
                         modifier = Modifier
                           .fillMaxWidth()
                           .heightIn(min = 38.dp)
@@ -8571,9 +8632,11 @@ fun MainScreen(
       }
     }
 
+    val prePlayStartFocusRequester = remember { FocusRequester() }
     AppBottomSheetContainer(
       title = sheet.title,
       subtitle = sheetSubtitle,
+      initialFocusRequester = prePlayStartFocusRequester,
       onDismiss = { dismissPrePlayQualitySheet(returnToHome = true) },
       testTag = "pre_play_quality_sheet"
     ) {
@@ -8647,7 +8710,6 @@ fun MainScreen(
               ),
               modifier = Modifier
                 .heightIn(min = 42.dp)
-                .focusable(interactionSource = chipInteraction)
                 .testTag("preplay_quality_chip_$optionId")
             ) {
               Box(
@@ -8677,7 +8739,9 @@ fun MainScreen(
             icon = AppIcons.Play,
             enabled = true,
             onClick = { launchPlaybackFromPrePlaySheet(sheet) },
-            modifier = Modifier.weight(1f),
+            modifier = Modifier
+              .weight(1f)
+              .focusRequester(prePlayStartFocusRequester),
             testTag = "btn_preplay_start"
           )
           AppOutlineButton(
@@ -8856,6 +8920,56 @@ private fun PlayerCompactSquareBtn(
 }
 
 @Composable
+private fun WebPlayerFocusSquareBtn(
+  icon: ImageVector,
+  contentDescription: String,
+  onClick: () -> Unit,
+  testTag: String,
+  isPrimaryAccent: Boolean = false,
+  isAccentBorder: Boolean = false
+) {
+  val interactionSource = remember { MutableInteractionSource() }
+  val isFocused by interactionSource.collectIsFocusedAsState()
+
+  val bgColor = when {
+    isPrimaryAccent -> AppColors.Accent
+    isFocused -> AppColors.AccentSubtle
+    else -> AppColors.SurfaceAlt
+  }
+  val borderStroke = when {
+    isFocused -> BorderStroke(2.5.dp, if (isPrimaryAccent) Color.White else AppColors.AccentFocus)
+    isPrimaryAccent -> null
+    isAccentBorder -> BorderStroke(1.dp, AppColors.Accent)
+    else -> BorderStroke(1.dp, AppColors.Border)
+  }
+  val iconTint = when {
+    isPrimaryAccent -> Color.Black
+    isFocused || isAccentBorder -> AppColors.Accent
+    else -> AppColors.TextPrimary
+  }
+
+  Surface(
+    onClick = onClick,
+    interactionSource = interactionSource,
+    color = bgColor,
+    shape = AppRadius.ButtonShape,
+    border = borderStroke,
+    modifier = Modifier
+      .size(48.dp)
+      .testTag(testTag)
+  ) {
+    Box(contentAlignment = Alignment.Center) {
+      Icon(
+        imageVector = icon,
+        contentDescription = contentDescription,
+        tint = iconTint,
+        modifier = Modifier.size(if (isPrimaryAccent) 22.dp else 20.dp)
+      )
+    }
+  }
+}
+
+@Composable
 private fun WatchTopBarSquareBtn(
   icon: ImageVector,
   tint: Color,
@@ -8864,11 +8978,17 @@ private fun WatchTopBarSquareBtn(
   onClick: () -> Unit,
   testTag: String
 ) {
+  val interactionSource = remember { MutableInteractionSource() }
+  val isFocused by interactionSource.collectIsFocusedAsState()
   Surface(
     onClick = onClick,
-    color = containerColor,
+    interactionSource = interactionSource,
+    color = if (isFocused) AppColors.AccentSubtle else containerColor,
     shape = RoundedCornerShape(8.dp),
-    border = BorderStroke(1.dp, CinemaBorder),
+    border = BorderStroke(
+      width = if (isFocused) 2.dp else 1.dp,
+      color = if (isFocused) AppColors.AccentFocus else CinemaBorder
+    ),
     modifier = Modifier
       .size(40.dp)
       .heightIn(min = 40.dp)

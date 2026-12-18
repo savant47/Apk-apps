@@ -569,7 +569,6 @@ fun TraktPortalScreen(
                 border = if (isExcludedFocused) BorderStroke(2.dp, AppColors.Accent) else null,
                 modifier = Modifier
                   .heightIn(min = 36.dp)
-                  .focusable(interactionSource = excludedInteraction)
                   .testTag("btn_trakt_excluded_info")
               ) {
                 Row(
@@ -845,7 +844,6 @@ private fun TraktNextToWatchCard(
           ),
           modifier = Modifier
             .height(38.dp)
-            .focusable(interactionSource = playInteraction)
             .testTag("btn_trakt_row_play_${item.id}")
         ) {
           Row(
@@ -901,7 +899,6 @@ private fun TraktNextToWatchCard(
             ),
             modifier = Modifier
               .height(38.dp)
-              .focusable(interactionSource = watchedInteraction)
               .testTag("btn_trakt_row_watched_${item.id}")
           ) {
             Row(

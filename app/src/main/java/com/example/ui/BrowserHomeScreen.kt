@@ -505,7 +505,6 @@ fun BrowserHomeScreen(
               ),
               modifier = Modifier
                 .heightIn(min = 38.dp)
-                .focusable(interactionSource = interactionSource)
             ) {
               Box(
                 contentAlignment = Alignment.Center,
@@ -623,7 +622,6 @@ fun BrowserHomeScreen(
               ),
               modifier = Modifier
                 .heightIn(min = 48.dp)
-                .focusable(interactionSource = interactionSource)
                 .testTag("browser_quick_portal_${portal.id}")
             ) {
               Row(
@@ -731,7 +729,6 @@ private fun QuickWebTileCard(
     ),
     modifier = modifier
       .heightIn(min = 56.dp)
-      .focusable(interactionSource = interactionSource)
       .testTag("quick_tile_${site.id}")
   ) {
     Row(

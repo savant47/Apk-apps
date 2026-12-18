@@ -18,6 +18,7 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -50,6 +51,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -167,6 +173,34 @@ fun SportsEmbedWebViewPlayer(
     modifier = modifier
       .fillMaxSize()
       .background(Color.Black)
+      .onPreviewKeyEvent { keyEvent ->
+        if (keyEvent.type == KeyEventType.KeyDown) {
+          when (keyEvent.key) {
+            Key.Menu, Key.Settings, Key.DirectionUp, Key.DirectionDown -> {
+              if (!controlsVisible) {
+                controlsVisible = true
+                controlsInteractionNonce++
+                return@onPreviewKeyEvent true
+              }
+            }
+            Key.DirectionCenter, Key.Enter, Key.NumPadEnter -> {
+              if (!controlsVisible) {
+                controlsVisible = true
+                controlsInteractionNonce++
+                webViewRef?.evaluateJavascript(SportsAdBlockPolicy.buildToggleVideoPlayPauseJs(), null)
+                return@onPreviewKeyEvent true
+              }
+            }
+            Key.Back -> {
+              onBack()
+              return@onPreviewKeyEvent true
+            }
+            else -> Unit
+          }
+        }
+        false
+      }
+      .focusable(enabled = !controlsVisible)
       .testTag("sports_embed_webview_player")
   ) {
     key(embedUrl, rendererRecreateNonce) {
@@ -337,6 +371,9 @@ fun SportsEmbedWebViewPlayer(
             }
 
             webViewRef = this
+            descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
+            isFocusable = false
+            isFocusableInTouchMode = false
             val headers = buildMap {
               if (refererUrl.isNotBlank()) put("Referer", refererUrl)
             }

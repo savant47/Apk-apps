@@ -42,6 +42,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -126,10 +128,26 @@ fun WatchSidePanel(
 
   val headerTitle = if (searchQuery.isNotBlank()) searchQuery else activePortal.displayNameArabic
   val headerSubtitle = activePortal.displayNameArabic
+  val currentEpisodeFocusRequester = remember { FocusRequester() }
+  val firstEpisodeFocusRequester = remember { FocusRequester() }
+  val advancedToggleFocusRequester = remember { FocusRequester() }
+  val hasCurrentEpisodeMatch = remember(seriesStructure.episodes, activeWatchPageUrl, currentUrl, seriesStructure.currentEpisodeNumber) {
+    seriesStructure.episodes.any { ep ->
+      activeWatchPageUrl == ep.url ||
+        currentUrl == ep.url ||
+        (seriesStructure.currentEpisodeNumber > 0 && ep.episodeNumber == seriesStructure.currentEpisodeNumber)
+    }
+  }
+  val initialSheetFocusRequester = when {
+    hasCurrentEpisodeMatch -> currentEpisodeFocusRequester
+    seriesStructure.episodes.isNotEmpty() -> firstEpisodeFocusRequester
+    else -> advancedToggleFocusRequester
+  }
 
   AppBottomSheetContainer(
     title = headerTitle,
     subtitle = headerSubtitle,
+    initialFocusRequester = initialSheetFocusRequester,
     onDismiss = onClosePanel,
     modifier = modifier,
     testTag = "watch_unified_bottom_sheet"
@@ -241,7 +259,7 @@ fun WatchSidePanel(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
           ) {
-            seriesStructure.episodes.forEach { ep ->
+            seriesStructure.episodes.forEachIndexed { epIdx, ep ->
               val isCurrentEp = activeWatchPageUrl == ep.url ||
                 currentUrl == ep.url ||
                 (seriesStructure.currentEpisodeNumber > 0 && ep.episodeNumber == seriesStructure.currentEpisodeNumber)
@@ -256,7 +274,10 @@ fun WatchSidePanel(
                 episodeNumber = ep.episodeNumber,
                 isCurrent = isCurrentEp,
                 isWatched = isWatchedEp,
-                onClick = { onSelectEpisode(ep) }
+                onClick = { onSelectEpisode(ep) },
+                modifier = Modifier
+                  .then(if (isCurrentEp) Modifier.focusRequester(currentEpisodeFocusRequester) else Modifier)
+                  .then(if (epIdx == 0 && !isCurrentEp) Modifier.focusRequester(firstEpisodeFocusRequester) else Modifier)
               )
             }
           }
@@ -320,6 +341,7 @@ fun WatchSidePanel(
           )
         },
         onClick = { isAdvancedExpanded = !isAdvancedExpanded },
+        modifier = Modifier.focusRequester(advancedToggleFocusRequester),
         testTag = "btn_toggle_advanced_player_sheet"
       )
 
@@ -615,7 +637,8 @@ private fun EpisodeNumberTile(
   episodeNumber: Int,
   isCurrent: Boolean,
   isWatched: Boolean,
-  onClick: () -> Unit
+  onClick: () -> Unit,
+  modifier: Modifier = Modifier
 ) {
   val interaction = remember { MutableInteractionSource() }
   val isFocused by interaction.collectIsFocusedAsState()
@@ -643,10 +666,9 @@ private fun EpisodeNumberTile(
     color = bgColor,
     shape = AppRadius.ButtonShape,
     border = BorderStroke(borderWidth, borderColor),
-    modifier = Modifier
+    modifier = modifier
       .widthIn(min = 56.dp)
       .heightIn(min = 44.dp)
-      .focusable(interactionSource = interaction)
       .testTag("episode_card_$episodeNumber")
   ) {
     Row(
@@ -700,7 +722,6 @@ private fun SheetChip(
     ),
     modifier = Modifier
       .heightIn(min = 44.dp)
-      .focusable(interactionSource = interaction)
       .then(if (testTag != null) Modifier.testTag(testTag) else Modifier)
   ) {
     Box(

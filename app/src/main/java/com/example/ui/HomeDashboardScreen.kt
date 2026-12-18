@@ -923,11 +923,17 @@ fun MovieSearchScreen(
                     testTag = "movie_search_submit_btn"
                   )
 
+                  val movieHistInteraction = remember { MutableInteractionSource() }
+                  val isMovieHistFocused by movieHistInteraction.collectIsFocusedAsState()
                   Surface(
                     onClick = { showSearchHistoryDialog = true },
-                    color = AppColors.SurfaceAlt,
+                    interactionSource = movieHistInteraction,
+                    color = if (isMovieHistFocused) AppColors.AccentSubtle else AppColors.SurfaceAlt,
                     shape = AppRadius.ButtonShape,
-                    border = BorderStroke(1.dp, AppColors.Border),
+                    border = BorderStroke(
+                      width = if (isMovieHistFocused) 2.dp else 1.dp,
+                      color = if (isMovieHistFocused) AppColors.AccentFocus else AppColors.Border
+                    ),
                     modifier = Modifier
                       .size(48.dp)
                       .testTag("btn_movie_search_history")
@@ -969,7 +975,6 @@ fun MovieSearchScreen(
                       ),
                       modifier = Modifier
                         .heightIn(min = 40.dp)
-                        .focusable(interactionSource = chipInteraction)
                         .testTag("search_filter_${typeValue ?: "all"}")
                     ) {
                       Box(
@@ -1192,7 +1197,6 @@ fun MovieSearchScreen(
                       ),
                       modifier = Modifier
                         .heightIn(min = 42.dp)
-                        .focusable(interactionSource = chipInteraction)
                         .testTag("movie_search_suggestion_$chip")
                     ) {
                       Box(
@@ -1385,7 +1389,6 @@ private fun HomeCenteredSearchBlock(
           ),
           modifier = Modifier
             .height(48.dp)
-            .focusable(interactionSource = btnInteraction)
             .testTag("home_search_submit_btn")
         ) {
           Row(
@@ -1423,7 +1426,6 @@ private fun HomeCenteredSearchBlock(
           ),
           modifier = Modifier
             .size(48.dp)
-            .focusable(interactionSource = histInteraction)
             .testTag("home_btn_search_history")
         ) {
           Box(contentAlignment = Alignment.Center) {
@@ -1456,7 +1458,6 @@ private fun HomeCenteredSearchBlock(
             ),
             modifier = Modifier
               .heightIn(min = 32.dp)
-              .focusable(interactionSource = chipInteraction)
               .testTag("home_suggestion_$chip")
           ) {
             Box(
@@ -1519,7 +1520,6 @@ fun HorizontalSectionHeader(
           ),
           modifier = Modifier
             .size(32.dp)
-            .focusable(interactionSource = prevInteraction)
         ) {
           Box(contentAlignment = Alignment.Center) {
             Icon(
@@ -1544,7 +1544,6 @@ fun HorizontalSectionHeader(
           ),
           modifier = Modifier
             .size(32.dp)
-            .focusable(interactionSource = nextInteraction)
         ) {
           Box(contentAlignment = Alignment.Center) {
             Icon(
@@ -2177,7 +2176,6 @@ fun PortalResultsSection(
             ),
             modifier = Modifier
               .heightIn(min = 36.dp)
-              .focusable(interactionSource = showAllInteraction)
               .testTag("btn_show_all_${portal.id}")
           ) {
             Box(
@@ -2218,7 +2216,6 @@ fun PortalResultsSection(
             ),
             modifier = Modifier
               .size(36.dp)
-              .focusable(interactionSource = prevInteraction)
               .testTag("btn_scroll_prev_${portal.id}")
           ) {
             Box(contentAlignment = Alignment.Center) {
@@ -2252,7 +2249,6 @@ fun PortalResultsSection(
             ),
             modifier = Modifier
               .size(36.dp)
-              .focusable(interactionSource = nextInteraction)
               .testTag("btn_scroll_next_${portal.id}")
           ) {
             Box(contentAlignment = Alignment.Center) {
@@ -2359,7 +2355,6 @@ fun PortalResultsSection(
               ),
               modifier = Modifier
                 .heightIn(min = 36.dp)
-                .focusable(interactionSource = retryInteraction)
                 .testTag("btn_retry_akwam_search")
             ) {
               Row(

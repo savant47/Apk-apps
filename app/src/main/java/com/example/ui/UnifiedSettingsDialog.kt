@@ -8,7 +8,8 @@ import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -45,6 +46,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
@@ -181,8 +184,13 @@ fun UnifiedSettingsDialog(
     cursorColor = AppColors.Accent
   )
 
+  val backFocusRequester = remember { FocusRequester() }
+  val firstSettingsRowFocusRequester = remember { FocusRequester() }
+
   CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
-    Box(
+    TvOverlayFocusTrap(
+      initialFocusRequester = if (selectedPortalForEdit == null) firstSettingsRowFocusRequester else backFocusRequester,
+      fallbackFocusRequester = backFocusRequester,
       modifier = Modifier
         .fillMaxSize()
         .background(AppColors.Background)
@@ -204,6 +212,7 @@ fun UnifiedSettingsDialog(
           },
           subtitle = if (selectedPortalForEdit != null) "إعدادات روابط البوابة" else null,
           onBack = handleBack,
+          backButtonFocusRequester = backFocusRequester,
           testTag = "settings_header"
         )
 
@@ -274,27 +283,13 @@ fun UnifiedSettingsDialog(
                 )
 
                 if (isCustom) {
-                  Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.clickable { editEnabled = !editEnabled }
-                  ) {
-                    Checkbox(
-                      checked = editEnabled,
-                      onCheckedChange = { editEnabled = it },
-                      colors = CheckboxDefaults.colors(
-                        checkedColor = AppColors.Accent,
-                        uncheckedColor = AppColors.TextSecondary,
-                        checkmarkColor = AppColors.OnAccent
-                      )
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(
-                      text = "تفعيل هذه البوابة",
-                      color = AppColors.TextPrimary,
-                      fontSize = 14.5.sp,
-                      fontWeight = FontWeight.SemiBold
-                    )
-                  }
+                  AppListRow(
+                    icon = AppIcons.Check,
+                    title = "تفعيل هذه البوابة",
+                    checked = editEnabled,
+                    onCheckedChange = { editEnabled = it },
+                    showDivider = false
+                  )
                 }
 
                 Row(
@@ -348,6 +343,7 @@ fun UnifiedSettingsDialog(
                     onDismiss()
                     onOpenDisplayMode()
                   },
+                  modifier = Modifier.focusRequester(firstSettingsRowFocusRequester),
                   testTag = "settings_row_display_mode"
                 )
                 AppListRow(
@@ -769,20 +765,26 @@ fun UnifiedSettingsDialog(
                           )
                           SportsSourceRole.values().forEach { roleOption ->
                             val isSelected = sportsRoleInput == roleOption
+                            val roleInteraction = remember { MutableInteractionSource() }
+                            val isRoleFocused by roleInteraction.collectIsFocusedAsState()
                             Surface(
                               onClick = { sportsRoleInput = roleOption },
-                              color = if (isSelected) AppColors.AccentSubtle else AppColors.SurfaceAlt,
+                              interactionSource = roleInteraction,
+                              color = if (isSelected || isRoleFocused) AppColors.AccentSubtle else AppColors.SurfaceAlt,
                               shape = AppRadius.ButtonShape,
-                              border = BorderStroke(1.dp, if (isSelected) AppColors.Accent else AppColors.Border),
+                              border = BorderStroke(
+                                width = if (isRoleFocused) 2.dp else 1.dp,
+                                color = if (isRoleFocused) AppColors.AccentFocus else if (isSelected) AppColors.Accent else AppColors.Border
+                              ),
                               modifier = Modifier
                                 .weight(1f)
                                 .testTag("admin_sports_role_${roleOption.id}")
                             ) {
                               Text(
                                 text = if (roleOption == SportsSourceRole.STREAMS) "بث (سيرفرات مشاهدة)" else "نتائج (نتائج فقط)",
-                                color = if (isSelected) AppColors.Accent else AppColors.TextPrimary,
+                                color = if (isSelected || isRoleFocused) AppColors.Accent else AppColors.TextPrimary,
                                 fontSize = 12.sp,
-                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                fontWeight = if (isSelected || isRoleFocused) FontWeight.Bold else FontWeight.Medium,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp)

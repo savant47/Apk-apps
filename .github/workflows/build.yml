@@ -3,7 +3,11 @@ name: Build & Release Asser TV APK
 on:
   workflow_dispatch:
   push:
-    branches: [ "**" ]
+    branches: [ main ]
+
+concurrency:
+  group: build-and-release-${{ github.ref }}
+  cancel-in-progress: false
 
 permissions:
   contents: write
@@ -39,19 +43,21 @@ jobs:
         id: version
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_NUMBER: ${{ github.run_number }}
         run: |
-          BASE_CODE=$(grep -E '^\s*versionCode\s*=' app/build.gradle.kts | head -n 1 | grep -oE '[0-9]+' | tail -n 1 || true)
-          BASE_NAME=$(grep -E '^\s*versionName\s*=' app/build.gradle.kts | head -n 1 | grep -oE '"[^"]+"' | tail -n 1 | tr -d '"' || true)
+          BASE_CODE=$(grep -E '^\s*(val\s+defaultVersionCode|versionCode)\s*=' app/build.gradle.kts | head -n 1 | grep -oE '[0-9]+' | tail -n 1 || true)
+          BASE_NAME=$(grep -E '^\s*(val\s+defaultVersionName|versionName)\s*=' app/build.gradle.kts | head -n 1 | grep -oE '"[^"]+"' | tail -n 1 | tr -d '"' || true)
           BASE_CODE=${BASE_CODE:-195}
           BASE_NAME=${BASE_NAME:-1.0.195}
+          RUN_NUMBER=${RUN_NUMBER:-1}
 
           MAJOR_MINOR=$(echo "$BASE_NAME" | sed -E 's/^([0-9]+\.[0-9]+)\..*/\1/')
           if [ -z "$MAJOR_MINOR" ] || [ "$MAJOR_MINOR" = "$BASE_NAME" ]; then
             MAJOR_MINOR="1.0"
           fi
 
-          # Collect highest already-published versionCode from recent GitHub Releases and all Git tags
-          RELEASE_TAGS=$(gh release list --limit 100 --json tagName -q '.[].tagName' 2>/dev/null || true)
+          # Collect highest already-published patch/versionCode across ALL GitHub Releases and Git tags
+          RELEASE_TAGS=$(gh api "repos/${{ github.repository }}/releases" --paginate -q '.[].tag_name' 2>/dev/null || true)
           GIT_TAGS=$(git ls-remote --tags origin 2>/dev/null | awk '{print $2}' | sed -E 's#^refs/tags/##; s#\^\{\}$##' || true)
 
           MAX_PUBLISHED=0
@@ -65,11 +71,15 @@ jobs:
             fi
           done
 
-          NEXT_CODE=$((MAX_PUBLISHED + 1))
-          if [ "$BASE_CODE" -gt "$NEXT_CODE" ]; then
-            VERSION_CODE="$BASE_CODE"
-          else
-            VERSION_CODE="$NEXT_CODE"
+          NEXT_FROM_PUBLISHED=$((MAX_PUBLISHED + 1))
+          NEXT_FROM_RUN=$((BASE_CODE + RUN_NUMBER))
+
+          VERSION_CODE="$BASE_CODE"
+          if [ "$NEXT_FROM_PUBLISHED" -gt "$VERSION_CODE" ]; then
+            VERSION_CODE="$NEXT_FROM_PUBLISHED"
+          fi
+          if [ "$NEXT_FROM_RUN" -gt "$VERSION_CODE" ]; then
+            VERSION_CODE="$NEXT_FROM_RUN"
           fi
           VERSION_NAME="${MAJOR_MINOR}.${VERSION_CODE}"
 
@@ -81,7 +91,8 @@ jobs:
 
           echo "code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
           echo "name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
-          echo "Baseline gradle: ${BASE_NAME} (${BASE_CODE}) | Max published: ${MAX_PUBLISHED} -> Using: v${VERSION_NAME} (versionCode=${VERSION_CODE})"
+          echo "tag=v${VERSION_NAME}" >> "$GITHUB_OUTPUT"
+          echo "Baseline gradle: ${BASE_NAME} (${BASE_CODE}) | Run: #${RUN_NUMBER} | Max published: ${MAX_PUBLISHED} -> Using: v${VERSION_NAME} (versionCode=${VERSION_CODE})"
 
       - name: Set up JDK 17 (No Cache to Save Storage Quota)
         uses: actions/setup-java@v4
@@ -144,7 +155,13 @@ jobs:
         env:
           APP_VERSION_CODE: ${{ steps.version.outputs.code }}
           APP_VERSION_NAME: ${{ steps.version.outputs.name }}
-        run: gradle assembleDebug -x test -x lint --no-build-cache -Dkotlin.daemon.jvm.options="-Xmx2g" -Dorg.gradle.jvmargs="-Xmx4g"
+        run: >
+          gradle assembleDebug
+          -PversionCode=${{ steps.version.outputs.code }}
+          -PversionName=${{ steps.version.outputs.name }}
+          -x test -x lint --no-build-cache
+          -Dkotlin.daemon.jvm.options="-Xmx2g"
+          -Dorg.gradle.jvmargs="-Xmx4g"
 
       - name: Prepare Release APK Files
         run: |
@@ -156,8 +173,8 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          TAG="v${{ steps.version.outputs.name }}"
-          TITLE="Asser TV v${{ steps.version.outputs.name }}"
+          TAG="${{ steps.version.outputs.tag }}"
+          TITLE="Asser TV ${TAG}"
           NOTES="## 🎬 Asser TV - إصدار جاهز للتثبيت ($TAG)
           - **رقم الإصدار (versionCode):** \`${{ steps.version.outputs.code }}\`
           - **مصدر التوقيع الثابت:** ${{ steps.signing.outputs.source }}
@@ -165,16 +182,10 @@ jobs:
           - يدعم الهواتف الذكية وشاشات **Android TV** (بما فيها أجهزة 1GB RAM).
           - قم بتحميل ملف \`AsserTV.apk\` بالأسفل للتثبيت المباشر فوق النسخة الحالية بدون حذف بياناتك."
 
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" \
-              "app/build/outputs/apk/debug/AsserTV.apk" \
-              "app/build/outputs/apk/debug/AsserTV-v${{ steps.version.outputs.name }}.apk" \
-              --clobber
-          else
-            gh release create "$TAG" \
-              "app/build/outputs/apk/debug/AsserTV.apk#AsserTV.apk" \
-              "app/build/outputs/apk/debug/AsserTV-v${{ steps.version.outputs.name }}.apk" \
-              --title "$TITLE" \
-              --notes "$NOTES" \
-              --latest
-          fi
+          gh release create "$TAG" \
+            "app/build/outputs/apk/debug/AsserTV.apk#AsserTV.apk" \
+            "app/build/outputs/apk/debug/AsserTV-v${{ steps.version.outputs.name }}.apk" \
+            --target "${{ github.sha }}" \
+            --title "$TITLE" \
+            --notes "$NOTES" \
+            --latest

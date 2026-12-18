@@ -9,6 +9,8 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -49,6 +51,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalView
@@ -219,8 +223,14 @@ fun AccountAuthDialog(
     if (activeId == null) allAccounts else allAccounts.filter { it.id != activeId }
   }
 
+  val backFocusRequester = remember { FocusRequester() }
+  val emailInputFocusRequester = remember { FocusRequester() }
+
   CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
-    Box(
+    TvOverlayFocusTrap(
+      initialFocusRequester = emailInputFocusRequester,
+      fallbackFocusRequester = backFocusRequester,
+      isTrapActive = menuAccount == null,
       modifier = Modifier
         .fillMaxSize()
         .background(AppColors.Background)
@@ -238,6 +248,7 @@ fun AccountAuthDialog(
           title = "الحسابات",
           subtitle = "تسجيل دخول محلي بالبريد وكلمة المرور",
           onBack = onDismiss,
+          backButtonFocusRequester = backFocusRequester,
           testTag = "account_header"
         )
 
@@ -251,11 +262,16 @@ fun AccountAuthDialog(
           // Active Account Card (shown once)
           val active = currentAccount
           if (active != null) {
+            val activeCardInteraction = remember { MutableInteractionSource() }
+            val isActiveCardFocused by activeCardInteraction.collectIsFocusedAsState()
             AppCardContainer(
-              borderColor = AppColors.Accent,
+              borderColor = if (isActiveCardFocused) AppColors.AccentFocus else AppColors.Accent,
+              backgroundColor = if (isActiveCardFocused) AppColors.SurfaceAlt else AppColors.Surface,
               modifier = Modifier
                 .clip(AppRadius.CardShape)
                 .combinedClickable(
+                  interactionSource = activeCardInteraction,
+                  indication = null,
                   onClick = {},
                   onLongClick = { menuAccount = active }
                 )
@@ -393,6 +409,7 @@ fun AccountAuthDialog(
                 shape = AppRadius.ButtonShape,
                 modifier = Modifier
                   .fillMaxWidth()
+                  .focusRequester(emailInputFocusRequester)
                   .testTag("input_account_email")
               )
 

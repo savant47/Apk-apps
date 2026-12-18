@@ -221,16 +221,23 @@ fun TvTopBar(
                 )
               }
               if (searchQuery.isNotEmpty()) {
+                val clearInteraction = remember { MutableInteractionSource() }
+                val isClearFocused by clearInteraction.collectIsFocusedAsState()
                 Box(
                   modifier = Modifier
                     .size(28.dp)
-                    .clickable { searchQuery = "" },
+                    .clip(AppRadius.ChipShape)
+                    .then(
+                      if (isClearFocused) Modifier.border(2.dp, AppColors.AccentFocus, AppRadius.ChipShape)
+                      else Modifier
+                    )
+                    .clickable(interactionSource = clearInteraction, indication = null) { searchQuery = "" },
                   contentAlignment = Alignment.Center
                 ) {
                   Icon(
                     imageVector = AppIcons.Close,
                     contentDescription = "مسح",
-                    tint = AppColors.TextSecondary,
+                    tint = if (isClearFocused) AppColors.Accent else AppColors.TextSecondary,
                     modifier = Modifier.size(16.dp)
                   )
                 }
@@ -238,15 +245,19 @@ fun TvTopBar(
             }
           }
 
+          val searchBtnInteraction = remember { MutableInteractionSource() }
+          val isSearchBtnFocused by searchBtnInteraction.collectIsFocusedAsState()
           Button(
             onClick = {
               if (isGeneralBrowserMode) executeGoogleOrUrlOmnibox()
               else executePortalSearch(activePortal)
             },
+            interactionSource = searchBtnInteraction,
             colors = ButtonDefaults.buttonColors(
               containerColor = AppColors.Accent,
               contentColor = AppColors.OnAccent
             ),
+            border = if (isSearchBtnFocused) BorderStroke(2.dp, AppColors.TextPrimary) else null,
             shape = AppRadius.ButtonShape,
             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
             modifier = Modifier
@@ -262,11 +273,17 @@ fun TvTopBar(
           }
 
           if (repository != null) {
+            val topHistInteraction = remember { MutableInteractionSource() }
+            val isTopHistFocused by topHistInteraction.collectIsFocusedAsState()
             Surface(
               onClick = { showSearchHistoryDialog = true },
-              color = AppColors.SurfaceAlt,
+              interactionSource = topHistInteraction,
+              color = if (isTopHistFocused) AppColors.AccentSubtle else AppColors.SurfaceAlt,
               shape = AppRadius.ButtonShape,
-              border = BorderStroke(1.dp, AppColors.Border),
+              border = BorderStroke(
+                width = if (isTopHistFocused) 2.dp else 1.dp,
+                color = if (isTopHistFocused) AppColors.AccentFocus else AppColors.Border
+              ),
               modifier = Modifier
                 .size(44.dp)
                 .testTag("topbar_btn_search_history")
@@ -383,16 +400,22 @@ fun TvTopBar(
         .padding(end = 14.dp),
       contentAlignment = Alignment.TopEnd
     ) {
+      val toggleBarInteraction = remember { MutableInteractionSource() }
+      val isToggleBarFocused by toggleBarInteraction.collectIsFocusedAsState()
       Surface(
         onClick = onToggleBarVisibility,
+        interactionSource = toggleBarInteraction,
         shape = RoundedCornerShape(bottomStart = 8.dp, bottomEnd = 8.dp),
-        color = AppColors.Surface,
-        border = BorderStroke(1.dp, AppColors.Border)
+        color = if (isToggleBarFocused) AppColors.AccentSubtle else AppColors.Surface,
+        border = BorderStroke(
+          width = if (isToggleBarFocused) 2.dp else 1.dp,
+          color = if (isToggleBarFocused) AppColors.AccentFocus else AppColors.Border
+        )
       ) {
         Icon(
           imageVector = if (isBarVisible) AppIcons.ChevronUp else AppIcons.ChevronDown,
           contentDescription = if (isBarVisible) "إخفاء الشريط العلوي" else "إظهار الشريط العلوي",
-          tint = AppColors.TextSecondary,
+          tint = if (isToggleBarFocused) AppColors.Accent else AppColors.TextSecondary,
           modifier = Modifier
             .size(26.dp)
             .padding(4.dp)
@@ -439,7 +462,6 @@ private fun TopBarToolPill(
     ),
     modifier = Modifier
       .heightIn(min = 38.dp)
-      .focusable(interactionSource = interactionSource)
       .then(if (testTag.isNotEmpty()) Modifier.testTag(testTag) else Modifier)
   ) {
     Row(

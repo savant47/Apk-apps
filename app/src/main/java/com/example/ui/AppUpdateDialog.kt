@@ -1,7 +1,8 @@
 package com.example.ui
 
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -30,6 +31,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -136,9 +139,13 @@ fun AppUpdateDialog(
     cursorColor = AppColors.Accent
   )
 
+  val editRepoFocusRequester = remember { FocusRequester() }
+
   AppBottomSheetContainer(
     title = "التحديثات",
     subtitle = "GitHub Releases · v$currentVersion ($currentVersionCode)".toWesternDigits(),
+    initialFocusRequester = editRepoFocusRequester,
+    suspendFocusTrap = showAdminRestorePrompt,
     onDismiss = onDismiss,
     modifier = modifier,
     testTag = "app_update_sheet"
@@ -208,15 +215,29 @@ fun AppUpdateDialog(
               fontSize = 13.sp,
               fontWeight = FontWeight.Bold
             )
-            Text(
-              text = if (isEditingRepo) "إلغاء" else "تعديل",
-              color = AppColors.Accent,
-              fontSize = 13.sp,
-              fontWeight = FontWeight.Bold,
+            val editRepoInteraction = remember { MutableInteractionSource() }
+            val isEditRepoFocused by editRepoInteraction.collectIsFocusedAsState()
+            Surface(
+              onClick = { isEditingRepo = !isEditingRepo },
+              interactionSource = editRepoInteraction,
+              color = if (isEditRepoFocused) AppColors.AccentSubtle else AppColors.Surface,
+              shape = AppRadius.ButtonShape,
+              border = BorderStroke(
+                width = if (isEditRepoFocused) 2.dp else 1.dp,
+                color = if (isEditRepoFocused) AppColors.AccentFocus else AppColors.Border
+              ),
               modifier = Modifier
-                .clickable { isEditingRepo = !isEditingRepo }
-                .padding(horizontal = 6.dp, vertical = 2.dp)
-            )
+                .heightIn(min = 36.dp)
+                .focusRequester(editRepoFocusRequester)
+            ) {
+              Text(
+                text = if (isEditingRepo) "إلغاء" else "تعديل",
+                color = AppColors.Accent,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+              )
+            }
           }
 
           if (isEditingRepo) {

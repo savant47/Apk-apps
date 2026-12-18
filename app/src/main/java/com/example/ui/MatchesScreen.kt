@@ -210,15 +210,21 @@ fun MatchesScreen(
         }
       }
 
+      val refreshBtnInteraction = remember { MutableInteractionSource() }
+      val isRefreshBtnFocused by refreshBtnInteraction.collectIsFocusedAsState()
       Surface(
         onClick = {
           if (!isRefreshing && !isLoading) {
             viewModel.refreshFeed(forceRefresh = true)
           }
         },
-        color = AppColors.Surface,
+        interactionSource = refreshBtnInteraction,
+        color = if (isRefreshBtnFocused) AppColors.AccentSubtle else AppColors.Surface,
         shape = AppRadius.ButtonShape,
-        border = BorderStroke(1.dp, AppColors.Border),
+        border = BorderStroke(
+          width = if (isRefreshBtnFocused) 2.dp else 1.dp,
+          color = if (isRefreshBtnFocused) AppColors.AccentFocus else AppColors.Border
+        ),
         modifier = Modifier
           .heightIn(min = 48.dp)
           .testTag("btn_matches_refresh")

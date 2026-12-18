@@ -9,16 +9,22 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.unit.dp
 
 @Composable
 fun RemoteGuideDialog(
   onDismiss: () -> Unit
 ) {
+  val okButtonFocusRequester = remember { FocusRequester() }
+
   AppBottomSheetContainer(
     title = "دليل الريموت",
     subtitle = "اختصارات التحكم السريع",
+    initialFocusRequester = okButtonFocusRequester,
     onDismiss = onDismiss,
     testTag = "remote_guide_sheet"
   ) {
@@ -79,7 +85,9 @@ fun RemoteGuideDialog(
     AppPrimaryButton(
       text = "حسناً",
       onClick = onDismiss,
-      modifier = Modifier.fillMaxWidth(),
+      modifier = Modifier
+        .fillMaxWidth()
+        .focusRequester(okButtonFocusRequester),
       testTag = "close_guide_dialog"
     )
   }

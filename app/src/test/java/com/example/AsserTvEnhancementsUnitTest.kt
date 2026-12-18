@@ -10,6 +10,9 @@ import com.example.model.ScrapedWatchServer
 import com.example.model.StreamingPortal
 import com.example.model.TraktPlaybackProgressItem
 import com.example.ui.ContinueWatchingHelper
+import com.example.ui.RESUME_AUTO_COUNTDOWN_SECONDS
+import com.example.ui.formatPlaybackTimestampMs
+import com.example.ui.formatResumeCountdownButtonLabel
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -202,6 +205,19 @@ class AsserTvEnhancementsUnitTest {
         titleHint = "Silo"
       )
     )
+  }
+
+  @Test
+  fun resumeCountdownHelpers_formatTenSecondCountdownWithWesternDigits() {
+    assertEquals(10, RESUME_AUTO_COUNTDOWN_SECONDS)
+    assertEquals("استكمال (10)", formatResumeCountdownButtonLabel(10))
+    assertEquals("استكمال (5)", formatResumeCountdownButtonLabel(5))
+    assertEquals("استكمال (0)", formatResumeCountdownButtonLabel(0))
+    assertEquals("استكمال (0)", formatResumeCountdownButtonLabel(-3))
+
+    assertEquals("00:45", formatPlaybackTimestampMs(45_000L))
+    assertEquals("12:34", formatPlaybackTimestampMs(754_000L))
+    assertEquals("01:02:03", formatPlaybackTimestampMs(3_723_000L))
   }
 }
 

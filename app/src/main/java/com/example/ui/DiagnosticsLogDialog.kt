@@ -42,6 +42,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
@@ -139,8 +141,13 @@ fun DiagnosticsLogDialog(
     }
   }
 
+  val backFocusRequester = remember { FocusRequester() }
+  val copyLogFocusRequester = remember { FocusRequester() }
+
   CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
-    Box(
+    TvOverlayFocusTrap(
+      initialFocusRequester = copyLogFocusRequester,
+      fallbackFocusRequester = backFocusRequester,
       modifier = modifier
         .fillMaxSize()
         .background(AppColors.Background)
@@ -158,6 +165,7 @@ fun DiagnosticsLogDialog(
           title = "سجل الأعطال والتشخيص",
           subtitle = "نسخ أو إرسال اللوج عبر QR",
           onBack = onDismiss,
+          backButtonFocusRequester = backFocusRequester,
           testTag = "diagnostics_header"
         )
 
@@ -304,7 +312,9 @@ fun DiagnosticsLogDialog(
               text = "نسخ اللوج",
               icon = AppIcons.Copy,
               onClick = { copyReportToClipboard() },
-              modifier = Modifier.weight(1f),
+              modifier = Modifier
+                .weight(1f)
+                .focusRequester(copyLogFocusRequester),
               testTag = "btn_copy_diagnostics_log"
             )
             AppOutlineButton(

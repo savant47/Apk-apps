@@ -63,6 +63,7 @@ fun AdminPasswordDialog(
   AppBottomSheetContainer(
     title = title,
     subtitle = subtitle,
+    initialFocusRequester = inputFocusRequester,
     onDismiss = onDismiss,
     testTag = "admin_password_dialog"
   ) {

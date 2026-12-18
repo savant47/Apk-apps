@@ -14,10 +14,14 @@ android {
     applicationId = "com.aistudio.assertv"
     minSdk = 24
     targetSdk = 36
-    val envVersionCode = System.getenv("APP_VERSION_CODE")?.trim()?.toIntOrNull()
-    val envVersionName = System.getenv("APP_VERSION_NAME")?.trim()?.takeIf { it.isNotBlank() }
-    versionCode = envVersionCode ?: 195
-    versionName = envVersionName ?: "1.0.195"
+    val defaultVersionCode = 195
+    val defaultVersionName = "1.0.195"
+    val propVersionCode = providers.gradleProperty("versionCode").orNull?.trim()?.toIntOrNull()
+    val propVersionName = providers.gradleProperty("versionName").orNull?.trim()?.takeIf { it.isNotBlank() }
+    val envVersionCode = providers.environmentVariable("APP_VERSION_CODE").orNull?.trim()?.toIntOrNull()
+    val envVersionName = providers.environmentVariable("APP_VERSION_NAME").orNull?.trim()?.takeIf { it.isNotBlank() }
+    versionCode = propVersionCode ?: envVersionCode ?: defaultVersionCode
+    versionName = propVersionName ?: envVersionName ?: defaultVersionName
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }

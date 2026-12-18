@@ -11,6 +11,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.unit.dp
 import com.example.data.AppDisplayMode
 import com.example.ui.theme.AppColors
@@ -22,10 +24,13 @@ fun DisplayModeSelectionDialog(
   onDismiss: () -> Unit
 ) {
   var selected by remember(currentMode) { mutableStateOf(currentMode) }
+  val mobileFocusRequester = remember { FocusRequester() }
+  val tvFocusRequester = remember { FocusRequester() }
 
   AppBottomSheetContainer(
     title = "وضع العرض",
     subtitle = "اختر طريقة العرض المناسبة لجهازك",
+    initialFocusRequester = if (selected == AppDisplayMode.TV) tvFocusRequester else mobileFocusRequester,
     onDismiss = onDismiss,
     testTag = "display_mode_sheet"
   ) {
@@ -50,6 +55,7 @@ fun DisplayModeSelectionDialog(
         onModeSelected(AppDisplayMode.MOBILE)
         onDismiss()
       },
+      modifier = Modifier.focusRequester(mobileFocusRequester),
       testTag = "display_mode_mobile"
     )
 
@@ -75,6 +81,7 @@ fun DisplayModeSelectionDialog(
         onModeSelected(AppDisplayMode.TV)
         onDismiss()
       },
+      modifier = Modifier.focusRequester(tvFocusRequester),
       testTag = "display_mode_tv"
     )
 

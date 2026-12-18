@@ -1,6 +1,8 @@
 package com.example.ui
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -29,8 +31,16 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -65,10 +75,6 @@ fun PlayerQuickAudioPanel(
   LaunchedEffect(Unit) {
     volumeSnapshot = DeviceVolumeHelper.readMusicVolume(context).percent
     if (volumeSnapshot > 0) preMuteVolumePercent = volumeSnapshot
-    delay(70L)
-    try {
-      firstControlFocusRequester.requestFocus()
-    } catch (_: Throwable) {}
   }
 
   val clampedBoost = CleanAudioBoostMath.clampBoostPercent(boostPercent)
@@ -76,6 +82,7 @@ fun PlayerQuickAudioPanel(
   AppBottomSheetContainer(
     title = "الصوت والتضخيم",
     subtitle = "وضع النقاء: $activeDspEngineLabel".toWesternDigits(),
+    initialFocusRequester = firstControlFocusRequester,
     onDismiss = onDismiss,
     modifier = modifier.testTag("player_quick_audio_panel_backdrop"),
     testTag = "player_quick_audio_panel"
@@ -159,23 +166,57 @@ fun PlayerQuickAudioPanel(
           testTag = "btn_audio_panel_vol_down"
         )
 
-        Slider(
-          value = volumeSnapshot.toFloat(),
-          onValueChange = { v ->
-            val target = v.roundToInt().coerceIn(0, 100)
-            volumeSnapshot = DeviceVolumeHelper.setMusicVolumePercent(context, target).percent
-            if (volumeSnapshot > 0) preMuteVolumePercent = volumeSnapshot
-          },
-          valueRange = 0f..100f,
-          colors = SliderDefaults.colors(
-            thumbColor = AppColors.Accent,
-            activeTrackColor = AppColors.Accent,
-            inactiveTrackColor = AppColors.Border
-          ),
+        val volSliderInteraction = remember { MutableInteractionSource() }
+        val isVolSliderFocused by volSliderInteraction.collectIsFocusedAsState()
+        Box(
+          contentAlignment = Alignment.Center,
           modifier = Modifier
             .weight(1f)
-            .testTag("slider_device_volume")
-        )
+            .heightIn(min = 44.dp)
+            .clip(AppRadius.ButtonShape)
+            .background(if (isVolSliderFocused) AppColors.SurfaceAlt else Color.Transparent)
+            .then(
+              if (isVolSliderFocused) Modifier.border(2.dp, AppColors.AccentFocus, AppRadius.ButtonShape)
+              else Modifier
+            )
+            .onPreviewKeyEvent { keyEvent ->
+              if (keyEvent.type == KeyEventType.KeyDown) {
+                when (keyEvent.key) {
+                  Key.DirectionLeft -> {
+                    volumeSnapshot = DeviceVolumeHelper.stepMusicVolume(context, -1).percent
+                    return@onPreviewKeyEvent true
+                  }
+                  Key.DirectionRight -> {
+                    volumeSnapshot = DeviceVolumeHelper.stepMusicVolume(context, +1).percent
+                    if (volumeSnapshot > 0) preMuteVolumePercent = volumeSnapshot
+                    return@onPreviewKeyEvent true
+                  }
+                  else -> Unit
+                }
+              }
+              false
+            }
+            .focusable(interactionSource = volSliderInteraction)
+        ) {
+          Slider(
+            value = volumeSnapshot.toFloat(),
+            onValueChange = { v ->
+              val target = v.roundToInt().coerceIn(0, 100)
+              volumeSnapshot = DeviceVolumeHelper.setMusicVolumePercent(context, target).percent
+              if (volumeSnapshot > 0) preMuteVolumePercent = volumeSnapshot
+            },
+            valueRange = 0f..100f,
+            colors = SliderDefaults.colors(
+              thumbColor = AppColors.Accent,
+              activeTrackColor = AppColors.Accent,
+              inactiveTrackColor = AppColors.Border
+            ),
+            modifier = Modifier
+              .fillMaxWidth()
+              .focusProperties { canFocus = false }
+              .testTag("slider_device_volume")
+          )
+        }
 
         AppIconButton(
           icon = AppIcons.Plus,
@@ -220,23 +261,56 @@ fun PlayerQuickAudioPanel(
         }
       }
 
-      Slider(
-        value = clampedBoost.toFloat(),
-        onValueChange = { v ->
-          val rounded = ((v / 10f).roundToInt() * 10).coerceIn(0, 400)
-          onBoostChanged(rounded)
-        },
-        valueRange = 0f..400f,
-        steps = 39,
-        colors = SliderDefaults.colors(
-          thumbColor = AppColors.Accent,
-          activeTrackColor = AppColors.Accent,
-          inactiveTrackColor = AppColors.Border
-        ),
+      val boostSliderInteraction = remember { MutableInteractionSource() }
+      val isBoostSliderFocused by boostSliderInteraction.collectIsFocusedAsState()
+      Box(
+        contentAlignment = Alignment.Center,
         modifier = Modifier
           .fillMaxWidth()
-          .testTag("slider_quick_audio_boost")
-      )
+          .heightIn(min = 44.dp)
+          .clip(AppRadius.ButtonShape)
+          .background(if (isBoostSliderFocused) AppColors.SurfaceAlt else Color.Transparent)
+          .then(
+            if (isBoostSliderFocused) Modifier.border(2.dp, AppColors.AccentFocus, AppRadius.ButtonShape)
+            else Modifier
+          )
+          .onPreviewKeyEvent { keyEvent ->
+            if (keyEvent.type == KeyEventType.KeyDown) {
+              when (keyEvent.key) {
+                Key.DirectionLeft -> {
+                  onBoostChanged((clampedBoost - 10).coerceIn(0, 400))
+                  return@onPreviewKeyEvent true
+                }
+                Key.DirectionRight -> {
+                  onBoostChanged((clampedBoost + 10).coerceIn(0, 400))
+                  return@onPreviewKeyEvent true
+                }
+                else -> Unit
+              }
+            }
+            false
+          }
+          .focusable(interactionSource = boostSliderInteraction)
+      ) {
+        Slider(
+          value = clampedBoost.toFloat(),
+          onValueChange = { v ->
+            val rounded = ((v / 10f).roundToInt() * 10).coerceIn(0, 400)
+            onBoostChanged(rounded)
+          },
+          valueRange = 0f..400f,
+          steps = 39,
+          colors = SliderDefaults.colors(
+            thumbColor = AppColors.Accent,
+            activeTrackColor = AppColors.Accent,
+            inactiveTrackColor = AppColors.Border
+          ),
+          modifier = Modifier
+            .fillMaxWidth()
+            .focusProperties { canFocus = false }
+            .testTag("slider_quick_audio_boost")
+        )
+      }
 
       // Quick Presets Row
       Row(
@@ -260,7 +334,6 @@ fun PlayerQuickAudioPanel(
             ),
             modifier = Modifier
               .heightIn(min = 48.dp)
-              .focusable(interactionSource = pInteraction)
               .testTag("btn_quick_audio_preset_$preset")
           ) {
             Box(

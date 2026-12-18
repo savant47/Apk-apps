@@ -11,7 +11,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
@@ -20,6 +20,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.LayoutDirection
@@ -36,13 +38,18 @@ fun FavoritesDialog(
   onDismiss: () -> Unit
 ) {
   var menuBookmark by remember { mutableStateOf<Bookmark?>(null) }
+  val backFocusRequester = remember { FocusRequester() }
+  val firstItemFocusRequester = remember { FocusRequester() }
 
   BackHandler(onBack = {
     if (menuBookmark != null) menuBookmark = null else onDismiss()
   })
 
   CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
-    Box(
+    TvOverlayFocusTrap(
+      initialFocusRequester = if (bookmarks.isNotEmpty()) firstItemFocusRequester else backFocusRequester,
+      fallbackFocusRequester = backFocusRequester,
+      isTrapActive = menuBookmark == null,
       modifier = Modifier
         .fillMaxSize()
         .background(AppColors.Background)
@@ -60,6 +67,7 @@ fun FavoritesDialog(
           title = "المفضلة",
           subtitle = "${bookmarks.size} عنصر".toWesternDigits(),
           onBack = onDismiss,
+          backButtonFocusRequester = backFocusRequester,
           testTag = "favorites_header"
         )
 
@@ -80,7 +88,7 @@ fun FavoritesDialog(
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
           ) {
-            items(bookmarks, key = { it.id }) { item ->
+            itemsIndexed(bookmarks, key = { _, item -> item.id }) { idx, item ->
               val favMeta = if (item.preferredServerName.isNotBlank()) {
                 "${item.portal.displayNameArabic} • ${item.preferredServerName}"
               } else {
@@ -94,6 +102,7 @@ fun FavoritesDialog(
                   onDismiss()
                 },
                 onLongClick = { menuBookmark = item },
+                modifier = if (idx == 0) Modifier.focusRequester(firstItemFocusRequester) else Modifier,
                 testTag = "favorite_card_${item.id}"
               )
             }

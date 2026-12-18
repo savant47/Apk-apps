@@ -15,6 +15,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.unit.dp
@@ -91,9 +93,14 @@ fun VideoQualityDialog(
     }
   }
 
+  val selectedOptionFocusRequester = remember { FocusRequester() }
+  val firstFallbackOptionFocusRequester = remember { FocusRequester() }
+  val hasMatchingOption = remember(options, selectedId) { options.any { it.id == selectedId } }
+
   AppBottomSheetContainer(
     title = "جودة الفيديو",
     subtitle = "اختر الجودة المناسبة للعرض",
+    initialFocusRequester = if (hasMatchingOption) selectedOptionFocusRequester else firstFallbackOptionFocusRequester,
     onDismiss = onDismiss,
     testTag = "quality_picker_sheet"
   ) {
@@ -126,6 +133,9 @@ fun VideoQualityDialog(
             selectedId = opt.id
             onSelectQuality(opt.id, opt.title)
           },
+          modifier = Modifier
+            .then(if (isSelected) Modifier.focusRequester(selectedOptionFocusRequester) else Modifier)
+            .then(if (idx == 0 && !isSelected) Modifier.focusRequester(firstFallbackOptionFocusRequester) else Modifier),
           testTag = "quality_option_${opt.id}"
         )
       }

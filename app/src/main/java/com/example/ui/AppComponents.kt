@@ -9,11 +9,14 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.focusable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
@@ -51,11 +54,21 @@ import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -73,6 +86,73 @@ import coil.request.ImageRequest
 import com.example.ui.theme.AppColors
 import com.example.ui.theme.AppRadius
 import com.example.ui.theme.toWesternDigits
+
+/**
+ * Safely requests focus on [primary], falling back to [fallback] if [primary] is not currently
+ * attached (e.g. scrolled out of a LazyColumn).
+ */
+fun requestFocusSafely(primary: FocusRequester, fallback: FocusRequester? = null) {
+  try {
+    primary.requestFocus()
+  } catch (_: Throwable) {
+    if (fallback != null && fallback !== primary) {
+      try {
+        fallback.requestFocus()
+      } catch (_: Throwable) {}
+    }
+  }
+}
+
+/**
+ * Traps D-Pad focus inside an open modal overlay or full-screen dialog so focus starts on
+ * [initialFocusRequester] and cannot escape to background views while [isTrapActive] is true.
+ */
+@Composable
+fun TvOverlayFocusTrap(
+  initialFocusRequester: FocusRequester,
+  modifier: Modifier = Modifier,
+  fallbackFocusRequester: FocusRequester = initialFocusRequester,
+  isTrapActive: Boolean = true,
+  contentAlignment: Alignment = Alignment.TopStart,
+  content: @Composable BoxScope.() -> Unit
+) {
+  var hasFocusInside by remember { mutableStateOf(false) }
+  var hasArmedTrap by remember { mutableStateOf(false) }
+
+  LaunchedEffect(isTrapActive, initialFocusRequester) {
+    if (isTrapActive) {
+      delay(80L)
+      if (!hasFocusInside) {
+        requestFocusSafely(initialFocusRequester, fallbackFocusRequester)
+      }
+      hasArmedTrap = true
+    } else {
+      hasArmedTrap = false
+    }
+  }
+
+  LaunchedEffect(hasFocusInside, hasArmedTrap, isTrapActive) {
+    if (isTrapActive && hasArmedTrap && !hasFocusInside) {
+      delay(16L)
+      if (isTrapActive && !hasFocusInside) {
+        requestFocusSafely(initialFocusRequester, fallbackFocusRequester)
+      }
+    }
+  }
+
+  Box(
+    modifier = modifier
+      .focusGroup()
+      .onFocusChanged { state ->
+        hasFocusInside = state.hasFocus
+        if (state.hasFocus) {
+          hasArmedTrap = true
+        }
+      },
+    contentAlignment = contentAlignment,
+    content = content
+  )
+}
 
 /**
  * Shared flat list row pattern for Settings, Accounts, Sources, etc.
@@ -115,7 +195,7 @@ fun AppListRow(
           }
         )
         .then(
-          if (isFocused) Modifier.border(2.dp, AppColors.Accent, AppRadius.ButtonShape)
+          if (isFocused) Modifier.border(2.dp, AppColors.AccentFocus, AppRadius.ButtonShape)
           else Modifier
         )
         .then(
@@ -134,7 +214,6 @@ fun AppListRow(
             else -> Modifier
           }
         )
-        .focusable(interactionSource = interactionSource)
         .then(if (testTag != null) Modifier.testTag(testTag) else Modifier)
         .padding(horizontal = 12.dp, vertical = 10.dp),
       verticalAlignment = Alignment.CenterVertically,
@@ -199,7 +278,8 @@ fun AppListRow(
               uncheckedThumbColor = AppColors.TextSecondary,
               uncheckedTrackColor = AppColors.SurfaceAlt,
               uncheckedBorderColor = AppColors.Border
-            )
+            ),
+            modifier = Modifier.focusProperties { canFocus = false }
           )
         }
         onClick != null -> {
@@ -426,7 +506,6 @@ fun AppIconButton(
     },
     modifier = modifier
       .size(48.dp)
-      .focusable(interactionSource = interactionSource)
       .then(if (testTag != null) Modifier.testTag(testTag) else Modifier)
   ) {
     Box(contentAlignment = Alignment.Center) {
@@ -468,13 +547,16 @@ fun AppSegmentedSwitch(
       Surface(
         onClick = { onSelect(idx) },
         interactionSource = interaction,
-        color = if (isSelected) AppColors.Accent else Color.Transparent,
+        color = when {
+          isSelected -> AppColors.Accent
+          isFocused -> AppColors.SurfaceAlt
+          else -> Color.Transparent
+        },
         shape = AppRadius.ButtonShape,
-        border = if (isFocused) BorderStroke(2.dp, AppColors.TextPrimary) else null,
+        border = if (isFocused) BorderStroke(2.dp, if (isSelected) AppColors.TextPrimary else AppColors.AccentFocus) else null,
         modifier = Modifier
           .weight(1f)
           .heightIn(min = 44.dp)
-          .focusable(interactionSource = interaction)
           .testTag("${testTagPrefix}_$idx")
       ) {
         Box(
@@ -551,7 +633,6 @@ fun AppPosterListCard(
         onClick = onClick,
         onLongClick = onLongClick
       )
-      .focusable(interactionSource = interactionSource)
       .then(if (testTag != null) Modifier.testTag(testTag) else Modifier)
   ) {
     Row(
@@ -656,20 +737,45 @@ fun AppBottomSheetContainer(
   onDismiss: () -> Unit,
   modifier: Modifier = Modifier,
   subtitle: String? = null,
+  initialFocusRequester: FocusRequester? = null,
+  suspendFocusTrap: Boolean = false,
   testTag: String = "app_bottom_sheet",
   content: @Composable ColumnScope.() -> Unit
 ) {
   BackHandler(onBack = onDismiss)
 
+  val closeButtonFocusRequester = remember { FocusRequester() }
+  var hasFocusInsideSheet by remember { mutableStateOf(false) }
+  var hasArmedTrap by remember { mutableStateOf(false) }
+
+  LaunchedEffect(suspendFocusTrap, initialFocusRequester) {
+    if (!suspendFocusTrap) {
+      delay(80L)
+      if (!hasFocusInsideSheet) {
+        requestFocusSafely(initialFocusRequester ?: closeButtonFocusRequester, closeButtonFocusRequester)
+      }
+      hasArmedTrap = true
+    } else {
+      hasArmedTrap = false
+    }
+  }
+
+  LaunchedEffect(hasFocusInsideSheet, hasArmedTrap, suspendFocusTrap) {
+    if (!suspendFocusTrap && hasArmedTrap && !hasFocusInsideSheet) {
+      delay(16L)
+      if (!suspendFocusTrap && !hasFocusInsideSheet) {
+        requestFocusSafely(initialFocusRequester ?: closeButtonFocusRequester, closeButtonFocusRequester)
+      }
+    }
+  }
+
   Box(
     modifier = modifier
       .fillMaxSize()
       .background(AppColors.Scrim)
-      .clickable(
-        interactionSource = remember { MutableInteractionSource() },
-        indication = null,
-        onClick = onDismiss
-      )
+      .pointerInput(onDismiss) {
+        detectTapGestures(onTap = { onDismiss() })
+      }
       .testTag("${testTag}_backdrop"),
     contentAlignment = Alignment.BottomCenter
   ) {
@@ -681,11 +787,24 @@ fun AppBottomSheetContainer(
         modifier = Modifier
           .fillMaxWidth()
           .widthIn(max = 640.dp)
-          .clickable(
-            interactionSource = remember { MutableInteractionSource() },
-            indication = null,
-            onClick = {}
-          )
+          .pointerInput(Unit) {
+            detectTapGestures(onTap = {})
+          }
+          .focusGroup()
+          .onFocusChanged { state ->
+            hasFocusInsideSheet = state.hasFocus
+            if (state.hasFocus) {
+              hasArmedTrap = true
+            }
+          }
+          .onPreviewKeyEvent { keyEvent ->
+            if (keyEvent.key == Key.Back && keyEvent.type == KeyEventType.KeyDown) {
+              onDismiss()
+              true
+            } else {
+              false
+            }
+          }
           .testTag(testTag)
       ) {
         Column(
@@ -733,6 +852,7 @@ fun AppBottomSheetContainer(
               icon = AppIcons.Close,
               contentDescription = "إغلاق",
               onClick = onDismiss,
+              modifier = Modifier.focusRequester(closeButtonFocusRequester),
               testTag = "${testTag}_close"
             )
           }
@@ -797,6 +917,7 @@ fun AppFullScreenHeader(
   title: String,
   subtitle: String? = null,
   onBack: () -> Unit,
+  backButtonFocusRequester: FocusRequester? = null,
   trailingAction: (@Composable () -> Unit)? = null,
   testTag: String = "fullscreen_header"
 ) {
@@ -812,6 +933,11 @@ fun AppFullScreenHeader(
         icon = AppIcons.ArrowRight,
         contentDescription = "رجوع",
         onClick = onBack,
+        modifier = if (backButtonFocusRequester != null) {
+          Modifier.focusRequester(backButtonFocusRequester)
+        } else {
+          Modifier
+        },
         testTag = "${testTag}_back"
       )
       Column(modifier = Modifier.weight(1f)) {
@@ -930,7 +1056,6 @@ fun PlayerToolbarCapsuleButton(
         indication = null,
         onClick = onClick
       )
-      .focusable(enabled = enabled, interactionSource = interactionSource)
       .padding(horizontal = if (!label.isNullOrBlank() || !badgeText.isNullOrBlank()) 9.dp else 8.dp)
       .then(if (testTag != null) Modifier.testTag(testTag) else Modifier),
     verticalAlignment = Alignment.CenterVertically,

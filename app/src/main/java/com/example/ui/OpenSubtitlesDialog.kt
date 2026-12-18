@@ -5,6 +5,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
@@ -55,6 +56,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
@@ -129,6 +131,7 @@ fun OpenSubtitlesDialog(
   val searchInputFocusRequester = remember { FocusRequester() }
   val searchBtnFocusRequester = remember { FocusRequester() }
   val firstResultFocusRequester = remember { FocusRequester() }
+  val backFocusRequester = remember { FocusRequester() }
 
   val languages = remember {
     listOf(
@@ -205,13 +208,6 @@ fun OpenSubtitlesDialog(
     onDismiss()
   }
 
-  LaunchedEffect(Unit) {
-    delay(80L)
-    try {
-      searchBtnFocusRequester.requestFocus()
-    } catch (_: Exception) {}
-  }
-
   LaunchedEffect(selectedLang, selectedSource) {
     if (searchQuery.isNotBlank()) {
       triggerSearch()
@@ -219,7 +215,9 @@ fun OpenSubtitlesDialog(
   }
 
   CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
-    Box(
+    TvOverlayFocusTrap(
+      initialFocusRequester = searchBtnFocusRequester,
+      fallbackFocusRequester = backFocusRequester,
       modifier = Modifier
         .fillMaxSize()
         .background(AppColors.Background)
@@ -249,6 +247,7 @@ fun OpenSubtitlesDialog(
               cancelPendingJobs()
               onDismiss()
             },
+            modifier = Modifier.focusRequester(backFocusRequester),
             testTag = "subtitles_header_back"
           )
           Text(
@@ -882,23 +881,56 @@ fun SubtitleAppearanceSettingsContent(
         testTag = "sub_font_size_dec"
       )
 
-      Slider(
-        value = style.fontSizeSp.coerceIn(16f, 60f),
-        onValueChange = { raw ->
-          val stepped = (Math.round(raw / 2f) * 2f).coerceIn(16f, 60f)
-          onStyleChange(style.copy(fontSizeSp = stepped))
-        },
-        valueRange = 16f..60f,
-        steps = 21,
-        colors = SliderDefaults.colors(
-          thumbColor = AppColors.Accent,
-          activeTrackColor = AppColors.Accent,
-          inactiveTrackColor = AppColors.Border
-        ),
+      val subSliderInteraction = remember { MutableInteractionSource() }
+      val isSubSliderFocused by subSliderInteraction.collectIsFocusedAsState()
+      Box(
+        contentAlignment = Alignment.Center,
         modifier = Modifier
           .weight(1f)
-          .testTag("sub_font_size_slider")
-      )
+          .heightIn(min = 44.dp)
+          .clip(AppRadius.ButtonShape)
+          .background(if (isSubSliderFocused) AppColors.SurfaceAlt else Color.Transparent)
+          .then(
+            if (isSubSliderFocused) Modifier.border(2.dp, AppColors.AccentFocus, AppRadius.ButtonShape)
+            else Modifier
+          )
+          .onPreviewKeyEvent { keyEvent ->
+            if (keyEvent.type == KeyEventType.KeyDown) {
+              when (keyEvent.key) {
+                Key.DirectionLeft -> {
+                  onStyleChange(style.copy(fontSizeSp = (style.fontSizeSp - 2f).coerceIn(16f, 60f)))
+                  return@onPreviewKeyEvent true
+                }
+                Key.DirectionRight -> {
+                  onStyleChange(style.copy(fontSizeSp = (style.fontSizeSp + 2f).coerceIn(16f, 60f)))
+                  return@onPreviewKeyEvent true
+                }
+                else -> Unit
+              }
+            }
+            false
+          }
+          .focusable(interactionSource = subSliderInteraction)
+      ) {
+        Slider(
+          value = style.fontSizeSp.coerceIn(16f, 60f),
+          onValueChange = { raw ->
+            val stepped = (Math.round(raw / 2f) * 2f).coerceIn(16f, 60f)
+            onStyleChange(style.copy(fontSizeSp = stepped))
+          },
+          valueRange = 16f..60f,
+          steps = 21,
+          colors = SliderDefaults.colors(
+            thumbColor = AppColors.Accent,
+            activeTrackColor = AppColors.Accent,
+            inactiveTrackColor = AppColors.Border
+          ),
+          modifier = Modifier
+            .fillMaxWidth()
+            .focusProperties { canFocus = false }
+            .testTag("sub_font_size_slider")
+        )
+      }
 
       AppIconButton(
         icon = AppIcons.Plus,

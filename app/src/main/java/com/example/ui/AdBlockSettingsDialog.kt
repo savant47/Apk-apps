@@ -35,6 +35,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
@@ -78,9 +80,12 @@ fun AdBlockSettingsDialog(
     cursorColor = AppColors.Accent
   )
 
+  val firstToggleFocusRequester = remember { FocusRequester() }
+
   AppBottomSheetContainer(
     title = "مانع الإعلانات والحماية",
     subtitle = "حظر الإعلانات والنوافذ المنبثقة والروابط الخارجية",
+    initialFocusRequester = firstToggleFocusRequester,
     onDismiss = onDismiss,
     testTag = "dialog_adblock_settings"
   ) {
@@ -150,6 +155,7 @@ fun AdBlockSettingsDialog(
             repository.setAdBlockEnabled(checked)
             onSettingsChanged()
           },
+          modifier = Modifier.focusRequester(firstToggleFocusRequester),
           testTag = "switch_master_adblock"
         )
         AppListRow(
