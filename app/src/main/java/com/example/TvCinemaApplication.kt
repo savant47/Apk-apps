@@ -67,8 +67,28 @@ object AppRuntimeMemoryGuard {
   }
 
   fun isLowRamDevice(context: android.content.Context): Boolean {
+    if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.N_MR1) return true
     val am = context.getSystemService(android.content.Context.ACTIVITY_SERVICE) as? android.app.ActivityManager
-    return Build.VERSION.SDK_INT <= Build.VERSION_CODES.N_MR1 || (am?.isLowRamDevice == true)
+    if (am?.isLowRamDevice == true) return true
+    if (Runtime.getRuntime().maxMemory() <= 192L * 1024L * 1024L) return true
+    return try {
+      val memInfo = android.app.ActivityManager.MemoryInfo()
+      am?.getMemoryInfo(memInfo)
+      memInfo.totalMem in 1L..(1536L * 1024L * 1024L)
+    } catch (_: Throwable) {
+      false
+    }
+  }
+
+  fun getAvailableMemoryMb(context: android.content.Context): Long {
+    return try {
+      val am = context.getSystemService(android.content.Context.ACTIVITY_SERVICE) as? android.app.ActivityManager
+      val memInfo = android.app.ActivityManager.MemoryInfo()
+      am?.getMemoryInfo(memInfo)
+      (memInfo.availMem / (1024L * 1024L)).coerceAtLeast(0L)
+    } catch (_: Throwable) {
+      0L
+    }
   }
 
   private fun calculateDirSizeBytes(dir: File?): Long {
@@ -222,16 +242,26 @@ class TvCinemaApplication : Application(), ImageLoaderFactory {
    */
   override fun newImageLoader(): ImageLoader {
     val isLowRamMode = AppRuntimeMemoryGuard.isLowRamDevice(this)
+    val isSdk25OrLower = Build.VERSION.SDK_INT <= Build.VERSION_CODES.N_MR1
     val isAndroid9OrLower = Build.VERSION.SDK_INT <= Build.VERSION_CODES.P
+    val availMemMb = AppRuntimeMemoryGuard.getAvailableMemoryMb(this)
+    val tenToTwelvePctBytes = if (availMemMb > 0L) {
+      (availMemMb * 1024L * 1024L * 11L) / 100L
+    } else {
+      12L * 1024L * 1024L
+    }
+    val lowRamMemCacheCapBytes = tenToTwelvePctBytes
+      .coerceIn(4L * 1024L * 1024L, 16L * 1024L * 1024L)
+      .toInt()
     return ImageLoader.Builder(this)
       .memoryCache {
         val builder = MemoryCache.Builder(this)
           .strongReferencesEnabled(true)
           .weakReferencesEnabled(false)
-        if (isLowRamMode) {
-          builder.maxSizeBytes(12 * 1024 * 1024) // Strict 12MB cap for Low-RAM / SDK <= 25 devices
+        if (isLowRamMode || isSdk25OrLower || isAndroid9OrLower) {
+          builder.maxSizeBytes(lowRamMemCacheCapBytes)
         } else {
-          builder.maxSizePercent(if (isAndroid9OrLower) 0.08 else 0.10)
+          builder.maxSizePercent(0.10)
         }
         builder.build()
       }
@@ -240,15 +270,15 @@ class TvCinemaApplication : Application(), ImageLoaderFactory {
           .directory(File(cacheDir, "image_cache"))
           .maxSizeBytes(
             when {
-              isLowRamMode -> 12L * 1024L * 1024L
+              isLowRamMode || isSdk25OrLower -> 12L * 1024L * 1024L
               isAndroid9OrLower -> 12L * 1024L * 1024L
               else -> 16L * 1024L * 1024L
             }
           )
           .build()
       }
-      .allowHardware(!isLowRamMode && !isAndroid9OrLower)
-      .bitmapConfig(if (isLowRamMode || isAndroid9OrLower) Bitmap.Config.RGB_565 else Bitmap.Config.ARGB_8888)
+      .allowHardware(!isLowRamMode && !isSdk25OrLower && !isAndroid9OrLower)
+      .bitmapConfig(if (isLowRamMode || isSdk25OrLower || isAndroid9OrLower) Bitmap.Config.RGB_565 else Bitmap.Config.ARGB_8888)
       .allowRgb565(true)
       .crossfade(false)
       .respectCacheHeaders(false)
@@ -258,7 +288,13 @@ class TvCinemaApplication : Application(), ImageLoaderFactory {
   override fun onTrimMemory(level: Int) {
     super.onTrimMemory(level)
     try {
-      if (level >= TRIM_MEMORY_RUNNING_MODERATE || level == TRIM_MEMORY_UI_HIDDEN) {
+      if (level >= TRIM_MEMORY_RUNNING_LOW || level == TRIM_MEMORY_UI_HIDDEN) {
+        val availMb = AppRuntimeMemoryGuard.getAvailableMemoryMb(applicationContext)
+        AppDiagnosticsLogger.recordBreadcrumb(
+          context = applicationContext,
+          stage = "TRIM_MEMORY",
+          detail = "level=$level availMemMB=$availMb"
+        )
         coil.Coil.imageLoader(this).memoryCache?.clear()
         AppRuntimeMemoryGuard.notifyMemoryPressure(level)
       }

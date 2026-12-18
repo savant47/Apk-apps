@@ -79,6 +79,62 @@ class SearchAndSubtitlesService {
       .build()
   }
 
+  // Dedicated non-blocking client for startup remote config: connect 3s, read 3s, call 5s
+  private val remoteConfigClient: OkHttpClient by lazy {
+    httpClient.newBuilder()
+      .connectTimeout(3, TimeUnit.SECONDS)
+      .readTimeout(3, TimeUnit.SECONDS)
+      .callTimeout(5, TimeUnit.SECONDS)
+      .build()
+  }
+
+  suspend fun fetchRemotePortalConfig(repository: TvPreferencesRepository): Boolean = withContext(Dispatchers.IO) {
+    if (!remoteConfigFetchedThisSession.compareAndSet(false, true)) {
+      return@withContext false
+    }
+    var outcome = repository.getCurrentRemoteConfigStatus()
+    var appliedRemote = false
+    try {
+      val req = Request.Builder()
+        .url("$REMOTE_WORKER_BASE_URL/config")
+        .header("User-Agent", desktopUserAgent)
+        .header("Accept", "application/json")
+        .build()
+      remoteConfigClient.newCall(req).execute().use { resp ->
+        if (resp.isSuccessful) {
+          val body = resp.body?.string().orEmpty().trim()
+          if (body.isNotBlank()) {
+            val json = JSONObject(body)
+            val isOk = !json.has("ok") || json.optBoolean("ok", false)
+            val portalsObj = json.opt("portals") as? JSONObject
+            if (isOk && portalsObj != null && portalsObj.length() > 0) {
+              val version = json.optString("version", "").trim()
+              val updatedAt = json.optString("updatedAt", "").trim()
+              outcome = repository.applyRemoteConfigIfChanged(
+                version = version,
+                updatedAt = updatedAt,
+                portalsObj = portalsObj
+              )
+              appliedRemote = outcome.source == "remote"
+            }
+          }
+        }
+      }
+    } catch (_: Throwable) {
+      outcome = repository.getCurrentRemoteConfigStatus()
+    }
+    AppDiagnosticsLogger.updateRemoteConfigStatus(
+      version = outcome.version,
+      source = outcome.source,
+      updatedAt = outcome.updatedAt
+    )
+    AppDiagnosticsLogger.log(
+      "RemoteConfig",
+      "[RemoteConfig] version=${outcome.version} source=${outcome.source} portals=${outcome.appliedCount}/${outcome.receivedCount}"
+    )
+    appliedRemote
+  }
+
   // Dedicated 8s connect/read, 10s call OkHttpClient for HLS master manifest probing only
   private val hlsManifestProbeClient: OkHttpClient by lazy {
     httpClient.newBuilder()
@@ -757,7 +813,7 @@ class SearchAndSubtitlesService {
   private suspend fun searchTopCinema(query: String, mediaType: String? = null): List<SearchResultItem> = withContext(Dispatchers.IO) {
     val results = mutableListOf<SearchResultItem>()
     val encoded = URLEncoder.encode(query, "UTF-8")
-    val baseHome = StreamingPortal.TOP_CINEMA.homeUrl.substringBefore("/home").trimEnd('/').ifBlank { "https://topcinema.io" }
+    val baseHome = StreamingPortal.TOP_CINEMA.homeUrl.substringBefore("/home").trimEnd('/').ifBlank { "https://topcineema.co" }
     val url = "$baseHome/search/?query=$encoded&type=all"
 
     try {
@@ -1022,11 +1078,11 @@ class SearchAndSubtitlesService {
     return if (configured.startsWith("http")) configured else com.example.model.AKWAM_BASE_URL
   }
 
-  private fun executeAkwamGet(url: String, referer: String = "${com.example.model.AKWAM_BASE_URL}/"): Triple<Int, String, String> {
+  private fun executeAkwamGet(url: String, referer: String = "${akwamBaseUrl()}/"): Triple<Int, String, String> {
     val req = Request.Builder()
       .url(url)
       .header("User-Agent", desktopUserAgent)
-      .header("Referer", referer.ifBlank { "${com.example.model.AKWAM_BASE_URL}/" })
+      .header("Referer", referer.ifBlank { "${akwamBaseUrl()}/" })
       .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
       .header("Accept-Language", "ar,en-US;q=0.9,en;q=0.8")
       .build()
@@ -1630,14 +1686,14 @@ class SearchAndSubtitlesService {
     val fullQualityList = buildQualityListWithAuto(sortedAllQualities)
     return DirectStreamResolution(
       primaryStreamUrl = preferredPrimary.streamUrl,
-      refererUrl = "${com.example.model.AKWAM_BASE_URL}/",
+      refererUrl = "${akwamBaseUrl()}/",
       detectedQualities = fullQualityList
     )
   }
 
   private fun extractAkwamDirectMp4WithRetry(
     targetPageUrl: String,
-    refererUrl: String = "${com.example.model.AKWAM_BASE_URL}/"
+    refererUrl: String = "${akwamBaseUrl()}/"
   ): DirectStreamResolution {
     for (attempt in 1..2) {
       try {
@@ -2030,7 +2086,8 @@ class SearchAndSubtitlesService {
       watchServers = watchServers,
       bestCleanPlayerUrl = targetPlayPageUrl,
       directStreamUrl = streamResolution.primaryStreamUrl,
-      directStreamReferer = "${com.example.model.AKWAM_BASE_URL}/",
+      directStreamReferer = streamResolution.refererUrl.ifBlank { "${akwamBaseUrl()}/" },
+      directStreamOrigin = streamResolution.originUrl,
       detectedQualities = streamResolution.detectedQualities
     )
   }
@@ -2072,35 +2129,74 @@ class SearchAndSubtitlesService {
     origin: String,
     postId: String,
     serverNum: String,
-    refererUrl: String
+    refererUrl: String,
+    themeHint: String = ""
   ): String {
     return try {
       val cleanOrigin = origin.trimEnd('/')
-      val ajaxUrl = "$cleanOrigin/wp-content/themes/movies2023/AjaxCenter/Single/Server.php"
-      val cookieHeader = safeGetWebViewCookie(cleanOrigin)
-
-      val reqBuilder = Request.Builder()
-        .url(ajaxUrl)
-        .post(FormBody.Builder().add("id", postId).add("i", serverNum).build())
-        .header("User-Agent", desktopUserAgent)
-        .header("X-Requested-With", "XMLHttpRequest")
-        .header("Origin", cleanOrigin)
-        .header("Referer", refererUrl.ifBlank { "$cleanOrigin/" })
-      if (cookieHeader.isNotBlank()) {
-        reqBuilder.header("Cookie", cookieHeader)
+      val refererOrigin = extractOrigin(refererUrl, cleanOrigin).trimEnd('/')
+      val sanitizedTheme = themeHint.filter { it.isLetterOrDigit() || it == '-' || it == '_' }
+      val themesToTry = buildList {
+        if (sanitizedTheme.isNotBlank()) add(sanitizedTheme)
+        if (sanitizedTheme != "movies2023") add("movies2023")
       }
+      val originsToTry = buildList {
+        if (refererOrigin.startsWith("http")) add(refererOrigin)
+        if (cleanOrigin.startsWith("http") && cleanOrigin != refererOrigin) add(cleanOrigin)
+      }
+      val cookieHeader = safeGetWebViewCookie(refererUrl).ifBlank { safeGetWebViewCookie(cleanOrigin) }
 
-      fastScraperClient.newCall(reqBuilder.build()).execute().use { resp ->
-        if (!resp.isSuccessful) return ""
-        val ajaxHtml = resp.body?.string().orEmpty()
-        val matcher = iframeSrcPattern.matcher(ajaxHtml)
-        if (matcher.find()) {
-          val raw = matcher.group(1)?.trim().orEmpty()
-          if (raw.startsWith("//")) "https:$raw" else raw
-        } else {
-          ""
+      for (targetOrigin in originsToTry) {
+        for (themeName in themesToTry) {
+          val ajaxUrl = "$targetOrigin/wp-content/themes/$themeName/AjaxCenter/Single/Server.php"
+          val reqBuilder = Request.Builder()
+            .url(ajaxUrl)
+            .post(FormBody.Builder().add("id", postId).add("i", serverNum).build())
+            .header("User-Agent", desktopUserAgent)
+            .header("X-Requested-With", "XMLHttpRequest")
+            .header("Origin", targetOrigin)
+            .header("Referer", refererUrl.ifBlank { "$targetOrigin/" })
+          if (cookieHeader.isNotBlank()) {
+            reqBuilder.header("Cookie", cookieHeader)
+          }
+
+          val resolvedFromResp = try {
+            fastScraperClient.newCall(reqBuilder.build()).execute().use { resp ->
+              if (!resp.isSuccessful) {
+                ""
+              } else {
+                val ajaxHtml = resp.body?.string().orEmpty()
+                val unescapedHtml = ajaxHtml.replace("\\/", "/").replace("\\\"", "\"")
+                val matcher = iframeSrcPattern.matcher(ajaxHtml)
+                val unescapedMatcher = iframeSrcPattern.matcher(unescapedHtml)
+                val raw = when {
+                  matcher.find() -> matcher.group(1)?.trim().orEmpty()
+                  unescapedMatcher.find() -> unescapedMatcher.group(1)?.trim().orEmpty()
+                  else -> Regex("""https?://[^\s"'<>\\]+""", RegexOption.IGNORE_CASE)
+                    .findAll(unescapedHtml)
+                    .map { it.value.trim() }
+                    .firstOrNull { candidate ->
+                      val lowerC = candidate.lowercase()
+                      !lowerC.contains("/wp-content/") &&
+                        !lowerC.endsWith(".css") &&
+                        !lowerC.endsWith(".js") &&
+                        !lowerC.endsWith(".png") &&
+                        !lowerC.endsWith(".jpg") &&
+                        !lowerC.startsWith(targetOrigin.lowercase())
+                    }.orEmpty()
+                }
+                if (raw.startsWith("//")) "https:$raw" else raw
+              }
+            }
+          } catch (_: Exception) {
+            ""
+          }
+          if (resolvedFromResp.startsWith("http", ignoreCase = true)) {
+            return resolvedFromResp
+          }
         }
       }
+      ""
     } catch (_: Exception) {
       ""
     }
@@ -2111,7 +2207,9 @@ class SearchAndSubtitlesService {
     portal: StreamingPortal,
     titleHint: String = "",
     selectedSeasonNumber: Int = 1,
-    selectedEpisodeNumber: Int = 1
+    selectedEpisodeNumber: Int = 1,
+    preferredServerName: String = "",
+    preferredServerEmbedUrl: String = ""
   ): ScrapedSeriesStructure = withContext(Dispatchers.IO) {
     val scrapeStartMs = System.currentTimeMillis()
     var normalizedWatchUrl = StreamingPortal.sanitizePortalWatchUrl(pageUrl.trim(), portal)
@@ -2163,6 +2261,7 @@ class SearchAndSubtitlesService {
         bestCleanPlayerUrl = normalizedWatchUrl,
         directStreamUrl = resolution.primaryStreamUrl,
         directStreamReferer = resolution.refererUrl.ifBlank { normalizedWatchUrl },
+        directStreamOrigin = resolution.originUrl,
         detectedQualities = resolution.detectedQualities
       )
     }
@@ -2859,6 +2958,7 @@ class SearchAndSubtitlesService {
     var bestEmbedUrl = chosenServer?.embedUrl ?: if (isSearchWatchUrl) "" else normalizedWatchUrl
     var extractedDirectStream = ""
     var extractedStreamReferer = normalizedWatchUrl
+    var extractedStreamOrigin = ""
     var detectedQualities = emptyList<VideoQualityOption>()
 
     val scrapeElapsedMs = System.currentTimeMillis() - scrapeStartMs
@@ -2867,12 +2967,23 @@ class SearchAndSubtitlesService {
       "Fast-scraped ${seasons.size} seasons (active=S$effectiveSeasonNumber), ${episodes.size} episodes, ${watchServers.size} servers in ${scrapeElapsedMs}ms from $normalizedWatchUrl"
     )
 
-    // Resolve the primary server, and if it fails/times out, try up to 2 fallback direct or lazy TopCinema AJAX servers
+    // Resolve the saved/preferred server first when specified, otherwise resolve the primary server + fallbacks
+    val matchedPreferredServer = if (preferredServerEmbedUrl.isNotBlank() || preferredServerName.isNotBlank()) {
+      watchServers.firstOrNull { srv ->
+        (preferredServerEmbedUrl.isNotBlank() && srv.embedUrl.equals(preferredServerEmbedUrl, ignoreCase = true)) ||
+          (preferredServerName.isNotBlank() && srv.name.equals(preferredServerName, ignoreCase = true))
+      }
+    } else {
+      null
+    }
     if (!okHttpBlockedByCloudflare) {
       val orderedCandidates = mutableListOf<ScrapedWatchServer>()
-      orderedCandidates.addAll(directCandidateServers.take(3))
+      if (matchedPreferredServer != null) {
+        orderedCandidates.add(matchedPreferredServer)
+      }
+      orderedCandidates.addAll(directCandidateServers.filter { it.id != matchedPreferredServer?.id }.take(3))
       val lazyTopCinemaServers = watchServers.filter {
-        it.isDirectEmbed && it.embedUrl.startsWith("topcinema-ajax://")
+        it.isDirectEmbed && it.embedUrl.startsWith("topcinema-ajax://") && it.id != matchedPreferredServer?.id
       }
       orderedCandidates.addAll(lazyTopCinemaServers.take(2))
 
@@ -2885,14 +2996,23 @@ class SearchAndSubtitlesService {
         var targetEmbedUrl = candidate.embedUrl
         if (targetEmbedUrl.startsWith("topcinema-ajax://")) {
           val parts = targetEmbedUrl.removePrefix("topcinema-ajax://").split("|")
-          if (parts.size != 3) continue
+          if (parts.size < 3) continue
           val resolvedLazy = resolveTopCinemaAjaxEmbed(
             origin = parts[0],
             postId = parts[1],
             serverNum = parts[2],
-            refererUrl = normalizedWatchUrl
+            refererUrl = normalizedWatchUrl,
+            themeHint = parts.getOrNull(3).orEmpty()
           )
-          if (resolvedLazy.isBlank()) continue
+          if (resolvedLazy.isBlank()) {
+            if (matchedPreferredServer != null && candidate.id == matchedPreferredServer.id) {
+              // Saved server is a secondary AJAX server whose embed wasn't resolved yet; don't overwrite it with #0 VidTube
+              chosenServer = candidate
+              bestEmbedUrl = candidate.embedUrl
+              break
+            }
+            continue
+          }
           targetEmbedUrl = resolvedLazy
           val idxInList = watchServers.indexOfFirst { it.id == candidate.id }
           if (idxInList >= 0) {
@@ -2902,9 +3022,12 @@ class SearchAndSubtitlesService {
         }
 
         if (isDynamicSpaEmbed(targetEmbedUrl)) {
-          if (chosenServer == null) {
+          if (chosenServer == null || (matchedPreferredServer != null && candidate.id == matchedPreferredServer.id)) {
             chosenServer = actualCandidate
             bestEmbedUrl = targetEmbedUrl
+          }
+          if (matchedPreferredServer != null && candidate.id == matchedPreferredServer.id) {
+            break
           }
           continue
         }
@@ -2918,6 +3041,7 @@ class SearchAndSubtitlesService {
           bestEmbedUrl = targetEmbedUrl
           extractedDirectStream = resolution.primaryStreamUrl
           extractedStreamReferer = resolution.refererUrl.ifBlank { targetEmbedUrl }
+          extractedStreamOrigin = resolution.originUrl
           detectedQualities = resolution.detectedQualities
           val extractElapsedMs = System.currentTimeMillis() - extractStartMs
           AppDiagnosticsLogger.log(
@@ -2927,6 +3051,12 @@ class SearchAndSubtitlesService {
           break
         } else {
           recordServerFailure(targetEmbedUrl, actualCandidate.name, "Direct stream extraction empty")
+          if (matchedPreferredServer != null && candidate.id == matchedPreferredServer.id) {
+            // Respect the user's saved secondary server and pass its resolved embed URL to WebView
+            chosenServer = actualCandidate
+            bestEmbedUrl = targetEmbedUrl
+            break
+          }
           if (chosenServer == null) {
             chosenServer = actualCandidate
             bestEmbedUrl = targetEmbedUrl
@@ -2962,6 +3092,7 @@ class SearchAndSubtitlesService {
       bestCleanPlayerUrl = bestEmbedUrl,
       directStreamUrl = extractedDirectStream,
       directStreamReferer = extractedStreamReferer,
+      directStreamOrigin = extractedStreamOrigin,
       detectedQualities = detectedQualities
     )
   }
@@ -3407,34 +3538,37 @@ class SearchAndSubtitlesService {
     var resolvedEmbedUrl = embedUrl
     if (embedUrl.startsWith("topcinema-ajax://")) {
       val parts = embedUrl.removePrefix("topcinema-ajax://").split("|")
-      if (parts.size == 3) {
+      if (parts.size >= 3) {
         resolvedEmbedUrl = resolveTopCinemaAjaxEmbed(
           origin = parts[0],
           postId = parts[1],
           serverNum = parts[2],
-          refererUrl = refererUrl
+          refererUrl = refererUrl,
+          themeHint = parts.getOrNull(3).orEmpty()
         )
         if (resolvedEmbedUrl.isBlank()) {
-          return@withContext DirectStreamResolution(refererUrl = refererUrl)
+          return@withContext DirectStreamResolution(primaryStreamUrl = "", refererUrl = "")
         }
       } else {
-        return@withContext DirectStreamResolution(refererUrl = refererUrl)
+        return@withContext DirectStreamResolution(primaryStreamUrl = "", refererUrl = "")
       }
     }
 
     if (resolvedEmbedUrl.contains("akwam", ignoreCase = true) ||
         resolvedEmbedUrl.contains("ak.sv", ignoreCase = true) ||
-        refererUrl.contains("akwam", ignoreCase = true)
+        refererUrl.contains("akwam", ignoreCase = true) ||
+        StreamingPortal.belongsToPortalDomain(resolvedEmbedUrl, StreamingPortal.AKWAM)
     ) {
+      val akwamRef = "${akwamBaseUrl()}/"
       if (hasDirectMediaPathExtension(resolvedEmbedUrl)) {
         return@withContext DirectStreamResolution(
           primaryStreamUrl = resolvedEmbedUrl,
-          refererUrl = "${com.example.model.AKWAM_BASE_URL}/"
+          refererUrl = akwamRef
         )
       }
       return@withContext extractAkwamDirectMp4WithRetry(
         targetPageUrl = resolvedEmbedUrl,
-        refererUrl = "${com.example.model.AKWAM_BASE_URL}/"
+        refererUrl = akwamRef
       )
     }
 
@@ -3610,22 +3744,42 @@ class SearchAndSubtitlesService {
       }
     }
 
-    // 2) Find primary .m3u8 stream
+    // 2) Find primary .m3u8 stream (prefer Master M3U8 / .urlset over single-variant child playlists)
     val m3u8Matcher = Pattern.compile(
       "(https?://[^\"'\\s<>\\\\]+\\.m3u8[^\"'\\s<>\\\\]*)",
       Pattern.CASE_INSENSITIVE
     ).matcher(combinedSource)
+    val m3u8Candidates = mutableListOf<String>()
     while (m3u8Matcher.find()) {
       val m3u8Url = normalizeExtractedMediaUrl(m3u8Matcher.group(1)?.trim() ?: "")
-      if (m3u8Url.isNotBlank() && hasDirectMediaPathExtension(m3u8Url)) {
-        val hlsQuals = if (fetchManifest) fetchHlsMasterQualities(m3u8Url, embedUrl, userAgentOverride) else emptyList()
-        val allQuals = buildQualityListWithAuto(if (hlsQuals.isNotEmpty()) hlsQuals else extractedQualities)
-        return DirectStreamResolution(
-          primaryStreamUrl = m3u8Url,
-          refererUrl = embedUrl,
-          detectedQualities = allQuals
-        )
+      if (m3u8Url.isNotBlank() && hasDirectMediaPathExtension(m3u8Url) && m3u8Url !in m3u8Candidates) {
+        m3u8Candidates.add(m3u8Url)
       }
+    }
+    if (m3u8Candidates.isNotEmpty()) {
+      fun isMasterManifestCandidate(url: String): Boolean {
+        val p = url.substringBefore('?').substringBefore('#').lowercase()
+        return p.contains("master.m3u8") || p.contains(".urlset") || p.contains("/playlist.m3u8")
+      }
+      var chosenM3u8 = m3u8Candidates.firstOrNull { isMasterManifestCandidate(it) } ?: m3u8Candidates.first()
+      var hlsQuals = if (fetchManifest) fetchHlsMasterQualities(chosenM3u8, embedUrl, userAgentOverride) else emptyList()
+      if (fetchManifest && !isMasterManifestCandidate(chosenM3u8) && hlsQuals.isEmpty()) {
+        for (masterCandidate in deriveMasterPlaylistCandidates(chosenM3u8)) {
+          val masterQuals = fetchHlsMasterQualities(masterCandidate, embedUrl, userAgentOverride)
+          if (masterQuals.isNotEmpty()) {
+            AppDiagnosticsLogger.log("HLSParser", "[MASTER_UPGRADE] $chosenM3u8 -> $masterCandidate (${masterQuals.size} variants)")
+            chosenM3u8 = masterCandidate
+            hlsQuals = masterQuals
+            break
+          }
+        }
+      }
+      val allQuals = buildQualityListWithAuto(if (hlsQuals.isNotEmpty()) hlsQuals else extractedQualities)
+      return DirectStreamResolution(
+        primaryStreamUrl = chosenM3u8,
+        refererUrl = embedUrl,
+        detectedQualities = allQuals
+      )
     }
 
     // 3) Find primary .mp4 stream
@@ -3888,11 +4042,20 @@ class SearchAndSubtitlesService {
   internal suspend fun resolveMasterPlaylistUrl(
     m3u8Url: String,
     refererUrl: String,
-    userAgentOverride: String = desktopUserAgent
+    userAgentOverride: String = desktopUserAgent,
+    blockedMediaKeys: Set<String> = emptySet()
   ): String = withContext(Dispatchers.IO) {
+    val incomingKey = extractCanonicalMediaKey(m3u8Url)
+    if (incomingKey.isNotBlank() && blockedMediaKeys.contains(incomingKey)) {
+      return@withContext m3u8Url
+    }
     val direct = fetchHlsMasterQualities(m3u8Url, refererUrl, userAgentOverride)
     if (direct.isNotEmpty()) return@withContext m3u8Url
     for (candidate in deriveMasterPlaylistCandidates(m3u8Url)) {
+      val candidateKey = extractCanonicalMediaKey(candidate)
+      if (candidateKey.isNotBlank() && blockedMediaKeys.contains(candidateKey)) {
+        continue
+      }
       val quals = fetchHlsMasterQualities(candidate, refererUrl, userAgentOverride)
       if (quals.isNotEmpty()) {
         AppDiagnosticsLogger.log("HLSParser", "[MASTER_UPGRADE] $m3u8Url -> $candidate (${quals.size} variants)")
@@ -4151,6 +4314,8 @@ class SearchAndSubtitlesService {
 
     // 3) TopCinema server items: NEVER block on 8 sequential Server.php calls!
     if (portal == StreamingPortal.TOP_CINEMA && resolveTopCinemaAjax != null) {
+      val detectedTheme = Regex("""/wp-content/themes/([^/"'?#]+)/""", RegexOption.IGNORE_CASE)
+        .find(doc.outerHtml())?.groupValues?.getOrNull(1)?.trim().orEmpty()
       val serverItems = doc.select("li.server--item[data-id][data-server]")
       var resolvedOneUpfront = hasDirectServerAlready()
       for (li in serverItems.take(8)) {
@@ -4174,9 +4339,14 @@ class SearchAndSubtitlesService {
           }
         }
         // Register remaining servers lazily so switching servers resolves on-demand in < 1s
+        val lazyAjaxUri = if (detectedTheme.isNotBlank()) {
+          "topcinema-ajax://$pageOrigin|$postId|$serverNum|$detectedTheme"
+        } else {
+          "topcinema-ajax://$pageOrigin|$postId|$serverNum"
+        }
         addServer(
           "سيرفر توب سينما • $friendlyLabel",
-          "topcinema-ajax://$pageOrigin|$postId|$serverNum",
+          lazyAjaxUri,
           "مترجم HD",
           true
         )
@@ -5140,6 +5310,10 @@ class SearchAndSubtitlesService {
   )
 
   companion object {
+    const val REMOTE_WORKER_BASE_URL = "https://assertv.savant47.workers.dev"
+
+    private val remoteConfigFetchedThisSession = java.util.concurrent.atomic.AtomicBoolean(false)
+
     private const val MODERN_MOBILE_CHROME_UA =
       "Mozilla/5.0 (Linux; Android 13; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Mobile Safari/537.36"
 
@@ -5189,6 +5363,64 @@ class SearchAndSubtitlesService {
     )
 
     private val serverCircuitMap = java.util.concurrent.ConcurrentHashMap<String, ServerCircuitState>()
+
+    fun extractCanonicalMediaKey(rawUrl: String?): String {
+      val trimmed = rawUrl?.trim().orEmpty()
+      if (!trimmed.startsWith("http", ignoreCase = true)) return ""
+      val rawPath = try {
+        Uri.parse(trimmed).path.orEmpty()
+      } catch (_: Throwable) {
+        trimmed.substringAfter("://", "").substringAfter('/', "").let { if (it.isNotEmpty()) "/$it" else "" }
+      }
+      val cleanPath = rawPath
+        .substringBefore('?')
+        .substringBefore('#')
+        .trim()
+        .trimEnd('/')
+        .lowercase()
+      if (cleanPath.isBlank()) return ""
+
+      val tierStripped = cleanPath.replace(
+        Regex("_(?:[lnhxo]|,[lnhxo,]+)(?:\\.urlset)?(?:/.*)?$", RegexOption.IGNORE_CASE),
+        ""
+      )
+      if (tierStripped != cleanPath && tierStripped.isNotBlank()) {
+        val leaf = tierStripped.substringAfterLast('/')
+        return if (leaf.length >= 6) leaf else tierStripped
+      }
+
+      val isHlsOrDashPath = cleanPath.endsWith(".m3u8") ||
+        cleanPath.endsWith(".mpd") ||
+        cleanPath.endsWith(".ts") ||
+        cleanPath.endsWith(".m4s") ||
+        cleanPath.contains(".urlset")
+      if (!isHlsOrDashPath) {
+        return cleanPath
+      }
+
+      val segments = cleanPath.split('/').filter { it.isNotBlank() }.toMutableList()
+      if (segments.isEmpty()) return cleanPath
+      val lastSeg = segments.last()
+      if (lastSeg.endsWith(".m3u8") || lastSeg.endsWith(".mpd") || lastSeg.endsWith(".ts") || lastSeg.endsWith(".m4s")) {
+        if (segments.size >= 2) {
+          segments.removeAt(segments.lastIndex)
+        }
+      }
+      if (segments.isNotEmpty() && Regex("^\\d{3,4}p$").matches(segments.last())) {
+        if (segments.size >= 2) {
+          segments.removeAt(segments.lastIndex)
+        }
+      }
+      if (segments.isNotEmpty()) {
+        val strippedLeaf = segments.last()
+          .replace(Regex("_(?:[lnhxo]|,[lnhxo,]+)(?:\\.urlset)?$", RegexOption.IGNORE_CASE), "")
+        if (strippedLeaf.isNotBlank()) {
+          segments[segments.lastIndex] = strippedLeaf
+        }
+      }
+      val leaf = segments.lastOrNull().orEmpty()
+      return if (leaf.length >= 8) leaf else ("/" + segments.joinToString("/"))
+    }
 
     fun extractServerCircuitKey(embedUrl: String, serverName: String = ""): String {
       val trimmed = embedUrl.trim()

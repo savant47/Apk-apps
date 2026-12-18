@@ -212,13 +212,21 @@ private fun isSingleVariantChildPlaylistUrl(rawUrl: String): Boolean {
 
 private fun pickLiveSupportedAlternateHeight(
   supportedHeights: Collection<Int>,
-  failingHeight: Int
+  failingHeight: Int,
+  excludedHeights: Set<Int> = emptySet()
 ): Int? {
   val distinctSorted = supportedHeights.filter { it in 140..2160 }.distinct().sorted()
-  if (distinctSorted.size < 2 || failingHeight <= 0) return null
-  val others = distinctSorted.filter { h -> abs(h - failingHeight) > 45 }
+  if (distinctSorted.size < 2) return null
+  val others = distinctSorted.filter { h ->
+    (failingHeight <= 0 || abs(h - failingHeight) > 45) &&
+      excludedHeights.none { ex -> abs(h - ex) <= 45 }
+  }
   if (others.isEmpty()) return null
-  return others.firstOrNull { it > failingHeight } ?: others.lastOrNull()
+  return if (failingHeight > 0) {
+    others.firstOrNull { it > failingHeight } ?: others.lastOrNull()
+  } else {
+    others.firstOrNull()
+  }
 }
 
 @OptIn(UnstableApi::class)
@@ -346,6 +354,8 @@ fun NativeTvExoPlayer(
   var detectedTrackHeights by remember(videoUrl) { mutableStateOf<List<Int>>(emptyList()) }
   var confirmedSingleVariantTrackHeight by remember(videoUrl) { mutableIntStateOf(0) }
   var currentActiveVideoHeight by remember(videoUrl) { mutableIntStateOf(0) }
+  var recoveryForcedHeight by remember(videoUrl, recoveryEpisodeKey) { mutableStateOf<Int?>(null) }
+  val failedTrackHeights = remember(videoUrl, recoveryEpisodeKey) { mutableSetOf<Int>() }
   var hasTriedAlternateTrackForLoad by remember(videoUrl, recoveryAttemptId) { mutableStateOf(false) }
   var pendingAltTrackTargetHeight by remember(videoUrl, recoveryAttemptId) { mutableIntStateOf(0) }
   var pendingAltTrackSourceHeight by remember(videoUrl, recoveryAttemptId) { mutableIntStateOf(0) }
@@ -380,6 +390,7 @@ fun NativeTvExoPlayer(
     if (isPlayerReleased) return
     if (expectedAttemptKey != currentRecoveryAttemptKey()) return
     if (!escalatedRecoveryAttemptKeys.add(expectedAttemptKey)) return
+    recoveryForcedHeight = null
     val recoveryCb = latestOnCdnHttpRecoveryRequested
     if (recoveryCb != null) {
       recoveryCb(expectedAttemptId, httpStatusCode, reason, latestVideoUrl, failurePosMs.coerceAtLeast(0L))
@@ -513,6 +524,10 @@ fun NativeTvExoPlayer(
   var hasReloadedForExplicitQuality by remember(videoUrl) { mutableStateOf(false) }
 
   fun resolveEffectiveSessionQualityId(candidateId: String): String {
+    val forced = recoveryForcedHeight
+    if (forced != null && forced > 0) {
+      return forced.toString()
+    }
     val norm = TvPreferencesRepository.normalizeQualityId(candidateId)
     val explicit = sessionExplicitQualityId
     return if (
@@ -873,8 +888,14 @@ fun NativeTvExoPlayer(
     targetQualityId: String,
     tracksOverride: Tracks? = null
   ) {
-    val rawNormalized = TvPreferencesRepository.normalizeQualityId(targetQualityId)
-    val isExplicitSessionAction = (tracksOverride == null && hasCompletedInitialQualityEffect) ||
+    val forced = recoveryForcedHeight
+    val rawNormalized = if (forced != null && forced > 0) {
+      forced.toString()
+    } else {
+      TvPreferencesRepository.normalizeQualityId(targetQualityId)
+    }
+    val isExplicitSessionAction = (forced != null && forced > 0) ||
+      (tracksOverride == null && hasCompletedInitialQualityEffect) ||
       (rawNormalized != TvPreferencesRepository.QUALITY_LOWEST && rawNormalized != TvPreferencesRepository.QUALITY_AUTO)
     if (isExplicitSessionAction) {
       if (sessionExplicitQualityId != rawNormalized) {
@@ -882,7 +903,9 @@ fun NativeTvExoPlayer(
       }
       sessionExplicitQualityId = rawNormalized
     }
-    val normalized = if (tracksOverride == null && hasCompletedInitialQualityEffect) {
+    val normalized = if (forced != null && forced > 0) {
+      forced.toString()
+    } else if (tracksOverride == null && hasCompletedInitialQualityEffect) {
       rawNormalized
     } else {
       resolveEffectiveSessionQualityId(rawNormalized)
@@ -1194,7 +1217,7 @@ fun NativeTvExoPlayer(
             lastTrackOverrideSignature = sig
             applyQualityToTrackSelector(normalizedPref, tracks)
             val requested = normalizedPref.toIntOrNull()
-            if (requested != null && sorted.none { it in (requested - 45)..(requested + 45) }) {
+            if (recoveryForcedHeight == null && requested != null && sorted.none { it in (requested - 45)..(requested + 45) }) {
               val actual = sorted.minByOrNull { abs(it - requested) } ?: requested
               latestOnQualityUnavailable(requested, actual)
               AppDiagnosticsLogger.log(
@@ -1494,12 +1517,26 @@ fun NativeTvExoPlayer(
           } catch (_: Throwable) {}
           val failingHeight = liveSelectedHeight.takeIf { it > 0 }
             ?: currentActiveVideoHeight.takeIf { it > 0 }
+            ?: pendingAltTrackTargetHeight.takeIf { it > 0 }
+            ?: recoveryForcedHeight?.takeIf { it > 0 }
             ?: liveSupportedHeights.firstOrNull()
             ?: 0
-          val alternateHeight = pickLiveSupportedAlternateHeight(liveSupportedHeights, failingHeight)
+          if (failingHeight > 0) {
+            failedTrackHeights.add(failingHeight)
+          }
+          if (pendingAltTrackTargetHeight > 0) {
+            failedTrackHeights.add(pendingAltTrackTargetHeight)
+          }
+          recoveryForcedHeight?.takeIf { it > 0 }?.let { failedTrackHeights.add(it) }
+          val alternateHeight = pickLiveSupportedAlternateHeight(
+            supportedHeights = liveSupportedHeights,
+            failingHeight = failingHeight,
+            excludedHeights = failedTrackHeights
+          )
 
-          if (alternateHeight != null && !hasTriedAlternateTrackForLoad) {
+          if (alternateHeight != null) {
             hasTriedAlternateTrackForLoad = true
+            recoveryForcedHeight = alternateHeight
             pendingAltTrackTargetHeight = alternateHeight
             pendingAltTrackSourceHeight = failingHeight
             pendingAltTrackHttpCode = httpStatusCode
@@ -1527,6 +1564,7 @@ fun NativeTvExoPlayer(
               player.playWhenReady = !latestExternalPause
             } catch (_: Throwable) {
               pendingAltTrackTargetHeight = 0
+              recoveryForcedHeight = null
               escalateRecoveryOnce(
                 httpStatusCode = httpStatusCode,
                 reason = "http_$httpStatusCode",
@@ -1535,6 +1573,7 @@ fun NativeTvExoPlayer(
             }
           } else {
             pendingAltTrackTargetHeight = 0
+            recoveryForcedHeight = null
             AppDiagnosticsLogger.log(
               "ExoPlayerRecovery",
               "[ExoPlayerRecovery] attempt=$latestRecoveryAttemptId reason=http_${httpStatusCode}_no_live_alt server=#$latestActiveServerIndex($latestActiveServerName) host=${extractHostForRecoveryLog(videoUrl)} pos=${failurePosMs}ms liveTracks=${liveSupportedHeights.sorted().joinToString(",")}",
@@ -3213,6 +3252,9 @@ fun NativeTvExoPlayer(
                     val isQFocused by qInteraction.collectIsFocusedAsState()
                     Surface(
                       onClick = {
+                        recoveryForcedHeight = null
+                        failedTrackHeights.clear()
+                        pendingAltTrackTargetHeight = 0
                         applyQualityToTrackSelector(qOpt.id)
                         onSelectQualityOption(qOpt)
                         showGearSettingsMenu = false

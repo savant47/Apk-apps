@@ -18,8 +18,8 @@ enum class StreamingPortal(
     id = "topcinema",
     displayNameArabic = "توب سينما",
     displayNameEnglish = "TopCinema",
-    homeUrl = "https://topcinema.io/home1/?",
-    searchBaseUrl = "https://topcinema.io/search/?query=",
+    homeUrl = "https://topcineema.co/home1/?",
+    searchBaseUrl = "https://topcineema.co/search/?query=",
     description = "أفلام، مسلسلات، عروض، وأنيمي بجودة عالية وسيرفرات سريعة"
   ),
   AKWAM(
@@ -97,8 +97,106 @@ enum class StreamingPortal(
   }
 
   companion object {
+    private val remotePortalHosts = java.util.concurrent.ConcurrentHashMap<String, String>()
+
+    fun effectiveBaseUrl(portal: StreamingPortal): String {
+      val fallback = when (portal) {
+        TOP_CINEMA -> "https://topcineema.co"
+        AKWAM -> AKWAM_BASE_URL
+        WATCH_SERIES -> "https://watchseries.bar"
+        LAROZA -> "https://llaroza.boats"
+        PORTAL_5 -> ""
+      }
+      val raw = portal.homeUrl.trim()
+      if (!raw.startsWith("http", ignoreCase = true)) return fallback
+      return try {
+        val uri = java.net.URI(raw)
+        if (!uri.scheme.isNullOrBlank() && !uri.host.isNullOrBlank()) {
+          val portPart = if (uri.port > 0) ":${uri.port}" else ""
+          "${uri.scheme}://${uri.host}$portPart"
+        } else {
+          fallback
+        }
+      } catch (_: Exception) {
+        fallback
+      }
+    }
+
+    fun fromIdOrNull(id: String): StreamingPortal? {
+      return when (id.trim().lowercase()) {
+        "topcinema", "top_cinema", "top-cinema" -> TOP_CINEMA
+        "watchseries", "fmovies", "flixer", "spacepowerfan" -> WATCH_SERIES
+        "laroza" -> LAROZA
+        "akwam", "akwam.ss", "ak.sv" -> AKWAM
+        "portal5" -> PORTAL_5
+        else -> null
+      }
+    }
+
+    fun applyRemotePortalUrl(
+      portalKey: String,
+      rawUrl: String,
+      searchUrlOverride: String = ""
+    ): Boolean {
+      val portal = fromIdOrNull(portalKey) ?: return false
+      val trimmed = rawUrl.trim()
+      if (!trimmed.startsWith("https://", ignoreCase = true)) return false
+      val normalized = "https://" + trimmed.substring("https://".length).trimEnd('/')
+      val uri = try { java.net.URI(normalized) } catch (_: Exception) { return false }
+      val host = uri.host?.lowercase()?.removePrefix("www.").orEmpty()
+      if (host.isBlank() || !uri.scheme.equals("https", ignoreCase = true)) return false
+      val portPart = if (uri.port > 0) ":${uri.port}" else ""
+      val origin = "https://${uri.host}$portPart"
+      val hasCustomPath = !uri.path.isNullOrBlank() && uri.path != "/"
+
+      remotePortalHosts[portal.id] = host
+      val trimmedSearch = searchUrlOverride.trim()
+      val cleanSearchOverride = if (trimmedSearch.startsWith("https://", ignoreCase = true)) {
+        "https://" + trimmedSearch.substring("https://".length).trimEnd('/')
+      } else {
+        ""
+      }
+      when (portal) {
+        TOP_CINEMA -> {
+          portal.homeUrl = if (hasCustomPath) normalized else "$origin/home1/?"
+          portal.searchBaseUrl = cleanSearchOverride.ifBlank { "$origin/search/?query=" }
+        }
+        AKWAM -> {
+          portal.homeUrl = origin
+          portal.searchBaseUrl = cleanSearchOverride.ifBlank { "$origin/search?q=" }
+        }
+        WATCH_SERIES -> {
+          portal.homeUrl = if (hasCustomPath) normalized else "$origin/home"
+          portal.searchBaseUrl = cleanSearchOverride.ifBlank { "$origin/search" }
+        }
+        LAROZA -> {
+          portal.homeUrl = if (hasCustomPath) normalized else "$origin/home.24"
+          portal.searchBaseUrl = cleanSearchOverride.ifBlank { "$origin/search.php?keywords=" }
+        }
+        PORTAL_5 -> {
+          portal.homeUrl = normalized
+          portal.searchBaseUrl = cleanSearchOverride.ifBlank { "$origin/search/" }
+          portal.isEnabled = true
+        }
+      }
+      return true
+    }
+
     fun fromUrl(url: String): StreamingPortal {
       val lower = url.lowercase()
+      val urlHost = try {
+        java.net.URI(url.trim()).host?.lowercase()?.removePrefix("www.").orEmpty()
+      } catch (_: Exception) {
+        lower.substringAfter("://").substringBefore("/").removePrefix("www.")
+      }
+      if (urlHost.isNotBlank()) {
+        for (portal in values()) {
+          val remoteHost = remotePortalHosts[portal.id]
+          if (!remoteHost.isNullOrBlank() && (urlHost == remoteHost || urlHost.endsWith(".$remoteHost"))) {
+            return portal
+          }
+        }
+      }
       return if (lower.contains("watchseries") || lower.contains("fmovie") || lower.contains("spacepowerfan") || lower.contains("flixer")) {
         WATCH_SERIES
       } else if (lower.contains("laroza") || lower.contains("llaroza") || lower.contains("roza")) {
@@ -113,14 +211,7 @@ enum class StreamingPortal(
     }
 
     fun fromId(id: String): StreamingPortal {
-      return when (id.lowercase()) {
-        "topcinema", "top_cinema", "top-cinema" -> TOP_CINEMA
-        "watchseries", "fmovies", "flixer", "spacepowerfan" -> WATCH_SERIES
-        "laroza" -> LAROZA
-        "akwam", "akwam.ss", "ak.sv" -> AKWAM
-        "portal5" -> PORTAL_5
-        else -> TOP_CINEMA
-      }
+      return fromIdOrNull(id) ?: TOP_CINEMA
     }
 
     private val embedHostKeywords = listOf(
@@ -173,13 +264,25 @@ enum class StreamingPortal(
       val trimmed = url.trim()
       if (!trimmed.startsWith("http", ignoreCase = true)) return false
       val host = try {
-        java.net.URI(trimmed).host?.lowercase() ?: ""
+        java.net.URI(trimmed).host?.lowercase()?.removePrefix("www.") ?: ""
       } catch (_: Exception) {
-        trimmed.lowercase().substringAfter("://").substringBefore("/")
+        trimmed.lowercase().substringAfter("://").substringBefore("/").removePrefix("www.")
       }
       if (host.isBlank()) return false
+      val remoteHost = remotePortalHosts[portal.id]
+      if (!remoteHost.isNullOrBlank() && (host == remoteHost || host.endsWith(".$remoteHost"))) {
+        return true
+      }
+      val liveHost = try {
+        java.net.URI(portal.homeUrl.trim()).host?.lowercase()?.removePrefix("www.").orEmpty()
+      } catch (_: Exception) {
+        ""
+      }
+      if (liveHost.isNotBlank() && (host == liveHost || host.endsWith(".$liveHost"))) {
+        return true
+      }
       return when (portal) {
-        TOP_CINEMA -> host.contains("topcinema")
+        TOP_CINEMA -> host.contains("topcinema") || host.contains("topcineema")
         AKWAM -> host.contains("akwam") || host.contains("ak.sv")
         WATCH_SERIES -> host.contains("watchseries")
         LAROZA -> host.contains("laroza") || host.contains("llaroza") || host.contains("larooza")
@@ -195,8 +298,13 @@ enum class StreamingPortal(
      * or non-TopCinema domains. Also repairs legacy corrupted embed URLs ending with `/watch/`.
      */
     fun sanitizePortalWatchUrl(rawUrl: String, portal: StreamingPortal): String {
+      val liveTopCinemaHost = try {
+        java.net.URI(effectiveBaseUrl(TOP_CINEMA)).host?.takeIf { it.isNotBlank() } ?: "topcineema.co"
+      } catch (_: Exception) {
+        "topcineema.co"
+      }
       var clean = rawUrl.trim()
-        .replace("topcinema.site", "topcinema.io")
+        .replace("topcinema.site", liveTopCinemaHost)
         .replace("video.php?vid=", "play.php?vid=")
 
       if (isEmbedIframeUrl(clean)) {

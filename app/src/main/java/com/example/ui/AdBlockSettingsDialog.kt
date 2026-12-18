@@ -5,7 +5,6 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.provider.Settings
-import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -236,9 +235,9 @@ fun AdBlockSettingsDialog(
                   if (repository.addAdBlockDomain(newDomainInput)) {
                     newDomainInput = ""
                     onSettingsChanged()
-                    Toast.makeText(context, "تمت إضافة النطاق لقائمة الحظر", Toast.LENGTH_SHORT).show()
+                    SafeToast.show(context, "تمت إضافة النطاق لقائمة الحظر")
                   } else {
-                    Toast.makeText(context, "أدخل نطاقاً صحيحاً غير مكرر", Toast.LENGTH_SHORT).show()
+                    SafeToast.show(context, "أدخل نطاقاً صحيحاً غير مكرر")
                   }
                 },
                 testTag = "btn_add_adblock_domain"
@@ -292,7 +291,7 @@ fun AdBlockSettingsDialog(
               onClick = {
                 repository.resetAdBlockDomains()
                 onSettingsChanged()
-                Toast.makeText(context, "تمت استعادة قائمة الحظر الافتراضية", Toast.LENGTH_SHORT).show()
+                SafeToast.show(context, "تمت استعادة قائمة الحظر الافتراضية")
               },
               modifier = Modifier.fillMaxWidth(),
               testTag = "btn_reset_adblock_domains"
@@ -347,7 +346,7 @@ fun AdBlockSettingsDialog(
               onClick = {
                 val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                 clipboard.setPrimaryClip(ClipData.newPlainText("AdGuard DNS", adguardDnsHost))
-                Toast.makeText(context, "تم نسخ: $adguardDnsHost", Toast.LENGTH_SHORT).show()
+                SafeToast.show(context, "تم نسخ: $adguardDnsHost")
               }
             )
           }
@@ -366,7 +365,7 @@ fun AdBlockSettingsDialog(
                     Intent(Settings.ACTION_SETTINGS).apply { flags = Intent.FLAG_ACTIVITY_NEW_TASK }
                   )
                 } catch (_: Exception) {
-                  Toast.makeText(context, "افتح الإعدادات > الشبكة > DNS الخاص", Toast.LENGTH_LONG).show()
+                  SafeToast.show(context, "افتح الإعدادات > الشبكة > DNS الخاص", isLong = true)
                 }
               }
             },
@@ -381,7 +380,7 @@ fun AdBlockSettingsDialog(
         text = "حفظ وإغلاق",
         icon = AppIcons.Check,
         onClick = {
-          Toast.makeText(context, "تم حفظ إعدادات الحماية", Toast.LENGTH_SHORT).show()
+          SafeToast.show(context, "تم حفظ إعدادات الحماية")
           onDismiss()
         },
         modifier = Modifier.fillMaxWidth(),

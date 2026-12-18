@@ -68,6 +68,13 @@ class TvPreferencesRepository(context: Context) {
     SupervisorJob() + Executors.newSingleThreadExecutor().asCoroutineDispatcher()
   )
   private val playbackProgressCache = LinkedHashMap<String, PlaybackProgressRecord>()
+  private val remotePortalsMap = java.util.concurrent.ConcurrentHashMap<String, String>()
+  @Volatile private var cachedRemoteConfigSerialized: String = ""
+  @Volatile private var cachedRemoteConfigVersion: String = "builtin"
+  @Volatile private var cachedRemoteConfigUpdatedAt: String = "builtin"
+  @Volatile private var cachedRemoteConfigAppliedCount: Int = BUILTIN_REMOTE_PORTAL_COUNT
+  @Volatile private var cachedRemoteConfigReceivedCount: Int = BUILTIN_REMOTE_PORTAL_COUNT
+  @Volatile private var hasCachedRemoteConfig: Boolean = false
 
   private val _bookmarksFlow = MutableStateFlow<List<Bookmark>>(emptyList())
   val bookmarksFlow: StateFlow<List<Bookmark>> = _bookmarksFlow.asStateFlow()
@@ -204,6 +211,7 @@ class TvPreferencesRepository(context: Context) {
     loadUpNextQueue()
     loadTraktCalendar()
     loadTraktWatchlist()
+    loadCachedRemotePortals()
     loadPortals()
     _adBlockEnabledFlow.value = prefs.getBoolean(KEY_AD_BLOCK, true)
     loadAdBlockDomains()
@@ -216,13 +224,265 @@ class TvPreferencesRepository(context: Context) {
     )
   }
 
+  data class RemoteConfigApplyOutcome(
+    val version: String,
+    val source: String,
+    val updatedAt: String,
+    val appliedCount: Int,
+    val receivedCount: Int
+  )
+
+  private data class ValidatedPortalEntry(
+    val portalId: String,
+    val httpsUrl: String,
+    val searchOverride: String
+  )
+
+  fun getCachedRemotePortals(): Map<String, String> = remotePortalsMap.toMap()
+
+  fun getCurrentRemoteConfigStatus(): RemoteConfigApplyOutcome {
+    return if (hasCachedRemoteConfig) {
+      RemoteConfigApplyOutcome(
+        version = cachedRemoteConfigVersion,
+        source = "cache",
+        updatedAt = cachedRemoteConfigUpdatedAt,
+        appliedCount = cachedRemoteConfigAppliedCount,
+        receivedCount = cachedRemoteConfigReceivedCount
+      )
+    } else {
+      RemoteConfigApplyOutcome(
+        version = "builtin",
+        source = "builtin",
+        updatedAt = "builtin",
+        appliedCount = BUILTIN_REMOTE_PORTAL_COUNT,
+        receivedCount = BUILTIN_REMOTE_PORTAL_COUNT
+      )
+    }
+  }
+
+  private fun extractValidatedPortalEntries(portalsObj: JSONObject): Pair<List<ValidatedPortalEntry>, Int> {
+    val entries = mutableListOf<ValidatedPortalEntry>()
+    val receivedCount = portalsObj.length()
+    val sortedKeys = portalsObj.keys().asSequence().toList().sorted()
+    for (rawKey in sortedKeys) {
+      val key = rawKey.trim()
+      if (key.isBlank()) continue
+      val portal = StreamingPortal.fromIdOrNull(key) ?: continue
+      val rawVal = portalsObj.opt(rawKey)
+      var rawUrl = ""
+      var searchUrlOverride = ""
+      when (rawVal) {
+        is String -> rawUrl = rawVal.trim()
+        is JSONObject -> {
+          rawUrl = rawVal.optString("homeUrl", "").trim()
+            .ifBlank { rawVal.optString("baseUrl", "").trim() }
+            .ifBlank { rawVal.optString("url", "").trim() }
+            .ifBlank { rawVal.optString("domain", "").trim() }
+          searchUrlOverride = rawVal.optString("searchBaseUrl", "").trim()
+            .ifBlank { rawVal.optString("searchUrl", "").trim() }
+        }
+      }
+      if (!rawUrl.startsWith("https://", ignoreCase = true)) continue
+      val canonicalUrl = "https://" + rawUrl.substring("https://".length).trimEnd('/')
+      val uri = try { java.net.URI(canonicalUrl) } catch (_: Exception) { null } ?: continue
+      val host = uri.host?.trim().orEmpty()
+      if (host.isBlank() || !uri.scheme.equals("https", ignoreCase = true)) continue
+
+      val cleanSearchOverride = if (searchUrlOverride.startsWith("https://", ignoreCase = true)) {
+        "https://" + searchUrlOverride.substring("https://".length).trimEnd('/')
+      } else {
+        ""
+      }
+      entries.add(
+        ValidatedPortalEntry(
+          portalId = portal.id,
+          httpsUrl = canonicalUrl,
+          searchOverride = cleanSearchOverride
+        )
+      )
+    }
+    return entries to receivedCount
+  }
+
+  private fun applyValidatedPortalEntries(entries: List<ValidatedPortalEntry>): Int {
+    var applied = 0
+    for (entry in entries) {
+      if (StreamingPortal.applyRemotePortalUrl(entry.portalId, entry.httpsUrl, entry.searchOverride)) {
+        remotePortalsMap[entry.portalId] = entry.httpsUrl
+        applied++
+      }
+    }
+    return applied
+  }
+
+  private fun serializeRemoteConfigPayload(
+    version: String,
+    updatedAt: String,
+    entries: List<ValidatedPortalEntry>,
+    receivedCount: Int
+  ): String {
+    val portalsJson = JSONObject()
+    for (entry in entries.sortedBy { it.portalId }) {
+      if (entry.searchOverride.isNotBlank()) {
+        portalsJson.put(
+          entry.portalId,
+          JSONObject().apply {
+            put("url", entry.httpsUrl)
+            put("searchUrl", entry.searchOverride)
+          }
+        )
+      } else {
+        portalsJson.put(entry.portalId, entry.httpsUrl)
+      }
+    }
+    return JSONObject().apply {
+      put("version", version)
+      put("updatedAt", updatedAt)
+      put("receivedCount", receivedCount)
+      put("portals", portalsJson)
+    }.toString()
+  }
+
+  fun loadCachedRemotePortals() {
+    val rawJson = prefs.getString(KEY_REMOTE_PORTALS_JSON, null).orEmpty().trim()
+    if (rawJson.isBlank()) {
+      hasCachedRemoteConfig = false
+      cachedRemoteConfigSerialized = ""
+      cachedRemoteConfigVersion = "builtin"
+      cachedRemoteConfigUpdatedAt = "builtin"
+      cachedRemoteConfigAppliedCount = BUILTIN_REMOTE_PORTAL_COUNT
+      cachedRemoteConfigReceivedCount = BUILTIN_REMOTE_PORTAL_COUNT
+      AppDiagnosticsLogger.updateRemoteConfigStatus("builtin", "builtin", "builtin")
+      return
+    }
+    try {
+      val obj = JSONObject(rawJson)
+      val nestedPortals = obj.opt("portals") as? JSONObject
+      val portalsObj = nestedPortals ?: obj
+      val version = if (nestedPortals != null) obj.optString("version", "").trim() else ""
+      val updatedAt = if (nestedPortals != null) obj.optString("updatedAt", "").trim() else ""
+      val storedReceivedCount = if (nestedPortals != null && obj.has("receivedCount")) {
+        obj.optInt("receivedCount", portalsObj.length())
+      } else {
+        portalsObj.length()
+      }
+
+      val (entries, parsedReceived) = extractValidatedPortalEntries(portalsObj)
+      val applied = applyValidatedPortalEntries(entries)
+      if (applied > 0) {
+        val effectiveReceived = storedReceivedCount.coerceAtLeast(parsedReceived)
+        hasCachedRemoteConfig = true
+        cachedRemoteConfigVersion = version.ifBlank { "unknown" }
+        cachedRemoteConfigUpdatedAt = updatedAt.ifBlank { "unknown" }
+        cachedRemoteConfigAppliedCount = applied
+        cachedRemoteConfigReceivedCount = effectiveReceived
+        cachedRemoteConfigSerialized = if (nestedPortals != null) {
+          serializeRemoteConfigPayload(version, updatedAt, entries, effectiveReceived)
+        } else {
+          ""
+        }
+        AppDiagnosticsLogger.updateRemoteConfigStatus(
+          version = cachedRemoteConfigVersion,
+          source = "cache",
+          updatedAt = cachedRemoteConfigUpdatedAt
+        )
+      } else {
+        hasCachedRemoteConfig = false
+        cachedRemoteConfigSerialized = ""
+        AppDiagnosticsLogger.updateRemoteConfigStatus("builtin", "builtin", "builtin")
+      }
+    } catch (_: Exception) {
+      hasCachedRemoteConfig = false
+      cachedRemoteConfigSerialized = ""
+      AppDiagnosticsLogger.updateRemoteConfigStatus("builtin", "builtin", "builtin")
+    }
+  }
+
+  fun applyRemoteConfigIfChanged(
+    version: String,
+    updatedAt: String,
+    portalsObj: JSONObject
+  ): RemoteConfigApplyOutcome {
+    val cleanVersion = version.trim()
+    val cleanUpdatedAt = updatedAt.trim()
+    val (entries, receivedCount) = extractValidatedPortalEntries(portalsObj)
+    if (entries.isEmpty()) {
+      val fallback = getCurrentRemoteConfigStatus()
+      AppDiagnosticsLogger.updateRemoteConfigStatus(
+        version = fallback.version,
+        source = fallback.source,
+        updatedAt = fallback.updatedAt
+      )
+      return fallback
+    }
+
+    val serializedPayload = serializeRemoteConfigPayload(
+      version = cleanVersion,
+      updatedAt = cleanUpdatedAt,
+      entries = entries,
+      receivedCount = receivedCount
+    )
+
+    if (hasCachedRemoteConfig && cachedRemoteConfigSerialized == serializedPayload) {
+      val cachedStatus = getCurrentRemoteConfigStatus()
+      AppDiagnosticsLogger.updateRemoteConfigStatus(
+        version = cachedStatus.version,
+        source = "cache",
+        updatedAt = cachedStatus.updatedAt
+      )
+      return cachedStatus
+    }
+
+    val applied = applyValidatedPortalEntries(entries)
+    if (applied <= 0) {
+      val fallback = getCurrentRemoteConfigStatus()
+      AppDiagnosticsLogger.updateRemoteConfigStatus(
+        version = fallback.version,
+        source = fallback.source,
+        updatedAt = fallback.updatedAt
+      )
+      return fallback
+    }
+
+    try {
+      prefs.edit().putString(KEY_REMOTE_PORTALS_JSON, serializedPayload).apply()
+    } catch (_: Exception) {}
+    loadPortals()
+
+    val displayVersion = cleanVersion.ifBlank { "unknown" }
+    val displayUpdatedAt = cleanUpdatedAt.ifBlank { "unknown" }
+    hasCachedRemoteConfig = true
+    cachedRemoteConfigSerialized = serializedPayload
+    cachedRemoteConfigVersion = displayVersion
+    cachedRemoteConfigUpdatedAt = displayUpdatedAt
+    cachedRemoteConfigAppliedCount = applied
+    cachedRemoteConfigReceivedCount = receivedCount
+
+    AppDiagnosticsLogger.updateRemoteConfigStatus(
+      version = displayVersion,
+      source = "remote",
+      updatedAt = displayUpdatedAt
+    )
+    return RemoteConfigApplyOutcome(
+      version = displayVersion,
+      source = "remote",
+      updatedAt = displayUpdatedAt,
+      appliedCount = applied,
+      receivedCount = receivedCount
+    )
+  }
+
   fun loadPortals() {
     for (portal in StreamingPortal.values()) {
       val prefix = "portal_${portal.id}"
       portal.displayNameArabic = prefs.getString("${prefix}_name_ar", portal.displayNameArabic) ?: portal.displayNameArabic
       portal.displayNameEnglish = prefs.getString("${prefix}_name_en", portal.displayNameEnglish) ?: portal.displayNameEnglish
-      portal.homeUrl = prefs.getString("${prefix}_home_url", portal.homeUrl) ?: portal.homeUrl
-      portal.searchBaseUrl = prefs.getString("${prefix}_search_url", portal.searchBaseUrl) ?: portal.searchBaseUrl
+      if (prefs.contains("${prefix}_home_url")) {
+        portal.homeUrl = prefs.getString("${prefix}_home_url", portal.homeUrl) ?: portal.homeUrl
+      }
+      if (prefs.contains("${prefix}_search_url")) {
+        portal.searchBaseUrl = prefs.getString("${prefix}_search_url", portal.searchBaseUrl) ?: portal.searchBaseUrl
+      }
       portal.isEnabled = prefs.getBoolean("${prefix}_enabled", portal.isEnabled)
     }
   }
@@ -2351,6 +2611,8 @@ class TvPreferencesRepository(context: Context) {
     private const val KEY_HAS_SELECTED_MODE = "has_selected_asser_browser_mode_v2"
     private const val KEY_CONTROL_MODE = "control_mode"
     private const val KEY_ACTIVE_PORTAL = "active_portal"
+    private const val KEY_REMOTE_PORTALS_JSON = "remote_worker_portals_json_v1"
+    private const val BUILTIN_REMOTE_PORTAL_COUNT = 3
     private const val KEY_AD_BLOCK = "ad_block_enabled"
     private const val KEY_ADGUARD_DNS = "adguard_dns_enabled"
     private const val KEY_STRICT_POPUP_BLOCKER = "strict_popup_blocker_enabled"

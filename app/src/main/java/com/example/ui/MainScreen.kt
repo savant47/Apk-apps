@@ -21,7 +21,6 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.widget.FrameLayout
-import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -239,6 +238,7 @@ private data class PrePlayQualitySheetState(
   val serverName: String,
   val streamUrl: String,
   val refererUrl: String,
+  val originUrl: String = "",
   val watchPageUrl: String,
   val showKey: String,
   val selectedQualityId: String,
@@ -323,12 +323,21 @@ private fun extractRenditionSignature(rawUrl: String): String {
   return "$kind:$cleanPath"
 }
 
-private fun buildSourceBoundHeaders(refererUrl: String, userAgent: String): Map<String, String> {
+private fun buildSourceBoundHeaders(
+  refererUrl: String,
+  userAgent: String,
+  explicitOrigin: String = ""
+): Map<String, String> {
   val cleanRef = refererUrl.trim()
+  val cleanExplicitOrigin = explicitOrigin.trim()
   val headers = LinkedHashMap<String, String>()
   if (cleanRef.isNotBlank()) {
     headers["Referer"] = cleanRef
-    val origin = try {
+  }
+  val origin = if (cleanExplicitOrigin.isNotBlank()) {
+    cleanExplicitOrigin
+  } else if (cleanRef.isNotBlank()) {
+    try {
       val uri = Uri.parse(cleanRef)
       if (!uri.scheme.isNullOrBlank() && !uri.host.isNullOrBlank()) {
         "${uri.scheme}://${uri.host}"
@@ -338,9 +347,11 @@ private fun buildSourceBoundHeaders(refererUrl: String, userAgent: String): Map<
     } catch (_: Throwable) {
       ""
     }
-    if (origin.isNotBlank()) {
-      headers["Origin"] = origin
-    }
+  } else {
+    ""
+  }
+  if (origin.isNotBlank()) {
+    headers["Origin"] = origin
   }
   if (userAgent.isNotBlank()) {
     headers["User-Agent"] = userAgent
@@ -516,7 +527,7 @@ fun MainScreen(
         var creds = getValidTraktCredentials(forceRefresh = false)
         if (creds == null) {
           if (showToast) {
-            Toast.makeText(context, "يرجى ربط حساب Trakt بالكود أولاً", Toast.LENGTH_SHORT).show()
+            SafeToast.show(context, "يرجى ربط حساب Trakt بالكود أولاً")
           }
           return@launch
         }
@@ -568,21 +579,21 @@ fun MainScreen(
             repository.saveTraktWatchlist(emptyList())
             if (showToast) {
               val s = finalRes.stats
-              Toast.makeText(
+              SafeToast.show(
                 context,
                 "تمت المزامنة مع Trakt ✓ (المسحوب ${s.totalWatchedFetched} • المستبعد ${s.completedFilteredCount + s.hiddenFilteredCount + s.noNextEpisodeFilteredCount} • الصافي ${finalRes.upNextItems.size} • استكمال ${finalRes.playbackProgressItems.size})",
-                Toast.LENGTH_LONG
-              ).show()
+                isLong = true
+              )
             }
           }
           is TraktFullSyncResult.Unauthorized -> {
             val errMsg = "فشلت المزامنة مع Trakt: انتهت صلاحية الجلسة — يرجى إعادة الربط بالكود"
             repository.setTraktLastSyncError(errMsg)
-            Toast.makeText(context, errMsg, Toast.LENGTH_LONG).show()
+            SafeToast.show(context, errMsg, isLong = true)
           }
           is TraktFullSyncResult.Error -> {
             repository.setTraktLastSyncError(finalRes.message)
-            Toast.makeText(context, finalRes.message, Toast.LENGTH_LONG).show()
+            SafeToast.show(context, finalRes.message, isLong = true)
           }
         }
       } finally {
@@ -859,7 +870,7 @@ fun MainScreen(
       val errMsg = "يرجى ربط حساب Trakt أولاً لتحديث سجل المشاهدة ($epLabel)"
       repository.setTraktLastSyncError(errMsg)
       if (showToast) {
-        Toast.makeText(context, errMsg, Toast.LENGTH_LONG).show()
+        SafeToast.show(context, errMsg, isLong = true)
       }
       return
     }
@@ -870,7 +881,7 @@ fun MainScreen(
         val errMsg = "فشل الاتصال بـ Trakt لتحديث $epLabel — يرجى إعادة الربط أو المحاولة مجدداً"
         repository.setTraktLastSyncError(errMsg)
         if (showToast) {
-          Toast.makeText(context, errMsg, Toast.LENGTH_LONG).show()
+          SafeToast.show(context, errMsg, isLong = true)
         }
         return@launch
       }
@@ -896,11 +907,11 @@ fun MainScreen(
         )
         if (markWatched) {
           if (showToast) {
-            Toast.makeText(context, "تم تسجيل $epLabel كمُشاهد في Trakt ✓", Toast.LENGTH_SHORT).show()
+            SafeToast.show(context, "تم تسجيل $epLabel كمُشاهد في Trakt ✓")
           }
         } else {
           if (showToast) {
-            Toast.makeText(context, "تم إزالة $epLabel من سجل Trakt ✓", Toast.LENGTH_SHORT).show()
+            SafeToast.show(context, "تم إزالة $epLabel من سجل Trakt ✓")
           }
         }
         // Rule 7: Refresh immediately after marking an episode as watched
@@ -912,7 +923,7 @@ fun MainScreen(
           "فشل إلغاء مشاهدة الحلقة $epLabel في Trakt — تحقق من الاتصال وحاول مجدداً"
         }
         repository.setTraktLastSyncError(errMsg)
-        Toast.makeText(context, errMsg, Toast.LENGTH_LONG).show()
+        SafeToast.show(context, errMsg, isLong = true)
       }
     }
   }
@@ -922,7 +933,7 @@ fun MainScreen(
     if (!repository.isTraktConnected()) {
       val errMsg = "يرجى ربط حساب Trakt أولاً لتحديث التالي للمشاهدة"
       repository.setTraktLastSyncError(errMsg)
-      Toast.makeText(context, errMsg, Toast.LENGTH_LONG).show()
+      SafeToast.show(context, errMsg, isLong = true)
       return
     }
     scope.launch {
@@ -930,7 +941,7 @@ fun MainScreen(
       if (creds == null) {
         val errMsg = "فشل تحديث $epLabel في Trakt: انتهت صلاحية الجلسة"
         repository.setTraktLastSyncError(errMsg)
-        Toast.makeText(context, errMsg, Toast.LENGTH_LONG).show()
+        SafeToast.show(context, errMsg, isLong = true)
         return@launch
       }
       val synced = traktSyncService.markEpisodeWatched(creds.first, creds.second, item)
@@ -938,14 +949,14 @@ fun MainScreen(
         repository.setTraktLastSyncError(null)
         repository.markEpisodeWatched(item.showTitle, item.seasonNumber, item.episodeNumber)
         if (showToast) {
-          Toast.makeText(context, "تم تعليم $epLabel كمُشاهد وتحديث Trakt ✓", Toast.LENGTH_SHORT).show()
+          SafeToast.show(context, "تم تعليم $epLabel كمُشاهد وتحديث Trakt ✓")
         }
         // Rule 7: Refresh the Up Next list immediately from Trakt after POST /sync/history
         triggerFullTraktSync(showToast = false, forceRefresh = true)
       } else {
         val errMsg = "فشل تسجيل الحلقة $epLabel كمُشاهدة في Trakt — يرجى إعادة المحاولة"
         repository.setTraktLastSyncError(errMsg)
-        Toast.makeText(context, errMsg, Toast.LENGTH_LONG).show()
+        SafeToast.show(context, errMsg, isLong = true)
       }
     }
   }
@@ -964,6 +975,8 @@ fun MainScreen(
       )
     }
     if (repository.isTraktConnected()) {
+      // Stagger initial background Trakt sync 2.8s after startup so frame-1 & poster decoding don't collide at [APP_START]
+      kotlinx.coroutines.delay(2_800L)
       if (repository.isTraktUpNextCacheFresh()) {
         // Always pull fresh cross-device Continue Watching progress with a single lightweight request
         refreshTraktPlaybackOnly()
@@ -1150,45 +1163,12 @@ fun MainScreen(
     webViewHasPlayableVideoRef.set(webPlayableVideoDetected)
   }
   val failedNativeStreamUrls = remember { mutableSetOf<String>() }
-  val failedNativeMediaPaths = remember { mutableSetOf<String>() }
+  val failedMediaKeys = remember { mutableSetOf<String>() }
   val failedRenditionKeys = remember { mutableSetOf<String>() }
+  val blockedWatchPageDefaultMediaKeys = remember { mutableSetOf<String>() }
+  var pendingTopCinemaServerClick by remember { mutableStateOf<Pair<String, String>?>(null) }
+  var episodeRecoveryGeneration by remember { mutableLongStateOf(0L) }
   val capturedNativeStreamUrls = remember { LinkedHashSet<String>() }
-  fun extractCanonicalMediaPath(rawUrl: String): String {
-    val trimmed = rawUrl.trim()
-    if (!trimmed.startsWith("http", ignoreCase = true)) return ""
-    val rawPath = try {
-      Uri.parse(trimmed).path.orEmpty()
-    } catch (_: Throwable) {
-      trimmed.substringAfter("://", "").substringAfter('/', "").let { if (it.isNotEmpty()) "/$it" else "" }
-    }
-    val cleanPath = rawPath
-      .substringBefore('?')
-      .substringBefore('#')
-      .trim()
-      .trimEnd('/')
-      .lowercase()
-    if (cleanPath.isBlank()) return ""
-    val segments = cleanPath.split('/').filter { it.isNotBlank() }
-    if (segments.isEmpty()) return ""
-    val lastSeg = segments.last()
-    val isPlaylistOrSegmentFile = lastSeg.endsWith(".m3u8") ||
-      lastSeg.endsWith(".mpd") ||
-      lastSeg.endsWith(".ts") ||
-      lastSeg.endsWith(".m4s")
-    val baseSegments = if (isPlaylistOrSegmentFile && segments.size >= 2) {
-      segments.dropLast(1).toMutableList()
-    } else {
-      segments.toMutableList()
-    }
-    if (isPlaylistOrSegmentFile && baseSegments.isNotEmpty()) {
-      val dirName = baseSegments.last()
-      val strippedDir = dirName.replace(Regex("_[lnhxo]$"), "")
-      if (strippedDir.length >= 6) {
-        baseSegments[baseSegments.lastIndex] = strippedDir
-      }
-    }
-    return "/" + baseSegments.joinToString("/")
-  }
   fun markRenditionOnlyFailed(rawUrl: String) {
     val trimmed = rawUrl.trim()
     if (trimmed.isBlank()) return
@@ -1209,20 +1189,32 @@ fun MainScreen(
     val trimmed = rawUrl.trim()
     if (trimmed.isBlank()) return
     markRenditionOnlyFailed(trimmed)
-    val canonical = extractCanonicalMediaPath(trimmed)
-    if (canonical.isNotBlank()) {
-      failedNativeMediaPaths.add(canonical)
+    val mediaKey = SearchAndSubtitlesService.extractCanonicalMediaKey(trimmed)
+    if (mediaKey.isNotBlank()) {
+      failedMediaKeys.add(mediaKey)
     }
   }
   fun isNativeStreamFailed(rawUrl: String?): Boolean {
     val trimmed = rawUrl?.trim().orEmpty()
     if (trimmed.isBlank()) return false
     if (isSameFailedRendition(trimmed)) return true
-    // Do not accidentally reject a master playlist offering genuinely different renditions
-    // solely because it shares a media ID with a failed single-variant child rendition.
-    if (isLikelyMasterPlaylistUrl(trimmed)) return false
-    val canonical = extractCanonicalMediaPath(trimmed)
-    return canonical.isNotBlank() && failedNativeMediaPaths.contains(canonical)
+    val mediaKey = SearchAndSubtitlesService.extractCanonicalMediaKey(trimmed)
+    return mediaKey.isNotBlank() && failedMediaKeys.contains(mediaKey)
+  }
+  fun isStreamBlockedForActiveServer(rawUrl: String?): Boolean {
+    val trimmed = rawUrl?.trim().orEmpty()
+    if (trimmed.isBlank()) return false
+    val activeSrv = activeServerName.trim()
+    if (activeSrv.isBlank() || activeSrv.contains("vidtube", ignoreCase = true) || activeSrv.equals("تلقائي", ignoreCase = true)) {
+      return false
+    }
+    val mediaKey = SearchAndSubtitlesService.extractCanonicalMediaKey(trimmed)
+    if (mediaKey.isNotBlank() && blockedWatchPageDefaultMediaKeys.contains(mediaKey)) {
+      return true
+    }
+    val onWatchPage = pendingTopCinemaServerClick != null ||
+      (activeWatchPageUrl.isNotBlank() && currentUrl.trim().trimEnd('/').equals(activeWatchPageUrl.trim().trimEnd('/'), ignoreCase = true))
+    return onWatchPage && trimmed.contains("vidtube", ignoreCase = true)
   }
   fun recordNativeStreamCandidate(u: String) {
     val c = u.trim(); val p = c.substringBefore('?').substringBefore('#').lowercase()
@@ -1251,10 +1243,13 @@ fun MainScreen(
     hasPerformedEpisodeReResolve = false
     handledRecoveryAttemptIds.clear()
     if (clearFailedSets) {
+      episodeRecoveryGeneration += 1L
       activeRecoveryEpisodeKey = ""
       failedNativeStreamUrls.clear()
-      failedNativeMediaPaths.clear()
+      failedMediaKeys.clear()
       failedRenditionKeys.clear()
+      blockedWatchPageDefaultMediaKeys.clear()
+      pendingTopCinemaServerClick = null
       failedServerEmbedUrls.clear()
       failedServerNames.clear()
       okHttpRefreshedServerKeys.clear()
@@ -1386,11 +1381,13 @@ fun MainScreen(
     }
   }
 
-  // Ensure permissive SSL is installed asynchronously off the main thread for streaming CDNs
+  // Ensure permissive SSL is installed asynchronously off the main thread for streaming CDNs,
+  // and refresh remote Cloudflare Worker portal domain config in background (non-blocking, ~5s timeout)
   LaunchedEffect(Unit) {
     kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
       SearchAndSubtitlesService.installPermissiveSslForStreaming()
     }
+    searchService.fetchRemotePortalConfig(repository)
   }
 
   // Keep AppDiagnosticsLogger live summary synchronized
@@ -1598,6 +1595,7 @@ fun MainScreen(
     serverName: String,
     streamUrl: String,
     refererUrl: String,
+    originUrl: String = "",
     watchPageUrl: String,
     showKey: String,
     initialQualities: List<VideoQualityOption>,
@@ -1632,6 +1630,7 @@ fun MainScreen(
       serverName = serverName,
       streamUrl = streamUrl,
       refererUrl = refererUrl,
+      originUrl = originUrl,
       watchPageUrl = watchPageUrl,
       showKey = showKey,
       selectedQualityId = normalizedSelected,
@@ -1729,9 +1728,10 @@ fun MainScreen(
     }
     activeEmbedRefererUrl = sheet.refererUrl
     detectedVideoUrl = finalStreamUrl
-    detectedVideoHeaders = mapOf(
-      "Referer" to sheet.refererUrl,
-      "User-Agent" to desktopChromeUa
+    detectedVideoHeaders = buildSourceBoundHeaders(
+      refererUrl = sheet.refererUrl,
+      userAgent = desktopChromeUa,
+      explicitOrigin = sheet.originUrl
     )
     val watchUrlForMem = sheet.watchPageUrl.ifBlank { activeWatchPageUrl.ifBlank { currentUrl } }
     if (watchUrlForMem.startsWith("http", ignoreCase = true)) {
@@ -1943,18 +1943,21 @@ fun MainScreen(
         (resolvedDirectUrl.contains("/link/") || resolvedDirectUrl.contains("/watch/"))
       if (isAkwamTabLink) {
         scope.launch {
+          val akwamRef = "${StreamingPortal.effectiveBaseUrl(StreamingPortal.AKWAM)}/"
           val resolution = searchService.extractDirectStreamFromServer(
             embedUrl = resolvedDirectUrl,
-            refererUrl = "${com.example.model.AKWAM_BASE_URL}/"
+            refererUrl = akwamRef
           )
           if (resolution.primaryStreamUrl.isNotBlank()) {
             if (resolution.detectedQualities.isNotEmpty()) {
               mergeDetectedQualities(resolution.detectedQualities)
             }
+            val effectiveRef = resolution.refererUrl.ifBlank { akwamRef }
             detectedVideoUrl = resolution.primaryStreamUrl
-            detectedVideoHeaders = mapOf(
-              "Referer" to "${com.example.model.AKWAM_BASE_URL}/",
-              "User-Agent" to desktopChromeUa
+            detectedVideoHeaders = buildSourceBoundHeaders(
+              refererUrl = effectiveRef,
+              userAgent = desktopChromeUa,
+              explicitOrigin = resolution.originUrl
             )
             playNativeVideoUrl = resolution.primaryStreamUrl
           }
@@ -2058,7 +2061,7 @@ fun MainScreen(
       })();
     """.trimIndent()
     webViewRef?.evaluateJavascript(js, null)
-    Toast.makeText(context, "تم تفعيل جودة العرض: $qualityLabel", Toast.LENGTH_SHORT).show()
+    SafeToast.show(context, "تم تفعيل جودة العرض: $qualityLabel")
   }
 
   fun onStreamUrlIntercepted(url: String, headers: Map<String, String>, sourceTag: String) {
@@ -2071,11 +2074,15 @@ fun MainScreen(
     if (url.lowercase().contains("/mp/bt/") && !detectedVideoUrl.isNullOrBlank()) {
       return
     }
-    // Never auto-relaunch a stream URL or canonical media path that already failed in NativeTvExoPlayer (prevents WebViewInterceptor hijack loops)
-    if (isNativeStreamFailed(url) || isNativeStreamFailed(resolvedUrl)) {
+    // Never auto-relaunch a stream URL or canonical media key that already failed or belongs to a bypassed default server
+    if (isNativeStreamFailed(url) ||
+      isNativeStreamFailed(resolvedUrl) ||
+      isStreamBlockedForActiveServer(url) ||
+      isStreamBlockedForActiveServer(resolvedUrl)
+    ) {
       AppDiagnosticsLogger.log(
         "WebViewInterceptor",
-        "[WebViewInterceptor] skipped failed rendition host=${extractRecoveryHostForLog(resolvedUrl)} ($sourceTag)"
+        "[WebViewInterceptor] skipped failed/blocked rendition key=${SearchAndSubtitlesService.extractCanonicalMediaKey(resolvedUrl)} host=${extractRecoveryHostForLog(resolvedUrl)} ($sourceTag)"
       )
       return
     }
@@ -2121,8 +2128,20 @@ fun MainScreen(
       ?: activeEmbedRefererUrl.ifBlank { currentUrl.ifBlank { activeWatchPageUrl } }
 
     if (lower.contains(".m3u8")) {
+      val interceptEpisodeGen = episodeRecoveryGeneration
+      val blockedSnapshot = failedMediaKeys.toSet()
       scope.launch {
-        val masterUrl = searchService.resolveMasterPlaylistUrl(resolvedUrl, effectiveReferer)
+        val masterUrl = searchService.resolveMasterPlaylistUrl(
+          m3u8Url = resolvedUrl,
+          refererUrl = effectiveReferer,
+          blockedMediaKeys = blockedSnapshot
+        )
+        if (episodeRecoveryGeneration != interceptEpisodeGen ||
+          isNativeStreamFailed(masterUrl) ||
+          isStreamBlockedForActiveServer(masterUrl)
+        ) {
+          return@launch
+        }
         val hlsQualities = searchService.parseHlsQualitiesFromManifest(masterUrl, effectiveReferer)
         if (hlsQualities.isNotEmpty()) {
           mergeDetectedQualities(hlsQualities)
@@ -2185,7 +2204,7 @@ fun MainScreen(
       val uri = java.net.URI(refererPage)
       "${uri.scheme}://${uri.host}/"
     } catch (_: Exception) {
-      "https://topcinema.io/"
+      "${StreamingPortal.effectiveBaseUrl(StreamingPortal.TOP_CINEMA)}/"
     }
 
     AppDiagnosticsLogger.log(
@@ -2286,11 +2305,16 @@ fun MainScreen(
       return
     }
 
+    val liveTopCinemaHost = try {
+      java.net.URI(StreamingPortal.effectiveBaseUrl(StreamingPortal.TOP_CINEMA)).host?.takeIf { it.isNotBlank() } ?: "topcinema.io"
+    } catch (_: Exception) {
+      "topcinema.io"
+    }
     val cleanTargetUrl = targetServerUrl
-      .replace("topcinema.site", "topcinema.io")
+      .replace("topcinema.site", liveTopCinemaHost)
       .replace("video.php?vid=", "play.php?vid=")
     val refererPage = portalRefererPageUrl
-      .replace("topcinema.site", "topcinema.io")
+      .replace("topcinema.site", liveTopCinemaHost)
       .replace("video.php?vid=", "play.php?vid=")
       .ifBlank { activePortal.homeUrl }
     val loadKey = "$cleanTargetUrl|$isDirectEmbed|$refererPage"
@@ -2379,11 +2403,10 @@ fun MainScreen(
         "AutoFailover",
         "$honestMessage on '$activeServerName' ($detail) -> auto-advancing to '${nextServer.name}' (${nextServer.embedUrl})"
       )
-      Toast.makeText(
+      SafeToast.show(
         context,
-        "$honestMessage — switching to ${nextServer.name}",
-        Toast.LENGTH_SHORT
-      ).show()
+        "$honestMessage — switching to ${nextServer.name}"
+      )
       activeServerName = nextServer.name
       AppDiagnosticsLogger.activeServerName = nextServer.name
       val nextIdx = seriesStructure.watchServers.indexOfFirst {
@@ -2412,9 +2435,10 @@ fun MainScreen(
             val chosenUrl = selectPreferredDirectStreamUrl(resolution.primaryStreamUrl, resolution.detectedQualities)
             activeEmbedRefererUrl = resolution.refererUrl.ifBlank { nextServer.embedUrl }
             detectedVideoUrl = chosenUrl
-            detectedVideoHeaders = mapOf(
-              "Referer" to activeEmbedRefererUrl,
-              "User-Agent" to desktopChromeUa
+            detectedVideoHeaders = buildSourceBoundHeaders(
+              refererUrl = activeEmbedRefererUrl,
+              userAgent = desktopChromeUa,
+              explicitOrigin = resolution.originUrl
             )
             if (resolution.detectedQualities.isNotEmpty()) {
               mergeDetectedQualities(resolution.detectedQualities)
@@ -2450,7 +2474,7 @@ fun MainScreen(
         "$honestMessage on '$activeServerName' ($detail) — no more untried servers available",
         isError = true
       )
-      Toast.makeText(context, honestMessage, Toast.LENGTH_SHORT).show()
+      SafeToast.show(context, honestMessage)
     }
   }
 
@@ -2462,7 +2486,7 @@ fun MainScreen(
     failurePosMs: Long
   ) {
     if (isHomeActive || isGeneralBrowserSession) return
-    val expectedEpisodeKey = episodeSubKey
+    val expectedEpisodeKey = "$episodeSubKey#$episodeRecoveryGeneration"
     if (activeRecoveryEpisodeKey != expectedEpisodeKey) {
       activeRecoveryEpisodeKey = expectedEpisodeKey
       hasPerformedEpisodeReResolve = false
@@ -2520,14 +2544,16 @@ fun MainScreen(
         )
         var freshDirectUrl = ""
         var freshReferer = activeEmbedRefererUrl.ifBlank { refererPage }
+        var freshOrigin = ""
         var freshQualities: List<VideoQualityOption> = emptyList()
 
         if (currentServer != null && currentServer.embedUrl.isNotBlank()) {
+          val akwamRef = "${StreamingPortal.effectiveBaseUrl(StreamingPortal.AKWAM)}/"
           val resolution = runCatching {
             searchService.extractDirectStreamFromServer(
               embedUrl = currentServer.embedUrl,
               refererUrl = if (activePortal == StreamingPortal.AKWAM) {
-                "${com.example.model.AKWAM_BASE_URL}/"
+                akwamRef
               } else {
                 refererPage
               }
@@ -2540,11 +2566,10 @@ fun MainScreen(
               resolution.detectedQualities,
               activePortal
             )
-            freshReferer = if (activePortal == StreamingPortal.AKWAM) {
-              "${com.example.model.AKWAM_BASE_URL}/"
-            } else {
-              resolution.refererUrl.ifBlank { currentServer.embedUrl }
+            freshReferer = resolution.refererUrl.ifBlank {
+              if (activePortal == StreamingPortal.AKWAM) akwamRef else currentServer.embedUrl
             }
+            freshOrigin = resolution.originUrl
           }
         } else if (activeWatchPageUrl.startsWith("http", ignoreCase = true)) {
           val rescraped = runCatching {
@@ -2553,7 +2578,8 @@ fun MainScreen(
               portal = activePortal,
               titleHint = seriesStructure.seriesTitle.ifBlank { pageTitle },
               selectedSeasonNumber = seriesStructure.selectedSeasonNumber.coerceAtLeast(1),
-              selectedEpisodeNumber = seriesStructure.currentEpisodeNumber
+              selectedEpisodeNumber = seriesStructure.currentEpisodeNumber,
+              preferredServerName = currentServerLabel
             )
           }.getOrNull()
           if (rescraped != null && rescraped.directStreamUrl.isNotBlank()) {
@@ -2563,18 +2589,39 @@ fun MainScreen(
               rescraped.detectedQualities,
               activePortal
             )
-            freshReferer = if (activePortal == StreamingPortal.AKWAM) {
-              "${com.example.model.AKWAM_BASE_URL}/"
-            } else {
-              rescraped.directStreamReferer.ifBlank { rescraped.bestCleanPlayerUrl.ifBlank { refererPage } }
+            freshReferer = rescraped.directStreamReferer.ifBlank {
+              if (activePortal == StreamingPortal.AKWAM) {
+                "${StreamingPortal.effectiveBaseUrl(StreamingPortal.AKWAM)}/"
+              } else {
+                rescraped.bestCleanPlayerUrl.ifBlank { refererPage }
+              }
+            }
+            freshOrigin = rescraped.directStreamOrigin
+          }
+        }
+
+        if (!isActive || isHomeActive || "$episodeSubKey#$episodeRecoveryGeneration" != expectedEpisodeKey) return@launch
+
+        if (freshDirectUrl.isNotBlank() && isLikelySingleVariantChildPlaylistUrl(freshDirectUrl)) {
+          val upgradedMaster = searchService.resolveMasterPlaylistUrl(
+            m3u8Url = freshDirectUrl,
+            refererUrl = freshReferer,
+            userAgentOverride = desktopChromeUa,
+            blockedMediaKeys = failedMediaKeys.toSet()
+          )
+          if (upgradedMaster.isNotBlank() && upgradedMaster != freshDirectUrl && !isNativeStreamFailed(upgradedMaster)) {
+            freshDirectUrl = upgradedMaster
+            val masterQuals = searchService.parseHlsQualitiesFromManifest(upgradedMaster, freshReferer, desktopChromeUa)
+            if (masterQuals.isNotEmpty()) {
+              freshQualities = masterQuals
             }
           }
         }
 
-        if (!isActive || isHomeActive || episodeSubKey != expectedEpisodeKey) return@launch
+        if (!isActive || isHomeActive || "$episodeSubKey#$episodeRecoveryGeneration" != expectedEpisodeKey) return@launch
 
         if (freshDirectUrl.isNotBlank()) {
-          if (isSameFailedRendition(freshDirectUrl)) {
+          if (isNativeStreamFailed(freshDirectUrl)) {
             AppDiagnosticsLogger.log(
               "ExoPlayerRecovery",
               "[ExoPlayerRecovery] attempt=$fromAttemptId reason=skip_same_failed_rendition stage=re_resolve server=#$currentSrvIdx($currentServerLabel) host=${extractRecoveryHostForLog(freshDirectUrl)} pos=${capturedPosMs}ms"
@@ -2584,7 +2631,7 @@ fun MainScreen(
             activeRecoveryAttemptId = nextAttemptId
             activeEmbedRefererUrl = freshReferer
             detectedVideoUrl = freshDirectUrl
-            detectedVideoHeaders = buildSourceBoundHeaders(freshReferer, desktopChromeUa)
+            detectedVideoHeaders = buildSourceBoundHeaders(freshReferer, desktopChromeUa, explicitOrigin = freshOrigin)
             if (isLikelySingleVariantChildPlaylistUrl(freshDirectUrl)) {
               detectedVideoQualities = emptyList()
             } else if (freshQualities.isNotEmpty()) {
@@ -2605,7 +2652,7 @@ fun MainScreen(
         }
       }
 
-      // Stage 2: Mark failed rendition + current server failed, then advance through untried eligible servers
+      // Stage 2: Mark failed rendition + canonical media key + current server failed, then advance through untried servers (#1..lastIndex)
       markNativeStreamFailed(failedUrl)
       detectedVideoUrl?.let { markNativeStreamFailed(it) }
       currentServer?.embedUrl?.trim()?.lowercase()?.takeIf { it.isNotBlank() }?.let { failedServerEmbedUrls.add(it) }
@@ -2619,10 +2666,13 @@ fun MainScreen(
         reason = "$reason at pos=${capturedPosMs}ms"
       )
 
+      val normRefererPage = refererPage.trim().trimEnd('/').lowercase()
       val untriedServers = seriesStructure.watchServers.filter { srv ->
         val normUrl = srv.embedUrl.trim().lowercase()
         val normName = srv.name.trim().lowercase()
+        val isGenericWatchPageEntry = !srv.isDirectEmbed && normUrl.trimEnd('/') == normRefererPage
         normUrl.isNotBlank() &&
+          !isGenericWatchPageEntry &&
           !failedServerEmbedUrls.contains(normUrl) &&
           (normName.isBlank() || !failedServerNames.contains(normName))
       }
@@ -2630,50 +2680,72 @@ fun MainScreen(
         untriedServers.filterNot { isDirectPreferredServer(it) }
 
       for (nextServer in orderedCandidates) {
-        if (!isActive || isHomeActive || episodeSubKey != expectedEpisodeKey) return@launch
+        if (!isActive || isHomeActive || "$episodeSubKey#$episodeRecoveryGeneration" != expectedEpisodeKey) return@launch
         val normNextUrl = nextServer.embedUrl.trim().lowercase()
         val normNextName = nextServer.name.trim().lowercase()
         val nextIdx = seriesStructure.watchServers.indexOfFirst {
           it.embedUrl == nextServer.embedUrl && it.name == nextServer.name
         }
 
+        AppDiagnosticsLogger.log(
+          "ExoPlayerRecovery",
+          "[ExoPlayerRecovery] failover from=${currentServerLabel.ifBlank { "server#$currentSrvIdx" }} to=${nextServer.name} index=$nextIdx/${seriesStructure.watchServers.size} pos=${capturedPosMs}ms"
+        )
+
+        val akwamRef = "${StreamingPortal.effectiveBaseUrl(StreamingPortal.AKWAM)}/"
         val resolution = runCatching {
           searchService.extractDirectStreamFromServer(
             embedUrl = nextServer.embedUrl,
             refererUrl = if (activePortal == StreamingPortal.AKWAM) {
-              "${com.example.model.AKWAM_BASE_URL}/"
+              akwamRef
             } else {
               refererPage
             }
           )
         }.getOrNull()
 
-        if (!isActive || isHomeActive || episodeSubKey != expectedEpisodeKey) return@launch
+        if (!isActive || isHomeActive || "$episodeSubKey#$episodeRecoveryGeneration" != expectedEpisodeKey) return@launch
 
         val resolvedPrimary = resolution?.primaryStreamUrl.orEmpty()
+        var resolvedRefererForServer = resolution?.refererUrl?.trim().orEmpty()
+        val resolvedOriginForServer = resolution?.originUrl?.trim().orEmpty()
         if (resolvedPrimary.isNotBlank()) {
-          val chosenUrl = if (activePortal == StreamingPortal.AKWAM && nextServer.embedUrl.contains(".mp4", ignoreCase = true)) {
+          var chosenUrl = if (activePortal == StreamingPortal.AKWAM && nextServer.embedUrl.contains(".mp4", ignoreCase = true)) {
             nextServer.embedUrl
           } else {
             selectPreferredDirectStreamUrl(resolvedPrimary, resolution?.detectedQualities.orEmpty(), activePortal)
           }
+          var resolvedQualities = resolution?.detectedQualities.orEmpty()
+          val nextReferer = resolvedRefererForServer.ifBlank {
+            if (activePortal == StreamingPortal.AKWAM) akwamRef else nextServer.embedUrl
+          }
+          if (isLikelySingleVariantChildPlaylistUrl(chosenUrl)) {
+            val upgradedMaster = searchService.resolveMasterPlaylistUrl(
+              m3u8Url = chosenUrl,
+              refererUrl = nextReferer,
+              userAgentOverride = desktopChromeUa,
+              blockedMediaKeys = failedMediaKeys.toSet()
+            )
+            if (upgradedMaster.isNotBlank() && upgradedMaster != chosenUrl && !isNativeStreamFailed(upgradedMaster)) {
+              chosenUrl = upgradedMaster
+              val masterQuals = searchService.parseHlsQualitiesFromManifest(upgradedMaster, nextReferer, desktopChromeUa)
+              if (masterQuals.isNotEmpty()) {
+                resolvedQualities = masterQuals
+              }
+            }
+          }
+          if (!isActive || isHomeActive || "$episodeSubKey#$episodeRecoveryGeneration" != expectedEpisodeKey) return@launch
           if (!isNativeStreamFailed(chosenUrl)) {
             val nextAttemptId = ++recoveryAttemptCounter
             activeRecoveryAttemptId = nextAttemptId
-            val nextReferer = if (activePortal == StreamingPortal.AKWAM) {
-              "${com.example.model.AKWAM_BASE_URL}/"
-            } else {
-              resolution?.refererUrl?.ifBlank { nextServer.embedUrl } ?: nextServer.embedUrl
-            }
             AppDiagnosticsLogger.log(
               "ExoPlayerRecovery",
               "[ExoPlayerRecovery] attempt=$nextAttemptId reason=$reason stage=next_server_load server=#$nextIdx(${nextServer.name}) host=${extractRecoveryHostForLog(chosenUrl)} pos=${capturedPosMs}ms"
             )
-            Toast.makeText(
+            SafeToast.show(
               context,
-              "تعذر السيرفر الحالي ($reasonLabel) — جاري التبديل إلى ${nextServer.name}",
-              Toast.LENGTH_SHORT
-            ).show()
+              "تعذر السيرفر الحالي ($reasonLabel) — جاري التبديل إلى ${nextServer.name}"
+            )
 
             activeServerName = nextServer.name
             AppDiagnosticsLogger.activeServerName = nextServer.name
@@ -2697,8 +2769,7 @@ fun MainScreen(
             )
 
             detectedVideoUrl = chosenUrl
-            detectedVideoHeaders = buildSourceBoundHeaders(nextReferer, desktopChromeUa)
-            val resolvedQualities = resolution?.detectedQualities.orEmpty()
+            detectedVideoHeaders = buildSourceBoundHeaders(nextReferer, desktopChromeUa, explicitOrigin = resolvedOriginForServer)
             if (!isLikelySingleVariantChildPlaylistUrl(chosenUrl) && resolvedQualities.isNotEmpty()) {
               mergeDetectedQualities(resolvedQualities)
             }
@@ -2713,14 +2784,72 @@ fun MainScreen(
               "[ExoPlayerRecovery] attempt=$fromAttemptId reason=skip_failed_rendition stage=next_server server=#$nextIdx(${nextServer.name}) host=${extractRecoveryHostForLog(chosenUrl)} pos=${capturedPosMs}ms"
             )
           }
+        } else if (activePortal != StreamingPortal.AKWAM) {
+          // No direct OkHttp stream extractor available for this server — load its specific embed URL in isolated WebView
+          val embedCandidate = resolvedRefererForServer.ifBlank {
+            if (nextServer.embedUrl.startsWith("http", ignoreCase = true)) nextServer.embedUrl else ""
+          }
+          val normEmbedCandidate = embedCandidate.trim().lowercase()
+          val isWatchPageLoop = normEmbedCandidate.trimEnd('/') == normRefererPage
+          if (embedCandidate.startsWith("http", ignoreCase = true) &&
+            !isWatchPageLoop &&
+            !failedServerEmbedUrls.contains(normEmbedCandidate)
+          ) {
+            val nextAttemptId = ++recoveryAttemptCounter
+            activeRecoveryAttemptId = nextAttemptId
+            pendingTopCinemaServerClick = null
+            AppDiagnosticsLogger.log(
+              "ExoPlayerRecovery",
+              "[ExoPlayerRecovery] attempt=$nextAttemptId reason=$reason stage=next_server_webview server=#$nextIdx(${nextServer.name}) host=${extractRecoveryHostForLog(embedCandidate)} pos=${capturedPosMs}ms"
+            )
+            SafeToast.show(
+              context,
+              "تعذر السيرفر الحالي ($reasonLabel) — جاري التبديل إلى ${nextServer.name}"
+            )
+            activeServerName = nextServer.name
+            AppDiagnosticsLogger.activeServerName = nextServer.name
+            activeEmbedRefererUrl = embedCandidate
+            detectedVideoQualities = emptyList()
+            recoveryCapturedSeekPosMs = capturedPosMs
+            recoveryResumePosMs = capturedPosMs
+            pendingWebResumeSeekMs = capturedPosMs
+            repository.updateHistoryPlaybackMemory(
+              watchUrl = activeWatchPageUrl.ifBlank { currentUrl },
+              portal = activePortal,
+              title = seriesStructure.seriesTitle.ifBlank { pageTitle.ifBlank { lastSearchQuery } },
+              seasonNumber = if (seriesStructure.isSeries) seriesStructure.selectedSeasonNumber else 0,
+              episodeNumber = if (seriesStructure.isSeries) seriesStructure.currentEpisodeNumber else 0,
+              isSeries = seriesStructure.isSeries,
+              serverName = nextServer.name,
+              serverIndex = nextIdx,
+              serverEmbedUrl = nextServer.embedUrl,
+              positionMs = capturedPosMs
+            )
+            webViewStatusBannerMessage = null
+            preferNativePlayer = true
+            isWebPageMode = false
+            webViewPageModeRef.set(false)
+            loadServerIntoWebView(
+              targetWebView = webViewRef,
+              targetServerUrl = embedCandidate,
+              isDirectEmbed = nextServer.isDirectEmbed,
+              portalRefererPageUrl = refererPage,
+              resetNativePlayer = true,
+              forceReload = true
+            )
+            return@launch
+          }
         }
 
-        // Candidate did not yield a playable new direct stream; mark it failed and try next server
+        // Candidate did not yield a playable new stream or embed URL; mark it failed and continue to next server
         failedServerEmbedUrls.add(normNextUrl)
+        if (resolvedRefererForServer.isNotBlank()) {
+          failedServerEmbedUrls.add(resolvedRefererForServer.lowercase())
+        }
         if (normNextName.isNotBlank()) failedServerNames.add(normNextName)
       }
 
-      if (!isActive || isHomeActive || episodeSubKey != expectedEpisodeKey) return@launch
+      if (!isActive || isHomeActive || "$episodeSubKey#$episodeRecoveryGeneration" != expectedEpisodeKey) return@launch
 
       // Stage 3: All untried eligible servers exhausted — show existing error and leave manual selection available
       activeRecoveryAttemptId = 0L
@@ -2738,7 +2867,7 @@ fun MainScreen(
         "[ExoPlayerRecovery] attempt=$fromAttemptId reason=$reason stage=exhausted server=#$currentSrvIdx($currentServerLabel) host=${extractRecoveryHostForLog(failedUrl)} pos=${capturedPosMs}ms",
         isError = true
       )
-      Toast.makeText(context, exhaustedMessage, Toast.LENGTH_LONG).show()
+      SafeToast.show(context, exhaustedMessage, isLong = true)
       isWatchSidePanelOpen = true
     }
   }
@@ -3104,7 +3233,7 @@ fun MainScreen(
     isWatchSidePanelOpen = false
 
     if (targetWatchUrl.isBlank()) {
-      Toast.makeText(context, "لا يوجد رابط تشغيل محفوظ لهذا العنصر", Toast.LENGTH_SHORT).show()
+      SafeToast.show(context, "لا يوجد رابط تشغيل محفوظ لهذا العنصر")
       return
     }
 
@@ -3151,6 +3280,18 @@ fun MainScreen(
 
     AppDiagnosticsLogger.recordBreadcrumb(context, "SCRAPE_START", "${req.portal.id}: ${req.targetUrl}")
     try {
+      val preResolvedPreferredServerName = req.preferredServerName.trim().ifBlank {
+        val preShowKey = SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix(req.titleHint).ifBlank { req.titleHint }
+        if (preShowKey.isNotBlank()) {
+          repository.getShowPreferredServer(
+            showTitle = preShowKey,
+            portalId = req.portal.id,
+            availableServerNames = null
+          )
+        } else {
+          ""
+        }
+      }
       val scrapeCeilingMs = 24_000L
       val scraped = withTimeoutOrNull(scrapeCeilingMs) {
         searchService.scrapeSeasonsAndEpisodes(
@@ -3158,7 +3299,9 @@ fun MainScreen(
           portal = req.portal,
           titleHint = req.titleHint,
           selectedSeasonNumber = req.selectedSeasonNum,
-          selectedEpisodeNumber = req.selectedEpisodeNum
+          selectedEpisodeNumber = req.selectedEpisodeNum,
+          preferredServerName = preResolvedPreferredServerName,
+          preferredServerEmbedUrl = req.preferredServerEmbedUrl
         )
       }
       // Critical race guard: discard stale scrape results if user navigated elsewhere or started a newer request
@@ -3174,11 +3317,10 @@ fun MainScreen(
           "SCRAPE_AUTO_RECOVER",
           "timeout=${scraped == null}, portal=${req.portal.id}, title=${req.titleHint}, S${req.selectedSeasonNum}E${req.selectedEpisodeNum}"
         )
-        Toast.makeText(
+        SafeToast.show(
           context,
-          "الرابط المحفوظ لا يستجيب — جاري البحث التلقائي عن مصادر جديدة...",
-          Toast.LENGTH_SHORT
-        ).show()
+          "الرابط المحفوظ لا يستجيب — جاري البحث التلقائي عن مصادر جديدة..."
+        )
         inFlightScrapeKeyRef.compareAndSet(req.requestKey, null)
         resolveAndLaunchShowEpisode(
           showTitle = req.titleHint,
@@ -3207,11 +3349,11 @@ fun MainScreen(
           )
         } else {
           webViewStatusBannerMessage = "المصدر غير متاح حاليا"
-          Toast.makeText(
+          SafeToast.show(
             context,
             "المصدر غير متاح حاليا",
-            Toast.LENGTH_LONG
-          ).show()
+            isLong = true
+          )
         }
         return@LaunchedEffect
       }
@@ -3408,9 +3550,17 @@ fun MainScreen(
         }
       }
 
-      val preferredQualityStreamUrl = savedShowQualityId?.let { qId ->
-        scraped.detectedQualities.firstOrNull { it.id.equals(qId, ignoreCase = true) }?.streamUrl
-      }?.takeIf { it.isNotBlank() }
+      val isPrimaryAdaptiveManifest = isLikelyMasterPlaylistUrl(scraped.directStreamUrl) ||
+        scraped.directStreamUrl.contains(".m3u8", ignoreCase = true) ||
+        scraped.directStreamUrl.contains(".mpd", ignoreCase = true) ||
+        scraped.directStreamUrl.contains(".urlset", ignoreCase = true)
+      val preferredQualityStreamUrl = if (!isPrimaryAdaptiveManifest) {
+        savedShowQualityId?.let { qId ->
+          scraped.detectedQualities.firstOrNull { it.id.equals(qId, ignoreCase = true) }?.streamUrl
+        }?.takeIf { it.isNotBlank() }
+      } else {
+        null
+      }
 
       // Match saved server strictly within this portal's scraped server list.
       val preferredMemoryServer = scraped.watchServers.firstOrNull { srv ->
@@ -3421,16 +3571,39 @@ fun MainScreen(
       }
 
       val shouldShowPrePlaySheet = req.showPrePlayQualitySheet && req.portal != StreamingPortal.WATCH_SERIES
+      val preferredServerDiffersFromDirect = preferredMemoryServer != null &&
+        scraped.bestCleanPlayerUrl.isNotBlank() &&
+        !preferredMemoryServer.embedUrl.equals(scraped.bestCleanPlayerUrl, ignoreCase = true) &&
+        !preferredMemoryServer.embedUrl.equals(scraped.directStreamUrl, ignoreCase = true) &&
+        !preferredMemoryServer.embedUrl.equals(scraped.directStreamReferer, ignoreCase = true)
 
-      // If the scraper resolved a direct .m3u8 / .mp4 stream URL, kill any WebView and launch NativeTvExoPlayer (or Pre-Play Quality Sheet)!
-      if (scraped.directStreamUrl.isNotBlank()) {
-        val chosenDirectUrl = preferredQualityStreamUrl
+      // If the scraper resolved a direct .m3u8 / .mp4 stream URL matching the target server, launch NativeTvExoPlayer (or Pre-Play Quality Sheet)!
+      if (scraped.directStreamUrl.isNotBlank() && !preferredServerDiffersFromDirect) {
+        var chosenDirectUrl = preferredQualityStreamUrl
           ?: selectPreferredDirectStreamUrl(scraped.directStreamUrl, scraped.detectedQualities, req.portal)
-        val streamReferer = if (req.portal == StreamingPortal.AKWAM) {
-          "${com.example.model.AKWAM_BASE_URL}/"
-        } else {
-          scraped.directStreamReferer.ifBlank {
+        val streamReferer = scraped.directStreamReferer.ifBlank {
+          if (req.portal == StreamingPortal.AKWAM) {
+            "${StreamingPortal.effectiveBaseUrl(StreamingPortal.AKWAM)}/"
+          } else {
             scraped.bestCleanPlayerUrl.ifBlank { resolvedPortalWatchUrl }
+          }
+        }
+        val streamOrigin = scraped.directStreamOrigin
+        var effectiveQualities = scraped.detectedQualities
+        if (chosenDirectUrl.isNotBlank() && isLikelySingleVariantChildPlaylistUrl(chosenDirectUrl)) {
+          val upgradedMaster = searchService.resolveMasterPlaylistUrl(
+            m3u8Url = chosenDirectUrl,
+            refererUrl = streamReferer,
+            userAgentOverride = desktopChromeUa,
+            blockedMediaKeys = failedMediaKeys.toSet()
+          )
+          if (upgradedMaster.isNotBlank() && upgradedMaster != chosenDirectUrl && !isNativeStreamFailed(upgradedMaster)) {
+            chosenDirectUrl = upgradedMaster
+            val masterQuals = searchService.parseHlsQualitiesFromManifest(upgradedMaster, streamReferer, desktopChromeUa)
+            if (masterQuals.isNotEmpty()) {
+              effectiveQualities = masterQuals
+              mergeDetectedQualities(masterQuals)
+            }
           }
         }
         val bestServer = preferredMemoryServer
@@ -3451,9 +3624,10 @@ fun MainScreen(
         AppDiagnosticsLogger.activeServerName = activeServerName
         activeEmbedRefererUrl = streamReferer
         detectedVideoUrl = chosenDirectUrl
-        detectedVideoHeaders = mapOf(
-          "Referer" to streamReferer,
-          "User-Agent" to desktopChromeUa
+        detectedVideoHeaders = buildSourceBoundHeaders(
+          refererUrl = streamReferer,
+          userAgent = desktopChromeUa,
+          explicitOrigin = streamOrigin
         )
         repository.updateHistoryPlaybackMemory(
           watchUrl = resolvedPortalWatchUrl,
@@ -3476,9 +3650,10 @@ fun MainScreen(
               serverName = activeServerName,
               streamUrl = chosenDirectUrl,
               refererUrl = streamReferer,
+              originUrl = streamOrigin,
               watchPageUrl = resolvedPortalWatchUrl,
               showKey = rememberedShowKey,
-              initialQualities = scraped.detectedQualities,
+              initialQualities = effectiveQualities,
               initialSelectedQualityId = savedShowQualityId ?: currentVideoQuality
             )
           } else {
@@ -3497,7 +3672,7 @@ fun MainScreen(
           else -> "المصدر غير متاح حاليا ($rawAkwamStatus)"
         }
         webViewStatusBannerMessage = akwamStatus
-        Toast.makeText(context, akwamStatus, Toast.LENGTH_LONG).show()
+        SafeToast.show(context, akwamStatus, isLong = true)
       }
 
       // Only mount & load the embed server into WebView if the scraper did NOT resolve a direct stream (and NEVER for Akwam)!
@@ -3535,22 +3710,42 @@ fun MainScreen(
           qualityId = savedShowQualityId ?: currentVideoQuality,
           positionMs = pendingWebResumeSeekMs
         )
-        if (scraped.directStreamUrl.isBlank()) {
+        if (scraped.directStreamUrl.isBlank() || preferredServerDiffersFromDirect) {
+          if (preferredServerDiffersFromDirect && scraped.directStreamUrl.isNotBlank()) {
+            SearchAndSubtitlesService.extractCanonicalMediaKey(scraped.directStreamUrl)
+              .takeIf { it.isNotBlank() }
+              ?.let { blockedWatchPageDefaultMediaKeys.add(it) }
+          }
           if (chosenServerUrl.startsWith("topcinema-ajax://")) {
             val resolution = searchService.extractDirectStreamFromServer(
               embedUrl = chosenServerUrl,
               refererUrl = resolvedPortalWatchUrl
             )
             if (resolution.primaryStreamUrl.isNotBlank() && preferNativePlayer) {
-              val chosenDirect = selectPreferredDirectStreamUrl(resolution.primaryStreamUrl, resolution.detectedQualities, req.portal)
+              var chosenDirect = selectPreferredDirectStreamUrl(resolution.primaryStreamUrl, resolution.detectedQualities, req.portal)
               activeEmbedRefererUrl = resolution.refererUrl.ifBlank { chosenServerUrl }
+              var resolvedQuals = resolution.detectedQualities
+              if (chosenDirect.isNotBlank() && isLikelySingleVariantChildPlaylistUrl(chosenDirect)) {
+                val upgradedMaster = searchService.resolveMasterPlaylistUrl(
+                  m3u8Url = chosenDirect,
+                  refererUrl = activeEmbedRefererUrl,
+                  userAgentOverride = desktopChromeUa,
+                  blockedMediaKeys = failedMediaKeys.toSet()
+                )
+                if (upgradedMaster.isNotBlank() && upgradedMaster != chosenDirect && !isNativeStreamFailed(upgradedMaster)) {
+                  chosenDirect = upgradedMaster
+                  val masterQuals = searchService.parseHlsQualitiesFromManifest(upgradedMaster, activeEmbedRefererUrl, desktopChromeUa)
+                  if (masterQuals.isNotEmpty()) resolvedQuals = masterQuals
+                }
+              }
               detectedVideoUrl = chosenDirect
-              detectedVideoHeaders = mapOf(
-                "Referer" to activeEmbedRefererUrl,
-                "User-Agent" to desktopChromeUa
+              detectedVideoHeaders = buildSourceBoundHeaders(
+                refererUrl = activeEmbedRefererUrl,
+                userAgent = desktopChromeUa,
+                explicitOrigin = resolution.originUrl
               )
-              if (resolution.detectedQualities.isNotEmpty()) {
-                mergeDetectedQualities(resolution.detectedQualities)
+              if (resolvedQuals.isNotEmpty()) {
+                mergeDetectedQualities(resolvedQuals)
               }
               webViewStatusBannerMessage = null
               if (shouldShowPrePlaySheet) {
@@ -3560,9 +3755,10 @@ fun MainScreen(
                   serverName = resolvedName,
                   streamUrl = chosenDirect,
                   refererUrl = activeEmbedRefererUrl,
+                  originUrl = resolution.originUrl,
                   watchPageUrl = resolvedPortalWatchUrl,
                   showKey = rememberedShowKey,
-                  initialQualities = resolution.detectedQualities,
+                  initialQualities = resolvedQuals,
                   initialSelectedQualityId = savedShowQualityId ?: currentVideoQuality
                 )
               } else {
@@ -3570,19 +3766,34 @@ fun MainScreen(
                 playNativeVideoUrl = chosenDirect
               }
             } else {
-              val fallbackEmbed = resolution.refererUrl.takeIf { it.startsWith("http") }
-                ?: candidatePool.firstOrNull { it.embedUrl != chosenServerUrl && it.embedUrl.startsWith("http") }?.embedUrl
-                ?: resolvedPortalWatchUrl
-              webViewStatusBannerMessage = null
-              loadServerIntoWebView(
-                targetWebView = webViewRef,
-                targetServerUrl = fallbackEmbed,
-                isDirectEmbed = isDirect,
-                portalRefererPageUrl = resolvedPortalWatchUrl,
-                resetNativePlayer = true
-              )
+              val resolvedEmbedTarget = resolution.refererUrl.takeIf {
+                it.startsWith("http", ignoreCase = true) && it.trimEnd('/') != resolvedPortalWatchUrl.trimEnd('/')
+              }
+              if (resolvedEmbedTarget != null) {
+                pendingTopCinemaServerClick = null
+                webViewStatusBannerMessage = null
+                loadServerIntoWebView(
+                  targetWebView = webViewRef,
+                  targetServerUrl = resolvedEmbedTarget,
+                  isDirectEmbed = isDirect,
+                  portalRefererPageUrl = resolvedPortalWatchUrl,
+                  resetNativePlayer = true
+                )
+              } else {
+                val srvNum = chosenServerUrl.removePrefix("topcinema-ajax://").split("|").getOrNull(2).orEmpty()
+                pendingTopCinemaServerClick = if (srvNum.isNotBlank()) srvNum to resolvedName else null
+                webViewStatusBannerMessage = null
+                loadServerIntoWebView(
+                  targetWebView = webViewRef,
+                  targetServerUrl = resolvedPortalWatchUrl,
+                  isDirectEmbed = false,
+                  portalRefererPageUrl = resolvedPortalWatchUrl,
+                  resetNativePlayer = true
+                )
+              }
             }
           } else {
+            pendingTopCinemaServerClick = null
             webViewStatusBannerMessage = null
             loadServerIntoWebView(
               targetWebView = webViewRef,
@@ -3614,14 +3825,14 @@ fun MainScreen(
           )
         } else {
           webViewStatusBannerMessage = "المصدر غير متاح حاليا"
-          Toast.makeText(context, "المصدر غير متاح حاليا", Toast.LENGTH_LONG).show()
+          SafeToast.show(context, "المصدر غير متاح حاليا", isLong = true)
         }
       }
     } catch (t: Throwable) {
       if (isRequestStillCurrent()) {
         AppDiagnosticsLogger.log("Scraper", "Episode scrape failed safely: ${t.message}", isError = true)
         webViewStatusBannerMessage = "المصدر غير متاح حاليا"
-        Toast.makeText(context, "المصدر غير متاح حاليا", Toast.LENGTH_LONG).show()
+        SafeToast.show(context, "المصدر غير متاح حاليا", isLong = true)
       }
     } finally {
       inFlightScrapeKeyRef.compareAndSet(req.requestKey, null)
@@ -3878,7 +4089,7 @@ fun MainScreen(
   fun playNextEpisodeAutomatically(nextEp: ScrapedEpisodeItem) {
     if (nextEp.url.isBlank()) {
       webViewStatusBannerMessage = "المصدر غير متاح حاليا"
-      Toast.makeText(context, "المصدر غير متاح حاليا", Toast.LENGTH_LONG).show()
+      SafeToast.show(context, "المصدر غير متاح حاليا", isLong = true)
       return
     }
     // Always ensure the finishing episode is marked watched and synced on Trakt BEFORE advancing to nextEp
@@ -3888,11 +4099,10 @@ fun MainScreen(
       "AutoNext",
       "تشغيل الحلقة التالية: $nextTitle | URL=${nextEp.url} | S${nextEp.seasonNumber}E${nextEp.episodeNumber}"
     )
-    Toast.makeText(
+    SafeToast.show(
       context,
-      "جاري تشغيل الحلقة التالية: $nextTitle",
-      Toast.LENGTH_SHORT
-    ).show()
+      "جاري تشغيل الحلقة التالية: $nextTitle"
+    )
     navigateTo(
       url = nextEp.url,
       portal = activePortal,
@@ -3917,7 +4127,7 @@ fun MainScreen(
         repository.setControlMode(newMode)
         val msg =
           if (newMode == ControlMode.VIRTUAL_MOUSE) "تم تفعيل وضع الماوس (تحريك بالأسهم + نقر بـ OK)" else "تم تفعيل وضع الأسهم للتصفح والتمرير"
-        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+        SafeToast.show(context, msg)
       },
       onToggleTopBar = {
         isBarVisible = !isBarVisible
@@ -3991,7 +4201,7 @@ fun MainScreen(
             true
           } else {
             lastBackPressTime = now
-            Toast.makeText(context, "اضغط مرة أخرى للخروج من التطبيق", Toast.LENGTH_SHORT).show()
+            SafeToast.show(context, "اضغط مرة أخرى للخروج من التطبيق")
             true
           }
         }
@@ -4071,7 +4281,7 @@ fun MainScreen(
         activity?.finish()
       } else {
         lastBackPressTime = now
-        Toast.makeText(context, "اضغط مرة أخرى للخروج من التطبيق", Toast.LENGTH_SHORT).show()
+        SafeToast.show(context, "اضغط مرة أخرى للخروج من التطبيق")
       }
     }
   }
@@ -4473,6 +4683,39 @@ fun MainScreen(
                     } else {
                       applyWebViewVideoIsolationCss(webViewRef, currentVideoResizeMode)
                     }
+                    val targetServerClick = pendingTopCinemaServerClick
+                    if (targetServerClick != null) {
+                      pendingTopCinemaServerClick = null
+                      val escapedNum = targetServerClick.first.replace("'", "")
+                      val escapedLabel = targetServerClick.second.substringAfter("•").trim().replace("'", "")
+                      webViewRef?.evaluateJavascript(
+                        """
+                        (function() {
+                          try {
+                            var iframes = document.querySelectorAll('iframe');
+                            for (var j = 0; j < iframes.length; j++) {
+                              var srcNow = (iframes[j].getAttribute('src') || '').toLowerCase();
+                              if (srcNow.indexOf('vidtube') !== -1) {
+                                iframes[j].setAttribute('src', 'about:blank');
+                              }
+                            }
+                            var target = document.querySelector('li.server--item[data-server="$escapedNum"]');
+                            if (!target && '$escapedLabel'.length > 1) {
+                              var items = document.querySelectorAll('li.server--item');
+                              for (var k = 0; k < items.length; k++) {
+                                if ((items[k].innerText || '').toLowerCase().indexOf('$escapedLabel'.toLowerCase()) !== -1) {
+                                  target = items[k];
+                                  break;
+                                }
+                              }
+                            }
+                            if (target) { target.click(); }
+                          } catch(e) {}
+                        })();
+                        """.trimIndent(),
+                        null
+                      )
+                    }
                     if (activeSubtitleItem != null) webViewRef?.evaluateJavascript(JS_SUBTITLE_TIME_PUMP_START, null)
                   }
                 },
@@ -4514,11 +4757,11 @@ fun MainScreen(
                       "تم إيقاف WebView لحماية الذاكرة بعد تكرار تعطل صفحة $currentUrl",
                       isError = true
                     )
-                    Toast.makeText(
+                    SafeToast.show(
                       context,
                       "تعذر تحميل الصفحة - جرّب سيرفراً آخر",
-                      Toast.LENGTH_LONG
-                    ).show()
+                      isLong = true
+                    )
                   }
                 },
                 onAdBlockedCallback = { blockedHostOrUrl ->
@@ -6006,7 +6249,7 @@ fun MainScreen(
                             )
                           } else {
                             webViewStatusBannerMessage = "المصدر غير متاح حاليا"
-                            Toast.makeText(context, "لا توجد سيرفرات بديلة متاحة حالياً", Toast.LENGTH_SHORT).show()
+                            SafeToast.show(context, "لا توجد سيرفرات بديلة متاحة حالياً")
                           }
                         },
                         color = AppColors.Accent,
@@ -6179,7 +6422,15 @@ fun MainScreen(
                             Surface(
                               onClick = {
                                 showWebGearSettingsSheet = false
+                                val prevStreamUrl = playNativeVideoUrl ?: detectedVideoUrl.orEmpty()
+                                val prevSrvName = activeServerName
+                                if (prevStreamUrl.isNotBlank() && !srv.name.equals(prevSrvName, ignoreCase = true)) {
+                                  SearchAndSubtitlesService.extractCanonicalMediaKey(prevStreamUrl)
+                                    .takeIf { it.isNotBlank() }
+                                    ?.let { blockedWatchPageDefaultMediaKeys.add(it) }
+                                }
                                 resetEpisodeRecoveryState(clearFailedSets = false)
+                                pendingTopCinemaServerClick = null
                                 userManuallyDismissedNativePlayer = false
                                 preferNativePlayer = true
                                 activeEmbedRefererUrl = srv.embedUrl
@@ -6211,37 +6462,66 @@ fun MainScreen(
                                 AppDiagnosticsLogger.activeServerName = srv.name
                                 activeServerSelectionJob?.cancel()
                                 activeServerSelectionJob = scope.launch {
+                                  val watchReferer = activeWatchPageUrl.ifBlank { activePortal.homeUrl }
                                   val resolution = searchService.extractDirectStreamFromServer(
                                     embedUrl = srv.embedUrl,
-                                    refererUrl = activeWatchPageUrl.ifBlank { activePortal.homeUrl }
+                                    refererUrl = watchReferer
                                   )
                                   if (resolution.primaryStreamUrl.isNotBlank() && preferNativePlayer) {
-                                    val chosenUrl = selectPreferredDirectStreamUrl(resolution.primaryStreamUrl, resolution.detectedQualities)
+                                    var chosenUrl = selectPreferredDirectStreamUrl(resolution.primaryStreamUrl, resolution.detectedQualities)
                                     activeEmbedRefererUrl = resolution.refererUrl.ifBlank { srv.embedUrl }
+                                    var resolvedQuals = resolution.detectedQualities
+                                    if (chosenUrl.isNotBlank() && isLikelySingleVariantChildPlaylistUrl(chosenUrl)) {
+                                      val upgradedMaster = searchService.resolveMasterPlaylistUrl(
+                                        m3u8Url = chosenUrl,
+                                        refererUrl = activeEmbedRefererUrl,
+                                        userAgentOverride = desktopChromeUa,
+                                        blockedMediaKeys = failedMediaKeys.toSet()
+                                      )
+                                      if (upgradedMaster.isNotBlank() && upgradedMaster != chosenUrl && !isNativeStreamFailed(upgradedMaster)) {
+                                        chosenUrl = upgradedMaster
+                                        val masterQuals = searchService.parseHlsQualitiesFromManifest(upgradedMaster, activeEmbedRefererUrl, desktopChromeUa)
+                                        if (masterQuals.isNotEmpty()) resolvedQuals = masterQuals
+                                      }
+                                    }
                                     detectedVideoUrl = chosenUrl
-                                    detectedVideoHeaders = mapOf(
-                                      "Referer" to activeEmbedRefererUrl,
-                                      "User-Agent" to desktopChromeUa
+                                    detectedVideoHeaders = buildSourceBoundHeaders(
+                                      refererUrl = activeEmbedRefererUrl,
+                                      userAgent = desktopChromeUa,
+                                      explicitOrigin = resolution.originUrl
                                     )
-                                    if (resolution.detectedQualities.isNotEmpty()) {
-                                      mergeDetectedQualities(resolution.detectedQualities)
+                                    if (resolvedQuals.isNotEmpty()) {
+                                      mergeDetectedQualities(resolvedQuals)
                                     }
                                     hardDestroyWebView("Gear server switch resolved direct stream")
                                     playNativeVideoUrl = chosenUrl
                                   } else {
-                                    val resolvedTarget = resolution.refererUrl.takeIf { it.startsWith("http") }
-                                      ?: srv.embedUrl.takeIf { it.startsWith("http") }
-                                      ?: activeWatchPageUrl.ifBlank { activePortal.homeUrl }
-                                    loadServerIntoWebView(
-                                      targetWebView = webViewRef,
-                                      targetServerUrl = resolvedTarget,
-                                      isDirectEmbed = srv.isDirectEmbed,
-                                      portalRefererPageUrl = activeWatchPageUrl.ifBlank { activePortal.homeUrl },
-                                      forceReload = true
-                                    )
+                                    val resolvedEmbedTarget = resolution.refererUrl.takeIf {
+                                      it.startsWith("http", ignoreCase = true) && it.trimEnd('/') != watchReferer.trimEnd('/')
+                                    } ?: srv.embedUrl.takeIf { it.startsWith("http", ignoreCase = true) }
+                                    if (resolvedEmbedTarget != null) {
+                                      pendingTopCinemaServerClick = null
+                                      loadServerIntoWebView(
+                                        targetWebView = webViewRef,
+                                        targetServerUrl = resolvedEmbedTarget,
+                                        isDirectEmbed = srv.isDirectEmbed,
+                                        portalRefererPageUrl = watchReferer,
+                                        forceReload = true
+                                      )
+                                    } else {
+                                      val srvNum = srv.embedUrl.removePrefix("topcinema-ajax://").split("|").getOrNull(2).orEmpty()
+                                      pendingTopCinemaServerClick = if (srvNum.isNotBlank()) srvNum to srv.name else null
+                                      loadServerIntoWebView(
+                                        targetWebView = webViewRef,
+                                        targetServerUrl = watchReferer,
+                                        isDirectEmbed = false,
+                                        portalRefererPageUrl = watchReferer,
+                                        forceReload = true
+                                      )
+                                    }
                                   }
                                 }
-                                Toast.makeText(context, "جاري تشغيل: ${srv.name}", Toast.LENGTH_SHORT).show()
+                                SafeToast.show(context, "جاري تشغيل: ${srv.name}")
                               },
                               interactionSource = srvInteraction,
                               color = if (isCurrentSrv || isSrvFocused) AppColors.AccentSubtle else AppColors.SurfaceAlt,
@@ -6589,7 +6869,7 @@ fun MainScreen(
                               val existing = repository.getBookmarks().firstOrNull { it.url == webFavTargetUrl }
                               if (existing != null) {
                                 repository.removeBookmark(existing.id)
-                                Toast.makeText(context, "تمت الإزالة من المفضلة", Toast.LENGTH_SHORT).show()
+                                SafeToast.show(context, "تمت الإزالة من المفضلة")
                               } else {
                                 val favTitle = standardizedMediaInfo.cleanTitle
                                   .ifBlank { seriesStructure.seriesTitle }
@@ -6615,7 +6895,7 @@ fun MainScreen(
                                 } else {
                                   "تمت الإضافة إلى المفضلة"
                                 }
-                                Toast.makeText(context, favMsg, Toast.LENGTH_SHORT).show()
+                                SafeToast.show(context, favMsg)
                               }
                             }
                           },
@@ -6941,7 +7221,7 @@ fun MainScreen(
               val existing = repository.getBookmarks().firstOrNull { it.url == favUrl }
               if (existing != null) {
                 repository.removeBookmark(existing.id)
-                Toast.makeText(context, "تمت الإزالة من المفضلة", Toast.LENGTH_SHORT).show()
+                SafeToast.show(context, "تمت الإزالة من المفضلة")
               } else {
                 val favTitle = standardizedMediaInfo.cleanTitle
                   .ifBlank { seriesStructure.seriesTitle }
@@ -6972,7 +7252,7 @@ fun MainScreen(
                 } else {
                   "تمت الإضافة إلى المفضلة"
                 }
-                Toast.makeText(context, favMsg, Toast.LENGTH_SHORT).show()
+                SafeToast.show(context, favMsg)
               }
             }
           },
@@ -6991,11 +7271,10 @@ fun MainScreen(
             }
           },
           onQualityUnavailable = { requested, actual ->
-            Toast.makeText(
+            SafeToast.show(
               context,
-              "الجودة ${requested}p غير متاحة على هذا السيرفر — تم التثبيت على ${actual}p",
-              Toast.LENGTH_SHORT
-            ).show()
+              "الجودة ${requested}p غير متاحة على هذا السيرفر — تم التثبيت على ${actual}p"
+            )
           },
           onDismiss = {
             if (isFullscreenVideo) {
@@ -7023,7 +7302,7 @@ fun MainScreen(
           },
           recoveryResumePositionMs = recoveryResumePosMs,
           recoveryAttemptId = activeRecoveryAttemptId,
-          recoveryEpisodeKey = episodeSubKey,
+          recoveryEpisodeKey = "$episodeSubKey#$episodeRecoveryGeneration",
           activeServerIndex = activeSrvIdxForPlayer,
           activeServerName = activeServerName,
           onCdnHttpRecoveryRequested = { attemptId, httpStatusCode, reason, failedUrl, failurePosMs ->
@@ -7049,7 +7328,7 @@ fun MainScreen(
               hardDestroyWebView("Akwam direct stream failed - no WebView fallback")
               val akwamStatus = SearchAndSubtitlesService.lastAkwamStatusMessage ?: "المصدر غير متاح حاليا"
               webViewStatusBannerMessage = akwamStatus
-              Toast.makeText(context, akwamStatus, Toast.LENGTH_LONG).show()
+              SafeToast.show(context, akwamStatus, isLong = true)
             } else {
               preferNativePlayer = false
               detectedVideoUrl = null
@@ -7123,6 +7402,7 @@ fun MainScreen(
   }
 
   CompositionLocalProvider(LocalDensity provides boostedDensity) {
+  Box(modifier = Modifier.fillMaxSize()) {
   Scaffold(
     modifier = modifier.fillMaxSize(),
     containerColor = CinemaDarkBackground,
@@ -7174,11 +7454,11 @@ fun MainScreen(
                 val currentBookmarks = repository.getBookmarks()
                 currentBookmarks.find { it.url == currentUrl }?.let {
                   repository.removeBookmark(it.id)
-                  Toast.makeText(context, "تمت الإزالة من المفضلة", Toast.LENGTH_SHORT).show()
+                  SafeToast.show(context, "تمت الإزالة من المفضلة")
                 }
               } else {
                 repository.addBookmark(title, currentUrl, activePortal)
-                Toast.makeText(context, "تمت الإضافة إلى المفضلة", Toast.LENGTH_SHORT).show()
+                SafeToast.show(context, "تمت الإضافة إلى المفضلة")
               }
             },
             onToggleFullscreen = {
@@ -7274,7 +7554,7 @@ fun MainScreen(
                           val existing = repository.getBookmarks().firstOrNull { it.url == watchFavTargetUrl }
                           if (existing != null) {
                             repository.removeBookmark(existing.id)
-                            Toast.makeText(context, "تمت الإزالة من المفضلة", Toast.LENGTH_SHORT).show()
+                            SafeToast.show(context, "تمت الإزالة من المفضلة")
                           } else {
                             val favTitle = standardizedMediaInfo.cleanTitle
                               .ifBlank { seriesStructure.seriesTitle }
@@ -7305,7 +7585,7 @@ fun MainScreen(
                             } else {
                               "تمت الإضافة إلى المفضلة"
                             }
-                            Toast.makeText(context, favMsg, Toast.LENGTH_SHORT).show()
+                            SafeToast.show(context, favMsg)
                           }
                         }
                       },
@@ -7364,7 +7644,7 @@ fun MainScreen(
             controlMode = newMode
             repository.setControlMode(newMode)
             val msg = if (newMode == ControlMode.VIRTUAL_MOUSE) "تم تفعيل وضع الماوس (تحريك بالأسهم + نقر بـ OK)" else "تم تفعيل وضع الأسهم للتصفح والتمرير"
-            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+            SafeToast.show(context, msg)
           },
           onOpenDisplayMode = { showDisplayModeDialog = true },
           onOpenBookmarks = { showFavoritesDialog = true },
@@ -7648,11 +7928,10 @@ fun MainScreen(
                         }
 
                         if (finalStream.id != chosenStream.id) {
-                          Toast.makeText(
+                          SafeToast.show(
                             context,
-                            "تم التبديل تلقائياً إلى ${finalStream.sourceName} • ${finalStream.serverName}",
-                            Toast.LENGTH_SHORT
-                          ).show()
+                            "تم التبديل تلقائياً إلى ${finalStream.sourceName} • ${finalStream.serverName}"
+                          )
                         }
 
                         activeSportsPlayback = ActiveSportsPlayback(
@@ -7671,7 +7950,7 @@ fun MainScreen(
                           message = "Failed to launch stream [${chosenStream.sourceName}] ${chosenStream.streamUrl}: ${t.message}",
                           isError = true
                         )
-                        Toast.makeText(context, "المصدر مش شغال، جرب سيرفر آخر", Toast.LENGTH_SHORT).show()
+                        SafeToast.show(context, "المصدر مش شغال، جرب سيرفر آخر")
                       } finally {
                         isLaunchingSportsStream = false
                       }
@@ -7706,9 +7985,9 @@ fun MainScreen(
         if (existingUrl.isNotBlank()) {
           stopBackgroundWebViewVideo()
           playNativeVideoUrl = existingUrl
-          Toast.makeText(context, "تم تفعيل المشغل الأساسي للتطبيق", Toast.LENGTH_SHORT).show()
+          SafeToast.show(context, "تم تفعيل المشغل الأساسي للتطبيق")
         } else {
-          Toast.makeText(context, "جاري استخراج البث المباشر للمشغل الأساسي...", Toast.LENGTH_SHORT).show()
+          SafeToast.show(context, "جاري استخراج البث المباشر للمشغل الأساسي...")
           val targetEmbed = activeEmbedRefererUrl.ifBlank { currentUrl }
           scope.launch {
             val resolution = searchService.extractDirectStreamFromServer(
@@ -7717,21 +7996,22 @@ fun MainScreen(
             )
             if (resolution.primaryStreamUrl.isNotBlank()) {
               val chosenUrl = selectPreferredDirectStreamUrl(resolution.primaryStreamUrl, resolution.detectedQualities)
+              val effectiveRef = resolution.refererUrl.ifBlank { targetEmbed }
               detectedVideoUrl = chosenUrl
-              detectedVideoHeaders = mapOf(
-                "Referer" to resolution.refererUrl.ifBlank { targetEmbed },
-                "User-Agent" to desktopChromeUa
+              detectedVideoHeaders = buildSourceBoundHeaders(
+                refererUrl = effectiveRef,
+                userAgent = desktopChromeUa,
+                explicitOrigin = resolution.originUrl
               )
               if (resolution.detectedQualities.isNotEmpty()) {
                 mergeDetectedQualities(resolution.detectedQualities)
               }
               playNativeVideoUrl = chosenUrl
             } else {
-              Toast.makeText(
+              SafeToast.show(
                 context,
-                "اضغط تشغيل داخل الفيديو ليقوم التطبيق بالتقاط البث تلقائياً",
-                Toast.LENGTH_SHORT
-              ).show()
+                "اضغط تشغيل داخل الفيديو ليقوم التطبيق بالتقاط البث تلقائياً"
+              )
             }
           }
         }
@@ -7766,7 +8046,15 @@ fun MainScreen(
             onOpenDiagnostics = { showDiagnosticsDialog = true },
             onOpenUpdate = { showUpdateDialog = true },
             onSelectWatchServer = { server ->
+              val prevStreamUrl = playNativeVideoUrl ?: detectedVideoUrl.orEmpty()
+              val prevSrvName = activeServerName
+              if (prevStreamUrl.isNotBlank() && !server.name.equals(prevSrvName, ignoreCase = true)) {
+                SearchAndSubtitlesService.extractCanonicalMediaKey(prevStreamUrl)
+                  .takeIf { it.isNotBlank() }
+                  ?.let { blockedWatchPageDefaultMediaKeys.add(it) }
+              }
               resetEpisodeRecoveryState(clearFailedSets = false)
+              pendingTopCinemaServerClick = null
               userManuallyDismissedNativePlayer = false
               preferNativePlayer = true
               activeEmbedRefererUrl = server.embedUrl
@@ -7796,32 +8084,50 @@ fun MainScreen(
               AppDiagnosticsLogger.recordBreadcrumb(context, "SELECT_SERVER", server.name)
               activeServerSelectionJob?.cancel()
               activeServerSelectionJob = scope.launch {
+                val watchReferer = if (activePortal == StreamingPortal.AKWAM) {
+                  "${StreamingPortal.effectiveBaseUrl(StreamingPortal.AKWAM)}/"
+                } else {
+                  activeWatchPageUrl.ifBlank { activePortal.homeUrl }
+                }
                 val resolution = searchService.extractDirectStreamFromServer(
                   embedUrl = server.embedUrl,
-                  refererUrl = if (activePortal == StreamingPortal.AKWAM) {
-                    "${com.example.model.AKWAM_BASE_URL}/"
-                  } else {
-                    activeWatchPageUrl.ifBlank { activePortal.homeUrl }
-                  }
+                  refererUrl = watchReferer
                 )
                 if (resolution.primaryStreamUrl.isNotBlank() && (preferNativePlayer || activePortal == StreamingPortal.AKWAM)) {
-                  val chosenUrl = if (activePortal == StreamingPortal.AKWAM && server.embedUrl.contains(".mp4", ignoreCase = true)) {
+                  var chosenUrl = if (activePortal == StreamingPortal.AKWAM && server.embedUrl.contains(".mp4", ignoreCase = true)) {
                     server.embedUrl
                   } else {
                     selectPreferredDirectStreamUrl(resolution.primaryStreamUrl, resolution.detectedQualities, activePortal)
                   }
-                  activeEmbedRefererUrl = if (activePortal == StreamingPortal.AKWAM) {
-                    "${com.example.model.AKWAM_BASE_URL}/"
-                  } else {
-                    resolution.refererUrl.ifBlank { server.embedUrl }
+                  activeEmbedRefererUrl = resolution.refererUrl.ifBlank {
+                    if (activePortal == StreamingPortal.AKWAM) {
+                      "${StreamingPortal.effectiveBaseUrl(StreamingPortal.AKWAM)}/"
+                    } else {
+                      server.embedUrl
+                    }
+                  }
+                  var resolvedQuals = resolution.detectedQualities
+                  if (chosenUrl.isNotBlank() && isLikelySingleVariantChildPlaylistUrl(chosenUrl)) {
+                    val upgradedMaster = searchService.resolveMasterPlaylistUrl(
+                      m3u8Url = chosenUrl,
+                      refererUrl = activeEmbedRefererUrl,
+                      userAgentOverride = desktopChromeUa,
+                      blockedMediaKeys = failedMediaKeys.toSet()
+                    )
+                    if (upgradedMaster.isNotBlank() && upgradedMaster != chosenUrl && !isNativeStreamFailed(upgradedMaster)) {
+                      chosenUrl = upgradedMaster
+                      val masterQuals = searchService.parseHlsQualitiesFromManifest(upgradedMaster, activeEmbedRefererUrl, desktopChromeUa)
+                      if (masterQuals.isNotEmpty()) resolvedQuals = masterQuals
+                    }
                   }
                   detectedVideoUrl = chosenUrl
-                  detectedVideoHeaders = mapOf(
-                    "Referer" to activeEmbedRefererUrl,
-                    "User-Agent" to desktopChromeUa
+                  detectedVideoHeaders = buildSourceBoundHeaders(
+                    refererUrl = activeEmbedRefererUrl,
+                    userAgent = desktopChromeUa,
+                    explicitOrigin = resolution.originUrl
                   )
-                  if (resolution.detectedQualities.isNotEmpty()) {
-                    mergeDetectedQualities(resolution.detectedQualities)
+                  if (resolvedQuals.isNotEmpty()) {
+                    mergeDetectedQualities(resolvedQuals)
                   }
                   hardDestroyWebView("Selected server resolved direct stream")
                   playNativeVideoUrl = chosenUrl
@@ -7829,21 +8135,34 @@ fun MainScreen(
                   hardDestroyWebView("Akwam is direct-ExoPlayer only (no WebView)")
                   val akwamStatus = SearchAndSubtitlesService.lastAkwamStatusMessage ?: "المصدر غير متاح حاليا"
                   webViewStatusBannerMessage = akwamStatus
-                  Toast.makeText(context, akwamStatus, Toast.LENGTH_LONG).show()
+                  SafeToast.show(context, akwamStatus, isLong = true)
                 } else {
-                  val resolvedTarget = resolution.refererUrl.takeIf { it.startsWith("http") }
-                    ?: server.embedUrl.takeIf { it.startsWith("http") }
-                    ?: activeWatchPageUrl.ifBlank { activePortal.homeUrl }
-                  loadServerIntoWebView(
-                    targetWebView = webViewRef,
-                    targetServerUrl = resolvedTarget,
-                    isDirectEmbed = server.isDirectEmbed,
-                    portalRefererPageUrl = activeWatchPageUrl.ifBlank { activePortal.homeUrl },
-                    forceReload = true
-                  )
+                  val resolvedEmbedTarget = resolution.refererUrl.takeIf {
+                    it.startsWith("http", ignoreCase = true) && it.trimEnd('/') != watchReferer.trimEnd('/')
+                  } ?: server.embedUrl.takeIf { it.startsWith("http", ignoreCase = true) }
+                  if (resolvedEmbedTarget != null) {
+                    pendingTopCinemaServerClick = null
+                    loadServerIntoWebView(
+                      targetWebView = webViewRef,
+                      targetServerUrl = resolvedEmbedTarget,
+                      isDirectEmbed = server.isDirectEmbed,
+                      portalRefererPageUrl = watchReferer,
+                      forceReload = true
+                    )
+                  } else {
+                    val srvNum = server.embedUrl.removePrefix("topcinema-ajax://").split("|").getOrNull(2).orEmpty()
+                    pendingTopCinemaServerClick = if (srvNum.isNotBlank()) srvNum to server.name else null
+                    loadServerIntoWebView(
+                      targetWebView = webViewRef,
+                      targetServerUrl = watchReferer,
+                      isDirectEmbed = false,
+                      portalRefererPageUrl = watchReferer,
+                      forceReload = true
+                    )
+                  }
                 }
               }
-              Toast.makeText(context, "جاري تشغيل: ${server.name}", Toast.LENGTH_SHORT).show()
+              SafeToast.show(context, "جاري تشغيل: ${server.name}")
             },
             onSelectSearchResult = { item, portal ->
               val targetSeason = (standardizedMediaInfo.seasonNumber ?: seriesStructure.selectedSeasonNumber).coerceAtLeast(1)
@@ -8026,7 +8345,7 @@ fun MainScreen(
         manualSubtitleEpisodeKey = episodeSubKey
         activeSubtitleItem = null
         showSubtitlesDialog = false
-        Toast.makeText(context, "تم إيقاف الترجمة", Toast.LENGTH_SHORT).show()
+        SafeToast.show(context, "تم إيقاف الترجمة")
       },
       onDismiss = { showSubtitlesDialog = false },
       onApplySubtitle = { sub ->
@@ -8087,11 +8406,11 @@ fun MainScreen(
           })();
         """.trimIndent()
         webViewRef?.evaluateJavascript(jsInject) { _ ->
-          Toast.makeText(
+          SafeToast.show(
             context,
             "تم تفعيل الترجمة (${sub.sourceSite}): ${sub.releaseName}",
-            Toast.LENGTH_LONG
-          ).show()
+            isLong = true
+          )
         }
       },
       service = searchService
@@ -8162,10 +8481,10 @@ fun MainScreen(
         webViewRef?.settings?.userAgentString = resolveWebViewUserAgent(currentUrl, mode, isGeneralBrowserSession)
         if (mode == AppDisplayMode.TV) {
           activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-          Toast.makeText(context, "تم التحويل إلى منظور الشاشة أو التابلت (أفقي 16:9) 📺", Toast.LENGTH_SHORT).show()
+          SafeToast.show(context, "تم التحويل إلى منظور الشاشة أو التابلت (أفقي 16:9) 📺")
         } else {
           activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-          Toast.makeText(context, "تم التحويل إلى منظور الهاتف المحمول (رأسي/لمس) 📱", Toast.LENGTH_SHORT).show()
+          SafeToast.show(context, "تم التحويل إلى منظور الهاتف المحمول (رأسي/لمس) 📱")
         }
         webViewRef?.reload()
       },
@@ -8382,7 +8701,7 @@ fun MainScreen(
         controlMode = newMode
         repository.setControlMode(newMode)
         val msg = if (newMode == ControlMode.VIRTUAL_MOUSE) "تم تفعيل وضع الماوس (تحريك بالأسهم + نقر بـ OK)" else "تم تفعيل وضع الأسهم للتصفح والتمرير"
-        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+        SafeToast.show(context, msg)
       },
       onOpenAdBlock = { showAdBlockDialog = true },
       onOpenUpdate = { showUpdateDialog = true },
@@ -8444,11 +8763,10 @@ fun MainScreen(
                   try {
                     val nextResolved = sportsViewModel.resolvePlayableStream(nextOption)
                     if (nextResolved.playbackUrl.isNotBlank()) {
-                      Toast.makeText(
+                      SafeToast.show(
                         context,
-                        "جاري التبديل تلقائياً إلى ${nextOption.sourceName} • ${nextOption.serverName}...",
-                        Toast.LENGTH_SHORT
-                      ).show()
+                        "جاري التبديل تلقائياً إلى ${nextOption.sourceName} • ${nextOption.serverName}..."
+                      )
                       activeSportsPlayback = sportsPlayback.copy(
                         streamOption = nextOption,
                         playbackUrl = nextResolved.playbackUrl,
@@ -8472,7 +8790,7 @@ fun MainScreen(
                     )
                     AppDiagnosticsLogger.clearPlayerError()
                   } else {
-                    Toast.makeText(context, "المصدر مش شغال، جرب سيرفر آخر", Toast.LENGTH_SHORT).show()
+                    SafeToast.show(context, "المصدر مش شغال، جرب سيرفر آخر")
                     closeSportsPlayback()
                   }
                 }
@@ -8486,7 +8804,7 @@ fun MainScreen(
                   isDirectMedia = false
                 )
               } else {
-                Toast.makeText(context, "المصدر مش شغال، جرب سيرفر آخر", Toast.LENGTH_SHORT).show()
+                SafeToast.show(context, "المصدر مش شغال، جرب سيرفر آخر")
                 closeSportsPlayback()
               }
             }
@@ -8514,6 +8832,8 @@ fun MainScreen(
         )
       }
     }
+  }
+  SafeToastOverlay()
   }
   }
 }

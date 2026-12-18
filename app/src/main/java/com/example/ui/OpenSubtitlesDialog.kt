@@ -1,6 +1,5 @@
 package com.example.ui
 
-import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -183,7 +182,7 @@ fun OpenSubtitlesDialog(
         val resolved = service.resolveAndParseSubtitleItem(context, sub)
         downloadingSubId = null
         if (resolved.parsedCues.isEmpty() && resolved.localFileUri.isBlank()) {
-          Toast.makeText(context, "تعذر تحميل ملف الترجمة، جرّب نتيجة أخرى", Toast.LENGTH_SHORT).show()
+          SafeToast.show(context, "تعذر تحميل ملف الترجمة، جرّب نتيجة أخرى")
         } else {
           onApplySubtitle(resolved)
         }
@@ -192,7 +191,7 @@ fun OpenSubtitlesDialog(
         throw ce
       } catch (_: Exception) {
         downloadingSubId = null
-        Toast.makeText(context, "حدث خطأ أثناء تحميل الترجمة", Toast.LENGTH_SHORT).show()
+        SafeToast.show(context, "حدث خطأ أثناء تحميل الترجمة")
       }
     }
   }
@@ -273,7 +272,7 @@ fun OpenSubtitlesDialog(
               onClick = {
                 cancelPendingJobs()
                 onClearSubtitle()
-                Toast.makeText(context, "تم إيقاف الترجمة", Toast.LENGTH_SHORT).show()
+                SafeToast.show(context, "تم إيقاف الترجمة")
               },
               testTag = "btn_clear_active_subtitle"
             )

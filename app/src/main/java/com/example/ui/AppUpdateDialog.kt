@@ -1,6 +1,5 @@
 package com.example.ui
 
-import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -117,7 +116,7 @@ fun AppUpdateDialog(
   fun installApk(file: File) {
     val res = updateManager.installApk(file)
     res.onFailure { err ->
-      Toast.makeText(context, err.localizedMessage, Toast.LENGTH_LONG).show()
+      SafeToast.show(context, err.localizedMessage, isLong = true)
     }
   }
 
@@ -245,7 +244,7 @@ fun AppUpdateDialog(
                 repository.setGitHubRepo(repoInput)
                 repository.setGitHubToken(tokenInput)
                 isEditingRepo = false
-                Toast.makeText(context, "تم الحفظ", Toast.LENGTH_SHORT).show()
+                SafeToast.show(context, "تم الحفظ")
                 startCheck()
               },
               modifier = Modifier.fillMaxWidth()
@@ -533,9 +532,9 @@ fun AppUpdateDialog(
                 try {
                   val backupFile = File(context.filesDir, "savant_tv_backup.json")
                   backupFile.writeText(json)
-                  Toast.makeText(context, "تم حفظ النسخة الاحتياطية بنجاح", Toast.LENGTH_SHORT).show()
+                  SafeToast.show(context, "تم حفظ النسخة الاحتياطية بنجاح")
                 } catch (e: Exception) {
-                  Toast.makeText(context, "فشل الحفظ: ${e.message}", Toast.LENGTH_SHORT).show()
+                  SafeToast.show(context, "فشل الحفظ: ${e.message}")
                 }
               },
               modifier = Modifier.weight(1f),
@@ -566,16 +565,15 @@ fun AppUpdateDialog(
           val backupFile = File(context.filesDir, "savant_tv_backup.json")
           if (backupFile.exists()) {
             val success = repository.restoreUserDataJson(backupFile.readText())
-            Toast.makeText(
+            SafeToast.show(
               context,
-              if (success) "تم الاسترجاع بنجاح" else "ملف غير صالح",
-              Toast.LENGTH_SHORT
-            ).show()
+              if (success) "تم الاسترجاع بنجاح" else "ملف غير صالح"
+            )
           } else {
-            Toast.makeText(context, "لا توجد نسخة سابقة", Toast.LENGTH_SHORT).show()
+            SafeToast.show(context, "لا توجد نسخة سابقة")
           }
         } catch (e: Exception) {
-          Toast.makeText(context, "خطأ: ${e.message}", Toast.LENGTH_SHORT).show()
+          SafeToast.show(context, "خطأ: ${e.message}")
         }
       },
       onDismiss = { showAdminRestorePrompt = false }

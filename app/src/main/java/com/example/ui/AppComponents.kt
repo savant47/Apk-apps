@@ -1,5 +1,7 @@
 package com.example.ui
 
+import android.graphics.Bitmap
+import android.os.Build
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -518,11 +520,16 @@ fun AppPosterListCard(
   val interactionSource = remember { MutableInteractionSource() }
   val isFocused by interactionSource.collectIsFocusedAsState()
 
-  val posterRequest = remember(posterUrl) {
+  val useLowRamDecode = remember {
+    Build.VERSION.SDK_INT <= Build.VERSION_CODES.P || com.example.AppRuntimeMemoryGuard.isLowRamDevice(context)
+  }
+  val posterRequest = remember(posterUrl, useLowRamDecode) {
     if (posterUrl.isNotBlank()) {
       ImageRequest.Builder(context)
         .data(posterUrl)
         .size(200, 300)
+        .bitmapConfig(if (useLowRamDecode) Bitmap.Config.RGB_565 else Bitmap.Config.ARGB_8888)
+        .allowHardware(!useLowRamDecode)
         .crossfade(false)
         .build()
     } else null

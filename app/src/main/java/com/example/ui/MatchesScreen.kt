@@ -1,5 +1,7 @@
 package com.example.ui
 
+import android.graphics.Bitmap
+import android.os.Build
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -578,10 +580,15 @@ private fun LeagueGroupHeader(
     horizontalArrangement = Arrangement.spacedBy(8.dp)
   ) {
     if (leagueLogoUrl.isNotBlank()) {
+      val useLowRamDecode = remember {
+        Build.VERSION.SDK_INT <= Build.VERSION_CODES.P || com.example.AppRuntimeMemoryGuard.isLowRamDevice(context)
+      }
       AsyncImage(
         model = ImageRequest.Builder(context)
           .data(leagueLogoUrl)
           .size(40, 40)
+          .bitmapConfig(if (useLowRamDecode) Bitmap.Config.RGB_565 else Bitmap.Config.ARGB_8888)
+          .allowHardware(!useLowRamDecode)
           .crossfade(false)
           .build(),
         contentDescription = leagueName,
@@ -885,10 +892,15 @@ internal fun TeamLogoBadge(
     contentAlignment = Alignment.Center
   ) {
     if (logoUrl.isNotBlank()) {
+      val useLowRamDecode = remember {
+        Build.VERSION.SDK_INT <= Build.VERSION_CODES.P || com.example.AppRuntimeMemoryGuard.isLowRamDevice(context)
+      }
       AsyncImage(
         model = ImageRequest.Builder(context)
           .data(logoUrl)
           .size(64, 64)
+          .bitmapConfig(if (useLowRamDecode) Bitmap.Config.RGB_565 else Bitmap.Config.ARGB_8888)
+          .allowHardware(!useLowRamDecode)
           .crossfade(false)
           .build(),
         contentDescription = teamName,

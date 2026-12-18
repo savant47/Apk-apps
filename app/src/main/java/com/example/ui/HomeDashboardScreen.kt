@@ -2,7 +2,6 @@ package com.example.ui
 
 import android.graphics.Bitmap
 import android.os.Build
-import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -195,7 +194,8 @@ fun HomeDashboardScreen(
   LaunchedEffect(catalogRefreshTrigger) {
     isLoadingCatalog = true
     if (catalogRefreshTrigger == 0) {
-      kotlinx.coroutines.delay(180L)
+      val startupDelayMs = if (com.example.AppRuntimeMemoryGuard.isLowRamDevice(context)) 2_200L else 1_500L
+      kotlinx.coroutines.delay(startupDelayMs)
     }
     val bundle = effectiveSearchService.fetchHomeCatalogBundle(forceRefresh = catalogRefreshTrigger > 0)
     trendingItems = bundle.trending
@@ -332,7 +332,7 @@ fun HomeDashboardScreen(
                       icon = AppIcons.Bookmark,
                       onClick = {
                         repository.addBookmark(entry.title, entry.url.ifBlank { entry.portal.homeUrl }, entry.portal)
-                        Toast.makeText(context, "تمت الإضافة للمفضلة", Toast.LENGTH_SHORT).show()
+                        SafeToast.show(context, "تمت الإضافة للمفضلة")
                       }
                     ),
                     AppMenuAction(
@@ -444,7 +444,7 @@ fun HomeDashboardScreen(
                         onClick = {
                           val defaultPortal = repository.getActivePortal()
                           repository.addBookmark(media.title, defaultPortal.buildSearchUrl(media.title), defaultPortal)
-                          Toast.makeText(context, "تمت الإضافة للمفضلة", Toast.LENGTH_SHORT).show()
+                          SafeToast.show(context, "تمت الإضافة للمفضلة")
                         }
                       )
                     )
@@ -491,7 +491,7 @@ fun HomeDashboardScreen(
                         onClick = {
                           val defaultPortal = repository.getActivePortal()
                           repository.addBookmark(media.title, defaultPortal.buildSearchUrl(media.title), defaultPortal)
-                          Toast.makeText(context, "تمت الإضافة للمفضلة", Toast.LENGTH_SHORT).show()
+                          SafeToast.show(context, "تمت الإضافة للمفضلة")
                         }
                       )
                     )
@@ -538,7 +538,7 @@ fun HomeDashboardScreen(
                         onClick = {
                           val defaultPortal = repository.getActivePortal()
                           repository.addBookmark(media.title, defaultPortal.buildSearchUrl(media.title), defaultPortal)
-                          Toast.makeText(context, "تمت الإضافة للمفضلة", Toast.LENGTH_SHORT).show()
+                          SafeToast.show(context, "تمت الإضافة للمفضلة")
                         }
                       )
                     )
@@ -1121,7 +1121,7 @@ fun MovieSearchScreen(
                             icon = AppIcons.Bookmark,
                             onClick = {
                               repository.addBookmark(item.title, item.url, portal)
-                              Toast.makeText(context, "تمت الإضافة للمفضلة", Toast.LENGTH_SHORT).show()
+                              SafeToast.show(context, "تمت الإضافة للمفضلة")
                             }
                           )
                         )
@@ -1245,7 +1245,7 @@ fun MovieSearchScreen(
                   icon = AppIcons.Bookmark,
                   onClick = {
                     repository.addBookmark(item.title, item.url, expandedPortal)
-                    Toast.makeText(context, "تمت الإضافة للمفضلة", Toast.LENGTH_SHORT).show()
+                    SafeToast.show(context, "تمت الإضافة للمفضلة")
                   }
                 )
               )
@@ -1878,13 +1878,17 @@ private fun PosterArtworkBox(
   }
   var imageLoadFailed by remember(posterUrl) { mutableStateOf(false) }
 
-  val imageRequest = remember(posterUrl, isStockOrBlank, lightweight) {
+  val useLowRamDecode = remember(lightweight) {
+    lightweight || Build.VERSION.SDK_INT <= Build.VERSION_CODES.P || com.example.AppRuntimeMemoryGuard.isLowRamDevice(context)
+  }
+
+  val imageRequest = remember(posterUrl, isStockOrBlank, useLowRamDecode) {
     if (!isStockOrBlank) {
       ImageRequest.Builder(context)
         .data(posterUrl)
         .size(200, 300)
-        .bitmapConfig(if (lightweight) Bitmap.Config.RGB_565 else Bitmap.Config.ARGB_8888)
-        .allowHardware(Build.VERSION.SDK_INT > Build.VERSION_CODES.P)
+        .bitmapConfig(if (useLowRamDecode) Bitmap.Config.RGB_565 else Bitmap.Config.ARGB_8888)
+        .allowHardware(!useLowRamDecode)
         .crossfade(false)
         .build()
     } else null

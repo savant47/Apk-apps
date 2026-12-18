@@ -5,7 +5,6 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
-import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
@@ -92,7 +91,7 @@ fun DiagnosticsLogDialog(
     val report = AppDiagnosticsLogger.buildFullCopyableReport(context)
     val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
     clipboard?.setPrimaryClip(ClipData.newPlainText("AsserTV Diagnostics Log", report))
-    Toast.makeText(context, "تم نسخ تقرير الأعطال بالكامل", Toast.LENGTH_LONG).show()
+    SafeToast.show(context, "تم نسخ تقرير الأعطال بالكامل", isLong = true)
   }
 
   fun shareLogFileForTv() {
@@ -112,11 +111,11 @@ fun DiagnosticsLogDialog(
       }
       context.startActivity(chooser)
     } catch (e: Exception) {
-      Toast.makeText(
+      SafeToast.show(
         context,
         "تعذر فتح المشاركة: ${e.localizedMessage ?: "لا يوجد تطبيق مشاركة مثبت"}",
-        Toast.LENGTH_LONG
-      ).show()
+        isLong = true
+      )
     }
   }
 
@@ -133,7 +132,7 @@ fun DiagnosticsLogDialog(
       }.onFailure { err ->
         val statusOnly = err.message?.takeIf { it.startsWith("HTTP ") } ?: "HTTP 0"
         uploadQrError = statusOnly
-        Toast.makeText(context, statusOnly, Toast.LENGTH_LONG).show()
+        SafeToast.show(context, statusOnly, isLong = true)
         copyReportToClipboard()
         shareLogFileForTv()
       }
@@ -211,7 +210,7 @@ fun DiagnosticsLogDialog(
                     onClick = {
                       AppDiagnosticsLogger.clearLastCrashLog(context)
                       lastCrashLog = null
-                      Toast.makeText(context, "تم مسح سجل الانهيار", Toast.LENGTH_SHORT).show()
+                      SafeToast.show(context, "تم مسح سجل الانهيار")
                     },
                     testTag = "btn_clear_last_crash_log"
                   )
@@ -268,7 +267,7 @@ fun DiagnosticsLogDialog(
                     onClick = {
                       AppDiagnosticsLogger.clearLastBreadcrumbs(context)
                       lastBreadcrumbs = null
-                      Toast.makeText(context, "تم المسح", Toast.LENGTH_SHORT).show()
+                      SafeToast.show(context, "تم المسح")
                     },
                     testTag = "btn_clear_breadcrumbs"
                   )
@@ -422,7 +421,7 @@ fun DiagnosticsLogDialog(
                       onClick = {
                         val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                         clipboard?.setPrimaryClip(ClipData.newPlainText("AsserTV Paste URL", shortUrl))
-                        Toast.makeText(context, "تم نسخ الرابط", Toast.LENGTH_SHORT).show()
+                        SafeToast.show(context, "تم نسخ الرابط")
                       }
                     )
                     AppOutlineButton(

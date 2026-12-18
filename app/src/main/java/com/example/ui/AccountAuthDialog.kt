@@ -4,7 +4,6 @@ import android.os.Build
 import android.view.View
 import android.view.ViewGroup
 import android.view.accessibility.AccessibilityEvent
-import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -180,15 +179,14 @@ fun AccountAuthDialog(
             passwordInput = ""
             confirmPasswordInput = ""
             onAccountAuthenticated(result.account)
-            Toast.makeText(
+            SafeToast.show(
               context,
               when {
                 isForgotPasswordMode -> "تم تغيير كلمة المرور وتسجيل الدخول بنجاح"
                 isRegisterMode -> "تم إنشاء الحساب وتسجيل الدخول"
                 else -> "مرحباً ${result.account.displayName}"
-              },
-              Toast.LENGTH_SHORT
-            ).show()
+              }
+            )
             isForgotPasswordMode = false
             onDismiss()
           }
@@ -332,7 +330,7 @@ fun AccountAuthDialog(
                   onClick = {
                     accountRepository.logout()
                     onAccountLoggedOut()
-                    Toast.makeText(context, "تم تسجيل الخروج", Toast.LENGTH_SHORT).show()
+                    SafeToast.show(context, "تم تسجيل الخروج")
                   },
                   testTag = "btn_account_logout"
                 )

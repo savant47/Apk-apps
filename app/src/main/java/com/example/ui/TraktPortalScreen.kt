@@ -5,7 +5,6 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
-import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -228,7 +227,7 @@ fun TraktPortalScreen(
     try {
       val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
       cm?.setPrimaryClip(ClipData.newPlainText(label, value))
-      Toast.makeText(context, "تم نسخ $label", Toast.LENGTH_SHORT).show()
+      SafeToast.show(context, "تم نسخ $label")
     } catch (_: Throwable) {}
   }
 
@@ -332,11 +331,11 @@ fun TraktPortalScreen(
           )
           activeDeviceAuth = null
           authError = null
-          Toast.makeText(
+          SafeToast.show(
             context,
             if (username.isNotBlank()) "تم ربط حساب Trakt (@$username) بنجاح" else "تم ربط حساب Trakt بنجاح",
-            Toast.LENGTH_LONG
-          ).show()
+            isLong = true
+          )
           onTraktSyncNow()
           break
         }
@@ -617,7 +616,7 @@ fun TraktPortalScreen(
                 onClick = {
                   repository.disconnectTrakt(clearAppKeys = false)
                   onTraktDisconnected()
-                  Toast.makeText(context, "تم فصل حساب Trakt", Toast.LENGTH_SHORT).show()
+                  SafeToast.show(context, "تم فصل حساب Trakt")
                 },
                 testTag = "btn_trakt_disconnect"
               )

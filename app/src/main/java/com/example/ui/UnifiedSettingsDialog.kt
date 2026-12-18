@@ -5,7 +5,6 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
-import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -132,7 +131,7 @@ fun UnifiedSettingsDialog(
     try {
       val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
       cm?.setPrimaryClip(ClipData.newPlainText(label, value))
-      Toast.makeText(context, "تم نسخ $label", Toast.LENGTH_SHORT).show()
+      SafeToast.show(context, "تم نسخ $label")
     } catch (_: Throwable) {}
   }
 
@@ -153,7 +152,7 @@ fun UnifiedSettingsDialog(
       passwordError = false
       showPasswordBox = false
       isAdminUnlocked = true
-      Toast.makeText(context, "تم فتح الإعدادات المتقدمة", Toast.LENGTH_SHORT).show()
+      SafeToast.show(context, "تم فتح الإعدادات المتقدمة")
     } else {
       passwordError = true
     }
@@ -319,7 +318,7 @@ fun UnifiedSettingsDialog(
                           searchUrl = editSearchUrl,
                           enabled = if (isCustom) editEnabled else true
                         )
-                        Toast.makeText(context, "تم حفظ التعديلات", Toast.LENGTH_SHORT).show()
+                        SafeToast.show(context, "تم حفظ التعديلات")
                         selectedPortalForEdit = null
                       }
                     },
@@ -510,11 +509,10 @@ fun UnifiedSettingsDialog(
                     } else {
                       "الكاش المؤقت"
                     }
-                    Toast.makeText(
+                    SafeToast.show(
                       context,
-                      "تم مسح كاش التطبيق بنجاح ($freedLabel)".toWesternDigits(),
-                      Toast.LENGTH_SHORT
-                    ).show()
+                      "تم مسح كاش التطبيق بنجاح ($freedLabel)".toWesternDigits()
+                    )
                   },
                   testTag = "settings_row_clear_cache"
                 )
@@ -804,18 +802,18 @@ fun UnifiedSettingsDialog(
                               val cleanName = sportsNameInput.trim()
                               val cleanUrl = sportsUrlInput.trim()
                               if (cleanName.isBlank() || cleanUrl.isBlank()) {
-                                Toast.makeText(context, "يرجى إدخال الاسم والرابط أولاً", Toast.LENGTH_SHORT).show()
+                                SafeToast.show(context, "يرجى إدخال الاسم والرابط أولاً")
                                 return@AppPrimaryButton
                               }
                               val editId = editingSportsSourceId
                               if (editId == null) {
                                 repository.addSportsSource(cleanName, cleanUrl, sportsRoleInput)
-                                Toast.makeText(context, "تمت إضافة مصدر المباريات", Toast.LENGTH_SHORT).show()
+                                SafeToast.show(context, "تمت إضافة مصدر المباريات")
                               } else {
                                 val existingEnabled = sportsSources.firstOrNull { it.id == editId }?.enabled ?: true
                                 repository.updateSportsSource(editId, cleanName, cleanUrl, existingEnabled, sportsRoleInput)
                                 editingSportsSourceId = null
-                                Toast.makeText(context, "تم تحديث مصدر المباريات", Toast.LENGTH_SHORT).show()
+                                SafeToast.show(context, "تم تحديث مصدر المباريات")
                               }
                               sportsNameInput = ""
                               sportsUrlInput = ""
@@ -898,7 +896,7 @@ fun UnifiedSettingsDialog(
                                     }
                                     repository.removeSportsSource(src.id)
                                     onSportsSourcesChanged()
-                                    Toast.makeText(context, "تم حذف المصدر: ${src.name}", Toast.LENGTH_SHORT).show()
+                                    SafeToast.show(context, "تم حذف المصدر: ${src.name}")
                                   },
                                   testTag = "btn_delete_sports_source_${src.id}"
                                 )
@@ -918,7 +916,7 @@ fun UnifiedSettingsDialog(
                           sportsUrlInput = ""
                           sportsRoleInput = SportsSourceRole.STREAMS
                           onSportsSourcesChanged()
-                          Toast.makeText(context, "تمت استعادة المصادر الافتراضية (6 مصادر)".toWesternDigits(), Toast.LENGTH_SHORT).show()
+                          SafeToast.show(context, "تمت استعادة المصادر الافتراضية (6 مصادر)".toWesternDigits())
                         },
                         modifier = Modifier.fillMaxWidth(),
                         testTag = "btn_admin_reset_sports_sources"
@@ -1031,12 +1029,12 @@ fun UnifiedSettingsDialog(
                             val cId = traktClientIdInput.trim()
                             val cSec = traktClientSecretInput.trim()
                             if (cId.isBlank()) {
-                              Toast.makeText(context, "يرجى إدخال Trakt Client ID أولاً", Toast.LENGTH_SHORT).show()
+                              SafeToast.show(context, "يرجى إدخال Trakt Client ID أولاً")
                               return@AppPrimaryButton
                             }
                             repository.saveTraktAppKeys(cId, cSec)
                             onAdminTraktKeysUpdated()
-                            Toast.makeText(context, "تم حفظ مفتاح Trakt للمسؤول", Toast.LENGTH_SHORT).show()
+                            SafeToast.show(context, "تم حفظ مفتاح Trakt للمسؤول")
                           },
                           modifier = Modifier.weight(1f),
                           testTag = "btn_admin_save_trakt_keys"
@@ -1050,7 +1048,7 @@ fun UnifiedSettingsDialog(
                               traktClientIdInput = ""
                               traktClientSecretInput = ""
                               onAdminTraktKeysUpdated()
-                              Toast.makeText(context, "تمت استعادة مفاتيح Secrets الافتراضية", Toast.LENGTH_SHORT).show()
+                              SafeToast.show(context, "تمت استعادة مفاتيح Secrets الافتراضية")
                             },
                             testTag = "btn_admin_clear_trakt_keys"
                           )

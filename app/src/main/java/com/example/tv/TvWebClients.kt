@@ -300,9 +300,15 @@ class TvWebViewClient(
       return true
     }
 
-    // 2. Auto-fix outdated topcinema.site domain to topcinema.io
+    // 2. Auto-fix outdated topcinema.site domain to current active TopCinema domain
     if (url.contains("topcinema.site")) {
-      val fixed = url.replace("topcinema.site", "topcinema.io")
+      val liveTopCinemaHost = try {
+        java.net.URI(com.example.model.StreamingPortal.effectiveBaseUrl(com.example.model.StreamingPortal.TOP_CINEMA)).host
+          ?.takeIf { it.isNotBlank() } ?: "topcinema.io"
+      } catch (_: Exception) {
+        "topcinema.io"
+      }
+      val fixed = url.replace("topcinema.site", liveTopCinemaHost)
       view?.loadUrl(fixed)
       return true
     }

@@ -9,12 +9,10 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
 import okhttp3.FormBody
-import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.BufferedReader
 import java.io.File
 import java.io.FileOutputStream
@@ -58,6 +56,19 @@ object AppDiagnosticsLogger {
     set(value) { selectedQualityId = value }
   @Volatile var actualPlayingResolution: String = "غير محدد"
   @Volatile var lastPlayerError: String = "لا توجد أخطاء"
+  @Volatile var remoteConfigVersion: String = "builtin"
+  @Volatile var remoteConfigSource: String = "builtin"
+  @Volatile var remoteConfigUpdatedAt: String = "builtin"
+
+  fun updateRemoteConfigStatus(
+    version: String,
+    source: String,
+    updatedAt: String
+  ) {
+    remoteConfigVersion = version.trim().ifBlank { "builtin" }
+    remoteConfigSource = source.trim().ifBlank { "builtin" }
+    remoteConfigUpdatedAt = updatedAt.trim().ifBlank { "builtin" }
+  }
 
   fun updatePlayerStatus(
     selectedQuality: String? = null,
@@ -584,6 +595,7 @@ object AppDiagnosticsLogger {
     sb.appendLine("Time: $dateStr")
     sb.appendLine("App Version: v${BuildConfig.VERSION_NAME} (code ${BuildConfig.VERSION_CODE})")
     sb.appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL} (Android ${Build.VERSION.RELEASE}, SDK ${Build.VERSION.SDK_INT})")
+    sb.appendLine("Remote Config: version=$remoteConfigVersion source=$remoteConfigSource updated=$remoteConfigUpdatedAt")
     sb.appendLine("-----------------------------------------")
     sb.appendLine("Active Portal: ${activePortalName.ifBlank { "N/A" }}")
     sb.appendLine("Watch Page URL: ${maskSensitiveLogData(activeWatchUrl.ifBlank { "N/A" })}")
