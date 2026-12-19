@@ -255,6 +255,19 @@ object LanCastClient {
         )
       }
     }
+    val episodesArray = JSONArray()
+    for (ep in playRequest.episodes.take(CastProtocol.MAX_CAST_EPISODES)) {
+      if (ep.url.isNotBlank() && ep.number > 0) {
+        episodesArray.put(
+          JSONObject().apply {
+            put("number", ep.number)
+            put("title", ep.title)
+            put("url", ep.url)
+            if (ep.seasonNumber > 0) put("seasonNumber", ep.seasonNumber)
+          }
+        )
+      }
+    }
     val payload = JSONObject().apply {
       put("mediaUrl", playRequest.mediaUrl)
       put("title", playRequest.title)
@@ -271,6 +284,13 @@ object LanCastClient {
       put("selectedServerIndex", playRequest.selectedServerIndex)
       put("alternativeServers", serversArray)
       put("selectedQuality", playRequest.selectedQuality)
+      put("mediaType", playRequest.mediaType)
+      put("seriesTitle", playRequest.seriesTitle)
+      put("seasonNumber", playRequest.seasonNumber)
+      put("episodeNumber", playRequest.episodeNumber)
+      put("episodes", episodesArray)
+      put("nextEpisodeUrl", playRequest.nextEpisodeUrl)
+      put("nextEpisodeTitle", playRequest.nextEpisodeTitle)
     }
     postJson(device, "/play", accountToken, payload)
   }

@@ -323,6 +323,27 @@ class TvCastReceiverServer(
       }
     }
 
+    val episodesList = mutableListOf<CastEpisodeSummary>()
+    val epsArr = json.optJSONArray("episodes")
+    if (epsArr != null) {
+      val maxEps = minOf(epsArr.length(), CastProtocol.MAX_CAST_EPISODES)
+      for (i in 0 until maxEps) {
+        val epObj = epsArr.optJSONObject(i) ?: continue
+        val epNum = epObj.optInt("number", 0)
+        val epUrl = epObj.optString("url", "").trim()
+        if (epNum > 0 && epUrl.isNotBlank()) {
+          episodesList.add(
+            CastEpisodeSummary(
+              number = epNum,
+              title = epObj.optString("title", "").trim(),
+              url = epUrl,
+              seasonNumber = epObj.optInt("seasonNumber", 0)
+            )
+          )
+        }
+      }
+    }
+
     val playRequest = CastPlayRequest(
       mediaUrl = mediaUrl,
       title = json.optString("title", "").trim(),
@@ -340,13 +361,20 @@ class TvCastReceiverServer(
       serverName = json.optString("serverName", "").trim(),
       selectedServerIndex = json.optInt("selectedServerIndex", -1),
       alternativeServers = altServers,
-      selectedQuality = json.optString("selectedQuality", "").trim()
+      selectedQuality = json.optString("selectedQuality", "").trim(),
+      mediaType = json.optString("mediaType", "").trim(),
+      seriesTitle = json.optString("seriesTitle", "").trim(),
+      seasonNumber = json.optInt("seasonNumber", 0).coerceAtLeast(0),
+      episodeNumber = json.optInt("episodeNumber", 0).coerceAtLeast(0),
+      episodes = episodesList,
+      nextEpisodeUrl = json.optString("nextEpisodeUrl", "").trim(),
+      nextEpisodeTitle = json.optString("nextEpisodeTitle", "").trim()
     )
 
     CastPlaybackBridge.emitPlayRequest(playRequest)
     AppDiagnosticsLogger.log(
       "CastReceiver",
-      "Accepted /play: ${playRequest.title.ifBlank { mediaUrl.take(80) }} | srv=#${playRequest.selectedServerIndex}(${playRequest.serverName}) alts=${altServers.size} q=${playRequest.selectedQuality.ifBlank { "auto" }} pos=${playRequest.startPositionMs}ms"
+      "Accepted /play: ${playRequest.title.ifBlank { mediaUrl.take(80) }} | type=${playRequest.mediaType.ifBlank { "auto" }} S${playRequest.seasonNumber}E${playRequest.episodeNumber} eps=${episodesList.size} srv=#${playRequest.selectedServerIndex}(${playRequest.serverName}) alts=${altServers.size} q=${playRequest.selectedQuality.ifBlank { "auto" }} pos=${playRequest.startPositionMs}ms"
     )
     writeJsonResponse(
       output,

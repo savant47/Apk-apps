@@ -476,6 +476,7 @@ fun MainScreen(
   val showCastSheet by castManager.showSheetFlow.collectAsState()
   var activeCastSession by remember { mutableStateOf<com.example.cast.CastTvPlaybackSession?>(null) }
   var castRecoveryJob by remember { mutableStateOf<Job?>(null) }
+  var showCastEpisodesSheet by remember { mutableStateOf(false) }
 
   LaunchedEffect(currentAccount?.email) {
     castManager.syncAuthAccountEmail(currentAccount?.email)
@@ -1610,16 +1611,202 @@ fun MainScreen(
   }
 
   // Listen for incoming Cast /play requests after hardDestroyWebView & desktopChromeUa are in scope.
+  // Performs ZERO-WAIT immediate start + full native state hydration + smart resume check.
   // Frees any hidden WebView immediately to stay lightweight on 160MB RAM TV boxes (e.g. MiTV-AESP0).
   LaunchedEffect(castManager) {
     com.example.cast.CastPlaybackBridge.incomingPlayRequests.collect { req ->
       castRecoveryJob?.cancel()
       castRecoveryJob = null
+      showCastEpisodesSheet = false
       activeSportsPlayback = null
       hardDestroyWebView("Direct Cast playback started — freeing RAM for TV box")
-      activeCastSession = com.example.cast.CastTvPlaybackSession.fromPlayRequest(req, desktopChromeUa)
+
+      // Smart Resume on Hand-Off: respect phone timestamp if > 0; otherwise check TV's saved local resume
+      val preliminarySession = com.example.cast.CastTvPlaybackSession.fromPlayRequest(req, desktopChromeUa)
+      val resolvedStartPosMs = if (req.startPositionMs > 0L) {
+        req.startPositionMs
+      } else if (!req.isLive && preliminarySession.contentKey.isNotBlank()) {
+        val tvResume = repository.getBestResumeHint(preliminarySession.contentKey)
+        if (tvResume.positionMs > 10_000L) {
+          AppDiagnosticsLogger.log(
+            "CastSmartResume",
+            "Phone sent startPositionMs=0; resuming from TV saved position=${tvResume.positionMs}ms key=${preliminarySession.contentKey}"
+          )
+          tvResume.positionMs
+        } else {
+          0L
+        }
+      } else {
+        0L
+      }
+
+      val hydratedSession = com.example.cast.CastTvPlaybackSession.fromPlayRequest(
+        req = req,
+        defaultUserAgent = desktopChromeUa,
+        resolvedStartPositionMs = resolvedStartPosMs
+      )
+
+      // Hydrate MainScreen native state so subtitles, Trakt, history, & portal metadata stay aligned
+      if (hydratedSession.portalId.isNotBlank()) {
+        StreamingPortal.fromIdOrNull(hydratedSession.portalId)?.let { activePortal = it }
+      }
+      if (hydratedSession.watchPageUrl.isNotBlank()) {
+        activeWatchPageUrl = hydratedSession.watchPageUrl
+      }
+      if (hydratedSession.activeServerName.isNotBlank()) {
+        activeServerName = hydratedSession.activeServerName
+      }
+      if (hydratedSession.refererUrl.isNotBlank()) {
+        activeEmbedRefererUrl = hydratedSession.refererUrl
+      }
+      if (hydratedSession.title.isNotBlank()) {
+        pageTitle = hydratedSession.title
+      }
+      if (hydratedSession.isSeriesSession && (hydratedSession.episodes.isNotEmpty() || hydratedSession.alternativeServers.isNotEmpty())) {
+        seriesStructure = seriesStructure.copy(
+          isSeries = true,
+          seriesTitle = hydratedSession.normalizedShowTitle,
+          selectedSeasonNumber = hydratedSession.seasonNumber.coerceAtLeast(1),
+          currentEpisodeNumber = hydratedSession.episodeNumber.coerceAtLeast(1),
+          episodes = hydratedSession.episodes.map { ep ->
+            ScrapedEpisodeItem(
+              episodeNumber = ep.number,
+              title = ep.title,
+              url = ep.url,
+              seasonNumber = if (ep.seasonNumber > 0) ep.seasonNumber else hydratedSession.seasonNumber.coerceAtLeast(1)
+            )
+          }.ifEmpty { seriesStructure.episodes },
+          watchServers = hydratedSession.alternativeServers.mapIndexed { idx, srv ->
+            ScrapedWatchServer(
+              id = "cast_srv_$idx",
+              name = srv.name,
+              embedUrl = srv.embedUrl,
+              isDirectEmbed = srv.isDirectEmbed,
+              directStreamUrl = srv.directStreamUrl
+            )
+          }.ifEmpty { seriesStructure.watchServers }
+        )
+      }
+
+      activeCastSession = hydratedSession
       AppDiagnosticsLogger.clearPlayerError()
-      SafeToast.show(context, "جاري تشغيل: ${req.title.ifBlank { "البث المُرسَل" }}")
+      SafeToast.show(context, "جاري تشغيل: ${hydratedSession.title.ifBlank { "البث المُرسَل" }}")
+    }
+  }
+
+  // Silent background TV-side episode list hydration (NO WebView) after playback stabilizes
+  // when /play only carried the current episode or minimal metadata for a series.
+  LaunchedEffect(activeCastSession?.recoveryEpisodeKey) {
+    val cur = activeCastSession ?: return@LaunchedEffect
+    if (!cur.isSeriesSession ||
+      cur.hasHydratedEpisodesInBackground ||
+      cur.episodes.size > 1 ||
+      !cur.watchPageUrl.startsWith("http", ignoreCase = true)
+    ) {
+      return@LaunchedEffect
+    }
+    kotlinx.coroutines.delay(2_500L)
+    if (activeCastSession?.recoveryEpisodeKey != cur.recoveryEpisodeKey) return@LaunchedEffect
+    val hydrated = com.example.cast.CastTvPlaybackCoordinator.hydrateEpisodesSilently(cur, searchService)
+    if (activeCastSession?.recoveryEpisodeKey == cur.recoveryEpisodeKey) {
+      activeCastSession = hydrated
+    }
+  }
+
+  fun advanceCastSessionToEpisode(
+    targetEp: com.example.cast.CastEpisodeSummary,
+    markCurrentWatched: Boolean,
+    resumePosMs: Long = 0L
+  ) {
+    val curSession = activeCastSession ?: return
+    if (castRecoveryJob?.isActive == true) return
+    val nextSeason = if (targetEp.seasonNumber > 0) targetEp.seasonNumber else curSession.seasonNumber.coerceAtLeast(1)
+    val nextDisplayTitle = com.example.cast.CastTvPlaybackCoordinator.buildEpisodeDisplayTitle(
+      seriesTitle = curSession.normalizedShowTitle,
+      seasonNumber = nextSeason,
+      episodeNumber = targetEp.number,
+      fallback = targetEp.title
+    )
+
+    if (markCurrentWatched && curSession.isSeriesSession && curSession.episodeNumber > 0 && curSession.normalizedShowTitle.isNotBlank()) {
+      syncPlayerEpisodeWithTrakt(
+        showTitle = curSession.normalizedShowTitle,
+        seasonNumber = curSession.seasonNumber.coerceAtLeast(1),
+        episodeNumber = curSession.episodeNumber,
+        markWatched = true,
+        useScrobbleStop = true,
+        showToast = false,
+        extraAliases = listOf(curSession.seriesTitle, curSession.title)
+      )
+    }
+
+    SafeToast.show(context, "جارٍ تشغيل الحلقة التالية: $nextDisplayTitle")
+    activeCastSession = curSession.copy(
+      isRecovering = true,
+      recoveryStatusMessage = "جارٍ تشغيل الحلقة التالية: $nextDisplayTitle"
+    )
+    castRecoveryJob = scope.launch {
+      try {
+        when (
+          val outcome = com.example.cast.CastTvPlaybackCoordinator.resolveEpisodeStreamOnTv(
+            session = curSession,
+            targetEp = targetEp,
+            searchService = searchService,
+            startPositionMs = resumePosMs
+          )
+        ) {
+          is com.example.cast.CastRecoveryOutcome.Recovered -> {
+            activeCastSession = outcome.updatedSession
+            activeWatchPageUrl = outcome.updatedSession.watchPageUrl
+            activeServerName = outcome.updatedSession.activeServerName
+            activeEmbedRefererUrl = outcome.updatedSession.refererUrl
+            pageTitle = outcome.updatedSession.title
+            SafeToast.show(context, outcome.toastMessage)
+          }
+          is com.example.cast.CastRecoveryOutcome.Exhausted -> {
+            activeCastSession = outcome.updatedSession
+            SafeToast.show(context, outcome.message, isLong = true)
+          }
+        }
+      } finally {
+        castRecoveryJob = null
+      }
+    }
+  }
+
+  fun switchCastSessionServer(targetSrv: com.example.cast.CastAlternativeServer, targetIdx: Int) {
+    val curSession = activeCastSession ?: return
+    if (castRecoveryJob?.isActive == true) return
+    val currentPos = com.example.cast.CastPlaybackBridge.localPlaybackFlow.value.positionMs
+    activeCastSession = curSession.copy(
+      isRecovering = true,
+      recoveryStatusMessage = "جارٍ التبديل إلى سيرفر: ${targetSrv.name}"
+    )
+    castRecoveryJob = scope.launch {
+      try {
+        when (
+          val outcome = com.example.cast.CastTvPlaybackCoordinator.switchToServerOnTv(
+            session = curSession,
+            targetServer = targetSrv,
+            targetIndex = targetIdx,
+            searchService = searchService,
+            resumePosMs = currentPos
+          )
+        ) {
+          is com.example.cast.CastRecoveryOutcome.Recovered -> {
+            activeCastSession = outcome.updatedSession
+            activeServerName = outcome.updatedSession.activeServerName
+            activeEmbedRefererUrl = outcome.updatedSession.refererUrl
+            SafeToast.show(context, outcome.toastMessage)
+          }
+          is com.example.cast.CastRecoveryOutcome.Exhausted -> {
+            activeCastSession = outcome.updatedSession
+            SafeToast.show(context, outcome.message)
+          }
+        }
+      } finally {
+        castRecoveryJob = null
+      }
     }
   }
 
@@ -7453,6 +7640,23 @@ fun MainScreen(
               val effectiveQuality = if (activeHeight > 0) activeHeight.toString() else currentVideoQuality
               val watchUrlSnapshot = activeWatchPageUrl.ifBlank { currentUrl }
               val titleSnapshot = standardizedMediaInfo.displayTitle.ifBlank { pageTitle }
+              val isSeriesCast = seriesStructure.isSeries || activeEpNumResolved > 0
+              val castEpisodes = if (isSeriesCast) {
+                seriesStructure.episodes
+                  .filter { it.url.isNotBlank() && it.episodeNumber > 0 }
+                  .take(com.example.cast.CastProtocol.MAX_CAST_EPISODES)
+                  .map { ep ->
+                    com.example.cast.CastEpisodeSummary(
+                      number = ep.episodeNumber,
+                      title = ep.title,
+                      url = ep.url,
+                      seasonNumber = if (ep.seasonNumber > 0) ep.seasonNumber else activeSeasonResolved
+                    )
+                  }
+              } else {
+                emptyList()
+              }
+              val nextCastEpItem = nextEpisodeItem
               castManager.castNowOrPrompt(
                 request = com.example.cast.CastPlayRequest(
                   mediaUrl = streamUrl,
@@ -7467,7 +7671,16 @@ fun MainScreen(
                   serverName = activeServerName,
                   selectedServerIndex = activeSrvIdxForPlayer,
                   alternativeServers = altServers,
-                  selectedQuality = effectiveQuality
+                  selectedQuality = effectiveQuality,
+                  mediaType = if (isSeriesCast) "tv" else "movie",
+                  seriesTitle = activeShowCleanForWatched,
+                  seasonNumber = if (isSeriesCast) activeSeasonResolved else 0,
+                  episodeNumber = if (isSeriesCast) activeEpNumResolved else 0,
+                  episodes = castEpisodes,
+                  nextEpisodeUrl = nextCastEpItem?.url.orEmpty(),
+                  nextEpisodeTitle = nextCastEpItem?.let { ep ->
+                    buildCleanEpisodeNavTitle(ep.seasonNumber, ep.episodeNumber, ep.title)
+                  }.orEmpty()
                 ),
                 onToast = { msg -> SafeToast.show(context, msg) },
                 onCastDispatched = {
@@ -8328,7 +8541,8 @@ fun MainScreen(
                               isLive = true,
                               serverName = streamBest.serverName,
                               selectedServerIndex = allStreams.indexOfFirst { it.id == streamBest.id },
-                              alternativeServers = sportsAlts
+                              alternativeServers = sportsAlts,
+                              mediaType = "sports"
                             ),
                             onToast = { msg -> SafeToast.show(context, msg) }
                           )
@@ -8708,6 +8922,243 @@ fun MainScreen(
   }
 
   // Dialogs
+  // Render autonomous TV Cast playback BEFORE dialogs (Subtitles, Diagnostics, Settings, Remote)
+  // so every native dialog draws cleanly ON TOP of the full-screen video.
+  val castSession = activeCastSession
+  if (castSession != null) {
+    val castSubItem = remember(castSession.subtitleUrl, castSession.title) {
+      if (castSession.subtitleUrl.isNotBlank()) {
+        SubtitleItem(
+          id = "cast_sub_${castSession.subtitleUrl.hashCode()}",
+          releaseName = castSession.title.ifBlank { "Cast Subtitle" },
+          languageCode = "ar",
+          languageName = "ترجمة مُرسَلة",
+          format = if (castSession.subtitleUrl.contains(".srt", ignoreCase = true)) "srt" else "vtt",
+          downloadUrl = castSession.subtitleUrl,
+          source = "Cast"
+        )
+      } else {
+        null
+      }
+    }
+    val nextCastEp = remember(castSession) {
+      com.example.cast.CastTvPlaybackCoordinator.resolveNextEpisode(castSession)
+    }
+    val castEpWatchedKey = remember(castSession.normalizedShowTitle, castSession.seasonNumber, castSession.episodeNumber) {
+      if (castSession.isSeriesSession && castSession.episodeNumber > 0 && castSession.normalizedShowTitle.isNotBlank()) {
+        TvPreferencesRepository.buildEpisodeWatchedKey(
+          castSession.normalizedShowTitle,
+          castSession.seasonNumber.coerceAtLeast(1),
+          castSession.episodeNumber
+        )
+      } else {
+        ""
+      }
+    }
+    val isCastEpWatched = castEpWatchedKey.isNotBlank() && watchedEpisodes.contains(castEpWatchedKey)
+    val castPortal = remember(castSession.portalId) {
+      StreamingPortal.fromIdOrNull(castSession.portalId) ?: activePortal
+    }
+
+    Box(
+      modifier = Modifier
+        .fillMaxSize()
+        .background(Color.Black)
+    ) {
+      NativeTvExoPlayer(
+        videoUrl = castSession.mediaUrl,
+        title = castSession.title.ifBlank { "Asser TV Cast" },
+        onDismiss = {
+          castRecoveryJob?.cancel()
+          castRecoveryJob = null
+          showCastEpisodesSheet = false
+          if (isFullscreenVideo) toggleVideoFullscreen(false)
+          activeCastSession = null
+        },
+        refererUrl = castSession.refererUrl,
+        capturedHeaders = castSession.headers,
+        userAgent = castSession.userAgent.ifBlank { desktopChromeUa },
+        activeSubtitle = activeSubtitleItem ?: castSubItem,
+        subtitleStyle = subtitleStyle,
+        onUpdateSubtitleStyle = { newStyle -> repository.setSubtitleStyle(newStyle) },
+        selectedQuality = when {
+          castSession.isLive -> TvPreferencesRepository.QUALITY_AUTO
+          castSession.selectedQuality.isNotBlank() -> castSession.selectedQuality
+          else -> currentVideoQuality
+        },
+        selectedResizeMode = currentVideoResizeMode,
+        onSelectResizeMode = { mode -> repository.setVideoResizeMode(mode) },
+        contentKey = castSession.contentKey,
+        savedResumePositionMs = castSession.startPositionMs,
+        nextEpisodeTitle = nextCastEp?.title,
+        isAutoPlayNextEnabled = autoPlayNextEpisode && !castSession.isLive,
+        onToggleAutoPlayNext = { enabled -> repository.setAutoPlayNextEpisodeEnabled(enabled) },
+        onPlayNextEpisode = {
+          nextCastEp?.let { ep -> advanceCastSessionToEpisode(ep, markCurrentWatched = true) }
+        },
+        onSavePlaybackProgress = { posMs, durMs ->
+          if (!castSession.isLive && castSession.contentKey.isNotBlank()) {
+            repository.savePlaybackProgress(
+              contentKey = castSession.contentKey,
+              displayTitle = castSession.title,
+              positionMs = posMs,
+              durationMs = durMs
+            )
+            if (castSession.watchPageUrl.startsWith("http", ignoreCase = true)) {
+              repository.updateHistoryPlaybackMemory(
+                watchUrl = castSession.watchPageUrl,
+                portal = castPortal,
+                title = castSession.normalizedShowTitle.ifBlank { castSession.title },
+                seasonNumber = if (castSession.isSeriesSession) castSession.seasonNumber.coerceAtLeast(1) else 0,
+                episodeNumber = if (castSession.isSeriesSession) castSession.episodeNumber else 0,
+                isSeries = castSession.isSeriesSession,
+                serverName = castSession.activeServerName,
+                serverIndex = castSession.activeServerIndex,
+                serverEmbedUrl = castSession.refererUrl.ifBlank { castSession.mediaUrl },
+                positionMs = posMs,
+                durationMs = durMs
+              )
+            }
+          }
+        },
+        onClearPlaybackProgress = {
+          if (castSession.contentKey.isNotBlank()) {
+            repository.clearPlaybackProgress(castSession.contentKey)
+          }
+        },
+        isCurrentEpisodeWatched = isCastEpWatched,
+        onAutoMarkWatched = {
+          if (!castSession.isLive && castSession.normalizedShowTitle.isNotBlank()) {
+            if (castSession.isSeriesSession && castSession.episodeNumber > 0) {
+              syncPlayerEpisodeWithTrakt(
+                showTitle = castSession.normalizedShowTitle,
+                seasonNumber = castSession.seasonNumber.coerceAtLeast(1),
+                episodeNumber = castSession.episodeNumber,
+                markWatched = true,
+                useScrobbleStop = true,
+                showToast = true,
+                extraAliases = listOf(castSession.seriesTitle, castSession.title)
+              )
+            } else {
+              sendPlayerScrobbleToTrakt(
+                showTitle = castSession.normalizedShowTitle,
+                seasonNumber = 0,
+                episodeNumber = 0,
+                action = "stop",
+                progressPercent = 100f,
+                extraAliases = listOf(castSession.seriesTitle, castSession.title)
+              )
+            }
+          }
+        },
+        onToggleWatchedManual = {
+          if (castSession.isSeriesSession && castSession.episodeNumber > 0 && castSession.normalizedShowTitle.isNotBlank()) {
+            syncPlayerEpisodeWithTrakt(
+              showTitle = castSession.normalizedShowTitle,
+              seasonNumber = castSession.seasonNumber.coerceAtLeast(1),
+              episodeNumber = castSession.episodeNumber,
+              markWatched = !isCastEpWatched,
+              useScrobbleStop = false,
+              showToast = true,
+              extraAliases = listOf(castSession.seriesTitle, castSession.title)
+            )
+          }
+        },
+        onScrobbleEvent = { action, progressPct ->
+          if (!castSession.isLive && castSession.normalizedShowTitle.isNotBlank()) {
+            sendPlayerScrobbleToTrakt(
+              showTitle = castSession.normalizedShowTitle,
+              seasonNumber = if (castSession.isSeriesSession && castSession.episodeNumber > 0) castSession.seasonNumber.coerceAtLeast(1) else 0,
+              episodeNumber = if (castSession.isSeriesSession) castSession.episodeNumber else 0,
+              action = action,
+              progressPercent = progressPct,
+              extraAliases = listOf(castSession.seriesTitle, castSession.title)
+            )
+          }
+        },
+        externalPause = showSubtitlesDialog,
+        isExternalOverlayOpen = showCastEpisodesSheet || showDiagnosticsDialog || showSubtitlesDialog,
+        onOpenSubtitles = { showSubtitlesDialog = true },
+        onOpenEpisodesSheet = if (castSession.episodes.isNotEmpty() || castSession.alternativeServers.isNotEmpty()) {
+          { showCastEpisodesSheet = true }
+        } else null,
+        recoveryResumePositionMs = castSession.recoveryResumePositionMs,
+        recoveryAttemptId = castSession.recoveryAttemptId,
+        recoveryEpisodeKey = castSession.recoveryEpisodeKey,
+        activeServerIndex = castSession.activeServerIndex,
+        activeServerName = castSession.activeServerName,
+        isCastPlaybackMode = true,
+        isFullscreen = isFullscreenVideo,
+        onToggleFullscreen = { toggleVideoFullscreen(!isFullscreenVideo) },
+        onOpenDiagnostics = { showDiagnosticsDialog = true },
+        audioBoostPercent = audioBoostPercent,
+        onAudioBoostChanged = { pct -> repository.setAudioBoostPercent(pct) },
+        onCdnHttpRecoveryRequested = { _, httpStatusCode, reason, failedUrl, failurePosMs ->
+          triggerCastTvSelfHealingRecovery(
+            httpStatusCode = httpStatusCode,
+            reason = reason,
+            failedUrl = failedUrl,
+            failurePosMs = failurePosMs
+          )
+        },
+        onFallbackToWebPlayer = {
+          // NEVER fall into a dead WebView fallback during Cast playback — run TV-side recovery instead.
+          triggerCastTvSelfHealingRecovery(
+            httpStatusCode = 502,
+            reason = "cast_fallback_blocked",
+            failedUrl = castSession.mediaUrl,
+            failurePosMs = castSession.recoveryResumePositionMs.coerceAtLeast(castSession.startPositionMs)
+          )
+        },
+        modifier = Modifier.fillMaxSize()
+      )
+
+      if (castSession.isRecovering || castSession.recoveryStatusMessage.isNotBlank()) {
+        Surface(
+          color = AppColors.ToolbarButtonBg,
+          shape = AppRadius.PillShape,
+          border = BorderStroke(1.dp, if (castSession.isRecovering) AppColors.Accent else AppColors.Warning),
+          modifier = Modifier
+            .align(Alignment.BottomCenter)
+            .padding(bottom = 28.dp)
+        ) {
+          Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+          ) {
+            if (castSession.isRecovering) {
+              CircularProgressIndicator(
+                color = AppColors.Accent,
+                strokeWidth = 2.dp,
+                modifier = Modifier.size(16.dp)
+              )
+            }
+            Text(
+              text = castSession.recoveryStatusMessage.toWesternDigits(),
+              color = AppColors.TextPrimary,
+              fontSize = 12.5.sp,
+              fontWeight = FontWeight.SemiBold
+            )
+          }
+        }
+      }
+
+      if (showCastEpisodesSheet) {
+        com.example.cast.CastEpisodesAndServersSheet(
+          session = castSession,
+          onSelectEpisode = { ep ->
+            advanceCastSessionToEpisode(ep, markCurrentWatched = false, resumePosMs = 0L)
+          },
+          onSelectServer = { srv, idx ->
+            switchCastSessionServer(srv, idx)
+          },
+          onDismiss = { showCastEpisodesSheet = false }
+        )
+      }
+    }
+  }
+
   if (showSubtitlesDialog) {
     OpenSubtitlesDialog(
       initialQuery = standardizedMediaInfo.subtitleQuery.ifBlank {
@@ -9100,6 +9551,25 @@ fun MainScreen(
               val castReferer = sheet.refererUrl
               val castResumeMs = pendingWebResumeSeekMs
               val castWatchUrl = sheet.watchPageUrl.ifBlank { activeWatchPageUrl.ifBlank { currentUrl } }
+              val isPrePlaySeries = seriesStructure.isSeries && seriesStructure.currentEpisodeNumber > 0
+              val prePlaySeason = if (isPrePlaySeries) seriesStructure.selectedSeasonNumber.coerceAtLeast(1) else 0
+              val prePlayEp = if (isPrePlaySeries) seriesStructure.currentEpisodeNumber else 0
+              val prePlayEpisodes = if (isPrePlaySeries) {
+                seriesStructure.episodes
+                  .filter { it.url.isNotBlank() && it.episodeNumber > 0 }
+                  .take(com.example.cast.CastProtocol.MAX_CAST_EPISODES)
+                  .map { ep ->
+                    com.example.cast.CastEpisodeSummary(
+                      number = ep.episodeNumber,
+                      title = ep.title,
+                      url = ep.url,
+                      seasonNumber = if (ep.seasonNumber > 0) ep.seasonNumber else prePlaySeason
+                    )
+                  }
+              } else {
+                emptyList()
+              }
+              val prePlayNextEp = if (isPrePlaySeries) nextEpisodeItem else null
               prePlayQualitySheet = null
               castManager.castNowOrPrompt(
                 request = com.example.cast.CastPlayRequest(
@@ -9114,7 +9584,18 @@ fun MainScreen(
                   serverName = sheet.serverName,
                   selectedServerIndex = castSrvIdx,
                   alternativeServers = castAlts,
-                  selectedQuality = sheet.selectedQualityId
+                  selectedQuality = sheet.selectedQualityId,
+                  mediaType = if (isPrePlaySeries) "tv" else "movie",
+                  seriesTitle = seriesStructure.seriesTitle.ifBlank {
+                    SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix(castTitle)
+                  },
+                  seasonNumber = prePlaySeason,
+                  episodeNumber = prePlayEp,
+                  episodes = prePlayEpisodes,
+                  nextEpisodeUrl = prePlayNextEp?.url.orEmpty(),
+                  nextEpisodeTitle = prePlayNextEp?.let { ep ->
+                    buildCleanEpisodeNavTitle(ep.seasonNumber, ep.episodeNumber, ep.title)
+                  }.orEmpty()
                 ),
                 onToast = { msg -> SafeToast.show(context, msg) }
               )
@@ -9138,113 +9619,6 @@ fun MainScreen(
       onOpenAccountDialog = { showAccountDialog = true },
       onDismiss = { castManager.dismissSheet() }
     )
-  }
-
-  val castSession = activeCastSession
-  if (castSession != null) {
-    val castSubItem = remember(castSession.subtitleUrl, castSession.title) {
-      if (castSession.subtitleUrl.isNotBlank()) {
-        SubtitleItem(
-          id = "cast_sub_${castSession.subtitleUrl.hashCode()}",
-          releaseName = castSession.title.ifBlank { "Cast Subtitle" },
-          languageCode = "ar",
-          languageName = "ترجمة مُرسَلة",
-          format = if (castSession.subtitleUrl.contains(".srt", ignoreCase = true)) "srt" else "vtt",
-          downloadUrl = castSession.subtitleUrl,
-          source = "Cast"
-        )
-      } else {
-        null
-      }
-    }
-    Box(
-      modifier = Modifier
-        .fillMaxSize()
-        .background(Color.Black)
-    ) {
-      NativeTvExoPlayer(
-        videoUrl = castSession.mediaUrl,
-        title = castSession.title.ifBlank { "Asser TV Cast" },
-        onDismiss = {
-          castRecoveryJob?.cancel()
-          castRecoveryJob = null
-          if (isFullscreenVideo) toggleVideoFullscreen(false)
-          activeCastSession = null
-        },
-        refererUrl = castSession.refererUrl,
-        capturedHeaders = castSession.headers,
-        userAgent = castSession.userAgent.ifBlank { desktopChromeUa },
-        activeSubtitle = castSubItem,
-        selectedQuality = when {
-          castSession.isLive -> TvPreferencesRepository.QUALITY_AUTO
-          castSession.selectedQuality.isNotBlank() -> castSession.selectedQuality
-          else -> currentVideoQuality
-        },
-        selectedResizeMode = currentVideoResizeMode,
-        onSelectResizeMode = { mode -> repository.setVideoResizeMode(mode) },
-        savedResumePositionMs = castSession.startPositionMs,
-        recoveryResumePositionMs = castSession.recoveryResumePositionMs,
-        recoveryAttemptId = castSession.recoveryAttemptId,
-        recoveryEpisodeKey = castSession.recoveryEpisodeKey,
-        activeServerIndex = castSession.activeServerIndex,
-        activeServerName = castSession.activeServerName,
-        isCastPlaybackMode = true,
-        isFullscreen = isFullscreenVideo,
-        onToggleFullscreen = { toggleVideoFullscreen(!isFullscreenVideo) },
-        onOpenDiagnostics = { showDiagnosticsDialog = true },
-        audioBoostPercent = audioBoostPercent,
-        onAudioBoostChanged = { pct -> repository.setAudioBoostPercent(pct) },
-        onCdnHttpRecoveryRequested = { _, httpStatusCode, reason, failedUrl, failurePosMs ->
-          triggerCastTvSelfHealingRecovery(
-            httpStatusCode = httpStatusCode,
-            reason = reason,
-            failedUrl = failedUrl,
-            failurePosMs = failurePosMs
-          )
-        },
-        onFallbackToWebPlayer = {
-          // NEVER fall into a dead WebView fallback during Cast playback — run TV-side recovery instead.
-          triggerCastTvSelfHealingRecovery(
-            httpStatusCode = 502,
-            reason = "cast_fallback_blocked",
-            failedUrl = castSession.mediaUrl,
-            failurePosMs = castSession.recoveryResumePositionMs.coerceAtLeast(castSession.startPositionMs)
-          )
-        },
-        modifier = Modifier.fillMaxSize()
-      )
-
-      if (castSession.isRecovering || castSession.recoveryStatusMessage.isNotBlank()) {
-        Surface(
-          color = AppColors.ToolbarButtonBg,
-          shape = AppRadius.PillShape,
-          border = BorderStroke(1.dp, if (castSession.isRecovering) AppColors.Accent else AppColors.Warning),
-          modifier = Modifier
-            .align(Alignment.BottomCenter)
-            .padding(bottom = 28.dp)
-        ) {
-          Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
-          ) {
-            if (castSession.isRecovering) {
-              CircularProgressIndicator(
-                color = AppColors.Accent,
-                strokeWidth = 2.dp,
-                modifier = Modifier.size(16.dp)
-              )
-            }
-            Text(
-              text = castSession.recoveryStatusMessage.toWesternDigits(),
-              color = AppColors.TextPrimary,
-              fontSize = 12.5.sp,
-              fontWeight = FontWeight.SemiBold
-            )
-          }
-        }
-      }
-    }
   }
 
   if (showSettingsDialog) {
@@ -9334,7 +9708,8 @@ fun MainScreen(
                 serverName = sportsPlayback.streamOption.serverName,
                 selectedServerIndex = sportsPlayback.allStreams.indexOfFirst { it.id == sportsPlayback.streamOption.id },
                 alternativeServers = sportsAlts,
-                selectedQuality = if (activeHeight > 0) activeHeight.toString() else TvPreferencesRepository.QUALITY_AUTO
+                selectedQuality = if (activeHeight > 0) activeHeight.toString() else TvPreferencesRepository.QUALITY_AUTO,
+                mediaType = "sports"
               ),
               onToast = { msg -> SafeToast.show(context, msg) },
               onCastDispatched = {

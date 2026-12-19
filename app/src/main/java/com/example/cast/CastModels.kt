@@ -10,8 +10,9 @@ object CastProtocol {
   const val HTTP_SERVER_PORT = 47892
   const val DISCOVER_PREFIX = "ASSER_TV_DISCOVER|"
   const val HEADER_ACCOUNT_TOKEN = "X-Account-Token"
-  const val MAX_HTTP_BODY_BYTES = 128 * 1024
+  const val MAX_HTTP_BODY_BYTES = 256 * 1024
   const val MAX_UDP_PACKET_BYTES = 4096
+  const val MAX_CAST_EPISODES = 60
 }
 
 data class CastDeviceInfo(
@@ -47,6 +48,13 @@ data class CastAlternativeServer(
   val directStreamUrl: String = ""
 )
 
+data class CastEpisodeSummary(
+  val number: Int,
+  val title: String = "",
+  val url: String = "",
+  val seasonNumber: Int = 0
+)
+
 data class CastPlayRequest(
   val mediaUrl: String,
   val title: String = "",
@@ -62,7 +70,15 @@ data class CastPlayRequest(
   val serverName: String = "",
   val selectedServerIndex: Int = -1,
   val alternativeServers: List<CastAlternativeServer> = emptyList(),
-  val selectedQuality: String = ""
+  val selectedQuality: String = "",
+  // Autonomous TV hand-off continuity fields (all optional for backward compatibility)
+  val mediaType: String = "",
+  val seriesTitle: String = "",
+  val seasonNumber: Int = 0,
+  val episodeNumber: Int = 0,
+  val episodes: List<CastEpisodeSummary> = emptyList(),
+  val nextEpisodeUrl: String = "",
+  val nextEpisodeTitle: String = ""
 )
 
 enum class CastControlAction(val wireName: String) {
