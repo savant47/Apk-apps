@@ -313,21 +313,50 @@ class TvWebViewClient(
       return true
     }
 
-    // 3. Never block Google Search, reCAPTCHA, hCaptcha, or Cloudflare verification URLs
+    // 3. Block top-level search/ad hijack redirects (e.g., WatchSeries -> google.com / bing.com)
+    //    when NOT in General Browser mode, while still allowing embedded captcha verification iframes.
     val lower = url.lowercase()
-    val isTrustedVerificationOrSearch = lower.contains("google.") ||
-      lower.contains("gstatic.") ||
-      lower.contains("googleapis.") ||
-      lower.contains("recaptcha") ||
+    val targetHost = try {
+      Uri.parse(url).host?.lowercase() ?: ""
+    } catch (_: Exception) {
+      ""
+    }
+    val isCaptchaChallengeResource = lower.contains("recaptcha") ||
       lower.contains("hcaptcha") ||
       lower.contains("turnstile") ||
-      lower.contains("challenges.cloudflare.com") ||
+      targetHost.contains("challenges.cloudflare.com") ||
+      targetHost.contains("gstatic.") ||
+      targetHost.contains("googleapis.")
+
+    val isHijackSearchDomain = targetHost == "google.com" ||
+      targetHost.endsWith(".google.com") ||
+      Regex("""(^|\.)google\.[a-z]{2,3}(\.[a-z]{2})?$""").containsMatchIn(targetHost) ||
+      targetHost == "bing.com" ||
+      targetHost.endsWith(".bing.com") ||
+      targetHost == "yahoo.com" ||
+      targetHost.endsWith(".yahoo.com") ||
+      targetHost == "duckduckgo.com" ||
+      targetHost.endsWith(".duckduckgo.com") ||
+      targetHost == "yandex.com" ||
+      targetHost.endsWith(".yandex.com") ||
+      targetHost == "yandex.ru" ||
+      targetHost.endsWith(".yandex.ru")
+
+    if (!isGeneralBrowserMode() && isForMainFrame && isHijackSearchDomain && !isCaptchaChallengeResource) {
+      AppDiagnosticsLogger.log("WebViewRedirect", "[BLOCKED_REDIRECT] mainFrame hijack blocked: $url", isError = true)
+      onAdBlockedCallback?.invoke("hijack:$targetHost")
+      return true
+    }
+
+    val isTrustedVerificationOrSearch = isCaptchaChallengeResource ||
+      (isGeneralBrowserMode() && (lower.contains("google.") || lower.contains("bing."))) ||
       lower.contains("cloudflare") ||
       lower.contains("/sorry/")
 
     if (isAdBlockEnabled() && !isTrustedVerificationOrSearch) {
       for (ad in adHostKeywords) {
         if (lower.contains(ad)) {
+          AppDiagnosticsLogger.log("WebViewRedirect", "[BLOCKED_REDIRECT] ad navigation blocked: $url")
           onAdBlockedCallback?.invoke(url)
           return true // Strictly block ad navigation
         }
@@ -336,7 +365,7 @@ class TvWebViewClient(
 
     // 4. Smart MainFrame Protection:
     // If we are in general Asser Browser mode, allow navigating to any normal website (Google results, YouTube, news, etc.).
-    // If we are inside an Asser TV streaming portal and not in general browser mode, protect against unauthorized popunder redirects.
+    // If we are inside an Asser TV streaming portal / embed and not in general browser mode, protect against unauthorized popunder redirects.
     if (isForMainFrame && isAdBlockEnabled() && !isGeneralBrowserMode()) {
       val currentPageUrl = (view?.url ?: "").lowercase()
       val isCurrentlyOnStreamingPortal = currentPageUrl.contains("topcinema") ||
@@ -344,16 +373,22 @@ class TvWebViewClient(
         currentPageUrl.contains("laroza") ||
         currentPageUrl.contains("spacepowerfan") ||
         currentPageUrl.contains("flixer") ||
-        currentPageUrl.contains("fmovie")
+        currentPageUrl.contains("fmovie") ||
+        currentPageUrl.contains("vidfast") ||
+        currentPageUrl.contains("vidlink") ||
+        currentPageUrl.contains("vidsrc") ||
+        currentPageUrl.contains("videasy") ||
+        currentPageUrl.contains("bingeapi") ||
+        currentPageUrl.contains("2embed") ||
+        currentPageUrl.contains("autoembed") ||
+        currentPageUrl.contains("superembed") ||
+        currentPageUrl.contains("embed")
 
       if (isCurrentlyOnStreamingPortal) {
-        val host = try {
-          Uri.parse(url).host?.lowercase() ?: ""
-        } catch (_: Exception) { "" }
-
-        if (host.isNotBlank() && !isAllowedMainFrameHost(host)) {
-          onAdBlockedCallback?.invoke(host)
-          return true // Cancel popunder redirect while inside streaming portal
+        if (targetHost.isNotBlank() && !isAllowedMainFrameHost(targetHost)) {
+          AppDiagnosticsLogger.log("WebViewRedirect", "[BLOCKED_REDIRECT] unapproved host blocked from $currentPageUrl -> $url", isError = true)
+          onAdBlockedCallback?.invoke(targetHost)
+          return true // Cancel popunder/hijack redirect while inside streaming portal/embed
         }
       }
     }
@@ -372,7 +407,7 @@ class TvWebViewClient(
     return isStreamingOrCdnHost(clean) ||
       clean.contains("player") ||
       clean.contains("embed") ||
-      clean.contains("google") ||
+      (isGeneralBrowserMode() && clean.contains("google")) ||
       clean.contains("youtube") ||
       clean.contains("wikipedia") ||
       clean.contains("kooora") ||
@@ -452,7 +487,6 @@ class TvWebViewClient(
       clean.contains("tmdb.org") ||
       clean.contains("opensubtitles") ||
       clean.contains("cloudflare") ||
-      clean.contains("google.com") ||
       clean.contains("recaptcha") ||
       clean.contains("hcaptcha") ||
       clean.contains("flagsapi") ||
@@ -737,8 +771,8 @@ class TvWebViewClient(
     isCurrentlyOnLoginPage = urlLower.contains("/account/login") ||
       urlLower.contains("wp-login.php") ||
       urlLower.contains("/login/")
-    // Do not tamper with window.open/fetch/XHR/CSP on Google Search, reCAPTCHA, or Cloudflare verification pages
-    if (urlLower.contains("google.") ||
+    // Do not tamper with window.open/fetch/XHR/CSP on General Browser Google Search, reCAPTCHA, or Cloudflare verification pages
+    if ((isGeneralBrowserMode() && (urlLower.contains("google.") || urlLower.contains("bing."))) ||
         urlLower.contains("gstatic.") ||
         urlLower.contains("recaptcha") ||
         urlLower.contains("hcaptcha") ||

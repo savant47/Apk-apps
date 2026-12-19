@@ -2324,9 +2324,9 @@ class SearchAndSubtitlesService {
     return ScrapedSeriesStructure(
       isSeries = !isMoviePage,
       seriesTitle = effectiveSeriesTitle,
-      currentSeason = pageSeasonNumber,
-      selectedSeasonNumber = pageSeasonNumber,
-      currentEpisodeNumber = if (isMoviePage) 1 else activeEpNumber,
+      currentSeason = if (isMoviePage) 0 else pageSeasonNumber,
+      selectedSeasonNumber = if (isMoviePage) 0 else pageSeasonNumber,
+      currentEpisodeNumber = if (isMoviePage) 0 else activeEpNumber,
       seasons = seasons,
       episodes = episodes,
       nextEpisode = nextEp,
@@ -2508,12 +2508,15 @@ class SearchAndSubtitlesService {
         "Scraper",
         "Bypassed portal HTML scrape for direct embed URL ($normalizedWatchUrl); directStream=${resolution.primaryStreamUrl.isNotBlank()}"
       )
+      val isMovieDirect = normalizedWatchUrl.contains("/movie/", ignoreCase = true) ||
+        normalizedWatchUrl.contains("فيلم") ||
+        cleanSeriesTitleHint.contains("فيلم")
       return@withContext ScrapedSeriesStructure(
         isSeries = false,
         seriesTitle = cleanSeriesTitleHint,
-        currentSeason = selectedSeasonNumber,
-        selectedSeasonNumber = selectedSeasonNumber,
-        currentEpisodeNumber = selectedEpisodeNumber.coerceAtLeast(1),
+        currentSeason = if (isMovieDirect || selectedEpisodeNumber <= 0) 0 else selectedSeasonNumber,
+        selectedSeasonNumber = if (isMovieDirect || selectedEpisodeNumber <= 0) 0 else selectedSeasonNumber,
+        currentEpisodeNumber = if (isMovieDirect || selectedEpisodeNumber <= 0) 0 else selectedEpisodeNumber,
         seasons = emptyList(),
         episodes = emptyList(),
         watchServers = listOf(directSrv),
@@ -3331,18 +3334,38 @@ class SearchAndSubtitlesService {
     val decodedFinalWatchUrl = try { java.net.URLDecoder.decode(normalizedWatchUrl, "UTF-8") } catch (_: Exception) { normalizedWatchUrl }
     val detectedEpisodeFromUrl = extractEpisodeNumberFromText(decodedFinalWatchUrl)
       ?: extractEpisodeNumberFromText(decodedInitialUrl)
-    val effectiveEpisodeNumber = when {
-      selectedEpisodeNumber > 0 -> selectedEpisodeNumber
-      detectedEpisodeFromUrl != null && detectedEpisodeFromUrl > 0 -> detectedEpisodeFromUrl
-      else -> sortedEpisodes.firstOrNull()?.episodeNumber ?: 1
+    val hasSeriesStructure = sortedEpisodes.isNotEmpty() || seasons.isNotEmpty()
+    val lowerTitleOrUrl = "$decodedFinalWatchUrl $decodedInitialUrl $cleanSeriesTitleHint $activeDocTitle".lowercase()
+    val explicitlyMovie = lowerTitleOrUrl.contains("/movie/") ||
+      lowerTitleOrUrl.contains("/movies/") ||
+      lowerTitleOrUrl.contains("/film/") ||
+      lowerTitleOrUrl.contains("فيلم")
+    val resolvedIsSeries = !explicitlyMovie && (hasSeriesStructure || (detectedEpisodeFromUrl ?: 0) > 0 || selectedEpisodeNumber > 0)
+    val effectiveEpisodeNumber = if (resolvedIsSeries) {
+      when {
+        selectedEpisodeNumber > 0 -> selectedEpisodeNumber
+        detectedEpisodeFromUrl != null && detectedEpisodeFromUrl > 0 -> detectedEpisodeFromUrl
+        else -> sortedEpisodes.firstOrNull()?.episodeNumber ?: 0
+      }
+    } else {
+      0
     }
-    val resolvedNextEpisode = sortedEpisodes.firstOrNull { it.episodeNumber > effectiveEpisodeNumber }
+    val finalSeasonNumber = if (resolvedIsSeries && (hasSeriesStructure || effectiveEpisodeNumber > 0)) {
+      effectiveSeasonNumber.coerceAtLeast(1)
+    } else {
+      0
+    }
+    val resolvedNextEpisode = if (resolvedIsSeries) {
+      sortedEpisodes.firstOrNull { it.episodeNumber > effectiveEpisodeNumber }
+    } else {
+      null
+    }
 
     ScrapedSeriesStructure(
-      isSeries = sortedEpisodes.isNotEmpty() || seasons.isNotEmpty(),
+      isSeries = resolvedIsSeries && (hasSeriesStructure || effectiveEpisodeNumber > 0),
       seriesTitle = cleanSeriesTitleHint.ifBlank { stripEpisodeAndSeasonSuffix(activeDocTitle) },
-      currentSeason = effectiveSeasonNumber,
-      selectedSeasonNumber = effectiveSeasonNumber,
+      currentSeason = finalSeasonNumber,
+      selectedSeasonNumber = finalSeasonNumber,
       currentEpisodeNumber = effectiveEpisodeNumber,
       seasons = seasons.distinctBy { it.seasonNumber }.sortedBy { it.seasonNumber },
       episodes = sortedEpisodes,
@@ -5929,21 +5952,33 @@ class SearchAndSubtitlesService {
         ?: extractEpisodeFromSource(pageTitle)
 
       val lowerUrls = "$decodedWatchUrl $decodedEmbedUrl".lowercase()
-      val isSeries = isSeriesHint ||
+      val isExplicitMovie = lowerUrls.contains("/movie/") ||
+        lowerUrls.contains("/movies/") ||
+        lowerUrls.contains("/film/") ||
+        decodedWatchUrl.contains("فيلم") ||
+        pageTitle.contains("فيلم") ||
+        seriesTitle.contains("فيلم")
+
+      val hasRealSeriesIndicator = !isExplicitMovie && (
         parsedSeason != null ||
-        parsedEpisode != null ||
-        lowerUrls.contains("/tv/") ||
-        lowerUrls.contains("/series/") ||
-        lowerUrls.contains("/anime/") ||
-        decodedWatchUrl.contains("مسلسل") ||
-        pageTitle.contains("مسلسل")
+          parsedEpisode != null ||
+          lowerUrls.contains("/tv/") ||
+          lowerUrls.contains("/series/") ||
+          lowerUrls.contains("/anime/") ||
+          decodedWatchUrl.contains("مسلسل") ||
+          pageTitle.contains("مسلسل") ||
+          (isSeriesHint && (selectedSeasonHint > 0 || currentEpisodeHint > 0))
+        )
+
+      val isSeries = hasRealSeriesIndicator &&
+        (parsedEpisode != null || currentEpisodeHint > 0 || lowerUrls.contains("/tv/") || lowerUrls.contains("/series/"))
 
       val finalSeason = if (isSeries) {
         (parsedSeason ?: selectedSeasonHint.takeIf { it > 0 } ?: 1).coerceAtLeast(1)
       } else null
 
       val finalEpisode = if (isSeries) {
-        (parsedEpisode ?: currentEpisodeHint.takeIf { it > 0 } ?: 1).coerceAtLeast(1)
+        (parsedEpisode ?: currentEpisodeHint.takeIf { it > 0 })?.takeIf { it > 0 }
       } else null
 
       // 2. Pick pure base show title (strip all episode suffixes & episode subtitles first!)

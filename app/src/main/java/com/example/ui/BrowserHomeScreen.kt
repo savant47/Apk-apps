@@ -43,7 +43,15 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
@@ -90,6 +98,7 @@ fun AppMainTabSwitcherBar(
   showBrowserTab: Boolean = true,
   showTraktTab: Boolean = true,
   showMatchesTab: Boolean = true,
+  downFocusRequester: FocusRequester? = null,
   modifier: Modifier = Modifier
 ) {
   Column(
@@ -215,6 +224,7 @@ fun AppMainTabSwitcherBar(
           isSelected = selectedTab == AppMainTab.BROWSER,
           onClick = { onSelectTab(AppMainTab.BROWSER) },
           testTag = "tab_asser_browser",
+          downFocusRequester = downFocusRequester,
           modifier = Modifier.weight(1f)
         )
       }
@@ -226,6 +236,7 @@ fun AppMainTabSwitcherBar(
         isSelected = selectedTab == AppMainTab.ASSER_TV,
         onClick = { onSelectTab(AppMainTab.ASSER_TV) },
         testTag = "tab_asser_tv",
+        downFocusRequester = downFocusRequester,
         modifier = Modifier.weight(1f)
       )
 
@@ -237,6 +248,7 @@ fun AppMainTabSwitcherBar(
           isSelected = selectedTab == AppMainTab.TRAKT,
           onClick = { onSelectTab(AppMainTab.TRAKT) },
           testTag = "tab_trakt",
+          downFocusRequester = downFocusRequester,
           modifier = Modifier.weight(1f)
         )
       }
@@ -249,6 +261,7 @@ fun AppMainTabSwitcherBar(
           isSelected = selectedTab == AppMainTab.MATCHES,
           onClick = { onSelectTab(AppMainTab.MATCHES) },
           testTag = "tab_matches",
+          downFocusRequester = downFocusRequester,
           modifier = Modifier.weight(1f)
         )
       }
@@ -266,6 +279,7 @@ private fun MainModeTabItem(
   isSelected: Boolean,
   onClick: () -> Unit,
   testTag: String,
+  downFocusRequester: FocusRequester? = null,
   modifier: Modifier = Modifier
 ) {
   val interactionSource = remember { MutableInteractionSource() }
@@ -292,6 +306,21 @@ private fun MainModeTabItem(
         width = borderWidth,
         color = borderColor,
         shape = AppRadius.ButtonShape
+      )
+      .then(
+        if (downFocusRequester != null) {
+          Modifier
+            .focusProperties { down = downFocusRequester }
+            .onPreviewKeyEvent { keyEvent ->
+              if (keyEvent.type == KeyEventType.KeyDown && keyEvent.key == Key.DirectionDown) {
+                runCatching { downFocusRequester.requestFocus() }.isSuccess
+              } else {
+                false
+              }
+            }
+        } else {
+          Modifier
+        }
       )
       .clickable(interactionSource = interactionSource, indication = null) { onClick() }
       .focusable(interactionSource = interactionSource)
@@ -330,6 +359,7 @@ fun BrowserHomeScreen(
   onSwitchToAsserTv: () -> Unit,
   onOpenBookmarks: () -> Unit,
   onOpenHistory: () -> Unit,
+  omniboxFocusRequester: FocusRequester = remember { FocusRequester() },
   modifier: Modifier = Modifier
 ) {
   var omniboxInput by remember { mutableStateOf("") }
@@ -471,6 +501,8 @@ fun BrowserHomeScreen(
           modifier = Modifier
             .fillMaxWidth()
             .heightIn(min = 52.dp)
+            .focusRequester(omniboxFocusRequester)
+            .focusable()
             .testTag("browser_omnibox_input")
         )
 
@@ -503,11 +535,6 @@ fun BrowserHomeScreen(
             val interactionSource = remember { MutableInteractionSource() }
             val isFocused by interactionSource.collectIsFocusedAsState()
             Surface(
-              onClick = {
-                omniboxInput = chip
-                submitOmnibox(forceGoogleSearch = true)
-              },
-              interactionSource = interactionSource,
               color = if (isFocused) AppColors.SurfaceAlt else AppColors.Background,
               shape = AppRadius.PillShape,
               border = BorderStroke(
@@ -516,6 +543,12 @@ fun BrowserHomeScreen(
               ),
               modifier = Modifier
                 .heightIn(min = 38.dp)
+                .clip(AppRadius.PillShape)
+                .clickable(interactionSource = interactionSource, indication = null) {
+                  omniboxInput = chip
+                  submitOmnibox(forceGoogleSearch = true)
+                }
+                .focusable(interactionSource = interactionSource)
             ) {
               Box(
                 contentAlignment = Alignment.Center,
@@ -623,8 +656,6 @@ fun BrowserHomeScreen(
             val interactionSource = remember { MutableInteractionSource() }
             val isFocused by interactionSource.collectIsFocusedAsState()
             Surface(
-              onClick = { onOpenWebUrl(portal.homeUrl, portal.displayNameArabic) },
-              interactionSource = interactionSource,
               color = if (isFocused) AppColors.SurfaceAlt else AppColors.Background,
               shape = AppRadius.ButtonShape,
               border = BorderStroke(
@@ -633,6 +664,11 @@ fun BrowserHomeScreen(
               ),
               modifier = Modifier
                 .heightIn(min = 48.dp)
+                .clip(AppRadius.ButtonShape)
+                .clickable(interactionSource = interactionSource, indication = null) {
+                  onOpenWebUrl(portal.homeUrl, portal.displayNameArabic)
+                }
+                .focusable(interactionSource = interactionSource)
                 .testTag("browser_quick_portal_${portal.id}")
             ) {
               Row(
@@ -730,8 +766,6 @@ private fun QuickWebTileCard(
   }
 
   Surface(
-    onClick = onClick,
-    interactionSource = interactionSource,
     color = if (isFocused) AppColors.SurfaceAlt else AppColors.Surface,
     shape = AppRadius.CardShape,
     border = BorderStroke(
@@ -740,6 +774,9 @@ private fun QuickWebTileCard(
     ),
     modifier = modifier
       .heightIn(min = 56.dp)
+      .clip(AppRadius.CardShape)
+      .clickable(interactionSource = interactionSource, indication = null, onClick = onClick)
+      .focusable(interactionSource = interactionSource)
       .testTag("quick_tile_${site.id}")
   ) {
     Row(

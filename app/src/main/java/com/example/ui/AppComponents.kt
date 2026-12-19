@@ -1056,6 +1056,7 @@ fun PlayerToolbarCapsuleButton(
         indication = null,
         onClick = onClick
       )
+      .focusable(enabled = enabled, interactionSource = interactionSource)
       .padding(horizontal = if (!label.isNullOrBlank() || !badgeText.isNullOrBlank()) 9.dp else 8.dp)
       .then(if (testTag != null) Modifier.testTag(testTag) else Modifier),
     verticalAlignment = Alignment.CenterVertically,

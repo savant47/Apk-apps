@@ -6,6 +6,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.focusable
@@ -64,8 +65,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
@@ -141,6 +148,7 @@ fun HomeDashboardScreen(
   onDeleteHistoryEntry: ((HistoryEntry) -> Unit)? = null,
   onClearHistoryAll: (() -> Unit)? = null,
   onOpenMovieSearch: ((query: String, mediaType: String?, source: String) -> Unit)? = null,
+  searchFocusRequester: FocusRequester? = null,
   modifier: Modifier = Modifier,
   searchService: SearchAndSubtitlesService? = null
 ) {
@@ -151,7 +159,8 @@ fun HomeDashboardScreen(
   val scope = rememberCoroutineScope()
   val keyboardController = LocalSoftwareKeyboardController.current
   val focusManager = LocalFocusManager.current
-  val searchInputFocusRequester = remember { FocusRequester() }
+  val searchInputFocusRequester = searchFocusRequester ?: remember { FocusRequester() }
+  val firstContentRowFocusRequester = remember { FocusRequester() }
   val listState = rememberLazyListState()
   val continueWatchingListState = rememberLazyListState()
   val upNextListState = rememberLazyListState()
@@ -266,6 +275,15 @@ fun HomeDashboardScreen(
     ) {
       val isCompactMobile = displayMode == AppDisplayMode.MOBILE || maxWidth < 720.dp
       val posterWidth = if (isCompactMobile) 128.dp else 148.dp
+      val resumableHistory = history.filter { it.url.isNotBlank() }
+      val firstContentRowKey = when {
+        resumableHistory.isNotEmpty() -> "continue_watching"
+        displayedUpNext.isNotEmpty() -> "up_next"
+        trendingItems.isNotEmpty() -> "trending"
+        top10Movies.isNotEmpty() -> "top10_movies"
+        top10TvSeries.isNotEmpty() -> "top10_tv"
+        else -> ""
+      }
 
       LazyColumn(
         state = listState,
@@ -297,18 +315,19 @@ fun HomeDashboardScreen(
               openMovieSearch(suggestion, null, "home_suggestion")
             },
             focusRequester = searchInputFocusRequester,
+            downFocusRequester = if (firstContentRowKey.isNotEmpty()) firstContentRowFocusRequester else null,
             onOpenSearchHistory = { showHomeSearchHistoryDialog = true }
           )
         }
 
         // 2. "كمّل مشاهدة" Card / Row (strictly local playable watchUrl records only)
-        val resumableHistory = history.filter { it.url.isNotBlank() }
         if (resumableHistory.isNotEmpty()) {
           item(key = "home_continue_watching") {
             ContinueWatchingSection(
               history = resumableHistory.take(15),
               repository = repository,
               rowState = continueWatchingListState,
+              firstItemFocusRequester = if (firstContentRowKey == "continue_watching") firstContentRowFocusRequester else null,
               onResumeItem = { entry ->
                 if (onResumeHistory != null) {
                   onResumeHistory(entry)
@@ -367,6 +386,7 @@ fun HomeDashboardScreen(
               items = displayedUpNext.take(20),
               posterWidth = posterWidth,
               rowState = upNextListState,
+              firstItemFocusRequester = if (firstContentRowKey == "up_next") firstContentRowFocusRequester else null,
               onPlayItem = onPlayUpNext,
               onLongPressItem = { item ->
                 val epCode = formatWestern("S%02dE%02d", item.seasonNumber, item.episodeNumber)
@@ -415,6 +435,7 @@ fun HomeDashboardScreen(
                 showRankChip = false,
                 posterWidth = posterWidth,
                 rowListState = trendingListState,
+                firstItemFocusRequester = if (firstContentRowKey == "trending") firstContentRowFocusRequester else null,
                 onItemClick = { media ->
                   openMovieSearch(
                     query = media.searchTitle.ifBlank { media.title },
@@ -462,6 +483,7 @@ fun HomeDashboardScreen(
                 showRankChip = true,
                 posterWidth = posterWidth,
                 rowListState = top10MoviesListState,
+                firstItemFocusRequester = if (firstContentRowKey == "top10_movies") firstContentRowFocusRequester else null,
                 onItemClick = { media ->
                   openMovieSearch(
                     query = media.searchTitle.ifBlank { media.title },
@@ -509,6 +531,7 @@ fun HomeDashboardScreen(
                 showRankChip = true,
                 posterWidth = posterWidth,
                 rowListState = top10TvListState,
+                firstItemFocusRequester = if (firstContentRowKey == "top10_tv") firstContentRowFocusRequester else null,
                 onItemClick = { media ->
                   openMovieSearch(
                     query = media.searchTitle.ifBlank { media.title },
@@ -597,6 +620,7 @@ fun MovieSearchScreen(
   pendingTargetLabel: String? = null,
   targetSeason: Int = 0,
   targetEpisode: Int = 0,
+  searchFocusRequester: FocusRequester? = null,
   modifier: Modifier = Modifier
 ) {
   var showAllPortal by remember { mutableStateOf<StreamingPortal?>(null) }
@@ -613,7 +637,7 @@ fun MovieSearchScreen(
   val scope = rememberCoroutineScope()
   val keyboardController = LocalSoftwareKeyboardController.current
   val focusManager = LocalFocusManager.current
-  val searchInputFocusRequester = remember { FocusRequester() }
+  val searchInputFocusRequester = searchFocusRequester ?: remember { FocusRequester() }
   val resultsListState = rememberLazyListState()
   val displayMode by repository.displayModeFlow.collectAsState()
 
@@ -931,6 +955,7 @@ fun MovieSearchScreen(
                       .weight(1f)
                       .heightIn(min = 52.dp)
                       .focusRequester(searchInputFocusRequester)
+                      .focusable()
                       .testTag("movie_search_input")
                   )
 
@@ -945,8 +970,6 @@ fun MovieSearchScreen(
                   val movieHistInteraction = remember { MutableInteractionSource() }
                   val isMovieHistFocused by movieHistInteraction.collectIsFocusedAsState()
                   Surface(
-                    onClick = { showSearchHistoryDialog = true },
-                    interactionSource = movieHistInteraction,
                     color = if (isMovieHistFocused) AppColors.AccentSubtle else AppColors.SurfaceAlt,
                     shape = AppRadius.ButtonShape,
                     border = BorderStroke(
@@ -955,6 +978,11 @@ fun MovieSearchScreen(
                     ),
                     modifier = Modifier
                       .size(48.dp)
+                      .clip(AppRadius.ButtonShape)
+                      .clickable(interactionSource = movieHistInteraction, indication = null) {
+                        showSearchHistoryDialog = true
+                      }
+                      .focusable(interactionSource = movieHistInteraction)
                       .testTag("btn_movie_search_history")
                   ) {
                     Box(contentAlignment = Alignment.Center) {
@@ -984,8 +1012,6 @@ fun MovieSearchScreen(
                     val chipInteraction = remember { MutableInteractionSource() }
                     val isFocused by chipInteraction.collectIsFocusedAsState()
                     Surface(
-                      onClick = { selectMediaTypeFilter(typeValue) },
-                      interactionSource = chipInteraction,
                       color = if (isSelected) AppColors.Accent else if (isFocused) AppColors.SurfaceAlt else AppColors.Background,
                       shape = AppRadius.PillShape,
                       border = BorderStroke(
@@ -994,6 +1020,11 @@ fun MovieSearchScreen(
                       ),
                       modifier = Modifier
                         .heightIn(min = 40.dp)
+                        .clip(AppRadius.PillShape)
+                        .clickable(interactionSource = chipInteraction, indication = null) {
+                          selectMediaTypeFilter(typeValue)
+                        }
+                        .focusable(interactionSource = chipInteraction)
                         .testTag("search_filter_${typeValue ?: "all"}")
                     ) {
                       Box(
@@ -1359,6 +1390,7 @@ private fun HomeCenteredSearchBlock(
   quickSuggestions: List<String>,
   onSuggestionClick: (String) -> Unit,
   focusRequester: FocusRequester,
+  downFocusRequester: FocusRequester? = null,
   onOpenSearchHistory: () -> Unit
 ) {
   Box(
@@ -1433,14 +1465,13 @@ private fun HomeCenteredSearchBlock(
             .weight(1f)
             .heightIn(min = 48.dp)
             .focusRequester(focusRequester)
+            .focusable()
             .testTag("home_search_input")
         )
 
         val btnInteraction = remember { MutableInteractionSource() }
         val isBtnFocused by btnInteraction.collectIsFocusedAsState()
         Surface(
-          onClick = onExecuteSearch,
-          interactionSource = btnInteraction,
           color = if (isBtnFocused) AppColors.Accent else AppColors.AccentSubtle,
           shape = AppRadius.ButtonShape,
           border = BorderStroke(
@@ -1449,6 +1480,9 @@ private fun HomeCenteredSearchBlock(
           ),
           modifier = Modifier
             .height(48.dp)
+            .clip(AppRadius.ButtonShape)
+            .clickable(interactionSource = btnInteraction, indication = null, onClick = onExecuteSearch)
+            .focusable(interactionSource = btnInteraction)
             .testTag("home_search_submit_btn")
         ) {
           Row(
@@ -1476,8 +1510,6 @@ private fun HomeCenteredSearchBlock(
         val histInteraction = remember { MutableInteractionSource() }
         val isHistFocused by histInteraction.collectIsFocusedAsState()
         Surface(
-          onClick = onOpenSearchHistory,
-          interactionSource = histInteraction,
           color = if (isHistFocused) AppColors.AccentSubtle else AppColors.SurfaceAlt,
           shape = AppRadius.ButtonShape,
           border = BorderStroke(
@@ -1486,6 +1518,9 @@ private fun HomeCenteredSearchBlock(
           ),
           modifier = Modifier
             .size(48.dp)
+            .clip(AppRadius.ButtonShape)
+            .clickable(interactionSource = histInteraction, indication = null, onClick = onOpenSearchHistory)
+            .focusable(interactionSource = histInteraction)
             .testTag("home_btn_search_history")
         ) {
           Box(contentAlignment = Alignment.Center) {
@@ -1508,8 +1543,6 @@ private fun HomeCenteredSearchBlock(
           val chipInteraction = remember { MutableInteractionSource() }
           val isChipFocused by chipInteraction.collectIsFocusedAsState()
           Surface(
-            onClick = { onSuggestionClick(chip) },
-            interactionSource = chipInteraction,
             color = if (isChipFocused) AppColors.AccentSubtle else AppColors.Background,
             shape = AppRadius.PillShape,
             border = BorderStroke(
@@ -1518,6 +1551,26 @@ private fun HomeCenteredSearchBlock(
             ),
             modifier = Modifier
               .heightIn(min = 32.dp)
+              .clip(AppRadius.PillShape)
+              .then(
+                if (downFocusRequester != null) {
+                  Modifier
+                    .focusProperties { down = downFocusRequester }
+                    .onPreviewKeyEvent { keyEvent ->
+                      if (keyEvent.type == KeyEventType.KeyDown && keyEvent.key == Key.DirectionDown) {
+                        runCatching { downFocusRequester.requestFocus() }.isSuccess
+                      } else {
+                        false
+                      }
+                    }
+                } else {
+                  Modifier
+                }
+              )
+              .clickable(interactionSource = chipInteraction, indication = null) {
+                onSuggestionClick(chip)
+              }
+              .focusable(interactionSource = chipInteraction)
               .testTag("home_suggestion_$chip")
           ) {
             Box(
@@ -1570,8 +1623,6 @@ fun HorizontalSectionHeader(
         val prevInteraction = remember { MutableInteractionSource() }
         val isPrevFocused by prevInteraction.collectIsFocusedAsState()
         Surface(
-          onClick = onScrollPrev,
-          interactionSource = prevInteraction,
           color = AppColors.SurfaceAlt,
           shape = AppRadius.ButtonShape,
           border = BorderStroke(
@@ -1580,6 +1631,9 @@ fun HorizontalSectionHeader(
           ),
           modifier = Modifier
             .size(32.dp)
+            .clip(AppRadius.ButtonShape)
+            .clickable(interactionSource = prevInteraction, indication = null, onClick = onScrollPrev)
+            .focusable(interactionSource = prevInteraction)
         ) {
           Box(contentAlignment = Alignment.Center) {
             Icon(
@@ -1594,8 +1648,6 @@ fun HorizontalSectionHeader(
         val nextInteraction = remember { MutableInteractionSource() }
         val isNextFocused by nextInteraction.collectIsFocusedAsState()
         Surface(
-          onClick = onScrollNext,
-          interactionSource = nextInteraction,
           color = AppColors.SurfaceAlt,
           shape = AppRadius.ButtonShape,
           border = BorderStroke(
@@ -1604,6 +1656,9 @@ fun HorizontalSectionHeader(
           ),
           modifier = Modifier
             .size(32.dp)
+            .clip(AppRadius.ButtonShape)
+            .clickable(interactionSource = nextInteraction, indication = null, onClick = onScrollNext)
+            .focusable(interactionSource = nextInteraction)
         ) {
           Box(contentAlignment = Alignment.Center) {
             Icon(
@@ -1629,6 +1684,7 @@ fun ContinueWatchingSection(
   history: List<HistoryEntry>,
   repository: TvPreferencesRepository? = null,
   rowState: LazyListState = rememberLazyListState(),
+  firstItemFocusRequester: FocusRequester? = null,
   onResumeItem: (HistoryEntry) -> Unit,
   onLongPressItem: (HistoryEntry) -> Unit
 ) {
@@ -1673,7 +1729,7 @@ fun ContinueWatchingSection(
           isRtl = isRtl
         )
     ) {
-      items(validHistory, key = { it.id }) { entry ->
+      itemsIndexed(validHistory, key = { _, it -> it.id }) { idx, entry ->
         val interactionSource = remember { MutableInteractionSource() }
         val isFocused by interactionSource.collectIsFocusedAsState()
         val isSeries = entry.isSeries || entry.seasonNumber > 0 || entry.episodeNumber > 0
@@ -1732,6 +1788,13 @@ fun ContinueWatchingSection(
           modifier = Modifier
             .width(248.dp)
             .clip(AppRadius.CardShape)
+            .then(
+              if (idx == 0 && firstItemFocusRequester != null) {
+                Modifier.focusRequester(firstItemFocusRequester)
+              } else {
+                Modifier
+              }
+            )
             .combinedClickable(
               interactionSource = interactionSource,
               indication = null,
@@ -1800,6 +1863,7 @@ private fun HomeUpNextPosterRow(
   items: List<UpNextItem>,
   posterWidth: Dp,
   rowState: LazyListState = rememberLazyListState(),
+  firstItemFocusRequester: FocusRequester? = null,
   onPlayItem: (UpNextItem) -> Unit,
   onLongPressItem: (UpNextItem) -> Unit
 ) {
@@ -1841,7 +1905,7 @@ private fun HomeUpNextPosterRow(
           isRtl = isRtl
         )
     ) {
-      items(items, key = { it.id }) { item ->
+      itemsIndexed(items, key = { _, it -> it.id }) { idx, item ->
         val epBadge = formatWestern("S%02dE%02d", item.seasonNumber, item.episodeNumber)
         UniformPosterCard(
           title = item.showTitle,
@@ -1850,6 +1914,7 @@ private fun HomeUpNextPosterRow(
           topStartBadge = epBadge,
           rankNumber = null,
           cardWidth = posterWidth,
+          focusRequester = if (idx == 0) firstItemFocusRequester else null,
           onClick = { onPlayItem(item) },
           onLongClick = { onLongPressItem(item) },
           testTag = "home_up_next_${item.id}"
@@ -1866,6 +1931,7 @@ private fun HomePosterRow(
   showRankChip: Boolean,
   posterWidth: Dp,
   rowListState: LazyListState = rememberLazyListState(),
+  firstItemFocusRequester: FocusRequester? = null,
   onItemClick: (CatalogMediaItem) -> Unit,
   onItemLongClick: (CatalogMediaItem) -> Unit
 ) {
@@ -1914,6 +1980,7 @@ private fun HomePosterRow(
           cornerChipText = media.rating.trim().toWesternDigits(),
           rankNumber = if (showRankChip) index + 1 else null,
           cardWidth = posterWidth,
+          focusRequester = if (index == 0) firstItemFocusRequester else null,
           onFocused = {},
           onClick = { onItemClick(media) },
           onLongClick = { onItemLongClick(media) },
@@ -2015,6 +2082,7 @@ fun UniformPosterCard(
   rankNumber: Int? = null,
   cardWidth: Dp = 136.dp,
   titleMaxLines: Int = 1,
+  focusRequester: FocusRequester? = null,
   onFocused: () -> Unit = {},
   onClick: () -> Unit,
   onLongClick: (() -> Unit)? = null,
@@ -2044,6 +2112,7 @@ fun UniformPosterCard(
   Column(
     modifier = Modifier
       .width(cardWidth)
+      .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
       .onFocusChanged { if (it.isFocused) onFocused() }
       .combinedClickable(
         interactionSource = interactionSource,
@@ -2226,8 +2295,6 @@ fun PortalResultsSection(
           val showAllInteraction = remember { MutableInteractionSource() }
           val isShowAllFocused by showAllInteraction.collectIsFocusedAsState()
           Surface(
-            onClick = onShowAll,
-            interactionSource = showAllInteraction,
             color = if (isShowAllFocused) AppColors.Accent else AppColors.SurfaceAlt,
             shape = AppRadius.ButtonShape,
             border = BorderStroke(
@@ -2236,6 +2303,9 @@ fun PortalResultsSection(
             ),
             modifier = Modifier
               .heightIn(min = 36.dp)
+              .clip(AppRadius.ButtonShape)
+              .clickable(interactionSource = showAllInteraction, indication = null, onClick = onShowAll)
+              .focusable(interactionSource = showAllInteraction)
               .testTag("btn_show_all_${portal.id}")
           ) {
             Box(
@@ -2258,16 +2328,6 @@ fun PortalResultsSection(
           val prevInteraction = remember { MutableInteractionSource() }
           val isPrevFocused by prevInteraction.collectIsFocusedAsState()
           Surface(
-            onClick = {
-              portalRowScope.launch {
-                runCatching {
-                  portalRowState.scrollToItem(
-                    (portalRowState.firstVisibleItemIndex - 4).coerceAtLeast(0)
-                  )
-                }
-              }
-            },
-            interactionSource = prevInteraction,
             color = AppColors.SurfaceAlt,
             shape = AppRadius.ButtonShape,
             border = BorderStroke(
@@ -2276,6 +2336,17 @@ fun PortalResultsSection(
             ),
             modifier = Modifier
               .size(36.dp)
+              .clip(AppRadius.ButtonShape)
+              .clickable(interactionSource = prevInteraction, indication = null) {
+                portalRowScope.launch {
+                  runCatching {
+                    portalRowState.scrollToItem(
+                      (portalRowState.firstVisibleItemIndex - 4).coerceAtLeast(0)
+                    )
+                  }
+                }
+              }
+              .focusable(interactionSource = prevInteraction)
               .testTag("btn_scroll_prev_${portal.id}")
           ) {
             Box(contentAlignment = Alignment.Center) {
@@ -2291,16 +2362,6 @@ fun PortalResultsSection(
           val nextInteraction = remember { MutableInteractionSource() }
           val isNextFocused by nextInteraction.collectIsFocusedAsState()
           Surface(
-            onClick = {
-              portalRowScope.launch {
-                runCatching {
-                  portalRowState.scrollToItem(
-                    (portalRowState.firstVisibleItemIndex + 4).coerceAtMost((results.size - 1).coerceAtLeast(0))
-                  )
-                }
-              }
-            },
-            interactionSource = nextInteraction,
             color = AppColors.SurfaceAlt,
             shape = AppRadius.ButtonShape,
             border = BorderStroke(
@@ -2309,6 +2370,17 @@ fun PortalResultsSection(
             ),
             modifier = Modifier
               .size(36.dp)
+              .clip(AppRadius.ButtonShape)
+              .clickable(interactionSource = nextInteraction, indication = null) {
+                portalRowScope.launch {
+                  runCatching {
+                    portalRowState.scrollToItem(
+                      (portalRowState.firstVisibleItemIndex + 4).coerceAtMost((results.size - 1).coerceAtLeast(0))
+                    )
+                  }
+                }
+              }
+              .focusable(interactionSource = nextInteraction)
               .testTag("btn_scroll_next_${portal.id}")
           ) {
             Box(contentAlignment = Alignment.Center) {
@@ -2405,8 +2477,6 @@ fun PortalResultsSection(
             val retryInteraction = remember { MutableInteractionSource() }
             val isRetryFocused by retryInteraction.collectIsFocusedAsState()
             Surface(
-              onClick = onRetryPortalSearch,
-              interactionSource = retryInteraction,
               color = if (isRetryFocused) AppColors.Accent else AppColors.AccentSubtle,
               shape = AppRadius.ButtonShape,
               border = BorderStroke(
@@ -2415,6 +2485,9 @@ fun PortalResultsSection(
               ),
               modifier = Modifier
                 .heightIn(min = 36.dp)
+                .clip(AppRadius.ButtonShape)
+                .clickable(interactionSource = retryInteraction, indication = null, onClick = onRetryPortalSearch)
+                .focusable(interactionSource = retryInteraction)
                 .testTag("btn_retry_akwam_search")
             ) {
               Row(
@@ -2644,8 +2717,6 @@ private fun ProviderShowAllScreen(
           val loadMoreInteraction = remember { MutableInteractionSource() }
           val isLoadMoreFocused by loadMoreInteraction.collectIsFocusedAsState()
           Surface(
-            onClick = { if (!isLoadingMore) onLoadMore() },
-            interactionSource = loadMoreInteraction,
             color = if (isLoadMoreFocused) AppColors.Accent else AppColors.SurfaceAlt,
             shape = AppRadius.ButtonShape,
             border = BorderStroke(
@@ -2656,6 +2727,11 @@ private fun ProviderShowAllScreen(
               .fillMaxWidth()
               .padding(top = 6.dp, bottom = 12.dp)
               .heightIn(min = 50.dp)
+              .clip(AppRadius.ButtonShape)
+              .clickable(interactionSource = loadMoreInteraction, indication = null) {
+                if (!isLoadingMore) onLoadMore()
+              }
+              .focusable(interactionSource = loadMoreInteraction)
               .testTag("btn_show_all_load_more_${portal.id}")
           ) {
             Row(

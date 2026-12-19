@@ -48,12 +48,14 @@ data class CastTvPlaybackSession(
   val hasAttemptedPageRescrape: Boolean = false
 ) {
   val isSeriesSession: Boolean
-    get() = !isLive && (
-      mediaType.equals("tv", ignoreCase = true) ||
-        episodeNumber > 0 ||
-        episodes.isNotEmpty() ||
-        nextEpisodeUrl.isNotBlank()
-      )
+    get() = !isLive &&
+      !mediaType.equals("movie", ignoreCase = true) &&
+      (
+        mediaType.equals("tv", ignoreCase = true) ||
+          episodeNumber > 0 ||
+          episodes.isNotEmpty() ||
+          nextEpisodeUrl.isNotBlank()
+        )
 
   val normalizedShowTitle: String
     get() {

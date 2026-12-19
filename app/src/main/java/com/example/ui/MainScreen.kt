@@ -1044,6 +1044,9 @@ fun MainScreen(
       selectedMainTab = AppMainTab.ASSER_TV
     }
   }
+  val homeSearchFocusRequester = remember { FocusRequester() }
+  val movieSearchFocusRequester = remember { FocusRequester() }
+  val browserOmniboxFocusRequester = remember { FocusRequester() }
   var isMovieSearchScreenOpen by remember { mutableStateOf(false) }
   var movieSearchInitialQuery by remember { mutableStateOf("") }
   var movieSearchMediaType by remember { mutableStateOf<String?>(null) }
@@ -2088,9 +2091,11 @@ fun MainScreen(
     try {
       webViewRef?.clearCache(false)
     } catch (_: Throwable) {}
-    try {
-      coil.Coil.imageLoader(context).memoryCache?.clear()
-    } catch (_: Throwable) {}
+    scope.launch(kotlinx.coroutines.Dispatchers.Default) {
+      try {
+        coil.Coil.imageLoader(context).memoryCache?.clear()
+      } catch (_: Throwable) {}
+    }
     AppDiagnosticsLogger.trimInMemoryLogs(30)
     if (triggerMseTrim && !isHomeActive && playNativeVideoUrl == null) {
       try {
@@ -2107,9 +2112,11 @@ fun MainScreen(
   LaunchedEffect(Unit) {
     com.example.AppRuntimeMemoryGuard.memoryTrimEvents.collect { trimLevel ->
       try {
-        try {
-          coil.Coil.imageLoader(context).memoryCache?.clear()
-        } catch (_: Throwable) {}
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+          try {
+            coil.Coil.imageLoader(context).memoryCache?.clear()
+          } catch (_: Throwable) {}
+        }
         AppDiagnosticsLogger.trimInMemoryLogs(30)
 
         if (isHomeActive || trimLevel >= android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
@@ -2144,9 +2151,11 @@ fun MainScreen(
     while (!isHomeActive && (!playNativeVideoUrl.isNullOrBlank() || isWebViewMounted)) {
       kotlinx.coroutines.delay(10 * 60_000L)
       if (!isHomeActive && (!playNativeVideoUrl.isNullOrBlank() || isWebViewMounted)) {
-        try {
-          coil.Coil.imageLoader(context).memoryCache?.clear()
-        } catch (_: Throwable) {}
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+          try {
+            coil.Coil.imageLoader(context).memoryCache?.clear()
+          } catch (_: Throwable) {}
+        }
         AppDiagnosticsLogger.trimInMemoryLogs(30)
         AppDiagnosticsLogger.log("LowRamGuard", "[PERIODIC_RAM_TRIM] 10m")
       }
@@ -3337,17 +3346,25 @@ fun MainScreen(
         activeSubtitleItem = null
         searchService.clearCachedEmbedSubtitles()
       }
-      seriesStructure = if (isSwitchingPortal) {
+      val urlOrTitleIsMovie = isMovieHint ||
+        cleanUrl.contains("/movie/", ignoreCase = true) ||
+        cleanUrl.contains("/movies/", ignoreCase = true) ||
+        cleanUrl.contains("/film/", ignoreCase = true) ||
+        cleanUrl.contains("فيلم") ||
+        (title ?: "").contains("فيلم")
+      seriesStructure = if (isSwitchingPortal || urlOrTitleIsMovie || selectedEpisodeNum <= 0) {
+        val resetAsSeries = !urlOrTitleIsMovie && selectedEpisodeNum > 0
         ScrapedSeriesStructure(
-          selectedSeasonNumber = if (selectedEpisodeNum > 0) selectedSeasonNum.coerceAtLeast(1) else 1,
-          currentSeason = if (selectedEpisodeNum > 0) selectedSeasonNum.coerceAtLeast(1) else 1,
-          currentEpisodeNumber = if (selectedEpisodeNum > 0) selectedEpisodeNum else 0
+          isSeries = resetAsSeries,
+          selectedSeasonNumber = if (resetAsSeries) selectedSeasonNum.coerceAtLeast(1) else 0,
+          currentSeason = if (resetAsSeries) selectedSeasonNum.coerceAtLeast(1) else 0,
+          currentEpisodeNumber = if (resetAsSeries) selectedEpisodeNum else 0
         )
       } else {
         seriesStructure.copy(
-          selectedSeasonNumber = if (selectedEpisodeNum > 0) selectedSeasonNum.coerceAtLeast(1) else seriesStructure.selectedSeasonNumber,
-          currentSeason = if (selectedEpisodeNum > 0) selectedSeasonNum.coerceAtLeast(1) else seriesStructure.currentSeason,
-          currentEpisodeNumber = if (selectedEpisodeNum > 0) selectedEpisodeNum else seriesStructure.currentEpisodeNumber,
+          selectedSeasonNumber = selectedSeasonNum.coerceAtLeast(1),
+          currentSeason = selectedSeasonNum.coerceAtLeast(1),
+          currentEpisodeNumber = selectedEpisodeNum,
           directStreamUrl = "",
           directStreamReferer = "",
           bestCleanPlayerUrl = "",
@@ -3492,8 +3509,11 @@ fun MainScreen(
     val cleanShowTitle = SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix(realEntryTitle)
       .ifBlank { realEntryTitle }
       .trim()
-    val isSeriesEntry = entry.isSeries || entry.seasonNumber > 0 || entry.episodeNumber > 0
-    val targetSeason = if (isSeriesEntry) entry.seasonNumber.coerceAtLeast(1) else 1
+    val isSeriesEntry = !entry.url.contains("/movie/", ignoreCase = true) &&
+      !entry.url.contains("فيلم") &&
+      !realEntryTitle.contains("فيلم") &&
+      (entry.isSeries || entry.seasonNumber > 0 || entry.episodeNumber > 0)
+    val targetSeason = if (isSeriesEntry) entry.seasonNumber.coerceAtLeast(1) else 0
     val targetEpisode = if (isSeriesEntry) entry.episodeNumber.coerceAtLeast(1) else 0
     val resumeContentKey = TvPreferencesRepository.buildNormalizedContentKey(
       rawTitle = cleanShowTitle.ifBlank { realEntryTitle },
@@ -3738,23 +3758,37 @@ fun MainScreen(
         scraped.episodes
       }
 
-      val effectiveEpNum = if (scraped.currentEpisodeNumber > 0) {
+      val isExplicitMovieScrape = req.isMovieHint ||
+        req.targetUrl.contains("/movie/", ignoreCase = true) ||
+        req.targetUrl.contains("/movies/", ignoreCase = true) ||
+        req.targetUrl.contains("/film/", ignoreCase = true) ||
+        req.targetUrl.contains("فيلم") ||
+        req.titleHint.contains("فيلم") ||
+        scraped.seriesTitle.contains("فيلم")
+      val hasZeroStructure = mergedSeasons.isEmpty() && mergedEpisodes.isEmpty()
+      val effectiveEpNum = if (isExplicitMovieScrape || (hasZeroStructure && !scraped.isSeries && req.selectedEpisodeNum <= 0)) {
+        0
+      } else if (scraped.currentEpisodeNumber > 0) {
         scraped.currentEpisodeNumber
       } else if (req.selectedEpisodeNum > 0) {
         req.selectedEpisodeNum
       } else {
         searchService.extractEpisodeNumberFromText(req.targetUrl) ?: 0
       }
-      val effectiveSeasonNum = if (scraped.selectedSeasonNumber > 0) {
+      val effectiveIsSeries = !isExplicitMovieScrape && (scraped.isSeries || effectiveEpNum > 0 || mergedEpisodes.isNotEmpty())
+      val effectiveSeasonNum = if (!effectiveIsSeries) {
+        0
+      } else if (scraped.selectedSeasonNumber > 0) {
         scraped.selectedSeasonNumber
+      } else if (req.selectedSeasonNum > 0) {
+        req.selectedSeasonNum
       } else {
-        req.selectedSeasonNum.coerceAtLeast(1)
+        1
       }
-      val effectiveIsSeries = scraped.isSeries || effectiveEpNum > 0 || mergedEpisodes.isNotEmpty()
-      val mergedNextEpisode = if (mergedEpisodes.isNotEmpty() && effectiveEpNum > 0) {
+      val mergedNextEpisode = if (effectiveIsSeries && mergedEpisodes.isNotEmpty() && effectiveEpNum > 0) {
         mergedEpisodes.firstOrNull { it.episodeNumber == effectiveEpNum + 1 } ?: scraped.nextEpisode
       } else {
-        scraped.nextEpisode
+        null
       }
 
       seriesStructure = scraped.copy(
@@ -7514,14 +7548,23 @@ fun MainScreen(
 
       if (showPrimaryNativePlayer) {
         val currentWatchUrlForKey = activeWatchPageUrl.ifBlank { currentUrl }
-        val activeEpNumForKey = extractEpisodeNumberFromText(currentWatchUrlForKey)
-          ?: extractEpisodeNumberFromText(pageTitle)
-          ?: if (seriesStructure.isSeries && seriesStructure.currentEpisodeNumber > 0) {
-            seriesStructure.currentEpisodeNumber
-          } else {
-            null
-          }
-        val activeSeasonForKey = seriesStructure.selectedSeasonNumber.coerceAtLeast(1)
+        val isMoviePlaybackNow = currentWatchUrlForKey.contains("/movie/", ignoreCase = true) ||
+          currentWatchUrlForKey.contains("/movies/", ignoreCase = true) ||
+          currentWatchUrlForKey.contains("فيلم") ||
+          pageTitle.contains("فيلم") ||
+          (!seriesStructure.isSeries && seriesStructure.seasons.isEmpty() && seriesStructure.episodes.isEmpty())
+        val activeEpNumForKey = if (isMoviePlaybackNow) {
+          null
+        } else {
+          extractEpisodeNumberFromText(currentWatchUrlForKey)
+            ?: extractEpisodeNumberFromText(pageTitle)
+            ?: if (seriesStructure.isSeries && seriesStructure.currentEpisodeNumber > 0) {
+              seriesStructure.currentEpisodeNumber
+            } else {
+              null
+            }
+        }
+        val activeSeasonForKey = if (isMoviePlaybackNow) 0 else seriesStructure.selectedSeasonNumber.coerceAtLeast(1)
         val rawTitleForKey = seriesStructure.seriesTitle.ifBlank {
           pageTitle.ifBlank { lastSearchQuery }
         }
@@ -7529,13 +7572,14 @@ fun MainScreen(
           rawTitleForKey,
           activeSeasonForKey,
           activeEpNumForKey,
-          seriesStructure.isSeries
+          seriesStructure.isSeries,
+          isMoviePlaybackNow
         ) {
           TvPreferencesRepository.buildNormalizedContentKey(
             rawTitle = rawTitleForKey,
-            seasonNumber = activeSeasonForKey,
+            seasonNumber = if (isMoviePlaybackNow) null else activeSeasonForKey,
             episodeNumber = activeEpNumForKey,
-            isSeries = seriesStructure.isSeries || activeEpNumForKey != null
+            isSeries = !isMoviePlaybackNow && (seriesStructure.isSeries || activeEpNumForKey != null)
           )
         }
         val resumeHint = remember(activeContentKey, currentWatchUrlForKey) {
@@ -7545,8 +7589,16 @@ fun MainScreen(
         val activeShowCleanForWatched = SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix(
           standardizedMediaInfo.cleanTitle.ifBlank { rawTitleForKey }
         ).ifBlank { rawTitleForKey }
-        val activeEpNumResolved = (activeEpNumForKey ?: standardizedMediaInfo.episodeNumber ?: 0).coerceAtLeast(0)
-        val activeSeasonResolved = (standardizedMediaInfo.seasonNumber ?: activeSeasonForKey).coerceAtLeast(1)
+        val activeEpNumResolved = if (isMoviePlaybackNow) {
+          0
+        } else {
+          (activeEpNumForKey ?: standardizedMediaInfo.episodeNumber ?: 0).coerceAtLeast(0)
+        }
+        val activeSeasonResolved = if (isMoviePlaybackNow || activeEpNumResolved <= 0) {
+          0
+        } else {
+          (standardizedMediaInfo.seasonNumber ?: activeSeasonForKey).coerceAtLeast(1)
+        }
         val currentEpWatchedKey = if (activeEpNumResolved > 0) {
           TvPreferencesRepository.buildEpisodeWatchedKey(activeShowCleanForWatched, activeSeasonResolved, activeEpNumResolved)
         } else {
@@ -7613,7 +7665,7 @@ fun MainScreen(
                 title = rawTitleForKey,
                 seasonNumber = activeSeasonResolved,
                 episodeNumber = activeEpNumResolved,
-                isSeries = seriesStructure.isSeries || activeEpNumResolved > 0,
+                isSeries = !isMoviePlaybackNow && (seriesStructure.isSeries || activeEpNumResolved > 0),
                 serverName = activeServerName,
                 serverIndex = activeSrvIdx,
                 serverEmbedUrl = activeEmbedRefererUrl.ifBlank { playNativeVideoUrl.orEmpty() },
@@ -7658,7 +7710,7 @@ fun MainScreen(
               val effectiveQuality = if (activeHeight > 0) activeHeight.toString() else currentVideoQuality
               val watchUrlSnapshot = activeWatchPageUrl.ifBlank { currentUrl }
               val titleSnapshot = standardizedMediaInfo.displayTitle.ifBlank { pageTitle }
-              val isSeriesCast = seriesStructure.isSeries || activeEpNumResolved > 0
+              val isSeriesCast = !isMoviePlaybackNow && (seriesStructure.isSeries || activeEpNumResolved > 0)
               val castEpisodes = if (isSeriesCast) {
                 seriesStructure.episodes
                   .filter { it.url.isNotBlank() && it.episodeNumber > 0 }
@@ -8221,7 +8273,12 @@ fun MainScreen(
           isSyncingTrakt = isSyncingTrakt,
           showBrowserTab = showBrowserTab,
           showTraktTab = showTraktTab,
-          showMatchesTab = showMatchesTab
+          showMatchesTab = showMatchesTab,
+          downFocusRequester = when (selectedMainTab) {
+            AppMainTab.BROWSER -> browserOmniboxFocusRequester
+            AppMainTab.ASSER_TV -> if (isMovieSearchScreenOpen) movieSearchFocusRequester else homeSearchFocusRequester
+            else -> null
+          }
         )
 
         when (selectedMainTab) {
@@ -8243,6 +8300,7 @@ fun MainScreen(
               },
               onOpenBookmarks = { showFavoritesDialog = true },
               onOpenHistory = { showHistoryDialog = true },
+              omniboxFocusRequester = browserOmniboxFocusRequester,
               modifier = Modifier.weight(1f)
             )
           }
@@ -8329,8 +8387,14 @@ fun MainScreen(
                     (query.trim().equals(pendingSourcePickShowTitle, ignoreCase = true) ||
                       query.trim().contains(pendingSourcePickShowTitle, ignoreCase = true) ||
                       pendingSourcePickShowTitle.contains(query.trim(), ignoreCase = true))
-                  val targetIsMovie = if (usePendingTarget) pendingSourcePickIsMovie else (movieSearchMediaType == "movie")
-                  val targetSeason = if (usePendingTarget && !targetIsMovie) pendingSourcePickSeason.coerceAtLeast(1) else 1
+                  val urlOrTitleLooksMovie = url.contains("/movie/", ignoreCase = true) ||
+                    url.contains("/movies/", ignoreCase = true) ||
+                    url.contains("/film/", ignoreCase = true) ||
+                    url.contains("فيلم") ||
+                    title.contains("فيلم")
+                  val targetIsMovie = urlOrTitleLooksMovie ||
+                    if (usePendingTarget) pendingSourcePickIsMovie else (movieSearchMediaType == "movie")
+                  val targetSeason = if (usePendingTarget && !targetIsMovie) pendingSourcePickSeason.coerceAtLeast(1) else 0
                   val targetEpisode = if (usePendingTarget && !targetIsMovie) pendingSourcePickEpisode else 0
                   val targetResumeMs = if (usePendingTarget) pendingSourcePickResumeMs else 0L
                   var targetUrl = url
@@ -8366,6 +8430,7 @@ fun MainScreen(
                   pendingSourcePickIsMovie = false
                   pendingSourcePickResumeMs = 0L
                 },
+                searchFocusRequester = movieSearchFocusRequester,
                 modifier = Modifier.weight(1f)
               )
             } else {
@@ -8437,6 +8502,7 @@ fun MainScreen(
                 onOpenMovieSearch = { query, mediaType, source ->
                   openMovieSearchScreen(query = query, mediaType = mediaType, source = source)
                 },
+                searchFocusRequester = homeSearchFocusRequester,
                 modifier = Modifier.weight(1f),
                 searchService = searchService
               )

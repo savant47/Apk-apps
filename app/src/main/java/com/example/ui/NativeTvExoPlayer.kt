@@ -319,6 +319,12 @@ fun NativeTvExoPlayer(
   }
 
   val latestVideoUrl by rememberUpdatedState(videoUrl)
+  val latestTitle by rememberUpdatedState(title)
+  val latestContentKey by rememberUpdatedState(contentKey)
+  val latestSavedResumePositionMs by rememberUpdatedState(savedResumePositionMs)
+  val latestSavedResumePercent by rememberUpdatedState(savedResumePercent)
+  val latestResumeFromTraktSync by rememberUpdatedState(resumeFromTraktSync)
+  val latestOnQualitiesDetected by rememberUpdatedState(onQualitiesDetected)
   val latestSelectedQuality by rememberUpdatedState(selectedQuality)
   val latestAvailableQualities by rememberUpdatedState(availableQualities)
   val latestOnSelectQualityOption by rememberUpdatedState(onSelectQualityOption)
@@ -558,14 +564,14 @@ fun NativeTvExoPlayer(
       (Runtime.getRuntime().maxMemory() <= 256L * 1024L * 1024L)
     DefaultLoadControl.Builder()
       .setBufferDurationsMs(
-        if (isLowRamDevice) 20_000 else 25_000, // minBufferMs
-        if (isLowRamDevice) 35_000 else 50_000, // maxBufferMs
-        2_500,                                   // bufferForPlaybackMs (fast start)
-        5_000                                    // bufferForPlaybackAfterRebufferMs (solid anti-stutter cushion)
+        if (isLowRamDevice) 15_000 else 20_000, // minBufferMs
+        if (isLowRamDevice) 30_000 else 45_000, // maxBufferMs
+        1_500,                                   // bufferForPlaybackMs (fast start)
+        3_000                                    // bufferForPlaybackAfterRebufferMs (low-RAM anti-oscillation)
       )
-      .setTargetBufferBytes(if (isLowRamDevice) 16 * 1024 * 1024 else 28 * 1024 * 1024)
+      .setTargetBufferBytes(if (isLowRamDevice) 10 * 1024 * 1024 else 24 * 1024 * 1024)
       .setPrioritizeTimeOverSizeThresholds(false)
-      .setBackBuffer(if (isLowRamDevice) 4_000 else 8_000, false)
+      .setBackBuffer(if (isLowRamDevice) 2_000 else 6_000, false)
       .build()
   }
 
@@ -1268,10 +1274,19 @@ fun NativeTvExoPlayer(
     hasCompletedInitialQualityEffect = true
   }
 
-  // Listen to tracks, actual resolution, and playback errors
-  DisposableEffect(player, videoUrl) {
+  // Listen to tracks, actual resolution, and playback errors — registered ONCE per ExoPlayer instance
+  DisposableEffect(player) {
+    var lastReadySideEffectUrl = ""
     val listener = object : Player.Listener {
+      override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+        val nextUri = mediaItem?.localConfiguration?.uri?.toString().orEmpty()
+        if (nextUri.isNotBlank() && nextUri != lastReadySideEffectUrl) {
+          lastReadySideEffectUrl = ""
+        }
+      }
+
       override fun onTracksChanged(tracks: Tracks) {
+        val curUrl = latestVideoUrl
         val supportedHeights = mutableSetOf<Int>()
         val selectedSupportedHeights = mutableSetOf<Int>()
         val allHeights = mutableSetOf<Int>()
@@ -1295,7 +1310,7 @@ fun NativeTvExoPlayer(
         if (effectiveHeights.isNotEmpty()) {
           val sorted = effectiveHeights.sortedDescending()
           detectedTrackHeights = sorted
-          val isConfirmedChildSingleVariant = isSingleVariantChildPlaylistUrl(videoUrl) && sorted.size == 1
+          val isConfirmedChildSingleVariant = isSingleVariantChildPlaylistUrl(curUrl) && sorted.size == 1
           confirmedSingleVariantTrackHeight = if (isConfirmedChildSingleVariant) sorted.first() else 0
 
           if (pendingAltTrackTargetHeight > 0 && !pendingAltTrackConfirmed) {
@@ -1308,7 +1323,7 @@ fun NativeTvExoPlayer(
               pendingAltTrackConfirmed = true
               AppDiagnosticsLogger.log(
                 "ExoPlayerRecovery",
-                "[ExoPlayerRecovery] attempt=$latestRecoveryAttemptId reason=alt_track_confirmed_tracks server=#$latestActiveServerIndex($latestActiveServerName) host=${extractHostForRecoveryLog(videoUrl)} pos=${pendingAltTrackFailurePosMs}ms track=${confirmedMatch}p"
+                "[ExoPlayerRecovery] attempt=$latestRecoveryAttemptId reason=alt_track_confirmed_tracks server=#$latestActiveServerIndex($latestActiveServerName) host=${extractHostForRecoveryLog(curUrl)} pos=${pendingAltTrackFailurePosMs}ms track=${confirmedMatch}p"
               )
             } else {
               val targetSupportedInTracks = supportedHeights.any { h ->
@@ -1324,7 +1339,7 @@ fun NativeTvExoPlayer(
                 pendingAltTrackTargetHeight = 0
                 AppDiagnosticsLogger.log(
                   "ExoPlayerRecovery",
-                  "[ExoPlayerRecovery] attempt=$latestRecoveryAttemptId reason=alt_track_unconfirmed server=#$latestActiveServerIndex($latestActiveServerName) host=${extractHostForRecoveryLog(videoUrl)} pos=${failPos}ms requested=${targetH}p supported=${supportedHeights.sorted().joinToString(",")}",
+                  "[ExoPlayerRecovery] attempt=$latestRecoveryAttemptId reason=alt_track_unconfirmed server=#$latestActiveServerIndex($latestActiveServerName) host=${extractHostForRecoveryLog(curUrl)} pos=${failPos}ms requested=${targetH}p supported=${supportedHeights.sorted().joinToString(",")}",
                   isError = true
                 )
                 escalateRecoveryOnce(
@@ -1367,7 +1382,7 @@ fun NativeTvExoPlayer(
             "ExoPlayerTracks",
             "Detected real video tracks: ${sorted.joinToString { "${it}p" }}"
           )
-          onQualitiesDetected(options)
+          latestOnQualitiesDetected(options)
           val normalizedPref = resolveEffectiveSessionQualityId(latestSelectedQuality)
           val sig = "$normalizedPref|${sorted.joinToString(",")}"
           if (normalizedPref != TvPreferencesRepository.QUALITY_AUTO && lastTrackOverrideSignature != sig) {
@@ -1387,6 +1402,7 @@ fun NativeTvExoPlayer(
       }
 
       override fun onVideoSizeChanged(videoSize: VideoSize) {
+        val curUrl = latestVideoUrl
         if (videoSize.width > 0 && videoSize.height > 0) {
           currentActiveVideoHeight = videoSize.height
           actualVideoResolution = "${videoSize.height}p"
@@ -1397,7 +1413,7 @@ fun NativeTvExoPlayer(
               pendingAltTrackConfirmed = true
               AppDiagnosticsLogger.log(
                 "ExoPlayerRecovery",
-                "[ExoPlayerRecovery] attempt=$latestRecoveryAttemptId reason=alt_track_confirmed_size server=#$latestActiveServerIndex($latestActiveServerName) host=${extractHostForRecoveryLog(videoUrl)} pos=${pendingAltTrackFailurePosMs}ms track=${videoSize.height}p"
+                "[ExoPlayerRecovery] attempt=$latestRecoveryAttemptId reason=alt_track_confirmed_size server=#$latestActiveServerIndex($latestActiveServerName) host=${extractHostForRecoveryLog(curUrl)} pos=${pendingAltTrackFailurePosMs}ms track=${videoSize.height}p"
               )
             } else if (sourceH > 0 && abs(videoSize.height - sourceH) <= 45) {
               val errCode = pendingAltTrackHttpCode
@@ -1406,7 +1422,7 @@ fun NativeTvExoPlayer(
               pendingAltTrackTargetHeight = 0
               AppDiagnosticsLogger.log(
                 "ExoPlayerRecovery",
-                "[ExoPlayerRecovery] attempt=$latestRecoveryAttemptId reason=alt_track_unconfirmed server=#$latestActiveServerIndex($latestActiveServerName) host=${extractHostForRecoveryLog(videoUrl)} pos=${failPos}ms requested=${targetH}p actual=${videoSize.height}p",
+                "[ExoPlayerRecovery] attempt=$latestRecoveryAttemptId reason=alt_track_unconfirmed server=#$latestActiveServerIndex($latestActiveServerName) host=${extractHostForRecoveryLog(curUrl)} pos=${failPos}ms requested=${targetH}p actual=${videoSize.height}p",
                 isError = true
               )
               escalateRecoveryOnce(
@@ -1440,7 +1456,15 @@ fun NativeTvExoPlayer(
       }
 
       override fun onPlaybackStateChanged(playbackState: Int) {
-        playerPlaybackState = playbackState
+        val curUrl = latestVideoUrl
+        val curTitle = latestTitle
+        val curContentKey = latestContentKey
+        val curSavedResumeMs = latestSavedResumePositionMs
+        val curSavedResumePct = latestSavedResumePercent
+        val curResumeFromTrakt = latestResumeFromTraktSync
+        if (playerPlaybackState != playbackState) {
+          playerPlaybackState = playbackState
+        }
         if (playbackState == Player.STATE_READY) {
           hasReachedReadyOnce = true
           hasReachedReadyForUrl = true
@@ -1449,22 +1473,27 @@ fun NativeTvExoPlayer(
           }
           // Do NOT reset castSameTrackRetryCount here! Buffered frames can briefly trigger STATE_READY
           // during an HTTP 502 stall and cause an infinite same_track attempt=1/3 loop.
-          AppDiagnosticsLogger.clearPlayerError()
           val playingNow = try { player.isPlaying } catch (_: Throwable) { false }
-          isPlayerActivelyPlaying = playingNow
-          isPlayerPaused = !playingNow
-          // Restart the 3s auto-hide countdown whenever a new media item reaches STATE_READY (including auto-next)
-          controllerAutoHideResetNonce += 1
-          AppDiagnosticsLogger.activePlayerMode = "Native ExoPlayer (يعمل بنجاح ✅)"
-          AppDiagnosticsLogger.log("ExoPlayer", "Playback STATE_READY for $videoUrl")
-          AppDiagnosticsLogger.recordBreadcrumb(context, "EXOPLAYER_READY", title.ifBlank { videoUrl })
-          playerViewRef?.post {
-            applyResizeModeToPlayerView(
-              view = playerViewRef,
-              mode = latestActiveResizeMode,
-              fullscreen = latestIsFullscreen,
-              logChange = false
-            )
+          if (isPlayerActivelyPlaying != playingNow) isPlayerActivelyPlaying = playingNow
+          if (isPlayerPaused != !playingNow) isPlayerPaused = !playingNow
+
+          // Deduplicate heavy STATE_READY side-effects per mediaUrl to prevent oscillation storms on TV boxes
+          val isFirstReadyForUrl = curUrl.isNotBlank() && lastReadySideEffectUrl != curUrl
+          if (isFirstReadyForUrl) {
+            lastReadySideEffectUrl = curUrl
+            AppDiagnosticsLogger.clearPlayerError()
+            controllerAutoHideResetNonce += 1
+            AppDiagnosticsLogger.activePlayerMode = "Native ExoPlayer (يعمل بنجاح ✅)"
+            AppDiagnosticsLogger.log("ExoPlayer", "Playback STATE_READY for $curUrl")
+            AppDiagnosticsLogger.recordBreadcrumb(context, "EXOPLAYER_READY", curTitle.ifBlank { curUrl })
+            playerViewRef?.post {
+              applyResizeModeToPlayerView(
+                view = playerViewRef,
+                mode = latestActiveResizeMode,
+                fullscreen = latestIsFullscreen,
+                logChange = false
+              )
+            }
           }
           // Ignore saved resume positions that are >= 85% of the episode's real duration
           if (effectiveResumePositionMs > 15_000L && activeRecoverySeekMs <= 0L) {
@@ -1472,7 +1501,7 @@ fun NativeTvExoPlayer(
             if (durNow > 30_000L && effectiveResumePositionMs >= (durNow * 0.85).toLong()) {
               AppDiagnosticsLogger.log(
                 "Resume",
-                "Ignoring stale saved resume ${effectiveResumePositionMs}ms (>=85% of dur=${durNow}ms) for $contentKey"
+                "Ignoring stale saved resume ${effectiveResumePositionMs}ms (>=85% of dur=${durNow}ms) for $curContentKey"
               )
               effectiveResumePositionMs = 0L
               pendingResumeSeekMs = 0L
@@ -1482,15 +1511,15 @@ fun NativeTvExoPlayer(
           // Resolve exact millisecond position when resuming from Trakt cross-device percentage
           if (activeRecoverySeekMs <= 0L &&
               !hasHandledPercentResume &&
-              contentKey.isNotBlank() &&
-              savedResumePercent in 1.0f..94.9f
+              curContentKey.isNotBlank() &&
+              curSavedResumePct in 1.0f..94.9f
           ) {
             val dur = try { player.duration.coerceAtLeast(0L) } catch (_: Throwable) { 0L }
             if (dur > 30_000L) {
-              val exactFromPctMs = (dur * (savedResumePercent / 100.0)).toLong()
+              val exactFromPctMs = (dur * (curSavedResumePct / 100.0)).toLong()
               if (exactFromPctMs > 15_000L && exactFromPctMs < (dur * 0.95).toLong()) {
                 hasHandledPercentResume = true
-                if (resumeFromTraktSync || effectiveResumePositionMs <= 15_000L) {
+                if (curResumeFromTrakt || effectiveResumePositionMs <= 15_000L) {
                   effectiveResumePositionMs = exactFromPctMs
                   if (!showResumePrompt && lastKnownGoodPositionMs < 15_000L && pendingResumeSeekMs <= 0L) {
                     try {
@@ -1518,7 +1547,7 @@ fun NativeTvExoPlayer(
             player.playWhenReady = !latestExternalPause
             AppDiagnosticsLogger.log(
               "ExoPlayerRecovery",
-              "[ExoPlayerRecovery] attempt=$latestRecoveryAttemptId reason=state_ready_resume server=#$latestActiveServerIndex($latestActiveServerName) host=${extractHostForRecoveryLog(videoUrl)} pos=${targetRecoveryMs}ms (playerPos=${currentPosNow}ms, savedResume=${savedResumePositionMs}ms ignored)"
+              "[ExoPlayerRecovery] attempt=$latestRecoveryAttemptId reason=state_ready_resume server=#$latestActiveServerIndex($latestActiveServerName) host=${extractHostForRecoveryLog(curUrl)} pos=${targetRecoveryMs}ms (playerPos=${currentPosNow}ms, savedResume=${curSavedResumeMs}ms ignored)"
             )
           } else if (pendingResumeSeekMs > 0L) {
             val targetMs = pendingResumeSeekMs
@@ -1616,8 +1645,10 @@ fun NativeTvExoPlayer(
       }
 
       override fun onPlayerError(error: PlaybackException) {
+        val curUrl = latestVideoUrl
         val cause = error.cause
         val causeMsg = (cause?.message ?: error.message ?: "").lowercase()
+        val isIoUnspecified = error.errorCode == PlaybackException.ERROR_CODE_IO_UNSPECIFIED
         val isUnexpectedEof = causeMsg.contains("unexpected end of stream") ||
             causeMsg.contains("eof") ||
             error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED ||
@@ -1646,11 +1677,11 @@ fun NativeTvExoPlayer(
         val isCdnHttpError = httpStatusCode in setOf(502, 503, 504, 403)
         val isTransientCastMidStreamError = latestIsCastPlaybackMode &&
           (hasReachedReadyOnce || failurePosMs > 0L) &&
-          (httpStatusCode in setOf(502, 503, 504) || error.errorCode == PlaybackException.ERROR_CODE_TIMEOUT)
+          (httpStatusCode in setOf(502, 503, 504) || error.errorCode == PlaybackException.ERROR_CODE_TIMEOUT || isIoUnspecified)
 
         AppDiagnosticsLogger.log(
           "ExoPlayerError",
-          "Attempt $retryAttempt failed ($httpCode, eof=$isUnexpectedEof, pos=${failurePosMs}ms, cast=$latestIsCastPlaybackMode): ${cause?.message ?: error.message} | URL=$videoUrl",
+          "Attempt $retryAttempt failed ($httpCode, eof=$isUnexpectedEof, ioUnspecified=$isIoUnspecified, pos=${failurePosMs}ms, cast=$latestIsCastPlaybackMode): ${cause?.message ?: error.message} | URL=$curUrl",
           isError = true
         )
         AppDiagnosticsLogger.recordBreadcrumb(context, "EXOPLAYER_ERR", "$httpCode attempt=$retryAttempt")
@@ -1670,7 +1701,7 @@ fun NativeTvExoPlayer(
           lastKnownGoodPositionMs = failurePosMs
           AppDiagnosticsLogger.log(
             "CastRecovery",
-            "[CastRetry] same_track attempt=$castSameTrackRetryCount/2 backoff=${backoffMs}ms http=$httpCode pos=${failurePosMs}ms host=${extractHostForRecoveryLog(videoUrl)}"
+            "[CastRetry] same_track attempt=$castSameTrackRetryCount/2 backoff=${backoffMs}ms http=$httpCode pos=${failurePosMs}ms host=${extractHostForRecoveryLog(curUrl)}"
           )
           retryAttempt += 1
           return
@@ -1684,12 +1715,17 @@ fun NativeTvExoPlayer(
           isHttp429 && failurePosMs == 0L -> 0
           isCdnHttpError && latestRecoveryAttemptId > 0L -> 0 // recovery load already failed after policy retry; escalate immediately
           isCdnHttpError -> 1 // attempt 0 -> at most 1 quick retry -> immediate recovery
+          isIoUnspecified && latestRecoveryAttemptId > 0L -> 0
+          isIoUnspecified -> 1 // 1 clean retry with evicted pool & fresh headers -> escalate to re-resolve/next server
           latestRecoveryAttemptId > 0L -> 0 // bounded recovery load: escalate instead of stalling on retries
           isUnexpectedEof -> 4
           isSurfaceOrDecoderFailure -> 3
           else -> 1
         }
         if (retryAttempt < maxRetries) {
+          if (isIoUnspecified) {
+            pendingRetryBackoffMs = 1_000L
+          }
           if (isSurfaceOrDecoderFailure) {
             try {
               player.stop()
@@ -1754,7 +1790,7 @@ fun NativeTvExoPlayer(
               recoveryForcedHeight = null
               AppDiagnosticsLogger.log(
                 "ExoPlayerRecovery",
-                "[ExoPlayerRecovery] attempt=$latestRecoveryAttemptId reason=http_${httpStatusCode}_fast_failover_same_pos server=#$latestActiveServerIndex($latestActiveServerName) host=${extractHostForRecoveryLog(videoUrl)} pos=${failurePosMs}ms failedTracks=${failedTrackHeightsAtSamePos.sorted().joinToString(",")}",
+                "[ExoPlayerRecovery] attempt=$latestRecoveryAttemptId reason=http_${httpStatusCode}_fast_failover_same_pos server=#$latestActiveServerIndex($latestActiveServerName) host=${extractHostForRecoveryLog(curUrl)} pos=${failurePosMs}ms failedTracks=${failedTrackHeightsAtSamePos.sorted().joinToString(",")}",
                 isError = true
               )
               escalateRecoveryOnce(
@@ -1789,7 +1825,7 @@ fun NativeTvExoPlayer(
             lastKnownGoodPositionMs = failurePosMs
             AppDiagnosticsLogger.log(
               "ExoPlayerRecovery",
-              "[ExoPlayerRecovery] attempt=$latestRecoveryAttemptId reason=http_${httpStatusCode}_try_alt_track server=#$latestActiveServerIndex($latestActiveServerName) host=${extractHostForRecoveryLog(videoUrl)} pos=${failurePosMs}ms from=${failingHeight}p to=${alternateHeight}p"
+              "[ExoPlayerRecovery] attempt=$latestRecoveryAttemptId reason=http_${httpStatusCode}_try_alt_track server=#$latestActiveServerIndex($latestActiveServerName) host=${extractHostForRecoveryLog(curUrl)} pos=${failurePosMs}ms from=${failingHeight}p to=${alternateHeight}p"
             )
             sessionExplicitQualityId = alternateHeight.toString()
             hasReloadedForExplicitQuality = true
@@ -1814,7 +1850,7 @@ fun NativeTvExoPlayer(
             recoveryForcedHeight = null
             AppDiagnosticsLogger.log(
               "ExoPlayerRecovery",
-              "[ExoPlayerRecovery] attempt=$latestRecoveryAttemptId reason=http_${httpStatusCode}_no_live_alt server=#$latestActiveServerIndex($latestActiveServerName) host=${extractHostForRecoveryLog(videoUrl)} pos=${failurePosMs}ms liveTracks=${liveSupportedHeights.sorted().joinToString(",")}",
+              "[ExoPlayerRecovery] attempt=$latestRecoveryAttemptId reason=http_${httpStatusCode}_no_live_alt server=#$latestActiveServerIndex($latestActiveServerName) host=${extractHostForRecoveryLog(curUrl)} pos=${failurePosMs}ms liveTracks=${liveSupportedHeights.sorted().joinToString(",")}",
               isError = true
             )
             escalateRecoveryOnce(
@@ -1827,12 +1863,23 @@ fun NativeTvExoPlayer(
           pendingAltTrackTargetHeight = 0
           AppDiagnosticsLogger.log(
             "ExoPlayerRecovery",
-            "[ExoPlayerRecovery] attempt=$latestRecoveryAttemptId reason=recovery_error_${error.errorCodeName.lowercase()} server=#$latestActiveServerIndex($latestActiveServerName) host=${extractHostForRecoveryLog(videoUrl)} pos=${failurePosMs}ms",
+            "[ExoPlayerRecovery] attempt=$latestRecoveryAttemptId reason=recovery_error_${error.errorCodeName.lowercase()} server=#$latestActiveServerIndex($latestActiveServerName) host=${extractHostForRecoveryLog(curUrl)} pos=${failurePosMs}ms",
             isError = true
           )
           escalateRecoveryOnce(
             httpStatusCode = httpStatusCode,
             reason = "recovery_error_${error.errorCodeName.lowercase()}",
+            failurePosMs = failurePosMs
+          )
+        } else if (isIoUnspecified) {
+          AppDiagnosticsLogger.log(
+            "ExoPlayerRecovery",
+            "[ExoPlayerRecovery] attempt=$latestRecoveryAttemptId reason=io_unspecified_escalate server=#$latestActiveServerIndex($latestActiveServerName) host=${extractHostForRecoveryLog(curUrl)} pos=${failurePosMs}ms",
+            isError = true
+          )
+          escalateRecoveryOnce(
+            httpStatusCode = httpStatusCode,
+            reason = "io_unspecified",
             failurePosMs = failurePosMs
           )
         } else if (latestIsCastPlaybackMode) {

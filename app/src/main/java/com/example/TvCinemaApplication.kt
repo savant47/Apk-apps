@@ -295,7 +295,12 @@ class TvCinemaApplication : Application(), ImageLoaderFactory {
           stage = "TRIM_MEMORY",
           detail = "level=$level availMemMB=$availMb"
         )
-        coil.Coil.imageLoader(this).memoryCache?.clear()
+        val appCtx = applicationContext
+        Thread({
+          try {
+            coil.Coil.imageLoader(appCtx).memoryCache?.clear()
+          } catch (_: Throwable) {}
+        }, "coil-trim").start()
         AppRuntimeMemoryGuard.notifyMemoryPressure(level)
       }
     } catch (_: Throwable) {}
@@ -309,7 +314,12 @@ class TvCinemaApplication : Application(), ImageLoaderFactory {
         stage = "LOW_MEMORY",
         detail = "System triggered onLowMemory() — clearing Coil cache & inactive WebViews"
       )
-      coil.Coil.imageLoader(this).memoryCache?.clear()
+      val appCtx = applicationContext
+      Thread({
+        try {
+          coil.Coil.imageLoader(appCtx).memoryCache?.clear()
+        } catch (_: Throwable) {}
+      }, "coil-low-mem").start()
       AppRuntimeMemoryGuard.notifyMemoryPressure(TRIM_MEMORY_RUNNING_CRITICAL)
     } catch (_: Throwable) {}
   }
