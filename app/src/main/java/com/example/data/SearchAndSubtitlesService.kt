@@ -555,7 +555,9 @@ class SearchAndSubtitlesService {
   suspend fun searchSinglePortal(
     portal: StreamingPortal,
     query: String,
-    mediaType: String? = null
+    mediaType: String? = null,
+    targetSeason: Int = 0,
+    targetEpisode: Int = 0
   ): List<SearchResultItem> = withContext(Dispatchers.IO) {
     val cleanQuery = query.trim()
     if (cleanQuery.isBlank()) return@withContext emptyList()
@@ -563,15 +565,131 @@ class SearchAndSubtitlesService {
     ensureActive()
     when (portal) {
       StreamingPortal.TOP_CINEMA -> {
-        try { searchTopCinema(cleanQuery, normalizedMediaType) } catch (_: Exception) { emptyList() }
+        try {
+          if (targetSeason > 0 && !normalizedMediaType.equals("movie", ignoreCase = true)) {
+            val targetedQueries = ArabicSeasonSearchHelper.buildTargetedSeasonQueries(cleanQuery, targetSeason)
+            coroutineScope {
+              val primaryDef = async(Dispatchers.IO) { searchTopCinema(cleanQuery, normalizedMediaType) }
+              val targetedDefs = targetedQueries.map { tq ->
+                async(Dispatchers.IO) {
+                  try { searchTopCinema(tq, normalizedMediaType) } catch (_: Exception) { emptyList() }
+                }
+              }
+              val primaryItems = primaryDef.await()
+              val targetedItems = targetedDefs.flatMap { it.await() }
+              val merged = ArabicSeasonSearchHelper.mergeRankAndDedupe(
+                primaryItems = primaryItems,
+                targetedItems = targetedItems,
+                targetSeason = targetSeason,
+                targetEpisode = targetEpisode
+              )
+              AppDiagnosticsLogger.log(
+                "Search",
+                "[TOP_CINEMA_SEASON_BOOST] query='$cleanQuery' S${targetSeason}E${targetEpisode} targeted=${targetedQueries.size} primary=${primaryItems.size} extra=${targetedItems.size} merged=${merged.size} top='${merged.firstOrNull()?.title ?: "none"}'"
+              )
+              merged
+            }
+          } else {
+            searchTopCinema(cleanQuery, normalizedMediaType)
+          }
+        } catch (_: Exception) { emptyList() }
       }
       StreamingPortal.AKWAM -> {
-        try { searchAkwam(cleanQuery, normalizedMediaType) { !isActive } } catch (_: Exception) { emptyList() }
+        try {
+          if (targetSeason > 0 && !normalizedMediaType.equals("movie", ignoreCase = true)) {
+            val targetedQueries = ArabicSeasonSearchHelper.buildTargetedSeasonQueries(cleanQuery, targetSeason)
+            coroutineScope {
+              val primaryDef = async(Dispatchers.IO) {
+                searchAkwam(cleanQuery, normalizedMediaType) { !isActive }
+              }
+              val targetedDefs = targetedQueries.map { tq ->
+                async(Dispatchers.IO) {
+                  try { searchAkwam(tq, normalizedMediaType) { !isActive } } catch (_: Exception) { emptyList() }
+                }
+              }
+              val primaryItems = primaryDef.await()
+              val targetedItems = targetedDefs.flatMap { it.await() }
+              val merged = ArabicSeasonSearchHelper.mergeRankAndDedupe(
+                primaryItems = primaryItems,
+                targetedItems = targetedItems,
+                targetSeason = targetSeason,
+                targetEpisode = targetEpisode
+              )
+              AppDiagnosticsLogger.log(
+                "Search",
+                "[AKWAM_SEASON_BOOST] query='$cleanQuery' S${targetSeason}E${targetEpisode} targeted=${targetedQueries.size} primary=${primaryItems.size} extra=${targetedItems.size} merged=${merged.size} top='${merged.firstOrNull()?.title ?: "none"}'"
+              )
+              merged
+            }
+          } else {
+            searchAkwam(cleanQuery, normalizedMediaType) { !isActive }
+          }
+        } catch (_: Exception) { emptyList() }
       }
       StreamingPortal.WATCH_SERIES -> {
         try { searchWatchSeries(cleanQuery, normalizedMediaType) } catch (_: Exception) { emptyList() }
       }
       StreamingPortal.LAROZA, StreamingPortal.PORTAL_5 -> emptyList()
+    }
+  }
+
+  /**
+   * Loads the next pagination page for TopCinema or Akwam in the "عرض الكل" (Show All) view.
+   * Leaves WatchSeries / BingeAPI completely untouched.
+   */
+  suspend fun searchPortalNextPage(
+    portal: StreamingPortal,
+    query: String,
+    page: Int,
+    mediaType: String? = null,
+    targetSeason: Int = 0,
+    targetEpisode: Int = 0
+  ): SearchPageResult = withContext(Dispatchers.IO) {
+    val cleanQuery = query.trim()
+    if (cleanQuery.isBlank() || page < 2) {
+      return@withContext SearchPageResult(emptyList(), hasNextPage = false)
+    }
+    val normalizedMediaType = mediaType?.trim()?.lowercase()?.ifBlank { null }
+    when (portal) {
+      StreamingPortal.TOP_CINEMA -> {
+        val pageRes = try {
+          searchTopCinemaPage(cleanQuery, normalizedMediaType, page)
+        } catch (_: Exception) {
+          SearchPageResult(emptyList(), hasNextPage = false)
+        }
+        if (targetSeason > 0 && !normalizedMediaType.equals("movie", ignoreCase = true) && pageRes.items.isNotEmpty()) {
+          pageRes.copy(
+            items = ArabicSeasonSearchHelper.mergeRankAndDedupe(
+              primaryItems = pageRes.items,
+              targetedItems = emptyList(),
+              targetSeason = targetSeason,
+              targetEpisode = targetEpisode
+            )
+          )
+        } else {
+          pageRes
+        }
+      }
+      StreamingPortal.AKWAM -> {
+        val pageRes = try {
+          searchAkwamSinglePage(cleanQuery, normalizedMediaType, page) { !isActive }
+        } catch (_: Exception) {
+          SearchPageResult(emptyList(), hasNextPage = false)
+        }
+        if (targetSeason > 0 && !normalizedMediaType.equals("movie", ignoreCase = true) && pageRes.items.isNotEmpty()) {
+          pageRes.copy(
+            items = ArabicSeasonSearchHelper.mergeRankAndDedupe(
+              primaryItems = pageRes.items,
+              targetedItems = emptyList(),
+              targetSeason = targetSeason,
+              targetEpisode = targetEpisode
+            )
+          )
+        } else {
+          pageRes
+        }
+      }
+      else -> SearchPageResult(emptyList(), hasNextPage = false)
     }
   }
 
@@ -638,6 +756,8 @@ class SearchAndSubtitlesService {
   suspend fun searchAllPortalsProgressive(
     query: String,
     mediaType: String? = null,
+    targetSeason: Int = 0,
+    targetEpisode: Int = 0,
     onPortalCompleted: suspend (StreamingPortal, List<SearchResultItem>) -> Unit
   ): Map<StreamingPortal, List<SearchResultItem>> = coroutineScope {
     val cleanQuery = query.trim()
@@ -650,7 +770,13 @@ class SearchAndSubtitlesService {
 
     val jobs = activePortals.map { portal ->
       launch(Dispatchers.IO) {
-        val items = searchSinglePortal(portal, cleanQuery, normalizedMediaType)
+        val items = searchSinglePortal(
+          portal = portal,
+          query = cleanQuery,
+          mediaType = normalizedMediaType,
+          targetSeason = targetSeason,
+          targetEpisode = targetEpisode
+        )
         resultStore[portal] = items
         onPortalCompleted(portal, items)
       }
@@ -810,84 +936,117 @@ class SearchAndSubtitlesService {
     )
   }
 
-  private suspend fun searchTopCinema(query: String, mediaType: String? = null): List<SearchResultItem> = withContext(Dispatchers.IO) {
-    val results = mutableListOf<SearchResultItem>()
+  private suspend fun searchTopCinema(query: String, mediaType: String? = null): List<SearchResultItem> =
+    searchTopCinemaPage(query, mediaType, page = 1).items
+
+  private suspend fun searchTopCinemaPage(
+    query: String,
+    mediaType: String? = null,
+    page: Int = 1
+  ): SearchPageResult = withContext(Dispatchers.IO) {
     val encoded = URLEncoder.encode(query, "UTF-8")
     val baseHome = StreamingPortal.TOP_CINEMA.homeUrl.substringBefore("/home").trimEnd('/').ifBlank { "https://topcineema.co" }
-    val url = "$baseHome/search/?query=$encoded&type=all"
+    val urlsToTry = if (page <= 1) {
+      listOf("$baseHome/search/?query=$encoded&type=all")
+    } else {
+      listOf(
+        "$baseHome/search/?query=$encoded&type=all&page=$page",
+        "$baseHome/page/$page/?s=$encoded&type=all",
+        "$baseHome/search/page/$page/?query=$encoded&type=all"
+      )
+    }
 
-    try {
-      val request = Request.Builder()
-        .url(url)
-        .header("User-Agent", desktopUserAgent)
-        .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
-        .header("Accept-Language", "ar,en-US;q=0.7,en;q=0.3")
-        .build()
+    var results = mutableListOf<SearchResultItem>()
+    var hasNextPage = false
 
-      val (html, resolvedUrl) = httpClient.newCall(request).execute().use { resp ->
-        (resp.body?.string() ?: "") to resp.request.url.toString()
-      }
-      if (html.isBlank()) return@withContext emptyList()
+    for (url in urlsToTry) {
+      val pageResults = mutableListOf<SearchResultItem>()
+      var detectedNext = false
+      try {
+        val request = Request.Builder()
+          .url(url)
+          .header("User-Agent", desktopUserAgent)
+          .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+          .header("Accept-Language", "ar,en-US;q=0.7,en;q=0.3")
+          .build()
 
-      val doc = Jsoup.parse(html, resolvedUrl)
-      val liveOrigin = extractOrigin(resolvedUrl, baseHome)
-      val seenUrls = mutableSetOf<String>()
-      val candidates = doc.select("div.Small--Box, article, a.recent--block")
-
-      for (el in candidates) {
-        if (results.size >= 24) break
-        val anchor = if (el.tagName().equals("a", ignoreCase = true)) el else el.selectFirst("a[href]") ?: continue
-        val rawLink = anchor.attr("href").trim()
-        if (rawLink.isBlank() || rawLink.startsWith("#") || rawLink.startsWith("javascript:")) continue
-        if (rawLink.contains("/recent/") || rawLink.contains("/category/") || rawLink.contains("/tag/") || rawLink.contains("/page/")) continue
-
-        val rawTitle = cleanHtmlEntities(
-          anchor.attr("title").trim()
-            .ifBlank { el.selectFirst("h3, h2, .title, .Title")?.text()?.trim().orEmpty() }
-            .ifBlank { anchor.text().replace(whitespaceRegex, " ").trim() }
-        )
-        if (rawTitle.isBlank()) continue
-
-        val absoluteLink = resolveRelativeUrl(liveOrigin, rawLink)
-        if (!seenUrls.add(absoluteLink)) continue
-
-        val imgEl = el.selectFirst("img[data-src], img[src]")
-        val rawPoster = imgEl?.attr("data-src")?.trim().orEmpty().ifBlank { imgEl?.attr("src")?.trim().orEmpty() }
-        val absolutePoster = if (rawPoster.isNotBlank()) {
-          resolveRelativeUrl(liveOrigin, rawPoster)
-        } else {
-          "https://images.unsplash.com/photo-1517604931442-7e0c8ed2963c?w=400&q=80"
+        val (html, resolvedUrl) = httpClient.newCall(request).execute().use { resp ->
+          (resp.body?.string() ?: "") to resp.request.url.toString()
         }
+        if (html.isBlank()) continue
 
-        val decodedLink = try { java.net.URLDecoder.decode(absoluteLink, "UTF-8") } catch (_: Exception) { absoluteLink }
-        val isSeries = rawTitle.contains("مسلسل", ignoreCase = true) ||
-          rawTitle.contains("حلقة", ignoreCase = true) ||
-          rawTitle.contains("الموسم", ignoreCase = true) ||
-          decodedLink.contains("/series/", ignoreCase = true) ||
-          decodedLink.contains("مسلسل")
-        val isSeriesOverview = decodedLink.contains("/series/", ignoreCase = true) ||
-          (isSeries && !rawTitle.contains("حلقة") && !rawTitle.contains("الحلقة") && !rawTitle.contains("الحلقه") && !decodedLink.contains("الحلقة") && !decodedLink.contains("حلقة"))
+        val doc = Jsoup.parse(html, resolvedUrl)
+        val liveOrigin = extractOrigin(resolvedUrl, baseHome)
+        val seenUrls = mutableSetOf<String>()
+        val candidates = doc.select("div.Small--Box, article, a.recent--block")
 
-        val cleanBase = absoluteLink.trimEnd('/')
-        val watchUrl = if (!cleanBase.endsWith("/watch") && !isSeriesOverview) "$cleanBase/watch/" else "$cleanBase/"
+        // Detect real pagination links from TopCinema HTML (next page arrow or page=N+1 link)
+        val nextNum = page + 1
+        detectedNext = doc.select("a.next.page-numbers, a.next, a[rel='next'], li.next a").isNotEmpty() ||
+          doc.select(".pagination a[href], .paginate a[href], .nav-links a[href]").any { a ->
+            val href = a.attr("href")
+            href.contains("page=$nextNum") || href.contains("/page/$nextNum/")
+          }
 
-        results.add(
-          SearchResultItem(
-            id = UUID.randomUUID().toString(),
-            title = rawTitle,
-            url = watchUrl,
-            portal = StreamingPortal.TOP_CINEMA,
-            posterUrl = absolutePoster,
-            type = if (isSeries) "مسلسل (توب سينما)" else "فيلم (توب سينما)",
-            quality = if (rawTitle.contains("1080", ignoreCase = true)) "1080p Web-DL" else "HD 720p",
-            year = Regex("(19|20)[0-9]{2}").find(rawTitle)?.value ?: "2025",
-            rating = ""
+        for (el in candidates) {
+          val anchor = if (el.tagName().equals("a", ignoreCase = true)) el else el.selectFirst("a[href]") ?: continue
+          val rawLink = anchor.attr("href").trim()
+          if (rawLink.isBlank() || rawLink.startsWith("#") || rawLink.startsWith("javascript:")) continue
+          if (rawLink.contains("/recent/") || rawLink.contains("/category/") || rawLink.contains("/tag/") || rawLink.contains("/page/")) continue
+
+          val rawTitle = cleanHtmlEntities(
+            anchor.attr("title").trim()
+              .ifBlank { el.selectFirst("h3, h2, .title, .Title")?.text()?.trim().orEmpty() }
+              .ifBlank { anchor.text().replace(whitespaceRegex, " ").trim() }
           )
-        )
-      }
-    } catch (_: Exception) {}
+          if (rawTitle.isBlank()) continue
 
-    when {
+          val absoluteLink = resolveRelativeUrl(liveOrigin, rawLink)
+          if (!seenUrls.add(absoluteLink)) continue
+
+          val imgEl = el.selectFirst("img[data-src], img[src]")
+          val rawPoster = imgEl?.attr("data-src")?.trim().orEmpty().ifBlank { imgEl?.attr("src")?.trim().orEmpty() }
+          val absolutePoster = if (rawPoster.isNotBlank()) {
+            resolveRelativeUrl(liveOrigin, rawPoster)
+          } else {
+            "https://images.unsplash.com/photo-1517604931442-7e0c8ed2963c?w=400&q=80"
+          }
+
+          val decodedLink = try { java.net.URLDecoder.decode(absoluteLink, "UTF-8") } catch (_: Exception) { absoluteLink }
+          val isSeries = rawTitle.contains("مسلسل", ignoreCase = true) ||
+            rawTitle.contains("حلقة", ignoreCase = true) ||
+            rawTitle.contains("الموسم", ignoreCase = true) ||
+            decodedLink.contains("/series/", ignoreCase = true) ||
+            decodedLink.contains("مسلسل")
+          val isSeriesOverview = decodedLink.contains("/series/", ignoreCase = true) ||
+            (isSeries && !rawTitle.contains("حلقة") && !rawTitle.contains("الحلقة") && !rawTitle.contains("الحلقه") && !decodedLink.contains("الحلقة") && !decodedLink.contains("حلقة"))
+
+          val cleanBase = absoluteLink.trimEnd('/')
+          val watchUrl = if (!cleanBase.endsWith("/watch") && !isSeriesOverview) "$cleanBase/watch/" else "$cleanBase/"
+
+          pageResults.add(
+            SearchResultItem(
+              id = UUID.randomUUID().toString(),
+              title = rawTitle,
+              url = watchUrl,
+              portal = StreamingPortal.TOP_CINEMA,
+              posterUrl = absolutePoster,
+              type = if (isSeries) "مسلسل (توب سينما)" else "فيلم (توب سينما)",
+              quality = if (rawTitle.contains("1080", ignoreCase = true)) "1080p Web-DL" else "HD 720p",
+              year = Regex("(19|20)[0-9]{2}").find(rawTitle)?.value ?: "2025",
+              rating = ""
+            )
+          )
+        }
+        if (pageResults.isNotEmpty()) {
+          results = pageResults
+          hasNextPage = detectedNext || pageResults.size >= 18
+          break
+        }
+      } catch (_: Exception) {}
+    }
+
+    val filtered = when {
       mediaType.equals("movie", ignoreCase = true) -> {
         val movieOnly = results.filter { !it.type.contains("مسلسل") && !it.url.contains("/series/", ignoreCase = true) }
         if (movieOnly.isNotEmpty()) movieOnly else results
@@ -899,6 +1058,7 @@ class SearchAndSubtitlesService {
       }
       else -> results.sortedByDescending { it.url.contains("/series/", ignoreCase = true) }
     }
+    SearchPageResult(items = filtered, hasNextPage = hasNextPage)
   }
 
   private suspend fun searchWatchSeries(query: String, mediaType: String? = null): List<SearchResultItem> = withContext(Dispatchers.IO) {
@@ -1389,6 +1549,93 @@ class SearchAndSubtitlesService {
       AppDiagnosticsLogger.log("Akwam", "Search '$cleanQuery' returned 0 matches (verified 0 div.entry-box)")
     }
     return sortedResults
+  }
+
+  private fun searchAkwamSinglePage(
+    query: String,
+    mediaType: String? = null,
+    page: Int = 2,
+    shouldStop: () -> Boolean = { false }
+  ): SearchPageResult {
+    val cleanQuery = stripEpisodeAndSeasonSuffix(query).ifBlank { query.trim() }
+    if (cleanQuery.isBlank() || shouldStop()) return SearchPageResult(emptyList(), hasNextPage = false)
+    val encoded = URLEncoder.encode(cleanQuery, "UTF-8")
+    val base = akwamBaseUrl()
+    val sections = when (mediaType?.trim()?.lowercase()) {
+      "movie" -> listOf("movie")
+      "tv", "series" -> listOf("series")
+      else -> listOf("movie", "series")
+    }
+    val seenUrls = mutableSetOf<String>()
+    val items = mutableListOf<SearchResultItem>()
+    var anyNextPage = false
+
+    for (section in sections) {
+      if (shouldStop() || Thread.currentThread().isInterrupted) break
+      val pageUrl = "$base/search?q=$encoded&section=$section&page=$page"
+      try {
+        val (code, html, finalUrl) = executeAkwamGet(pageUrl, "$base/")
+        if (code !in 200..299 || html.isBlank() || isCloudflareOrBlockedHtml(code, html)) continue
+        val doc = Jsoup.parse(html, finalUrl)
+        val entryBoxes = doc.select("div.entry-box")
+        if (entryBoxes.isEmpty()) continue
+        val nextNum = page + 1
+        val sectionHasNext = doc.select("a[rel='next'], li.next a").isNotEmpty() ||
+          doc.select(".pagination a[href], ul.pagination a[href]").any { a ->
+            a.attr("href").contains("page=$nextNum")
+          } ||
+          entryBoxes.size >= 18
+        if (sectionHasNext) anyNextPage = true
+
+        for (el in entryBoxes) {
+          val titleAnchor = el.selectFirst("h3.entry-title > a") ?: el.selectFirst("h3.entry-title a")
+          val linkEl = titleAnchor
+            ?: el.selectFirst("a[href*='/series/'], a[href*='/movie/'], a[href*='/episode/'], a[href*='/shows/'], a[href*='/show/'], a.box")
+            ?: el.selectFirst("a[href]")
+            ?: continue
+          val href = linkEl.absUrl("href").ifBlank { resolveRelativeUrl(finalUrl, linkEl.attr("href")) }.trim()
+          if (href.isBlank() || !href.startsWith("http") || !seenUrls.add(href)) continue
+          val rawTitle = cleanHtmlEntities(
+            titleAnchor?.text()?.trim()?.takeIf { it.isNotBlank() }
+              ?: el.selectFirst("h3.entry-title, .entry-title, .title, h2, h3")?.text()?.trim()?.takeIf { it.isNotBlank() }
+              ?: linkEl.attr("title").trim().takeIf { it.isNotBlank() }
+              ?: el.selectFirst("img")?.attr("alt")?.trim().orEmpty()
+          )
+          if (rawTitle.isBlank() || rawTitle.length < 2) continue
+          val imgEl = el.selectFirst("img")
+          val rawPoster = imgEl?.attr("data-src")?.ifBlank { null }
+            ?: imgEl?.attr("data-lazy-src")?.ifBlank { null }
+            ?: imgEl?.attr("src").orEmpty()
+          val posterUrl = when {
+            rawPoster.startsWith("http") -> rawPoster
+            rawPoster.startsWith("//") -> "https:$rawPoster"
+            rawPoster.startsWith("/") -> resolveRelativeUrl(finalUrl, rawPoster)
+            else -> ""
+          }
+          val qualityBadge = el.selectFirst(".label.quality, .quality, span.badge-quality")?.text()?.trim()
+            ?.takeIf { it.isNotBlank() } ?: "FHD • 720p"
+          val ratingBadge = el.selectFirst(".label.rating, .rating")?.text()?.trim().orEmpty()
+          val yearMatch = Regex("\\b(19\\d{2}|20\\d{2})\\b").find("${el.text()} $rawTitle")?.value ?: "2025"
+          val isSeries = href.contains("/series/") || href.contains("/episode/") || href.contains("/shows/") ||
+            href.contains("/show/") || rawTitle.contains("مسلسل")
+          items.add(
+            SearchResultItem(
+              id = "ak_p${page}_${seenUrls.size}_${href.hashCode()}",
+              title = rawTitle,
+              url = href,
+              portal = StreamingPortal.AKWAM,
+              posterUrl = posterUrl,
+              type = if (isSeries) "مسلسل • أكوام" else "فيلم • أكوام",
+              quality = qualityBadge,
+              year = yearMatch,
+              rating = ratingBadge
+            )
+          )
+        }
+      } catch (_: Exception) {}
+    }
+
+    return SearchPageResult(items = items, hasNextPage = anyNextPage && items.isNotEmpty())
   }
 
   private fun parseAkwamEpisodeNumber(text: String, url: String): Int? {

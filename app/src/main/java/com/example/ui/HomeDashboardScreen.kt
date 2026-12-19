@@ -595,6 +595,8 @@ fun MovieSearchScreen(
   ) -> Unit,
   onCloseSearch: () -> Unit,
   pendingTargetLabel: String? = null,
+  targetSeason: Int = 0,
+  targetEpisode: Int = 0,
   modifier: Modifier = Modifier
 ) {
   var showAllPortal by remember { mutableStateOf<StreamingPortal?>(null) }
@@ -628,6 +630,9 @@ fun MovieSearchScreen(
   var hasSearched by remember { mutableStateOf(false) }
   var portalResultsMap by remember { mutableStateOf<Map<StreamingPortal, List<SearchResultItem>>>(emptyMap()) }
   var searchingPortals by remember { mutableStateOf<Set<StreamingPortal>>(emptySet()) }
+  var portalNextPageMap by remember { mutableStateOf<Map<StreamingPortal, Int>>(emptyMap()) }
+  var portalHasMoreMap by remember { mutableStateOf<Map<StreamingPortal, Boolean>>(emptyMap()) }
+  var portalLoadingMoreSet by remember { mutableStateOf<Set<StreamingPortal>>(emptySet()) }
   var spellingSuggestion by remember { mutableStateOf<String?>(null) }
 
   var activeSearchJob by remember { mutableStateOf<Job?>(null) }
@@ -753,20 +758,34 @@ fun MovieSearchScreen(
     val usedProviders = SearchAndSubtitlesService.resolveSearchPortals(normalizedType)
     searchingPortals = usedProviders.toSet()
     portalResultsMap = emptyMap()
+    portalNextPageMap = emptyMap()
+    portalHasMoreMap = emptyMap()
+    portalLoadingMoreSet = emptySet()
     AppDiagnosticsLogger.log(
       "Search",
-      "Progressive parallel search #$mySeq query='$q' mediaType=${normalizedType ?: "all"} providers=${usedProviders.joinToString(",") { it.id }}"
+      "Progressive parallel search #$mySeq query='$q' mediaType=${normalizedType ?: "all"} S${targetSeason}E${targetEpisode} providers=${usedProviders.joinToString(",") { it.id }}"
     )
 
     val job = scope.launch(Dispatchers.IO) {
       try {
-        searchService.searchAllPortalsProgressive(q, normalizedType) { portal, items ->
+        searchService.searchAllPortalsProgressive(
+          query = q,
+          mediaType = normalizedType,
+          targetSeason = targetSeason,
+          targetEpisode = targetEpisode
+        ) { portal, items ->
           withContext(Dispatchers.Main) {
             if (searchSeq == mySeq) {
               val updated = portalResultsMap.toMutableMap()
               updated[portal] = items
               portalResultsMap = updated
               searchingPortals = searchingPortals - portal
+              if (portal == StreamingPortal.TOP_CINEMA || portal == StreamingPortal.AKWAM) {
+                if (!portalNextPageMap.containsKey(portal)) {
+                  portalNextPageMap = portalNextPageMap + (portal to 2)
+                }
+                portalHasMoreMap = portalHasMoreMap + (portal to (items.size >= 10))
+              }
               if (items.isNotEmpty() || searchingPortals.isEmpty()) {
                 isSearching = false
               }
@@ -1223,11 +1242,52 @@ fun MovieSearchScreen(
 
       showAllPortal?.let { expandedPortal ->
         val expandedResults = portalResultsMap[expandedPortal].orEmpty()
+        val canLoadMore = (expandedPortal == StreamingPortal.TOP_CINEMA || expandedPortal == StreamingPortal.AKWAM) &&
+          (portalHasMoreMap[expandedPortal] == true)
+        val isLoadingMoreNow = portalLoadingMoreSet.contains(expandedPortal)
         ProviderShowAllScreen(
           portal = expandedPortal,
           query = submittedQuery,
           results = expandedResults,
           isCompactMobile = isCompactMobile,
+          hasMore = canLoadMore,
+          isLoadingMore = isLoadingMoreNow,
+          onLoadMore = {
+            if (isLoadingMoreNow || !canLoadMore || submittedQuery.isBlank()) return@ProviderShowAllScreen
+            val mySearchSeq = searchSeq
+            val nextPage = portalNextPageMap[expandedPortal] ?: 2
+            portalLoadingMoreSet = portalLoadingMoreSet + expandedPortal
+            scope.launch(Dispatchers.IO) {
+              val pageRes = try {
+                searchService.searchPortalNextPage(
+                  portal = expandedPortal,
+                  query = submittedQuery,
+                  page = nextPage,
+                  mediaType = activeMediaType,
+                  targetSeason = targetSeason,
+                  targetEpisode = targetEpisode
+                )
+              } catch (_: Throwable) {
+                com.example.data.SearchPageResult(emptyList(), hasNextPage = false)
+              }
+              withContext(Dispatchers.Main) {
+                if (searchSeq == mySearchSeq) {
+                  val existing = portalResultsMap[expandedPortal].orEmpty()
+                  val seen = existing.map { com.example.data.ArabicSeasonSearchHelper.canonicalUrlKey(it.url) }.toHashSet()
+                  val uniqueNew = pageRes.items.filter {
+                    val key = com.example.data.ArabicSeasonSearchHelper.canonicalUrlKey(it.url)
+                    key.isNotBlank() && seen.add(key)
+                  }
+                  if (uniqueNew.isNotEmpty()) {
+                    portalResultsMap = portalResultsMap + (expandedPortal to (existing + uniqueNew))
+                  }
+                  portalNextPageMap = portalNextPageMap + (expandedPortal to (nextPage + 1))
+                  portalHasMoreMap = portalHasMoreMap + (expandedPortal to (pageRes.hasNextPage && uniqueNew.isNotEmpty()))
+                  portalLoadingMoreSet = portalLoadingMoreSet - expandedPortal
+                }
+              }
+            }
+          },
           onBack = { showAllPortal = null },
           onItemClick = { item ->
             showAllPortal = null
@@ -2441,6 +2501,9 @@ private fun ProviderShowAllScreen(
   query: String,
   results: List<SearchResultItem>,
   isCompactMobile: Boolean,
+  hasMore: Boolean = false,
+  isLoadingMore: Boolean = false,
+  onLoadMore: (() -> Unit)? = null,
   onBack: () -> Unit,
   onItemClick: (SearchResultItem) -> Unit,
   onItemLongClick: ((SearchResultItem) -> Unit)? = null
@@ -2569,6 +2632,58 @@ private fun ProviderShowAllScreen(
                   fontWeight = FontWeight.SemiBold,
                   maxLines = 1,
                   softWrap = false
+                )
+              }
+            }
+          }
+        }
+      }
+
+      if (hasMore && onLoadMore != null) {
+        item(key = "load_more_footer_${portal.id}") {
+          val loadMoreInteraction = remember { MutableInteractionSource() }
+          val isLoadMoreFocused by loadMoreInteraction.collectIsFocusedAsState()
+          Surface(
+            onClick = { if (!isLoadingMore) onLoadMore() },
+            interactionSource = loadMoreInteraction,
+            color = if (isLoadMoreFocused) AppColors.Accent else AppColors.SurfaceAlt,
+            shape = AppRadius.ButtonShape,
+            border = BorderStroke(
+              width = if (isLoadMoreFocused) 2.dp else 1.dp,
+              color = if (isLoadMoreFocused) AppColors.TextPrimary else AppColors.Accent
+            ),
+            modifier = Modifier
+              .fillMaxWidth()
+              .padding(top = 6.dp, bottom = 12.dp)
+              .heightIn(min = 50.dp)
+              .testTag("btn_show_all_load_more_${portal.id}")
+          ) {
+            Row(
+              modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.Center
+            ) {
+              if (isLoadingMore) {
+                CircularProgressIndicator(
+                  color = if (isLoadMoreFocused) AppColors.OnAccent else AppColors.Accent,
+                  strokeWidth = 2.dp,
+                  modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(10.dp))
+                Text(
+                  text = "جاري تحميل نتائج أقدم...",
+                  color = if (isLoadMoreFocused) AppColors.OnAccent else AppColors.TextPrimary,
+                  fontSize = 13.5.sp,
+                  fontWeight = FontWeight.Bold
+                )
+              } else {
+                Text(
+                  text = "تحميل نتائج أقدم (صفحة التالي)",
+                  color = if (isLoadMoreFocused) AppColors.OnAccent else AppColors.Accent,
+                  fontSize = 13.5.sp,
+                  fontWeight = FontWeight.Bold
                 )
               }
             }

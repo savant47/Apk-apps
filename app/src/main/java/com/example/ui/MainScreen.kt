@@ -8076,6 +8076,8 @@ fun MainScreen(
                 repository = repository,
                 searchService = searchService,
                 pendingTargetLabel = pendingBannerText,
+                targetSeason = if (pendingMatchesQuery && !pendingSourcePickIsMovie) pendingSourcePickSeason else 0,
+                targetEpisode = if (pendingMatchesQuery && !pendingSourcePickIsMovie) pendingSourcePickEpisode else 0,
                 onLaunchResultWithSources = { url, portal, title, query, resultsMap ->
                   lastSearchQuery = query
                   lastSearchPortalResults = resultsMap
