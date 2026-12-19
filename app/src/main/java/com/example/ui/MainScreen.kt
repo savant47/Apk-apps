@@ -312,24 +312,35 @@ private fun isLikelySingleVariantChildPlaylistUrl(rawUrl: String): Boolean {
 private fun extractRenditionSignature(rawUrl: String): String {
   val trimmed = rawUrl.trim()
   if (!trimmed.startsWith("http", ignoreCase = true)) return ""
-  val rawPath = try {
-    Uri.parse(trimmed).path.orEmpty()
+  val parsed = try {
+    Uri.parse(trimmed)
   } catch (_: Throwable) {
-    trimmed.substringAfter("://", "").substringAfter('/', "").let { if (it.isNotEmpty()) "/$it" else "" }
+    null
   }
+  val host = (
+    parsed?.host
+      ?: trimmed.substringAfter("://", "").substringBefore('/').substringBefore('?')
+    ).trim().lowercase()
+  val rawPath = parsed?.path
+    ?: trimmed.substringAfter("://", "").substringAfter('/', "").let { if (it.isNotEmpty()) "/$it" else "" }
   val cleanPath = rawPath
     .substringBefore('?')
     .substringBefore('#')
     .trim()
     .trimEnd('/')
     .lowercase()
-  if (cleanPath.isBlank()) return ""
+  if (host.isBlank() || cleanPath.isBlank()) return ""
+  // Include normalized query string so a NEW signed token (?s=... / ?t=...) on the same host
+  // OR a DIFFERENT CDN host (e.g. cdn15 -> cdn31) is NEVER falsely rejected as the same failed rendition.
+  val rawQuery = (parsed?.encodedQuery ?: trimmed.substringAfter('?', "").substringBefore('#'))
+    .trim()
+    .lowercase()
   val kind = when {
     isLikelyMasterPlaylistUrl(trimmed) -> "master"
     isLikelySingleVariantChildPlaylistUrl(trimmed) -> "child"
     else -> "stream"
   }
-  return "$kind:$cleanPath"
+  return if (rawQuery.isNotEmpty()) "$kind:$host$cleanPath?$rawQuery" else "$kind:$host$cleanPath"
 }
 
 private fun buildSourceBoundHeaders(
@@ -2696,7 +2707,7 @@ fun MainScreen(
             userAgentOverride = desktopChromeUa,
             blockedMediaKeys = failedMediaKeys.toSet()
           )
-          if (upgradedMaster.isNotBlank() && upgradedMaster != freshDirectUrl && !isNativeStreamFailed(upgradedMaster)) {
+          if (upgradedMaster.isNotBlank() && upgradedMaster != freshDirectUrl && !isSameFailedRendition(upgradedMaster)) {
             freshDirectUrl = upgradedMaster
             val masterQuals = searchService.parseHlsQualitiesFromManifest(upgradedMaster, freshReferer, desktopChromeUa)
             if (masterQuals.isNotEmpty()) {
@@ -2708,7 +2719,7 @@ fun MainScreen(
         if (!isActive || isHomeActive || "$episodeSubKey#$episodeRecoveryGeneration" != expectedEpisodeKey) return@launch
 
         if (freshDirectUrl.isNotBlank()) {
-          if (isNativeStreamFailed(freshDirectUrl)) {
+          if (isSameFailedRendition(freshDirectUrl)) {
             AppDiagnosticsLogger.log(
               "ExoPlayerRecovery",
               "[ExoPlayerRecovery] attempt=$fromAttemptId reason=skip_same_failed_rendition stage=re_resolve server=#$currentSrvIdx($currentServerLabel) host=${extractRecoveryHostForLog(freshDirectUrl)} pos=${capturedPosMs}ms"
@@ -2754,17 +2765,28 @@ fun MainScreen(
       )
 
       val normRefererPage = refererPage.trim().trimEnd('/').lowercase()
-      val untriedServers = seriesStructure.watchServers.filter { srv ->
+      val untriedServers = seriesStructure.watchServers.withIndex().filter { (idx, srv) ->
         val normUrl = srv.embedUrl.trim().lowercase()
         val normName = srv.name.trim().lowercase()
         val isGenericWatchPageEntry = !srv.isDirectEmbed && normUrl.trimEnd('/') == normRefererPage
+        val isCurrentSameIdx = currentSrvIdx >= 0 && idx == currentSrvIdx
         normUrl.isNotBlank() &&
+          !isCurrentSameIdx &&
           !isGenericWatchPageEntry &&
           !failedServerEmbedUrls.contains(normUrl) &&
-          (normName.isBlank() || !failedServerNames.contains(normName))
-      }
+          !(normUrl.isBlank() && normName.isNotBlank() && failedServerNames.contains(normName))
+      }.map { it.value }
       val orderedCandidates = untriedServers.filter { isDirectPreferredServer(it) } +
         untriedServers.filterNot { isDirectPreferredServer(it) }
+
+      if (orderedCandidates.isNotEmpty()) {
+        SafeToast.show(context, "جارٍ التحويل للسيرفر البديل...")
+      }
+
+      // Defer WebView embed fallback until ALL remaining servers have been tried for direct ExoPlayer streams first!
+      var deferredWebViewServer: ScrapedWatchServer? = null
+      var deferredWebViewEmbedUrl = ""
+      var deferredWebViewIdx = -1
 
       for (nextServer in orderedCandidates) {
         if (!isActive || isHomeActive || "$episodeSubKey#$episodeRecoveryGeneration" != expectedEpisodeKey) return@launch
@@ -2813,7 +2835,7 @@ fun MainScreen(
               userAgentOverride = desktopChromeUa,
               blockedMediaKeys = failedMediaKeys.toSet()
             )
-            if (upgradedMaster.isNotBlank() && upgradedMaster != chosenUrl && !isNativeStreamFailed(upgradedMaster)) {
+            if (upgradedMaster.isNotBlank() && upgradedMaster != chosenUrl && !isSameFailedRendition(upgradedMaster)) {
               chosenUrl = upgradedMaster
               val masterQuals = searchService.parseHlsQualitiesFromManifest(upgradedMaster, nextReferer, desktopChromeUa)
               if (masterQuals.isNotEmpty()) {
@@ -2822,7 +2844,7 @@ fun MainScreen(
             }
           }
           if (!isActive || isHomeActive || "$episodeSubKey#$episodeRecoveryGeneration" != expectedEpisodeKey) return@launch
-          if (!isNativeStreamFailed(chosenUrl)) {
+          if (!isSameFailedRendition(chosenUrl)) {
             val nextAttemptId = ++recoveryAttemptCounter
             activeRecoveryAttemptId = nextAttemptId
             AppDiagnosticsLogger.log(
@@ -2871,8 +2893,8 @@ fun MainScreen(
               "[ExoPlayerRecovery] attempt=$fromAttemptId reason=skip_failed_rendition stage=next_server server=#$nextIdx(${nextServer.name}) host=${extractRecoveryHostForLog(chosenUrl)} pos=${capturedPosMs}ms"
             )
           }
-        } else if (activePortal != StreamingPortal.AKWAM) {
-          // No direct OkHttp stream extractor available for this server — load its specific embed URL in isolated WebView
+        } else if (activePortal != StreamingPortal.AKWAM && deferredWebViewServer == null) {
+          // Defer WebView embed fallback until ALL remaining servers have been tried for direct ExoPlayer extraction
           val embedCandidate = resolvedRefererForServer.ifBlank {
             if (nextServer.embedUrl.startsWith("http", ignoreCase = true)) nextServer.embedUrl else ""
           }
@@ -2882,49 +2904,10 @@ fun MainScreen(
             !isWatchPageLoop &&
             !failedServerEmbedUrls.contains(normEmbedCandidate)
           ) {
-            val nextAttemptId = ++recoveryAttemptCounter
-            activeRecoveryAttemptId = nextAttemptId
-            pendingTopCinemaServerClick = null
-            AppDiagnosticsLogger.log(
-              "ExoPlayerRecovery",
-              "[ExoPlayerRecovery] attempt=$nextAttemptId reason=$reason stage=next_server_webview server=#$nextIdx(${nextServer.name}) host=${extractRecoveryHostForLog(embedCandidate)} pos=${capturedPosMs}ms"
-            )
-            SafeToast.show(
-              context,
-              "تعذر السيرفر الحالي ($reasonLabel) — جاري التبديل إلى ${nextServer.name}"
-            )
-            activeServerName = nextServer.name
-            AppDiagnosticsLogger.activeServerName = nextServer.name
-            activeEmbedRefererUrl = embedCandidate
-            detectedVideoQualities = emptyList()
-            recoveryCapturedSeekPosMs = capturedPosMs
-            recoveryResumePosMs = capturedPosMs
-            pendingWebResumeSeekMs = capturedPosMs
-            repository.updateHistoryPlaybackMemory(
-              watchUrl = activeWatchPageUrl.ifBlank { currentUrl },
-              portal = activePortal,
-              title = seriesStructure.seriesTitle.ifBlank { pageTitle.ifBlank { lastSearchQuery } },
-              seasonNumber = if (seriesStructure.isSeries) seriesStructure.selectedSeasonNumber else 0,
-              episodeNumber = if (seriesStructure.isSeries) seriesStructure.currentEpisodeNumber else 0,
-              isSeries = seriesStructure.isSeries,
-              serverName = nextServer.name,
-              serverIndex = nextIdx,
-              serverEmbedUrl = nextServer.embedUrl,
-              positionMs = capturedPosMs
-            )
-            webViewStatusBannerMessage = null
-            preferNativePlayer = true
-            isWebPageMode = false
-            webViewPageModeRef.set(false)
-            loadServerIntoWebView(
-              targetWebView = webViewRef,
-              targetServerUrl = embedCandidate,
-              isDirectEmbed = nextServer.isDirectEmbed,
-              portalRefererPageUrl = refererPage,
-              resetNativePlayer = true,
-              forceReload = true
-            )
-            return@launch
+            deferredWebViewServer = nextServer
+            deferredWebViewEmbedUrl = embedCandidate
+            deferredWebViewIdx = nextIdx
+            continue
           }
         }
 
@@ -2937,6 +2920,54 @@ fun MainScreen(
       }
 
       if (!isActive || isHomeActive || "$episodeSubKey#$episodeRecoveryGeneration" != expectedEpisodeKey) return@launch
+
+      // Only drop to WebView AFTER every remaining scraped server has failed direct OkHttp -> ExoPlayer extraction
+      val fallbackWebServer = deferredWebViewServer
+      if (fallbackWebServer != null && deferredWebViewEmbedUrl.isNotBlank() && activePortal != StreamingPortal.AKWAM) {
+        val nextAttemptId = ++recoveryAttemptCounter
+        activeRecoveryAttemptId = nextAttemptId
+        pendingTopCinemaServerClick = null
+        AppDiagnosticsLogger.log(
+          "ExoPlayerRecovery",
+          "[ExoPlayerRecovery] attempt=$nextAttemptId reason=$reason stage=next_server_webview server=#$deferredWebViewIdx(${fallbackWebServer.name}) host=${extractRecoveryHostForLog(deferredWebViewEmbedUrl)} pos=${capturedPosMs}ms"
+        )
+        SafeToast.show(
+          context,
+          "تعذر السيرفر الحالي ($reasonLabel) — جاري التبديل إلى ${fallbackWebServer.name}"
+        )
+        activeServerName = fallbackWebServer.name
+        AppDiagnosticsLogger.activeServerName = fallbackWebServer.name
+        activeEmbedRefererUrl = deferredWebViewEmbedUrl
+        detectedVideoQualities = emptyList()
+        recoveryCapturedSeekPosMs = capturedPosMs
+        recoveryResumePosMs = capturedPosMs
+        pendingWebResumeSeekMs = capturedPosMs
+        repository.updateHistoryPlaybackMemory(
+          watchUrl = activeWatchPageUrl.ifBlank { currentUrl },
+          portal = activePortal,
+          title = seriesStructure.seriesTitle.ifBlank { pageTitle.ifBlank { lastSearchQuery } },
+          seasonNumber = if (seriesStructure.isSeries) seriesStructure.selectedSeasonNumber else 0,
+          episodeNumber = if (seriesStructure.isSeries) seriesStructure.currentEpisodeNumber else 0,
+          isSeries = seriesStructure.isSeries,
+          serverName = fallbackWebServer.name,
+          serverIndex = deferredWebViewIdx,
+          serverEmbedUrl = fallbackWebServer.embedUrl,
+          positionMs = capturedPosMs
+        )
+        webViewStatusBannerMessage = null
+        preferNativePlayer = true
+        isWebPageMode = false
+        webViewPageModeRef.set(false)
+        loadServerIntoWebView(
+          targetWebView = webViewRef,
+          targetServerUrl = deferredWebViewEmbedUrl,
+          isDirectEmbed = fallbackWebServer.isDirectEmbed,
+          portalRefererPageUrl = refererPage,
+          resetNativePlayer = true,
+          forceReload = true
+        )
+        return@launch
+      }
 
       // Stage 3: All untried eligible servers exhausted — show existing error and leave manual selection available
       activeRecoveryAttemptId = 0L
