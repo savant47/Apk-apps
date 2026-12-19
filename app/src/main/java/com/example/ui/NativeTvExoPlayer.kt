@@ -381,8 +381,14 @@ fun NativeTvExoPlayer(
   var showGearSettingsMenu by remember { mutableStateOf(false) }
   var showBottomVolumePopover by remember(videoUrl) { mutableStateOf(false) }
   var currentPlaybackSpeed by remember { mutableFloatStateOf(1.0f) }
-  var currentPlaybackPosMs by remember(videoUrl) { mutableLongStateOf(0L) }
-  var lastKnownGoodPositionMs by remember(videoUrl) { mutableLongStateOf(recoveryResumePositionMs.coerceAtLeast(0L)) }
+  var currentPlaybackPosMs by remember(videoUrl, contentKey, recoveryEpisodeKey) { mutableLongStateOf(0L) }
+  var lastKnownGoodPositionMs by remember(videoUrl, contentKey, recoveryEpisodeKey) {
+    mutableLongStateOf(recoveryResumePositionMs.coerceAtLeast(0L))
+  }
+  var mediaItemPreparedForUrl by remember(videoUrl, contentKey, recoveryEpisodeKey) { mutableStateOf(false) }
+  var hasReachedReadyForUrl by remember(videoUrl, contentKey, recoveryEpisodeKey) { mutableStateOf(false) }
+  var hasActivelyAdvancedForUrl by remember(videoUrl, contentKey, recoveryEpisodeKey) { mutableStateOf(false) }
+  var readyStartPosMsForUrl by remember(videoUrl, contentKey, recoveryEpisodeKey) { mutableLongStateOf(0L) }
   var detectedTrackHeights by remember(videoUrl) { mutableStateOf<List<Int>>(emptyList()) }
   var confirmedSingleVariantTrackHeight by remember(videoUrl) { mutableIntStateOf(0) }
   var currentActiveVideoHeight by remember(videoUrl) { mutableIntStateOf(0) }
@@ -922,9 +928,18 @@ fun NativeTvExoPlayer(
   LaunchedEffect(player, videoUrl, contentKey) {
     while (true) {
       try {
+        if (!mediaItemPreparedForUrl || !hasReachedReadyForUrl) {
+          // Never read stale player.currentPosition / player.duration from a previous episode
+          // before the new episode's MediaItem has been prepared and reached STATE_READY.
+          delay(200L)
+          continue
+        }
         val pos = player.currentPosition.coerceAtLeast(0L)
         val dur = player.duration.coerceAtLeast(0L)
         currentPlaybackPosMs = pos
+        if (player.isPlaying && (pos - readyStartPosMsForUrl) >= 1_500L) {
+          hasActivelyAdvancedForUrl = true
+        }
         com.example.cast.CastPlaybackBridge.updateLocalPlayback(
           isPlaying = player.isPlaying,
           title = title,
@@ -961,8 +976,14 @@ fun NativeTvExoPlayer(
           }
         }
 
-        // Instant Auto-Watched Tracker at >= 90% completion (marks episode/movie watched on Trakt & syncs immediately)
-        if (!hasAutoMarkedWatched && !showResumePrompt && dur > 30_000L && pos >= (dur * 0.90).toLong()) {
+        // Instant Auto-Watched Tracker at >= 90% completion (strictly guarded against stale episode position)
+        if (!hasAutoMarkedWatched &&
+            !showResumePrompt &&
+            hasReachedReadyForUrl &&
+            hasActivelyAdvancedForUrl &&
+            dur > 30_000L &&
+            pos >= (dur * 0.90).toLong()
+        ) {
           hasAutoMarkedWatched = true
           latestOnAutoMarkWatched()
           AppDiagnosticsLogger.log("AutoWatched", "تم تسجيل المشاهدة ومزامنة Trakt تلقائياً فور تخطي 90% ($title)")
@@ -973,7 +994,9 @@ fun NativeTvExoPlayer(
             !userCancelledNextEpisode &&
             !showNextEpisodeCountdown &&
             !hasTriggeredAutoNext &&
-            dur > 15_000L &&
+            hasReachedReadyForUrl &&
+            hasActivelyAdvancedForUrl &&
+            dur > 30_000L &&
             pos > 5_000L
         ) {
           val remainingMs = dur - pos
@@ -1420,6 +1443,10 @@ fun NativeTvExoPlayer(
         playerPlaybackState = playbackState
         if (playbackState == Player.STATE_READY) {
           hasReachedReadyOnce = true
+          hasReachedReadyForUrl = true
+          if (readyStartPosMsForUrl <= 0L) {
+            readyStartPosMsForUrl = try { player.currentPosition.coerceAtLeast(0L) } catch (_: Throwable) { 0L }
+          }
           // Do NOT reset castSameTrackRetryCount here! Buffered frames can briefly trigger STATE_READY
           // during an HTTP 502 stall and cause an infinite same_track attempt=1/3 loop.
           AppDiagnosticsLogger.clearPlayerError()
@@ -1438,6 +1465,19 @@ fun NativeTvExoPlayer(
               fullscreen = latestIsFullscreen,
               logChange = false
             )
+          }
+          // Ignore saved resume positions that are >= 85% of the episode's real duration
+          if (effectiveResumePositionMs > 15_000L && activeRecoverySeekMs <= 0L) {
+            val durNow = try { player.duration.coerceAtLeast(0L) } catch (_: Throwable) { 0L }
+            if (durNow > 30_000L && effectiveResumePositionMs >= (durNow * 0.85).toLong()) {
+              AppDiagnosticsLogger.log(
+                "Resume",
+                "Ignoring stale saved resume ${effectiveResumePositionMs}ms (>=85% of dur=${durNow}ms) for $contentKey"
+              )
+              effectiveResumePositionMs = 0L
+              pendingResumeSeekMs = 0L
+              showResumePrompt = false
+            }
           }
           // Resolve exact millisecond position when resuming from Trakt cross-device percentage
           if (activeRecoverySeekMs <= 0L &&
@@ -1491,6 +1531,10 @@ fun NativeTvExoPlayer(
             } catch (_: Throwable) {}
           }
         } else if (playbackState == Player.STATE_ENDED) {
+          if (!mediaItemPreparedForUrl || !hasReachedReadyForUrl || !hasActivelyAdvancedForUrl) {
+            // Ignore stale STATE_ENDED emitted during episode transition before the new episode played
+            return
+          }
           // Mark episode/movie as completed (clears saved resume position & triggers Trakt scrobble stop)
           try {
             val dur = player.duration.coerceAtLeast(1L)
@@ -2265,14 +2309,16 @@ fun NativeTvExoPlayer(
       httpDataSourceFactory.setUserAgent(effectiveUa)
       httpDataSourceFactory.setDefaultRequestProperties(headersMap)
 
-      // Resume from captured failure position during recovery, or last known playback position across retries.
-      val resumePositionMs = if (activeRecoverySeekMs > 0L) {
-        activeRecoverySeekMs
-      } else {
-        maxOf(
+      // Resume from captured failure position during recovery, or last known playback position ONLY on retry.
+      // On initial load of a new episode (retryAttempt == 0 && activeRecoverySeekMs <= 0L), NEVER inherit
+      // player.currentPosition from the previous episode (prevents E07 -> E08 resume=2164581ms cascade!).
+      val resumePositionMs = when {
+        activeRecoverySeekMs > 0L -> activeRecoverySeekMs
+        retryAttempt > 0 -> maxOf(
           lastKnownGoodPositionMs,
           try { player.currentPosition.coerceAtLeast(0L) } catch (_: Exception) { 0L }
         )
+        else -> 0L
       }
 
       AppDiagnosticsLogger.log(
@@ -2312,6 +2358,7 @@ fun NativeTvExoPlayer(
           player.setMediaItem(mediaItem, resumePositionMs)
         }
         player.prepare()
+        mediaItemPreparedForUrl = true
         player.playWhenReady = !showResumePrompt && !latestExternalPause
       } catch (t: Throwable) {
         val errMsg = "${t.javaClass.simpleName}: ${t.message ?: "Unsupported stream format"}"

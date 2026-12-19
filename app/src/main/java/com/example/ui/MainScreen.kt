@@ -1740,8 +1740,18 @@ fun MainScreen(
       )
     }
 
+    // Synchronously reset ALL playback/resume/recovery positions BEFORE resolving the new episode
+    // so the new episode ALWAYS starts strictly at 0ms (never inheriting the previous episode's position!).
+    val safeStartPos = resumePosMs.coerceAtLeast(0L)
+    recoveryResumePosMs = safeStartPos
+    recoveryCapturedSeekPosMs = safeStartPos
+    pendingWebResumeSeekMs = safeStartPos
+    com.example.cast.CastPlaybackBridge.clearLocalPlayback()
+
     SafeToast.show(context, "جارٍ تشغيل الحلقة التالية: $nextDisplayTitle")
     activeCastSession = curSession.copy(
+      startPositionMs = safeStartPos,
+      recoveryResumePositionMs = 0L,
       isRecovering = true,
       recoveryStatusMessage = "جارٍ تشغيل الحلقة التالية: $nextDisplayTitle"
     )
@@ -1752,11 +1762,14 @@ fun MainScreen(
             session = curSession,
             targetEp = targetEp,
             searchService = searchService,
-            startPositionMs = resumePosMs
+            startPositionMs = safeStartPos
           )
         ) {
           is com.example.cast.CastRecoveryOutcome.Recovered -> {
-            activeCastSession = outcome.updatedSession
+            activeCastSession = outcome.updatedSession.copy(
+              startPositionMs = safeStartPos,
+              recoveryResumePositionMs = 0L
+            )
             activeWatchPageUrl = outcome.updatedSession.watchPageUrl
             activeServerName = outcome.updatedSession.activeServerName
             activeEmbedRefererUrl = outcome.updatedSession.refererUrl
@@ -4399,6 +4412,11 @@ fun MainScreen(
     }
     // Always ensure the finishing episode is marked watched and synced on Trakt BEFORE advancing to nextEp
     markCurrentPlayingMediaWatchedOnTraktNow(reason = "auto_next_transition", showToast = true)
+    // Synchronously clear all stale resume/recovery positions before transitioning episodes
+    recoveryResumePosMs = 0L
+    recoveryCapturedSeekPosMs = 0L
+    pendingWebResumeSeekMs = 0L
+    com.example.cast.CastPlaybackBridge.clearLocalPlayback()
     val nextTitle = buildCleanEpisodeNavTitle(nextEp.seasonNumber, nextEp.episodeNumber, nextEp.title)
     AppDiagnosticsLogger.log(
       "AutoNext",
@@ -7931,10 +7949,22 @@ fun MainScreen(
     )
   }
 
+  val isCastOverlayBlockingFocus = activeCastSession != null
+  val rootFocusManager = androidx.compose.ui.platform.LocalFocusManager.current
+  LaunchedEffect(isCastOverlayBlockingFocus) {
+    if (isCastOverlayBlockingFocus) {
+      // Drop any lingering focus on Home/Dashboard (e.g. tab_asser_tv / home_search_submit)
+      // the instant full-screen Cast playback takes over.
+      try { rootFocusManager.clearFocus(force = true) } catch (_: Throwable) {}
+    }
+  }
+
   CompositionLocalProvider(LocalDensity provides boostedDensity) {
   Box(modifier = Modifier.fillMaxSize()) {
   Scaffold(
-    modifier = modifier.fillMaxSize(),
+    modifier = modifier
+      .fillMaxSize()
+      .focusProperties { canFocus = !isCastOverlayBlockingFocus },
     containerColor = CinemaDarkBackground,
     topBar = {
       if (!isHomeActive && isBarVisible && !isFullscreenVideo) {
@@ -8960,11 +8990,29 @@ fun MainScreen(
       StreamingPortal.fromIdOrNull(castSession.portalId) ?: activePortal
     }
 
-    Box(
+    val castPlayerFocusRequester = remember { FocusRequester() }
+    val isCastSubDialogOpen = showCastEpisodesSheet || showDiagnosticsDialog || showSubtitlesDialog || showCastSheet || showSettingsDialog
+    LaunchedEffect(castSession.recoveryEpisodeKey, isCastSubDialogOpen) {
+      if (!isCastSubDialogOpen) {
+        kotlinx.coroutines.delay(60L)
+        requestFocusSafely(castPlayerFocusRequester)
+      }
+    }
+
+    TvOverlayFocusTrap(
+      initialFocusRequester = castPlayerFocusRequester,
+      isTrapActive = !isCastSubDialogOpen,
       modifier = Modifier
         .fillMaxSize()
         .background(Color.Black)
     ) {
+      Box(
+        modifier = Modifier
+          .fillMaxSize()
+          .focusRequester(castPlayerFocusRequester)
+          .focusable()
+      ) {
+      key(castSession.recoveryEpisodeKey) {
       NativeTvExoPlayer(
         videoUrl = castSession.mediaUrl,
         title = castSession.title.ifBlank { "Asser TV Cast" },
@@ -9112,6 +9160,7 @@ fun MainScreen(
         },
         modifier = Modifier.fillMaxSize()
       )
+      }
 
       if (castSession.isRecovering || castSession.recoveryStatusMessage.isNotBlank()) {
         Surface(
@@ -9155,6 +9204,7 @@ fun MainScreen(
           },
           onDismiss = { showCastEpisodesSheet = false }
         )
+      }
       }
     }
   }
