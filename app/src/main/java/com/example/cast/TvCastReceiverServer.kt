@@ -1,0 +1,479 @@
+package com.example.cast
+
+import android.content.Context
+import android.net.wifi.WifiManager
+import com.example.data.AppDiagnosticsLogger
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import org.json.JSONObject
+import java.io.BufferedInputStream
+import java.io.ByteArrayOutputStream
+import java.io.OutputStream
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetSocketAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.net.SocketException
+import java.net.SocketTimeoutException
+import java.util.Locale
+
+/**
+ * Zero-GMS local Wi-Fi receiver running on Dispatchers.IO:
+ * - UDP auto-discovery listener on port 47891 (replies ONLY when SHA-256 accountToken matches)
+ * - Embedded HTTP JSON server on port 47892 (enforces X-Account-Token on every request)
+ */
+class TvCastReceiverServer(
+  context: Context,
+  private val activeEmailProvider: () -> String,
+  private val deviceNameProvider: () -> String
+) {
+  private val appContext = context.applicationContext
+  private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+  private val _isRunningFlow = MutableStateFlow(false)
+  val isRunningFlow: StateFlow<Boolean> = _isRunningFlow.asStateFlow()
+
+  private val _lastErrorFlow = MutableStateFlow<String?>(null)
+  val lastErrorFlow: StateFlow<String?> = _lastErrorFlow.asStateFlow()
+
+  @Volatile private var udpSocket: DatagramSocket? = null
+  @Volatile private var httpServerSocket: ServerSocket? = null
+  private var udpJob: Job? = null
+  private var httpJob: Job? = null
+  private var multicastLock: WifiManager.MulticastLock? = null
+
+  @Synchronized
+  fun start() {
+    if (_isRunningFlow.value && udpJob?.isActive == true && httpJob?.isActive == true) return
+    stop()
+    _lastErrorFlow.value = null
+    acquireMulticastLock()
+
+    try {
+      val server = ServerSocket().apply {
+        reuseAddress = true
+        bind(InetSocketAddress(CastProtocol.HTTP_SERVER_PORT))
+      }
+      httpServerSocket = server
+
+      val datagram = DatagramSocket(null).apply {
+        reuseAddress = true
+        broadcast = true
+        bind(InetSocketAddress(CastProtocol.UDP_DISCOVERY_PORT))
+        soTimeout = 1500
+      }
+      udpSocket = datagram
+
+      _isRunningFlow.value = true
+      AppDiagnosticsLogger.log(
+        "CastReceiver",
+        "Started LAN receiver on UDP:${CastProtocol.UDP_DISCOVERY_PORT} / HTTP:${CastProtocol.HTTP_SERVER_PORT}"
+      )
+
+      udpJob = scope.launch { runUdpDiscoveryLoop(datagram) }
+      httpJob = scope.launch { runHttpAcceptLoop(server) }
+    } catch (t: Throwable) {
+      _lastErrorFlow.value = t.message ?: t.javaClass.simpleName
+      AppDiagnosticsLogger.log(
+        "CastReceiver",
+        "Failed to start receiver: ${t.javaClass.simpleName}: ${t.message}",
+        isError = true
+      )
+      stop()
+    }
+  }
+
+  @Synchronized
+  fun stop() {
+    _isRunningFlow.value = false
+    udpJob?.cancel()
+    udpJob = null
+    httpJob?.cancel()
+    httpJob = null
+    try { udpSocket?.close() } catch (_: Throwable) {}
+    udpSocket = null
+    try { httpServerSocket?.close() } catch (_: Throwable) {}
+    httpServerSocket = null
+    releaseMulticastLock()
+  }
+
+  private fun acquireMulticastLock() {
+    try {
+      val wm = appContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager ?: return
+      if (multicastLock == null) {
+        multicastLock = wm.createMulticastLock("assertv_cast_discovery").apply {
+          setReferenceCounted(false)
+        }
+      }
+      if (multicastLock?.isHeld == false) {
+        multicastLock?.acquire()
+      }
+    } catch (_: Throwable) {}
+  }
+
+  private fun releaseMulticastLock() {
+    try {
+      if (multicastLock?.isHeld == true) {
+        multicastLock?.release()
+      }
+    } catch (_: Throwable) {}
+  }
+
+  private fun runUdpDiscoveryLoop(socket: DatagramSocket) {
+    val buffer = ByteArray(CastProtocol.MAX_UDP_PACKET_BYTES)
+    while (scope.isActive && !socket.isClosed && _isRunningFlow.value) {
+      try {
+        val packet = DatagramPacket(buffer, buffer.size)
+        socket.receive(packet)
+        val payload = String(packet.data, packet.offset, packet.length, Charsets.UTF_8).trim()
+        if (!payload.startsWith(CastProtocol.DISCOVER_PREFIX)) continue
+
+        val expectedEmail = activeEmailProvider()
+        val expectedToken = CastAccountIdentity.computeAccountToken(expectedEmail)
+        if (expectedToken.isEmpty()) continue
+
+        val incomingToken = payload.removePrefix(CastProtocol.DISCOVER_PREFIX).trim()
+        // Never reply to discovery packets from other accounts
+        if (!CastAccountIdentity.tokensEqual(expectedToken, incomingToken)) continue
+
+        val localIp = CastAccountIdentity.getLocalWifiIp(appContext).ifBlank { continue }
+        val nowPlaying = CastPlaybackBridge.localPlaybackFlow.value.title
+        val responseJson = JSONObject().apply {
+          put("deviceName", deviceNameProvider())
+          put("ip", localIp)
+          put("port", CastProtocol.HTTP_SERVER_PORT)
+          put("accountToken", expectedToken)
+          put("nowPlaying", nowPlaying)
+        }.toString()
+
+        val respBytes = responseJson.toByteArray(Charsets.UTF_8)
+        val reply = DatagramPacket(respBytes, respBytes.size, packet.address, packet.port)
+        socket.send(reply)
+      } catch (_: SocketTimeoutException) {
+        // Normal loop tick to re-check cancellation state
+      } catch (_: SocketException) {
+        if (socket.isClosed || !_isRunningFlow.value) break
+      } catch (_: Throwable) {
+      }
+    }
+  }
+
+  private fun runHttpAcceptLoop(server: ServerSocket) {
+    while (scope.isActive && !server.isClosed && _isRunningFlow.value) {
+      try {
+        val client = server.accept()
+        scope.launch {
+          handleHttpClient(client)
+        }
+      } catch (_: SocketException) {
+        if (server.isClosed || !_isRunningFlow.value) break
+      } catch (_: Throwable) {
+      }
+    }
+  }
+
+  private fun handleHttpClient(socket: Socket) {
+    socket.use { client ->
+      try {
+        client.soTimeout = 5000
+        val input = BufferedInputStream(client.getInputStream())
+        val output = client.getOutputStream()
+
+        val request = readHttpRequest(input) ?: run {
+          writeJsonResponse(output, 400, "Bad Request", errorJson("طلب غير صالح"))
+          return
+        }
+
+        val activeEmail = activeEmailProvider()
+        val expectedToken = CastAccountIdentity.computeAccountToken(activeEmail)
+        if (expectedToken.isEmpty()) {
+          writeJsonResponse(
+            output,
+            503,
+            "Service Unavailable",
+            errorJson("لم يتم تسجيل الدخول بإيميل على الشاشة بعد")
+          )
+          return
+        }
+
+        val headerToken = request.headers[CastProtocol.HEADER_ACCOUNT_TOKEN.lowercase(Locale.ROOT)].orEmpty()
+        if (!CastAccountIdentity.tokensEqual(expectedToken, headerToken)) {
+          writeJsonResponse(
+            output,
+            403,
+            "Forbidden",
+            errorJson("الحساب غير متطابق — يجب تسجيل الدخول بنفس الإيميل")
+          )
+          return
+        }
+
+        when {
+          request.method == "GET" && (request.path == "/ping" || request.path == "/status") -> {
+            val statusJson = buildStatusJson(activeEmail, expectedToken)
+            writeJsonResponse(output, 200, "OK", statusJson)
+          }
+
+          request.method == "POST" && request.path == "/play" -> {
+            handlePlayRequest(request.body, output)
+          }
+
+          request.method == "POST" && request.path == "/control" -> {
+            handleControlRequest(request.body, output)
+          }
+
+          request.method == "POST" && request.path == "/dpad" -> {
+            handleDpadRequest(request.body, output)
+          }
+
+          else -> {
+            writeJsonResponse(output, 404, "Not Found", errorJson("المسار غير موجود"))
+          }
+        }
+      } catch (_: Throwable) {
+      }
+    }
+  }
+
+  private fun buildStatusJson(activeEmail: String, accountToken: String): String {
+    val snapshot = CastPlaybackBridge.localPlaybackFlow.value
+    val (volumePercent, isMuted) = CastPlaybackBridge.getVolumeState(appContext)
+    return JSONObject().apply {
+      put("ok", true)
+      put("deviceName", deviceNameProvider())
+      put("ip", CastAccountIdentity.getLocalWifiIp(appContext))
+      put("port", CastProtocol.HTTP_SERVER_PORT)
+      put("accountToken", accountToken)
+      put("maskedEmail", CastAccountIdentity.maskEmail(activeEmail))
+      put("nowPlaying", snapshot.title)
+      put("isPlaying", snapshot.isPlaying)
+      put("title", snapshot.title)
+      put("mediaUrl", snapshot.mediaUrl)
+      put("positionMs", snapshot.positionMs)
+      put("durationMs", snapshot.durationMs)
+      put("volumePercent", volumePercent)
+      put("isMuted", isMuted)
+    }.toString()
+  }
+
+  private fun handlePlayRequest(body: String, output: OutputStream) {
+    val json = try {
+      JSONObject(body)
+    } catch (_: Throwable) {
+      writeJsonResponse(output, 400, "Bad Request", errorJson("صيغة JSON غير صالحة"))
+      return
+    }
+
+    val mediaUrl = json.optString("mediaUrl", "").trim()
+      .ifBlank { json.optString("url", "").trim() }
+    if (!mediaUrl.startsWith("http://", ignoreCase = true) &&
+      !mediaUrl.startsWith("https://", ignoreCase = true)
+    ) {
+      writeJsonResponse(output, 400, "Bad Request", errorJson("رابط البث غير صالح"))
+      return
+    }
+
+    val headersMap = LinkedHashMap<String, String>()
+    val headersObj = json.optJSONObject("headers")
+    if (headersObj != null) {
+      val keys = headersObj.keys()
+      while (keys.hasNext()) {
+        val k = keys.next()
+        val v = headersObj.optString(k, "").trim()
+        if (k.isNotBlank() && v.isNotBlank()) {
+          headersMap[k] = v
+        }
+      }
+    }
+
+    val refererUrl = json.optString("refererUrl", "").trim()
+      .ifBlank { json.optString("referer", "").trim() }
+      .ifBlank {
+        headersMap.entries.firstOrNull { it.key.equals("referer", ignoreCase = true) }?.value.orEmpty()
+      }
+    val userAgent = json.optString("userAgent", "").trim()
+      .ifBlank {
+        headersMap.entries.firstOrNull { it.key.equals("user-agent", ignoreCase = true) }?.value.orEmpty()
+      }
+
+    val playRequest = CastPlayRequest(
+      mediaUrl = mediaUrl,
+      title = json.optString("title", "").trim(),
+      posterUrl = json.optString("posterUrl", "").trim()
+        .ifBlank { json.optString("poster", "").trim() },
+      refererUrl = refererUrl,
+      userAgent = userAgent,
+      headers = headersMap,
+      subtitleUrl = json.optString("subtitleUrl", "").trim()
+        .ifBlank { json.optString("subtitle", "").trim() },
+      startPositionMs = json.optLong("startPositionMs", 0L).coerceAtLeast(0L),
+      isLive = json.optBoolean("isLive", false)
+    )
+
+    CastPlaybackBridge.emitPlayRequest(playRequest)
+    AppDiagnosticsLogger.log("CastReceiver", "Accepted /play: ${playRequest.title.ifBlank { mediaUrl.take(80) }}")
+    writeJsonResponse(
+      output,
+      200,
+      "OK",
+      JSONObject().apply {
+        put("ok", true)
+        put("message", "تم بدء التشغيل على الشاشة")
+      }.toString()
+    )
+  }
+
+  private fun handleControlRequest(body: String, output: OutputStream) {
+    val json = try {
+      JSONObject(body)
+    } catch (_: Throwable) {
+      writeJsonResponse(output, 400, "Bad Request", errorJson("صيغة JSON غير صالحة"))
+      return
+    }
+    val actionRaw = json.optString("action", "").trim()
+      .ifBlank { json.optString("command", "").trim() }
+    val action = CastControlAction.fromWire(actionRaw)
+    if (action == null) {
+      writeJsonResponse(output, 400, "Bad Request", errorJson("أمر تحكم غير مدعوم"))
+      return
+    }
+    val positionMs = json.optLong("positionMs", 0L).coerceAtLeast(0L)
+    CastPlaybackBridge.dispatchControl(appContext, action, positionMs)
+    writeJsonResponse(
+      output,
+      200,
+      "OK",
+      JSONObject().apply {
+        put("ok", true)
+        put("action", action.wireName)
+      }.toString()
+    )
+  }
+
+  private fun handleDpadRequest(body: String, output: OutputStream) {
+    val json = try {
+      JSONObject(body)
+    } catch (_: Throwable) {
+      writeJsonResponse(output, 400, "Bad Request", errorJson("صيغة JSON غير صالحة"))
+      return
+    }
+    val keyRaw = json.optString("key", "").trim()
+      .ifBlank { json.optString("action", "").trim() }
+    val dpadKey = CastDpadKey.fromWire(keyRaw)
+    val dispatched = if (dpadKey != null) {
+      CastPlaybackBridge.dispatchDpadKey(appContext, dpadKey)
+    } else if (json.has("keycode")) {
+      val kc = json.optInt("keycode", -1)
+      if (kc > 0) CastPlaybackBridge.dispatchKeyCode(kc) else false
+    } else {
+      writeJsonResponse(output, 400, "Bad Request", errorJson("مفتاح تحكم غير مدعوم"))
+      return
+    }
+
+    writeJsonResponse(
+      output,
+      200,
+      "OK",
+      JSONObject().apply {
+        put("ok", dispatched)
+        put("key", keyRaw)
+      }.toString()
+    )
+  }
+
+  private data class HttpRequest(
+    val method: String,
+    val path: String,
+    val headers: Map<String, String>,
+    val body: String
+  )
+
+  private fun readHttpRequest(input: BufferedInputStream): HttpRequest? {
+    val requestLine = readAsciiLine(input, 2048) ?: return null
+    if (requestLine.isBlank()) return null
+    val parts = requestLine.split(' ')
+    if (parts.size < 2) return null
+    val method = parts[0].trim().uppercase(Locale.ROOT)
+    val rawPath = parts[1].trim()
+    val path = rawPath.substringBefore('?')
+
+    val headers = LinkedHashMap<String, String>()
+    var headerCount = 0
+    while (headerCount < 64) {
+      val line = readAsciiLine(input, 4096) ?: return null
+      if (line.isEmpty()) break
+      val colonIdx = line.indexOf(':')
+      if (colonIdx > 0) {
+        val name = line.substring(0, colonIdx).trim().lowercase(Locale.ROOT)
+        val value = line.substring(colonIdx + 1).trim()
+        headers[name] = value
+      }
+      headerCount++
+    }
+
+    val contentLength = headers["content-length"]?.toIntOrNull()?.coerceAtLeast(0) ?: 0
+    if (contentLength > CastProtocol.MAX_HTTP_BODY_BYTES) return null
+
+    val bodyBytes = if (contentLength > 0) {
+      val buf = ByteArray(contentLength)
+      var offset = 0
+      while (offset < contentLength) {
+        val read = input.read(buf, offset, contentLength - offset)
+        if (read <= 0) break
+        offset += read
+      }
+      buf.copyOf(offset)
+    } else {
+      ByteArray(0)
+    }
+
+    return HttpRequest(
+      method = method,
+      path = path,
+      headers = headers,
+      body = String(bodyBytes, Charsets.UTF_8)
+    )
+  }
+
+  private fun readAsciiLine(input: BufferedInputStream, maxBytes: Int): String? {
+    val out = ByteArrayOutputStream()
+    while (out.size() < maxBytes) {
+      val b = input.read()
+      if (b == -1) {
+        return if (out.size() == 0) null else String(out.toByteArray(), Charsets.ISO_8859_1).trimEnd('\r')
+      }
+      if (b == '\n'.code) {
+        return String(out.toByteArray(), Charsets.ISO_8859_1).trimEnd('\r')
+      }
+      out.write(b)
+    }
+    return String(out.toByteArray(), Charsets.ISO_8859_1).trimEnd('\r')
+  }
+
+  private fun writeJsonResponse(output: OutputStream, statusCode: Int, statusText: String, jsonBody: String) {
+    val bytes = jsonBody.toByteArray(Charsets.UTF_8)
+    val header = buildString {
+      append("HTTP/1.1 ").append(statusCode).append(' ').append(statusText).append("\r\n")
+      append("Content-Type: application/json; charset=utf-8\r\n")
+      append("Content-Length: ").append(bytes.size).append("\r\n")
+      append("Connection: close\r\n")
+      append("\r\n")
+    }.toByteArray(Charsets.ISO_8859_1)
+    output.write(header)
+    output.write(bytes)
+    output.flush()
+  }
+
+  private fun errorJson(message: String): String =
+    JSONObject().apply {
+      put("ok", false)
+      put("error", message)
+    }.toString()
+}

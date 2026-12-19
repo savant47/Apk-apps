@@ -59,6 +59,7 @@ fun MatchDetailsScreen(
   viewModel: SportsMatchesViewModel,
   isLaunchingStream: Boolean,
   onPlayStream: (SportsStreamOption, List<SportsStreamOption>) -> Unit,
+  onCastStream: ((SportsStreamOption, List<SportsStreamOption>) -> Unit)? = null,
   onBack: () -> Unit,
   modifier: Modifier = Modifier
 ) {
@@ -363,17 +364,34 @@ fun MatchDetailsScreen(
             // Primary Play Selected Stream CTA — NEVER rendered for SCORES-only matches
             val chosenStream = activeStream
             if (match.hasStreams && chosenStream != null) {
-              AppPrimaryButton(
-                text = if (isLaunchingStream) "جاري فتح البث..." else "تشغيل البث (${chosenStream.serverName})",
-                icon = AppIcons.Play,
-                enabled = !isLaunchingStream,
-                onClick = {
-                  rememberUserStreamChoice(chosenStream)
-                  onPlayStream(chosenStream, streams)
-                },
+              Row(
                 modifier = Modifier.fillMaxWidth(),
-                testTag = "btn_play_selected_sports_stream"
-              )
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+              ) {
+                AppPrimaryButton(
+                  text = if (isLaunchingStream) "جاري فتح البث..." else "تشغيل البث (${chosenStream.serverName})",
+                  icon = AppIcons.Play,
+                  enabled = !isLaunchingStream,
+                  onClick = {
+                    rememberUserStreamChoice(chosenStream)
+                    onPlayStream(chosenStream, streams)
+                  },
+                  modifier = Modifier.weight(1f),
+                  testTag = "btn_play_selected_sports_stream"
+                )
+                if (onCastStream != null) {
+                  AppOutlineButton(
+                    text = "تشغيل على الشاشة",
+                    icon = com.example.cast.CastIcons.Cast,
+                    enabled = !isLaunchingStream,
+                    onClick = {
+                      rememberUserStreamChoice(chosenStream)
+                      onCastStream(chosenStream, streams)
+                    },
+                    testTag = "btn_cast_selected_sports_stream"
+                  )
+                }
+              }
             }
           }
         }

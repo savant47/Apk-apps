@@ -306,6 +306,7 @@ fun NativeTvExoPlayer(
   activeServerName: String = "",
   onCdnHttpRecoveryRequested: ((attemptId: Long, httpStatusCode: Int, reason: String, failedUrl: String, failurePosMs: Long) -> Unit)? = null,
   onRecoveryPlaybackConfirmed: ((attemptId: Long) -> Unit)? = null,
+  onCastToTv: ((positionMs: Long, isPlaying: Boolean) -> Unit)? = null,
   onFallbackToWebPlayer: () -> Unit = onDismiss
 ) {
   val context = LocalContext.current
@@ -909,6 +910,13 @@ fun NativeTvExoPlayer(
         val pos = player.currentPosition.coerceAtLeast(0L)
         val dur = player.duration.coerceAtLeast(0L)
         currentPlaybackPosMs = pos
+        com.example.cast.CastPlaybackBridge.updateLocalPlayback(
+          isPlaying = player.isPlaying,
+          title = title,
+          mediaUrl = videoUrl,
+          positionMs = pos,
+          durationMs = dur
+        )
         if (pos > 1500L && !showResumePrompt) {
           lastKnownGoodPositionMs = pos
         }
@@ -2015,7 +2023,46 @@ fun NativeTvExoPlayer(
 
   DisposableEffect(Unit) {
     onDispose {
+      com.example.cast.CastPlaybackBridge.clearLocalPlayback()
       teardownPlayerAndSurface()
+    }
+  }
+
+  // Handle remote LAN Wi-Fi control commands (/control) from paired same-account phone
+  LaunchedEffect(player) {
+    com.example.cast.CastPlaybackBridge.incomingControlCommands.collect { cmd ->
+      if (isPlayerReleased) return@collect
+      try {
+        when (cmd.action) {
+          com.example.cast.CastControlAction.PLAY_PAUSE -> {
+            if (player.isPlaying) {
+              player.pause()
+            } else {
+              player.playWhenReady = true
+              player.play()
+            }
+          }
+          com.example.cast.CastControlAction.SEEK_FORWARD -> {
+            val dur = player.duration.coerceAtLeast(0L)
+            val next = (player.currentPosition + 10_000L).let { if (dur > 0L) minOf(it, dur) else it }
+            player.seekTo(next)
+          }
+          com.example.cast.CastControlAction.SEEK_BACKWARD -> {
+            player.seekTo(maxOf(0L, player.currentPosition - 10_000L))
+          }
+          com.example.cast.CastControlAction.SEEK_TO -> {
+            val dur = player.duration.coerceAtLeast(0L)
+            val target = if (dur > 0L) cmd.positionMs.coerceIn(0L, dur) else cmd.positionMs.coerceAtLeast(0L)
+            player.seekTo(target)
+          }
+          com.example.cast.CastControlAction.STOP -> {
+            onDismiss()
+          }
+          com.example.cast.CastControlAction.VOLUME_UP,
+          com.example.cast.CastControlAction.VOLUME_DOWN,
+          com.example.cast.CastControlAction.MUTE -> Unit
+        }
+      } catch (_: Throwable) {}
     }
   }
 
@@ -3108,6 +3155,24 @@ fun NativeTvExoPlayer(
                 }
 
                 // 6. Quick Subtitles CC button right next to Speaker/Volume button (36.dp capsule + CC label)
+                if (onCastToTv != null && videoUrl.isNotBlank()) {
+                  PlayerToolbarCapsuleButton(
+                    icon = com.example.cast.CastIcons.Cast,
+                    label = "شاشة",
+                    contentDescription = "تشغيل على الشاشة",
+                    onClick = {
+                      controllerAutoHideResetNonce += 1
+                      showBottomVolumePopover = false
+                      showQuickAudioPanel = false
+                      showGearSettingsMenu = false
+                      val pos = try { player.currentPosition.coerceAtLeast(0L) } catch (_: Throwable) { currentPlaybackPosMs }
+                      val playing = try { player.isPlaying } catch (_: Throwable) { isPlayerActivelyPlaying }
+                      onCastToTv(pos, playing)
+                    },
+                    testTag = "btn_player_top_cast_tv"
+                  )
+                }
+
                 PlayerToolbarCapsuleButton(
                   icon = AppIcons.Subtitles,
                   label = "CC",

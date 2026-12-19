@@ -82,6 +82,8 @@ fun AppMainTabSwitcherBar(
   onOpenDiagnostics: () -> Unit = {},
   accountDisplayName: String = "",
   onOpenAccount: () -> Unit = {},
+  onOpenCast: () -> Unit = {},
+  isCastConnected: Boolean = false,
   onOpenSettings: () -> Unit = {},
   onTraktSyncNow: () -> Unit = {},
   isSyncingTrakt: Boolean = false,
@@ -155,6 +157,15 @@ fun AppMainTabSwitcherBar(
             )
           }
         }
+
+        PlayerToolbarCapsuleButton(
+          icon = com.example.cast.CastIcons.Cast,
+          contentDescription = if (isCastConnected) "متصل بالشاشة — فتح الريموت" else "البث إلى الشاشة",
+          onClick = onOpenCast,
+          isActive = isCastConnected,
+          iconTint = if (isCastConnected) AppColors.Success else null,
+          testTag = "top_chip_cast"
+        )
 
         PlayerToolbarCapsuleButton(
           icon = AppIcons.User,

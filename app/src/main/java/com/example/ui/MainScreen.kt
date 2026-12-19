@@ -460,6 +460,23 @@ fun MainScreen(
   )
   val accountRepository = remember { AccountAuthRepository(context.applicationContext) }
   val currentAccount by accountRepository.currentAccountFlow.collectAsState()
+  val castManager = remember(context) { com.example.cast.CastSessionManager.getInstance(context.applicationContext) }
+  val connectedCastDevice by castManager.connectedDeviceFlow.collectAsState()
+  val showCastSheet by castManager.showSheetFlow.collectAsState()
+  var activeCastPlayback by remember { mutableStateOf<com.example.cast.CastPlayRequest?>(null) }
+
+  LaunchedEffect(currentAccount?.email) {
+    castManager.syncAuthAccountEmail(currentAccount?.email)
+  }
+
+  LaunchedEffect(castManager) {
+    com.example.cast.CastPlaybackBridge.incomingPlayRequests.collect { req ->
+      activeSportsPlayback = null
+      activeCastPlayback = req
+      AppDiagnosticsLogger.clearPlayerError()
+      SafeToast.show(context, "جاري تشغيل: ${req.title.ifBlank { "البث المُرسَل" }}")
+    }
+  }
 
   // Matches Feature State (completely isolated from Movies/Series & Trakt)
   var selectedSportsMatch by remember { mutableStateOf<MergedSportsMatch?>(null) }
@@ -7233,6 +7250,23 @@ fun MainScreen(
           onOpenDiagnostics = {
             showDiagnosticsDialog = true
           },
+          onCastToTv = { posMs, _ ->
+            val streamUrl = playNativeVideoUrl.orEmpty()
+            if (streamUrl.isNotBlank()) {
+              castManager.castNowOrPrompt(
+                request = com.example.cast.CastPlayRequest(
+                  mediaUrl = streamUrl,
+                  title = standardizedMediaInfo.displayTitle.ifBlank { pageTitle },
+                  refererUrl = activeEmbedRefererUrl.ifBlank { currentUrl.ifBlank { activeWatchPageUrl } },
+                  userAgent = desktopChromeUa,
+                  headers = detectedVideoHeaders,
+                  subtitleUrl = activeSubtitleItem?.downloadUrl.orEmpty(),
+                  startPositionMs = posMs
+                ),
+                onToast = { msg -> SafeToast.show(context, msg) }
+              )
+            }
+          },
           audioBoostPercent = audioBoostPercent,
           onAudioBoostChanged = { pct ->
             repository.setAudioBoostPercent(pct)
@@ -7715,6 +7749,8 @@ fun MainScreen(
           onOpenDiagnostics = { showDiagnosticsDialog = true },
           accountDisplayName = currentAccount?.displayName.orEmpty(),
           onOpenAccount = { showAccountDialog = true },
+          onOpenCast = { castManager.openSheet() },
+          isCastConnected = connectedCastDevice != null,
           onOpenSettings = { showSettingsDialog = true },
           onTraktSyncNow = { triggerFullTraktSync(showToast = true) },
           isSyncingTrakt = isSyncingTrakt,
@@ -8019,6 +8055,53 @@ fun MainScreen(
                   }
                 },
                 onBack = { selectedSportsMatch = null },
+                onCastStream = { chosenStream: SportsStreamOption, allStreams: List<SportsStreamOption> ->
+                  if (!isLaunchingSportsStream) {
+                    isLaunchingSportsStream = true
+                    scope.launch {
+                      try {
+                        val candidateQueue = listOf(chosenStream) + allStreams.filter { it.id != chosenStream.id }
+                        var resolvedBest: com.example.model.ResolvedSportsStream? = null
+                        var streamBest: SportsStreamOption = chosenStream
+                        for (candidate in candidateQueue) {
+                          try {
+                            val resolved = kotlinx.coroutines.withTimeoutOrNull(4500L) {
+                              sportsViewModel.resolvePlayableStream(candidate)
+                            } ?: continue
+                            if (resolved.isDirectMedia && resolved.playbackUrl.isNotBlank()) {
+                              resolvedBest = resolved
+                              streamBest = candidate
+                              break
+                            } else if (resolvedBest == null && resolved.playbackUrl.isNotBlank()) {
+                              resolvedBest = resolved
+                              streamBest = candidate
+                            }
+                          } catch (_: Throwable) {}
+                        }
+                        val finalResolved = resolvedBest ?: sportsViewModel.resolvePlayableStream(chosenStream)
+                        if (finalResolved.playbackUrl.isNotBlank()) {
+                          castManager.castNowOrPrompt(
+                            request = com.example.cast.CastPlayRequest(
+                              mediaUrl = finalResolved.playbackUrl,
+                              title = "${activeMatch.homeTeam} × ${activeMatch.awayTeam} • ${streamBest.serverName}",
+                              refererUrl = finalResolved.refererUrl,
+                              userAgent = desktopChromeUa,
+                              headers = finalResolved.headers,
+                              isLive = true
+                            ),
+                            onToast = { msg -> SafeToast.show(context, msg) }
+                          )
+                        } else {
+                          SafeToast.show(context, "تعذر جلب رابط البث للإرسال للشاشة")
+                        }
+                      } catch (_: Throwable) {
+                        SafeToast.show(context, "المصدر مش شغال، جرب سيرفر آخر")
+                      } finally {
+                        isLaunchingSportsStream = false
+                      }
+                    }
+                  }
+                },
                 modifier = Modifier.weight(1f)
               )
             } else {
@@ -8745,12 +8828,100 @@ fun MainScreen(
             testTag = "btn_preplay_start"
           )
           AppOutlineButton(
+            text = "تشغيل على الشاشة",
+            icon = com.example.cast.CastIcons.Cast,
+            onClick = {
+              val castHeaders = buildSourceBoundHeaders(
+                refererUrl = sheet.refererUrl,
+                userAgent = desktopChromeUa,
+                explicitOrigin = sheet.originUrl
+              )
+              val castUrl = sheet.streamUrl
+              val castTitle = sheet.title
+              val castReferer = sheet.refererUrl
+              val castResumeMs = pendingWebResumeSeekMs
+              prePlayQualitySheet = null
+              castManager.castNowOrPrompt(
+                request = com.example.cast.CastPlayRequest(
+                  mediaUrl = castUrl,
+                  title = castTitle,
+                  refererUrl = castReferer,
+                  userAgent = desktopChromeUa,
+                  headers = castHeaders,
+                  startPositionMs = castResumeMs
+                ),
+                onToast = { msg -> SafeToast.show(context, msg) }
+              )
+            },
+            testTag = "btn_preplay_cast_tv"
+          )
+          AppOutlineButton(
             text = "إلغاء",
             onClick = { dismissPrePlayQualitySheet(returnToHome = true) },
             testTag = "btn_preplay_cancel"
           )
         }
       }
+    }
+  }
+
+  if (showCastSheet) {
+    com.example.cast.CastAndRemoteSheet(
+      castManager = castManager,
+      hasAuthAccount = currentAccount != null,
+      onOpenAccountDialog = { showAccountDialog = true },
+      onDismiss = { castManager.dismissSheet() }
+    )
+  }
+
+  val castPlayback = activeCastPlayback
+  if (castPlayback != null) {
+    val castSubItem = remember(castPlayback.subtitleUrl, castPlayback.title) {
+      if (castPlayback.subtitleUrl.isNotBlank()) {
+        SubtitleItem(
+          id = "cast_sub_${castPlayback.subtitleUrl.hashCode()}",
+          releaseName = castPlayback.title.ifBlank { "Cast Subtitle" },
+          languageCode = "ar",
+          languageName = "ترجمة مُرسَلة",
+          format = if (castPlayback.subtitleUrl.contains(".srt", ignoreCase = true)) "srt" else "vtt",
+          downloadUrl = castPlayback.subtitleUrl,
+          source = "Cast"
+        )
+      } else {
+        null
+      }
+    }
+    Box(
+      modifier = Modifier
+        .fillMaxSize()
+        .background(Color.Black)
+    ) {
+      NativeTvExoPlayer(
+        videoUrl = castPlayback.mediaUrl,
+        title = castPlayback.title.ifBlank { "Asser TV Cast" },
+        onDismiss = {
+          if (isFullscreenVideo) toggleVideoFullscreen(false)
+          activeCastPlayback = null
+        },
+        refererUrl = castPlayback.refererUrl,
+        capturedHeaders = castPlayback.headers,
+        userAgent = castPlayback.userAgent.ifBlank { desktopChromeUa },
+        activeSubtitle = castSubItem,
+        selectedQuality = if (castPlayback.isLive) TvPreferencesRepository.QUALITY_AUTO else currentVideoQuality,
+        selectedResizeMode = currentVideoResizeMode,
+        onSelectResizeMode = { mode -> repository.setVideoResizeMode(mode) },
+        savedResumePositionMs = castPlayback.startPositionMs,
+        isFullscreen = isFullscreenVideo,
+        onToggleFullscreen = { toggleVideoFullscreen(!isFullscreenVideo) },
+        onOpenDiagnostics = { showDiagnosticsDialog = true },
+        audioBoostPercent = audioBoostPercent,
+        onAudioBoostChanged = { pct -> repository.setAudioBoostPercent(pct) },
+        onFallbackToWebPlayer = {
+          SafeToast.show(context, "تعذر تشغيل الرابط المُرسَل على الشاشة")
+          activeCastPlayback = null
+        },
+        modifier = Modifier.fillMaxSize()
+      )
     }
   }
 
@@ -8778,6 +8949,9 @@ fun MainScreen(
       onSportsSourcesChanged = {
         sportsViewModel.invalidateCache()
       },
+      hasAuthAccount = currentAccount != null,
+      onOpenAccount = { showAccountDialog = true },
+      onOpenCast = { castManager.openSheet() },
       onDismiss = { showSettingsDialog = false }
     )
   }
@@ -8811,6 +8985,20 @@ fun MainScreen(
           isFullscreen = isFullscreenVideo,
           onToggleFullscreen = { toggleVideoFullscreen(!isFullscreenVideo) },
           onOpenDiagnostics = { showDiagnosticsDialog = true },
+          onCastToTv = { posMs, _ ->
+            castManager.castNowOrPrompt(
+              request = com.example.cast.CastPlayRequest(
+                mediaUrl = sportsPlayback.playbackUrl,
+                title = "${sportsPlayback.matchTitle} • ${sportsPlayback.streamOption.serverName}",
+                refererUrl = sportsPlayback.refererUrl,
+                userAgent = desktopChromeUa,
+                headers = sportsPlayback.headers,
+                startPositionMs = posMs,
+                isLive = true
+              ),
+              onToast = { msg -> SafeToast.show(context, msg) }
+            )
+          },
           audioBoostPercent = audioBoostPercent,
           onAudioBoostChanged = { pct -> repository.setAudioBoostPercent(pct) },
           onFallbackToWebPlayer = {

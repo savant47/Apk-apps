@@ -83,6 +83,9 @@ fun UnifiedSettingsDialog(
   onOpenDiagnostics: () -> Unit,
   onAdminTraktKeysUpdated: () -> Unit = {},
   onSportsSourcesChanged: () -> Unit = {},
+  hasAuthAccount: Boolean = false,
+  onOpenAccount: () -> Unit = {},
+  onOpenCast: () -> Unit = {},
   onDismiss: () -> Unit
 ) {
   val context = LocalContext.current
@@ -430,6 +433,21 @@ fun UnifiedSettingsDialog(
                 )
               }
             }
+
+            // =================================================================
+            // GROUP 1C: البث والريموت عبر الواي فاي (بدون Google)
+            // =================================================================
+            com.example.cast.CastSettingsSection(
+              hasAuthAccount = hasAuthAccount,
+              onOpenAccountDialog = {
+                onDismiss()
+                onOpenAccount()
+              },
+              onOpenCastSheet = {
+                onDismiss()
+                onOpenCast()
+              }
+            )
 
             // =================================================================
             // GROUP 2: الحماية
