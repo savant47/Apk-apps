@@ -469,6 +469,11 @@ fun MainScreen(
     castManager.syncAuthAccountEmail(currentAccount?.email)
   }
 
+  // Matches Feature State (completely isolated from Movies/Series & Trakt)
+  var selectedSportsMatch by remember { mutableStateOf<MergedSportsMatch?>(null) }
+  var activeSportsPlayback by remember { mutableStateOf<ActiveSportsPlayback?>(null) }
+  var isLaunchingSportsStream by remember { mutableStateOf(false) }
+
   LaunchedEffect(castManager) {
     com.example.cast.CastPlaybackBridge.incomingPlayRequests.collect { req ->
       activeSportsPlayback = null
@@ -477,11 +482,6 @@ fun MainScreen(
       SafeToast.show(context, "جاري تشغيل: ${req.title.ifBlank { "البث المُرسَل" }}")
     }
   }
-
-  // Matches Feature State (completely isolated from Movies/Series & Trakt)
-  var selectedSportsMatch by remember { mutableStateOf<MergedSportsMatch?>(null) }
-  var activeSportsPlayback by remember { mutableStateOf<ActiveSportsPlayback?>(null) }
-  var isLaunchingSportsStream by remember { mutableStateOf(false) }
 
   // Display Mode & Dialogs
   val displayMode by repository.displayModeFlow.collectAsState()
