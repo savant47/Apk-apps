@@ -2138,7 +2138,9 @@ class SearchAndSubtitlesService {
       val sanitizedTheme = themeHint.filter { it.isLetterOrDigit() || it == '-' || it == '_' }
       val themesToTry = buildList {
         if (sanitizedTheme.isNotBlank()) add(sanitizedTheme)
-        if (sanitizedTheme != "movies2023") add("movies2023")
+        for (fallbackTheme in listOf("movies2023", "movies2024", "TopCinema", "topcinema")) {
+          if (!contains(fallbackTheme)) add(fallbackTheme)
+        }
       }
       val originsToTry = buildList {
         if (refererOrigin.startsWith("http")) add(refererOrigin)
@@ -2169,10 +2171,14 @@ class SearchAndSubtitlesService {
                 val unescapedHtml = ajaxHtml.replace("\\/", "/").replace("\\\"", "\"")
                 val matcher = iframeSrcPattern.matcher(ajaxHtml)
                 val unescapedMatcher = iframeSrcPattern.matcher(unescapedHtml)
+                val dataSrcMatch = Regex("""(?:data-src|src)\s*=\s*["']((?:https?:)?//[^"']+)["']""", RegexOption.IGNORE_CASE)
+                  .find(unescapedHtml)
+                  ?.groupValues?.getOrNull(1)?.trim().orEmpty()
                 val raw = when {
                   matcher.find() -> matcher.group(1)?.trim().orEmpty()
                   unescapedMatcher.find() -> unescapedMatcher.group(1)?.trim().orEmpty()
-                  else -> Regex("""https?://[^\s"'<>\\]+""", RegexOption.IGNORE_CASE)
+                  dataSrcMatch.isNotBlank() -> dataSrcMatch
+                  else -> Regex("""(?:https?:)?//[^\s"'<>\\]+""", RegexOption.IGNORE_CASE)
                     .findAll(unescapedHtml)
                     .map { it.value.trim() }
                     .firstOrNull { candidate ->
@@ -2182,16 +2188,22 @@ class SearchAndSubtitlesService {
                         !lowerC.endsWith(".js") &&
                         !lowerC.endsWith(".png") &&
                         !lowerC.endsWith(".jpg") &&
-                        !lowerC.startsWith(targetOrigin.lowercase())
+                        !lowerC.startsWith(targetOrigin.lowercase()) &&
+                        !lowerC.startsWith(targetOrigin.removePrefix("https:").removePrefix("http:").lowercase())
                     }.orEmpty()
                 }
-                if (raw.startsWith("//")) "https:$raw" else raw
+                val normalized = when {
+                  raw.startsWith("//") -> "https:$raw"
+                  else -> raw
+                }
+                normalized
               }
             }
           } catch (_: Exception) {
             ""
           }
           if (resolvedFromResp.startsWith("http", ignoreCase = true)) {
+            AppDiagnosticsLogger.log("TopCinemaAjax", "Resolved server #$serverNum (post=$postId) -> $resolvedFromResp")
             return resolvedFromResp
           }
         }

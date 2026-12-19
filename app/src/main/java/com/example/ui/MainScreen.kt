@@ -2780,7 +2780,7 @@ fun MainScreen(
         untriedServers.filterNot { isDirectPreferredServer(it) }
 
       if (orderedCandidates.isNotEmpty()) {
-        SafeToast.show(context, "جارٍ التحويل للسيرفر البديل...")
+        SafeToast.show(context, "السيرفر الحالي متوقف، جارٍ التحويل لسيرفر بديل...")
       }
 
       // Defer WebView embed fallback until ALL remaining servers have been tried for direct ExoPlayer streams first!
@@ -3893,7 +3893,7 @@ fun MainScreen(
                 loadServerIntoWebView(
                   targetWebView = webViewRef,
                   targetServerUrl = resolvedEmbedTarget,
-                  isDirectEmbed = isDirect,
+                  isDirectEmbed = true,
                   portalRefererPageUrl = resolvedPortalWatchUrl,
                   resetNativePlayer = true
                 )
@@ -4804,30 +4804,60 @@ fun MainScreen(
                     val targetServerClick = pendingTopCinemaServerClick
                     if (targetServerClick != null) {
                       pendingTopCinemaServerClick = null
-                      val escapedNum = targetServerClick.first.replace("'", "")
-                      val escapedLabel = targetServerClick.second.substringAfter("•").trim().replace("'", "")
+                      val escapedNum = targetServerClick.first.replace("'", "").replace("\"", "")
+                      val rawLabel = targetServerClick.second.substringAfter("•").trim().ifBlank { targetServerClick.second.trim() }
+                      val escapedLabel = rawLabel.replace("'", "").replace("\"", "").lowercase()
                       webViewRef?.evaluateJavascript(
                         """
                         (function() {
                           try {
-                            var iframes = document.querySelectorAll('iframe');
-                            for (var j = 0; j < iframes.length; j++) {
-                              var srcNow = (iframes[j].getAttribute('src') || '').toLowerCase();
-                              if (srcNow.indexOf('vidtube') !== -1) {
-                                iframes[j].setAttribute('src', 'about:blank');
-                              }
-                            }
-                            var target = document.querySelector('li.server--item[data-server="$escapedNum"]');
-                            if (!target && '$escapedLabel'.length > 1) {
-                              var items = document.querySelectorAll('li.server--item');
-                              for (var k = 0; k < items.length; k++) {
-                                if ((items[k].innerText || '').toLowerCase().indexOf('$escapedLabel'.toLowerCase()) !== -1) {
-                                  target = items[k];
-                                  break;
+                            function blankVidTube() {
+                              var iframes = document.querySelectorAll('iframe');
+                              for (var j = 0; j < iframes.length; j++) {
+                                var srcNow = (iframes[j].getAttribute('src') || iframes[j].getAttribute('data-src') || '').toLowerCase();
+                                if (srcNow.indexOf('vidtube') !== -1) {
+                                  iframes[j].setAttribute('src', 'about:blank');
                                 }
                               }
                             }
-                            if (target) { target.click(); }
+                            function findTarget() {
+                              var num = '$escapedNum';
+                              var lbl = '$escapedLabel';
+                              var selectors = [];
+                              if (num.length > 0) {
+                                selectors.push('li.server--item[data-server="' + num + '"]');
+                                selectors.push('[data-server="' + num + '"]');
+                                selectors.push('[data-i="' + num + '"]');
+                              }
+                              for (var s = 0; s < selectors.length; s++) {
+                                var found = document.querySelector(selectors[s]);
+                                if (found) return found;
+                              }
+                              if (lbl.length > 1) {
+                                var candidates = document.querySelectorAll('li.server--item, .servers--list li, .server-list li, [data-server], button, a');
+                                for (var k = 0; k < candidates.length; k++) {
+                                  var txt = (candidates[k].innerText || candidates[k].textContent || '').toLowerCase();
+                                  if (txt.indexOf('vidtube') !== -1) continue;
+                                  if (txt.indexOf(lbl) !== -1) return candidates[k];
+                                }
+                              }
+                              return null;
+                            }
+                            blankVidTube();
+                            var tries = 0;
+                            var t = setInterval(function() {
+                              tries++;
+                              blankVidTube();
+                              var target = findTarget();
+                              if (target) {
+                                clearInterval(t);
+                                target.click();
+                                return;
+                              }
+                              if (tries >= 10) { clearInterval(t); }
+                            }, 300);
+                            var immediate = findTarget();
+                            if (immediate) { clearInterval(t); immediate.click(); }
                           } catch(e) {}
                         })();
                         """.trimIndent(),
@@ -5728,7 +5758,39 @@ fun MainScreen(
           )
         }
 
-        val showPageModeActionBar = isWebPageMode && showEmbedNoVideoBar
+        val isWatchPageModeNow = isWebPageMode && showEmbedNoVideoBar
+        var isPageModeBarDismissed by remember(currentUrl, activeServerName) { mutableStateOf(false) }
+        var isPageModeBarAutoHidden by remember(currentUrl, activeServerName) { mutableStateOf(false) }
+        var pageModeBarShowNonce by remember { mutableIntStateOf(0) }
+
+        // Auto-hide the floating pill after 6s once loaded; re-show briefly on user tap/controls or playback error.
+        LaunchedEffect(currentUrl, isWatchPageModeNow, pageModeBarShowNonce, isFullscreenVideo) {
+          if (!isWatchPageModeNow || isFullscreenVideo || isPageModeBarDismissed) {
+            return@LaunchedEffect
+          }
+          isPageModeBarAutoHidden = false
+          kotlinx.coroutines.delay(6_000L)
+          isPageModeBarAutoHidden = true
+        }
+        LaunchedEffect(webControlsAutoHideNonce) {
+          if (webControlsAutoHideNonce > 0 && isWatchPageModeNow && !isFullscreenVideo) {
+            isPageModeBarDismissed = false
+            isPageModeBarAutoHidden = false
+            pageModeBarShowNonce += 1
+          }
+        }
+        LaunchedEffect(webViewStatusBannerMessage) {
+          if (!webViewStatusBannerMessage.isNullOrBlank() && isWatchPageModeNow && !isFullscreenVideo) {
+            isPageModeBarDismissed = false
+            isPageModeBarAutoHidden = false
+            pageModeBarShowNonce += 1
+          }
+        }
+
+        val showPageModeActionBar = isWatchPageModeNow &&
+          !isFullscreenVideo &&
+          !isPageModeBarDismissed &&
+          !isPageModeBarAutoHidden
         val renderedFloatingButtons = remember(canShowNextEpisodeButton, showPageModeActionBar) {
           buildList {
             if (canShowNextEpisodeButton) add("next_episode")
@@ -6424,6 +6486,34 @@ fun MainScreen(
                           )
                         }
                       }
+
+                      val closePillInteraction = remember { MutableInteractionSource() }
+                      val isClosePillFocused by closePillInteraction.collectIsFocusedAsState()
+                      Surface(
+                        onClick = {
+                          isPageModeBarDismissed = true
+                          isPageModeBarAutoHidden = true
+                        },
+                        interactionSource = closePillInteraction,
+                        color = if (isClosePillFocused) AppColors.AccentSubtle else AppColors.SurfaceAlt,
+                        shape = AppRadius.ButtonShape,
+                        border = BorderStroke(
+                          width = if (isClosePillFocused) 2.dp else 1.dp,
+                          color = if (isClosePillFocused) AppColors.AccentFocus else AppColors.Border
+                        ),
+                        modifier = Modifier
+                          .size(48.dp)
+                          .testTag("btn_page_mode_dismiss_pill")
+                      ) {
+                        Box(contentAlignment = Alignment.Center) {
+                          Icon(
+                            imageVector = AppIcons.Close,
+                            contentDescription = "إخفاء الشريط",
+                            tint = if (isClosePillFocused) AppColors.Accent else AppColors.TextSecondary,
+                            modifier = Modifier.size(18.dp)
+                          )
+                        }
+                      }
                     }
                   }
                 }
@@ -6633,7 +6723,7 @@ fun MainScreen(
                                       loadServerIntoWebView(
                                         targetWebView = webViewRef,
                                         targetServerUrl = resolvedEmbedTarget,
-                                        isDirectEmbed = srv.isDirectEmbed,
+                                        isDirectEmbed = true,
                                         portalRefererPageUrl = watchReferer,
                                         forceReload = true
                                       )
@@ -8438,7 +8528,7 @@ fun MainScreen(
                     loadServerIntoWebView(
                       targetWebView = webViewRef,
                       targetServerUrl = resolvedEmbedTarget,
-                      isDirectEmbed = server.isDirectEmbed,
+                      isDirectEmbed = true,
                       portalRefererPageUrl = watchReferer,
                       forceReload = true
                     )

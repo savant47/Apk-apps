@@ -358,7 +358,11 @@ fun NativeTvExoPlayer(
 
   var retryAttempt by remember(videoUrl) { mutableIntStateOf(0) }
   var hasReachedReadyOnce by remember(videoUrl) { mutableStateOf(false) }
-  var castTransientRetryCount by remember(videoUrl) { mutableIntStateOf(0) }
+  // NEVER reset castSameTrackRetryCount / lastCdnErrorPosMs / failedTrackHeightsAtSamePos on STATE_READY!
+  // Only reset after playback genuinely advances continuously >= 5000ms past lastCdnErrorPosMs while playing.
+  var castSameTrackRetryCount by remember(videoUrl, recoveryEpisodeKey) { mutableIntStateOf(0) }
+  var lastCdnErrorPosMs by remember(videoUrl, recoveryEpisodeKey) { mutableLongStateOf(-1L) }
+  val failedTrackHeightsAtSamePos = remember(videoUrl, recoveryEpisodeKey) { mutableSetOf<Int>() }
   var pendingRetryBackoffMs by remember(videoUrl) { mutableLongStateOf(0L) }
   // Reset controller visibility cleanly whenever a new media item loads or the player is recreated
   var isControllerVisible by remember(videoUrl) { mutableStateOf(true) }
@@ -931,6 +935,14 @@ fun NativeTvExoPlayer(
         if (pos > 1500L && !showResumePrompt) {
           lastKnownGoodPositionMs = pos
         }
+        // Reset CastRetry & same-position 502 counters ONLY after genuine continuous playback >= 5000ms
+        // past the last failing position while actively playing (NEVER on brief buffered STATE_READY).
+        if (player.isPlaying && lastCdnErrorPosMs >= 0L && (pos - lastCdnErrorPosMs) >= 5_000L) {
+          castSameTrackRetryCount = 0
+          lastCdnErrorPosMs = -1L
+          failedTrackHeightsAtSamePos.clear()
+          pendingRetryBackoffMs = 0L
+        }
 
         // Persist cross-source playback progress every 10 seconds during playback
         val nowWall = System.currentTimeMillis()
@@ -1408,8 +1420,8 @@ fun NativeTvExoPlayer(
         playerPlaybackState = playbackState
         if (playbackState == Player.STATE_READY) {
           hasReachedReadyOnce = true
-          castTransientRetryCount = 0
-          pendingRetryBackoffMs = 0L
+          // Do NOT reset castSameTrackRetryCount here! Buffered frames can briefly trigger STATE_READY
+          // during an HTTP 502 stall and cause an infinite same_track attempt=1/3 loop.
           AppDiagnosticsLogger.clearPlayerError()
           val playingNow = try { player.isPlaying } catch (_: Throwable) { false }
           isPlayerActivelyPlaying = playingNow
@@ -1599,19 +1611,22 @@ fun NativeTvExoPlayer(
         )
         AppDiagnosticsLogger.recordBreadcrumb(context, "EXOPLAYER_ERR", "$httpCode attempt=$retryAttempt")
 
-        // Smart mid-stream retry on Cast: retry SAME track up to 3 times with backoff (1.2s, 2.5s, 4s)
-        // before declaring no_live_alt or switching servers.
-        if (isTransientCastMidStreamError && castTransientRetryCount < 3) {
-          val backoffSchedule = longArrayOf(1200L, 2500L, 4000L)
-          val backoffMs = backoffSchedule[castTransientRetryCount.coerceIn(0, backoffSchedule.lastIndex)]
-          castTransientRetryCount += 1
+        // Smart mid-stream retry on Cast: cap at 2 quick retries max (1.2s, 2.5s) when stuck at the same
+        // position (|currentPos - lastErrorPos| < 3000ms), then immediately escalate to TV-side re-extraction
+        // and alternativeServers failover.
+        val isSameStuckPos = lastCdnErrorPosMs < 0L || abs(failurePosMs - lastCdnErrorPosMs) < 3_000L
+        if (isTransientCastMidStreamError && isSameStuckPos && castSameTrackRetryCount < 2) {
+          val backoffSchedule = longArrayOf(1200L, 2500L)
+          val backoffMs = backoffSchedule[castSameTrackRetryCount.coerceIn(0, backoffSchedule.lastIndex)]
+          castSameTrackRetryCount += 1
+          lastCdnErrorPosMs = failurePosMs
           pendingRetryBackoffMs = backoffMs
           activeRecoverySeekMs = failurePosMs
           hasAppliedRecoverySeek = false
           lastKnownGoodPositionMs = failurePosMs
           AppDiagnosticsLogger.log(
             "CastRecovery",
-            "[CastRetry] same_track attempt=$castTransientRetryCount/3 backoff=${backoffMs}ms http=$httpCode pos=${failurePosMs}ms host=${extractHostForRecoveryLog(videoUrl)}"
+            "[CastRetry] same_track attempt=$castSameTrackRetryCount/2 backoff=${backoffMs}ms http=$httpCode pos=${failurePosMs}ms host=${extractHostForRecoveryLog(videoUrl)}"
           )
           retryAttempt += 1
           return
@@ -1675,6 +1690,38 @@ fun NativeTvExoPlayer(
             failedTrackHeights.add(pendingAltTrackTargetHeight)
           }
           recoveryForcedHeight?.takeIf { it > 0 }?.let { failedTrackHeights.add(it) }
+
+          // Fast failover away from broken CDN hosts (both Normal & Cast):
+          // Track distinct tracks failing with 502/503/504 at the SAME playback position.
+          // Once 2 distinct tracks fail at the same position, stop wasting 15s cycling all 4 qualities
+          // down to 228p — escalate immediately to re-resolve / next scraped server!
+          if (httpStatusCode in setOf(502, 503, 504)) {
+            if (lastCdnErrorPosMs < 0L || abs(failurePosMs - lastCdnErrorPosMs) >= 3_000L) {
+              failedTrackHeightsAtSamePos.clear()
+              lastCdnErrorPosMs = failurePosMs
+            }
+            if (failingHeight > 0) {
+              failedTrackHeightsAtSamePos.add(failingHeight)
+            } else {
+              failedTrackHeightsAtSamePos.add(-1)
+            }
+            if (failedTrackHeightsAtSamePos.size >= 2) {
+              pendingAltTrackTargetHeight = 0
+              recoveryForcedHeight = null
+              AppDiagnosticsLogger.log(
+                "ExoPlayerRecovery",
+                "[ExoPlayerRecovery] attempt=$latestRecoveryAttemptId reason=http_${httpStatusCode}_fast_failover_same_pos server=#$latestActiveServerIndex($latestActiveServerName) host=${extractHostForRecoveryLog(videoUrl)} pos=${failurePosMs}ms failedTracks=${failedTrackHeightsAtSamePos.sorted().joinToString(",")}",
+                isError = true
+              )
+              escalateRecoveryOnce(
+                httpStatusCode = httpStatusCode,
+                reason = "http_${httpStatusCode}_fast_failover",
+                failurePosMs = failurePosMs
+              )
+              return
+            }
+          }
+
           val alternateHeight = pickLiveSupportedAlternateHeight(
             supportedHeights = liveSupportedHeights,
             failingHeight = failingHeight,
