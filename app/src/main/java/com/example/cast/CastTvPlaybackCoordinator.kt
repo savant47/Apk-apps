@@ -140,6 +140,28 @@ sealed class CastRecoveryOutcome {
  */
 object CastTvPlaybackCoordinator {
 
+  fun isIpOrRefererBoundCastPortal(session: CastTvPlaybackSession): Boolean {
+    if (session.isLive) return false
+    val hasTvResolvableSource = session.watchPageUrl.startsWith("http", ignoreCase = true) ||
+      session.alternativeServers.any {
+        it.embedUrl.startsWith("http", ignoreCase = true) ||
+          it.embedUrl.startsWith("topcinema-ajax://", ignoreCase = true)
+      }
+    if (!hasTvResolvableSource) return false
+    if (session.portalId.equals("top_cinema", ignoreCase = true)) return true
+    val combined = "${session.mediaUrl} ${session.refererUrl} ${session.watchPageUrl}".lowercase()
+    return combined.contains("topcinema") ||
+      combined.contains("vidtube") ||
+      combined.contains("vidbom") ||
+      combined.contains("vidspeed") ||
+      combined.contains("vidshare") ||
+      combined.contains("govid") ||
+      combined.contains("streamwish") ||
+      combined.contains("filelions") ||
+      combined.contains("dood") ||
+      combined.contains("mixdrop")
+  }
+
   fun buildCastHeadersWithOptionalCookie(
     refererUrl: String,
     userAgent: String,

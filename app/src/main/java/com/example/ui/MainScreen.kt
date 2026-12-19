@@ -1691,9 +1691,50 @@ fun MainScreen(
         )
       }
 
-      activeCastSession = hydratedSession
-      AppDiagnosticsLogger.clearPlayerError()
-      SafeToast.show(context, "جاري تشغيل: ${hydratedSession.title.ifBlank { "البث المُرسَل" }}")
+      // Proactive autonomous TV-side resolution for IP/Referer-bound portals (TopCinema/VidTube)
+      // so the TV resolves the stream on its own IP/session before ExoPlayer risks ERROR_CODE_IO_UNSPECIFIED.
+      if (com.example.cast.CastTvPlaybackCoordinator.isIpOrRefererBoundCastPortal(hydratedSession)) {
+        activeCastSession = hydratedSession.copy(
+          mediaUrl = "",
+          isRecovering = true,
+          recoveryStatusMessage = "جارٍ تجهيز البث على الشاشة..."
+        )
+        AppDiagnosticsLogger.clearPlayerError()
+        AppDiagnosticsLogger.log(
+          "CastResolve",
+          "Proactive TV-side resolution started for IP-bound portal=${hydratedSession.portalId} title=${hydratedSession.title}"
+        )
+        castRecoveryJob = scope.launch {
+          val tvResolved = com.example.cast.CastTvPlaybackCoordinator.recoverOnTv(
+            session = hydratedSession,
+            searchService = searchService,
+            httpStatusCode = 0,
+            reason = "proactive_tv_ip_resolve",
+            failedUrl = "",
+            failurePosMs = resolvedStartPosMs
+          )
+          when (tvResolved) {
+            is com.example.cast.CastRecoveryOutcome.Recovered -> {
+              activeCastSession = tvResolved.updatedSession
+              activeEmbedRefererUrl = tvResolved.updatedSession.refererUrl
+              activeServerName = tvResolved.updatedSession.activeServerName
+              SafeToast.show(context, "جاري تشغيل: ${tvResolved.updatedSession.title.ifBlank { "البث المُرسَل" }}")
+            }
+            else -> {
+              // Fall back cleanly to the phone-supplied URL if TV-side extraction returned nothing
+              activeCastSession = hydratedSession.copy(
+                isRecovering = false,
+                recoveryStatusMessage = ""
+              )
+              SafeToast.show(context, "جاري تشغيل: ${hydratedSession.title.ifBlank { "البث المُرسَل" }}")
+            }
+          }
+        }
+      } else {
+        activeCastSession = hydratedSession
+        AppDiagnosticsLogger.clearPlayerError()
+        SafeToast.show(context, "جاري تشغيل: ${hydratedSession.title.ifBlank { "البث المُرسَل" }}")
+      }
     }
   }
 
@@ -2076,6 +2117,10 @@ fun MainScreen(
       webPlayableVideoDetected = false
       showEmbedNoVideoBar = false
       pendingWebResumeSeekMs = 0L
+      detectedVideoUrl = null
+      detectedVideoHeaders = emptyMap()
+      detectedVideoQualities = emptyList()
+      AppDiagnosticsLogger.extractedStreamUrl = ""
       playNativeVideoUrl = null
       hardDestroyWebView("Returned to Home dashboard")
     }
@@ -5154,6 +5199,17 @@ fun MainScreen(
                 onAdBlockedCallback = { blockedHostOrUrl ->
                   repository.incrementBlockedAdsCount()
                   AppDiagnosticsLogger.log("ADBLOCK", "منع إعلان: $blockedHostOrUrl")
+                  if (blockedHostOrUrl.startsWith("hijack:")) {
+                    post {
+                      if (!isHomeActive && !isGeneralBrowserSession && playNativeVideoUrl == null) {
+                        handleServerFailureAndAdvance(
+                          failedUrl = currentUrl,
+                          isHumanCheck = false,
+                          detail = "blocked_redirect:$blockedHostOrUrl"
+                        )
+                      }
+                    }
+                  }
                 },
                 onVideoDetectedCallback = { url, headers ->
                   post {
@@ -8001,13 +8057,18 @@ fun MainScreen(
     )
   }
 
-  val isCastOverlayBlockingFocus = activeCastSession != null
+  val isCastOverlayBlockingFocus = activeCastSession != null &&
+    (activeCastSession?.mediaUrl.orEmpty().isNotBlank() || activeCastSession?.isRecovering == true)
   val rootFocusManager = androidx.compose.ui.platform.LocalFocusManager.current
-  LaunchedEffect(isCastOverlayBlockingFocus) {
+  LaunchedEffect(isCastOverlayBlockingFocus, isHomeActive) {
     if (isCastOverlayBlockingFocus) {
       // Drop any lingering focus on Home/Dashboard (e.g. tab_asser_tv / home_search_submit)
       // the instant full-screen Cast playback takes over.
       try { rootFocusManager.clearFocus(force = true) } catch (_: Throwable) {}
+    } else if (isHomeActive && selectedMainTab == AppMainTab.ASSER_TV && !isMovieSearchScreenOpen) {
+      // Restore D-pad focus back to Home search bar whenever exiting Cast playback so Home is never trapped
+      kotlinx.coroutines.delay(50L)
+      requestFocusSafely(homeSearchFocusRequester)
     }
   }
 
