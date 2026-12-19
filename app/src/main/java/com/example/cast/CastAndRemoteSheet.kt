@@ -30,7 +30,11 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -95,9 +99,27 @@ fun CastAndRemoteSheet(
   var isDraggingSeek by remember { mutableStateOf(false) }
   var dragSeekMs by remember { mutableFloatStateOf(0f) }
 
-  // Poll remote playback status lightly every 1.5s ONLY while the sheet is open & connected
-  LaunchedEffect(connectedDevice?.endpointKey) {
-    while (connectedDevice != null) {
+  // Track foreground lifecycle so phone screen-off/backgrounding pauses ONLY the 1.5s UI polling
+  // and NEVER disconnects or interrupts the independent TV playback.
+  val lifecycleOwner = LocalLifecycleOwner.current
+  var isAppInForeground by remember(lifecycleOwner) {
+    mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
+  }
+  DisposableEffect(lifecycleOwner) {
+    val observer = LifecycleEventObserver { _, event ->
+      isAppInForeground = when (event) {
+        Lifecycle.Event.ON_START, Lifecycle.Event.ON_RESUME -> true
+        Lifecycle.Event.ON_STOP, Lifecycle.Event.ON_PAUSE -> false
+        else -> isAppInForeground
+      }
+    }
+    lifecycleOwner.lifecycle.addObserver(observer)
+    onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+  }
+
+  // Poll remote playback status lightly every 1.5s ONLY while sheet is open, connected, & foregrounded
+  LaunchedEffect(connectedDevice?.endpointKey, isAppInForeground) {
+    while (connectedDevice != null && isAppInForeground) {
       castManager.refreshRemoteStatus()
       delay(1500L)
     }

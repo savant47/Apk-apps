@@ -303,6 +303,26 @@ class TvCastReceiverServer(
         headersMap.entries.firstOrNull { it.key.equals("user-agent", ignoreCase = true) }?.value.orEmpty()
       }
 
+    val altServers = mutableListOf<CastAlternativeServer>()
+    val serversArr = json.optJSONArray("alternativeServers")
+    if (serversArr != null) {
+      for (i in 0 until serversArr.length()) {
+        val item = serversArr.optJSONObject(i) ?: continue
+        val embed = item.optString("embedUrl", "").trim()
+        val direct = item.optString("directStreamUrl", "").trim()
+        if (embed.isNotBlank() || direct.isNotBlank()) {
+          altServers.add(
+            CastAlternativeServer(
+              name = item.optString("name", "Server ${i + 1}").trim().ifBlank { "Server ${i + 1}" },
+              embedUrl = embed,
+              isDirectEmbed = item.optBoolean("isDirectEmbed", true),
+              directStreamUrl = direct
+            )
+          )
+        }
+      }
+    }
+
     val playRequest = CastPlayRequest(
       mediaUrl = mediaUrl,
       title = json.optString("title", "").trim(),
@@ -314,11 +334,20 @@ class TvCastReceiverServer(
       subtitleUrl = json.optString("subtitleUrl", "").trim()
         .ifBlank { json.optString("subtitle", "").trim() },
       startPositionMs = json.optLong("startPositionMs", 0L).coerceAtLeast(0L),
-      isLive = json.optBoolean("isLive", false)
+      isLive = json.optBoolean("isLive", false),
+      watchPageUrl = json.optString("watchPageUrl", "").trim(),
+      portalId = json.optString("portalId", "").trim(),
+      serverName = json.optString("serverName", "").trim(),
+      selectedServerIndex = json.optInt("selectedServerIndex", -1),
+      alternativeServers = altServers,
+      selectedQuality = json.optString("selectedQuality", "").trim()
     )
 
     CastPlaybackBridge.emitPlayRequest(playRequest)
-    AppDiagnosticsLogger.log("CastReceiver", "Accepted /play: ${playRequest.title.ifBlank { mediaUrl.take(80) }}")
+    AppDiagnosticsLogger.log(
+      "CastReceiver",
+      "Accepted /play: ${playRequest.title.ifBlank { mediaUrl.take(80) }} | srv=#${playRequest.selectedServerIndex}(${playRequest.serverName}) alts=${altServers.size} q=${playRequest.selectedQuality.ifBlank { "auto" }} pos=${playRequest.startPositionMs}ms"
+    )
     writeJsonResponse(
       output,
       200,

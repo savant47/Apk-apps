@@ -7,6 +7,7 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
 import org.json.JSONObject
 import java.net.DatagramPacket
 import java.net.DatagramSocket
@@ -241,6 +242,19 @@ object LanCastClient {
     for ((k, v) in playRequest.headers) {
       if (k.isNotBlank() && v.isNotBlank()) headersJson.put(k, v)
     }
+    val serversArray = JSONArray()
+    for (srv in playRequest.alternativeServers) {
+      if (srv.embedUrl.isNotBlank() || srv.directStreamUrl.isNotBlank()) {
+        serversArray.put(
+          JSONObject().apply {
+            put("name", srv.name)
+            put("embedUrl", srv.embedUrl)
+            put("isDirectEmbed", srv.isDirectEmbed)
+            put("directStreamUrl", srv.directStreamUrl)
+          }
+        )
+      }
+    }
     val payload = JSONObject().apply {
       put("mediaUrl", playRequest.mediaUrl)
       put("title", playRequest.title)
@@ -251,6 +265,12 @@ object LanCastClient {
       put("subtitleUrl", playRequest.subtitleUrl)
       put("startPositionMs", playRequest.startPositionMs.coerceAtLeast(0L))
       put("isLive", playRequest.isLive)
+      put("watchPageUrl", playRequest.watchPageUrl)
+      put("portalId", playRequest.portalId)
+      put("serverName", playRequest.serverName)
+      put("selectedServerIndex", playRequest.selectedServerIndex)
+      put("alternativeServers", serversArray)
+      put("selectedQuality", playRequest.selectedQuality)
     }
     postJson(device, "/play", accountToken, payload)
   }

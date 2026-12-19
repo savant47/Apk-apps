@@ -463,7 +463,8 @@ fun MainScreen(
   val castManager = remember(context) { com.example.cast.CastSessionManager.getInstance(context.applicationContext) }
   val connectedCastDevice by castManager.connectedDeviceFlow.collectAsState()
   val showCastSheet by castManager.showSheetFlow.collectAsState()
-  var activeCastPlayback by remember { mutableStateOf<com.example.cast.CastPlayRequest?>(null) }
+  var activeCastSession by remember { mutableStateOf<com.example.cast.CastTvPlaybackSession?>(null) }
+  var castRecoveryJob by remember { mutableStateOf<Job?>(null) }
 
   LaunchedEffect(currentAccount?.email) {
     castManager.syncAuthAccountEmail(currentAccount?.email)
@@ -473,15 +474,6 @@ fun MainScreen(
   var selectedSportsMatch by remember { mutableStateOf<MergedSportsMatch?>(null) }
   var activeSportsPlayback by remember { mutableStateOf<ActiveSportsPlayback?>(null) }
   var isLaunchingSportsStream by remember { mutableStateOf(false) }
-
-  LaunchedEffect(castManager) {
-    com.example.cast.CastPlaybackBridge.incomingPlayRequests.collect { req ->
-      activeSportsPlayback = null
-      activeCastPlayback = req
-      AppDiagnosticsLogger.clearPlayerError()
-      SafeToast.show(context, "جاري تشغيل: ${req.title.ifBlank { "البث المُرسَل" }}")
-    }
-  }
 
   // Display Mode & Dialogs
   val displayMode by repository.displayModeFlow.collectAsState()
@@ -1604,6 +1596,75 @@ fun MainScreen(
 
   fun stopBackgroundWebViewVideo() {
     hardDestroyWebView("stopBackgroundWebViewVideo -> freeing Chromium RAM")
+  }
+
+  // Listen for incoming Cast /play requests after hardDestroyWebView & desktopChromeUa are in scope.
+  // Frees any hidden WebView immediately to stay lightweight on 160MB RAM TV boxes (e.g. MiTV-AESP0).
+  LaunchedEffect(castManager) {
+    com.example.cast.CastPlaybackBridge.incomingPlayRequests.collect { req ->
+      castRecoveryJob?.cancel()
+      castRecoveryJob = null
+      activeSportsPlayback = null
+      hardDestroyWebView("Direct Cast playback started — freeing RAM for TV box")
+      activeCastSession = com.example.cast.CastTvPlaybackSession.fromPlayRequest(req, desktopChromeUa)
+      AppDiagnosticsLogger.clearPlayerError()
+      SafeToast.show(context, "جاري تشغيل: ${req.title.ifBlank { "البث المُرسَل" }}")
+    }
+  }
+
+  // Ensure FLAG_KEEP_SCREEN_ON stays active on the TV window throughout independent Cast playback.
+  DisposableEffect(activity, activeCastSession != null) {
+    val win = activity?.window
+    val isCastingOnTv = activeCastSession != null
+    if (isCastingOnTv) {
+      try { win?.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) } catch (_: Throwable) {}
+    }
+    onDispose {
+      // MainActivity keeps FLAG_KEEP_SCREEN_ON for video; no destructive teardown here
+    }
+  }
+
+  fun triggerCastTvSelfHealingRecovery(
+    httpStatusCode: Int,
+    reason: String,
+    failedUrl: String,
+    failurePosMs: Long
+  ) {
+    val curSession = activeCastSession ?: return
+    if (castRecoveryJob?.isActive == true) return
+    activeCastSession = curSession.copy(
+      isRecovering = true,
+      recoveryStatusMessage = "جاري تحديث رابط البث تلقائياً على الشاشة..."
+    )
+    castRecoveryJob = scope.launch {
+      try {
+        when (
+          val outcome = com.example.cast.CastTvPlaybackCoordinator.recoverOnTv(
+            session = curSession,
+            searchService = searchService,
+            httpStatusCode = httpStatusCode,
+            reason = reason,
+            failedUrl = failedUrl,
+            failurePosMs = failurePosMs
+          )
+        ) {
+          is com.example.cast.CastRecoveryOutcome.Recovered -> {
+            if (activeCastSession?.recoveryEpisodeKey == curSession.recoveryEpisodeKey) {
+              activeCastSession = outcome.updatedSession
+              SafeToast.show(context, outcome.toastMessage)
+            }
+          }
+          is com.example.cast.CastRecoveryOutcome.Exhausted -> {
+            if (activeCastSession?.recoveryEpisodeKey == curSession.recoveryEpisodeKey) {
+              activeCastSession = outcome.updatedSession
+              SafeToast.show(context, outcome.message)
+            }
+          }
+        }
+      } finally {
+        castRecoveryJob = null
+      }
+    }
   }
 
   fun dismissPrePlayQualitySheet(returnToHome: Boolean = true) {
@@ -7250,20 +7311,60 @@ fun MainScreen(
           onOpenDiagnostics = {
             showDiagnosticsDialog = true
           },
-          onCastToTv = { posMs, _ ->
+          onCastToTv = { posMs, _, activeHeight ->
             val streamUrl = playNativeVideoUrl.orEmpty()
             if (streamUrl.isNotBlank()) {
+              val refererForCast = activeEmbedRefererUrl.ifBlank { currentUrl.ifBlank { activeWatchPageUrl } }
+              val castHeaders = com.example.cast.CastTvPlaybackCoordinator.buildCastHeadersWithOptionalCookie(
+                refererUrl = refererForCast,
+                userAgent = desktopChromeUa,
+                mediaUrl = streamUrl,
+                existingHeaders = detectedVideoHeaders
+              )
+              val altServers = seriesStructure.watchServers.map { srv ->
+                com.example.cast.CastAlternativeServer(
+                  name = srv.name,
+                  embedUrl = srv.embedUrl,
+                  isDirectEmbed = srv.isDirectEmbed,
+                  directStreamUrl = srv.directStreamUrl
+                )
+              }
+              val effectiveQuality = if (activeHeight > 0) activeHeight.toString() else currentVideoQuality
+              val watchUrlSnapshot = activeWatchPageUrl.ifBlank { currentUrl }
+              val titleSnapshot = standardizedMediaInfo.displayTitle.ifBlank { pageTitle }
               castManager.castNowOrPrompt(
                 request = com.example.cast.CastPlayRequest(
                   mediaUrl = streamUrl,
-                  title = standardizedMediaInfo.displayTitle.ifBlank { pageTitle },
-                  refererUrl = activeEmbedRefererUrl.ifBlank { currentUrl.ifBlank { activeWatchPageUrl } },
+                  title = titleSnapshot,
+                  refererUrl = refererForCast,
                   userAgent = desktopChromeUa,
-                  headers = detectedVideoHeaders,
+                  headers = castHeaders,
                   subtitleUrl = activeSubtitleItem?.downloadUrl.orEmpty(),
-                  startPositionMs = posMs
+                  startPositionMs = posMs,
+                  watchPageUrl = watchUrlSnapshot,
+                  portalId = activePortal.id,
+                  serverName = activeServerName,
+                  selectedServerIndex = activeSrvIdxForPlayer,
+                  alternativeServers = altServers,
+                  selectedQuality = effectiveQuality
                 ),
-                onToast = { msg -> SafeToast.show(context, msg) }
+                onToast = { msg -> SafeToast.show(context, msg) },
+                onCastDispatched = {
+                  // Clean phone hand-off: save exact timestamp & release local ExoPlayer so phone and TV
+                  // never contend over the same signed CDN token or waste bandwidth.
+                  if (activeContentKey.isNotBlank() && posMs > 15_000L) {
+                    repository.savePlaybackProgress(
+                      contentKey = activeContentKey,
+                      displayTitle = titleSnapshot,
+                      positionMs = posMs,
+                      durationMs = 0L
+                    )
+                  }
+                  if (isFullscreenVideo) toggleVideoFullscreen(false)
+                  playNativeVideoUrl = null
+                  detectedVideoUrl = null
+                  isHomeActive = true
+                }
               )
             }
           },
@@ -8080,14 +8181,31 @@ fun MainScreen(
                         }
                         val finalResolved = resolvedBest ?: sportsViewModel.resolvePlayableStream(chosenStream)
                         if (finalResolved.playbackUrl.isNotBlank()) {
+                          val sportsCastHeaders = com.example.cast.CastTvPlaybackCoordinator.buildCastHeadersWithOptionalCookie(
+                            refererUrl = finalResolved.refererUrl,
+                            userAgent = desktopChromeUa,
+                            mediaUrl = finalResolved.playbackUrl,
+                            existingHeaders = finalResolved.headers
+                          )
+                          val sportsAlts = allStreams.map { opt ->
+                            com.example.cast.CastAlternativeServer(
+                              name = "${opt.sourceName} • ${opt.serverName}",
+                              embedUrl = opt.streamUrl,
+                              isDirectEmbed = true,
+                              directStreamUrl = if (opt.id == streamBest.id) finalResolved.playbackUrl else ""
+                            )
+                          }
                           castManager.castNowOrPrompt(
                             request = com.example.cast.CastPlayRequest(
                               mediaUrl = finalResolved.playbackUrl,
                               title = "${activeMatch.homeTeam} × ${activeMatch.awayTeam} • ${streamBest.serverName}",
                               refererUrl = finalResolved.refererUrl,
                               userAgent = desktopChromeUa,
-                              headers = finalResolved.headers,
-                              isLive = true
+                              headers = sportsCastHeaders,
+                              isLive = true,
+                              serverName = streamBest.serverName,
+                              selectedServerIndex = allStreams.indexOfFirst { it.id == streamBest.id },
+                              alternativeServers = sportsAlts
                             ),
                             onToast = { msg -> SafeToast.show(context, msg) }
                           )
@@ -8831,15 +8949,34 @@ fun MainScreen(
             text = "تشغيل على الشاشة",
             icon = com.example.cast.CastIcons.Cast,
             onClick = {
-              val castHeaders = buildSourceBoundHeaders(
+              val rawCastHeaders = buildSourceBoundHeaders(
                 refererUrl = sheet.refererUrl,
                 userAgent = desktopChromeUa,
                 explicitOrigin = sheet.originUrl
               )
+              val castHeaders = com.example.cast.CastTvPlaybackCoordinator.buildCastHeadersWithOptionalCookie(
+                refererUrl = sheet.refererUrl,
+                userAgent = desktopChromeUa,
+                explicitOrigin = sheet.originUrl,
+                mediaUrl = sheet.streamUrl,
+                existingHeaders = rawCastHeaders
+              )
+              val castAlts = seriesStructure.watchServers.map { srv ->
+                com.example.cast.CastAlternativeServer(
+                  name = srv.name,
+                  embedUrl = srv.embedUrl,
+                  isDirectEmbed = srv.isDirectEmbed,
+                  directStreamUrl = srv.directStreamUrl
+                )
+              }
+              val castSrvIdx = seriesStructure.watchServers.indexOfFirst {
+                it.name == sheet.serverName || it.embedUrl == sheet.refererUrl
+              }
               val castUrl = sheet.streamUrl
               val castTitle = sheet.title
               val castReferer = sheet.refererUrl
               val castResumeMs = pendingWebResumeSeekMs
+              val castWatchUrl = sheet.watchPageUrl.ifBlank { activeWatchPageUrl.ifBlank { currentUrl } }
               prePlayQualitySheet = null
               castManager.castNowOrPrompt(
                 request = com.example.cast.CastPlayRequest(
@@ -8848,7 +8985,13 @@ fun MainScreen(
                   refererUrl = castReferer,
                   userAgent = desktopChromeUa,
                   headers = castHeaders,
-                  startPositionMs = castResumeMs
+                  startPositionMs = castResumeMs,
+                  watchPageUrl = castWatchUrl,
+                  portalId = sheet.portal.id,
+                  serverName = sheet.serverName,
+                  selectedServerIndex = castSrvIdx,
+                  alternativeServers = castAlts,
+                  selectedQuality = sheet.selectedQualityId
                 ),
                 onToast = { msg -> SafeToast.show(context, msg) }
               )
@@ -8874,17 +9017,17 @@ fun MainScreen(
     )
   }
 
-  val castPlayback = activeCastPlayback
-  if (castPlayback != null) {
-    val castSubItem = remember(castPlayback.subtitleUrl, castPlayback.title) {
-      if (castPlayback.subtitleUrl.isNotBlank()) {
+  val castSession = activeCastSession
+  if (castSession != null) {
+    val castSubItem = remember(castSession.subtitleUrl, castSession.title) {
+      if (castSession.subtitleUrl.isNotBlank()) {
         SubtitleItem(
-          id = "cast_sub_${castPlayback.subtitleUrl.hashCode()}",
-          releaseName = castPlayback.title.ifBlank { "Cast Subtitle" },
+          id = "cast_sub_${castSession.subtitleUrl.hashCode()}",
+          releaseName = castSession.title.ifBlank { "Cast Subtitle" },
           languageCode = "ar",
           languageName = "ترجمة مُرسَلة",
-          format = if (castPlayback.subtitleUrl.contains(".srt", ignoreCase = true)) "srt" else "vtt",
-          downloadUrl = castPlayback.subtitleUrl,
+          format = if (castSession.subtitleUrl.contains(".srt", ignoreCase = true)) "srt" else "vtt",
+          downloadUrl = castSession.subtitleUrl,
           source = "Cast"
         )
       } else {
@@ -8897,31 +9040,87 @@ fun MainScreen(
         .background(Color.Black)
     ) {
       NativeTvExoPlayer(
-        videoUrl = castPlayback.mediaUrl,
-        title = castPlayback.title.ifBlank { "Asser TV Cast" },
+        videoUrl = castSession.mediaUrl,
+        title = castSession.title.ifBlank { "Asser TV Cast" },
         onDismiss = {
+          castRecoveryJob?.cancel()
+          castRecoveryJob = null
           if (isFullscreenVideo) toggleVideoFullscreen(false)
-          activeCastPlayback = null
+          activeCastSession = null
         },
-        refererUrl = castPlayback.refererUrl,
-        capturedHeaders = castPlayback.headers,
-        userAgent = castPlayback.userAgent.ifBlank { desktopChromeUa },
+        refererUrl = castSession.refererUrl,
+        capturedHeaders = castSession.headers,
+        userAgent = castSession.userAgent.ifBlank { desktopChromeUa },
         activeSubtitle = castSubItem,
-        selectedQuality = if (castPlayback.isLive) TvPreferencesRepository.QUALITY_AUTO else currentVideoQuality,
+        selectedQuality = when {
+          castSession.isLive -> TvPreferencesRepository.QUALITY_AUTO
+          castSession.selectedQuality.isNotBlank() -> castSession.selectedQuality
+          else -> currentVideoQuality
+        },
         selectedResizeMode = currentVideoResizeMode,
         onSelectResizeMode = { mode -> repository.setVideoResizeMode(mode) },
-        savedResumePositionMs = castPlayback.startPositionMs,
+        savedResumePositionMs = castSession.startPositionMs,
+        recoveryResumePositionMs = castSession.recoveryResumePositionMs,
+        recoveryAttemptId = castSession.recoveryAttemptId,
+        recoveryEpisodeKey = castSession.recoveryEpisodeKey,
+        activeServerIndex = castSession.activeServerIndex,
+        activeServerName = castSession.activeServerName,
+        isCastPlaybackMode = true,
         isFullscreen = isFullscreenVideo,
         onToggleFullscreen = { toggleVideoFullscreen(!isFullscreenVideo) },
         onOpenDiagnostics = { showDiagnosticsDialog = true },
         audioBoostPercent = audioBoostPercent,
         onAudioBoostChanged = { pct -> repository.setAudioBoostPercent(pct) },
+        onCdnHttpRecoveryRequested = { _, httpStatusCode, reason, failedUrl, failurePosMs ->
+          triggerCastTvSelfHealingRecovery(
+            httpStatusCode = httpStatusCode,
+            reason = reason,
+            failedUrl = failedUrl,
+            failurePosMs = failurePosMs
+          )
+        },
         onFallbackToWebPlayer = {
-          SafeToast.show(context, "تعذر تشغيل الرابط المُرسَل على الشاشة")
-          activeCastPlayback = null
+          // NEVER fall into a dead WebView fallback during Cast playback — run TV-side recovery instead.
+          triggerCastTvSelfHealingRecovery(
+            httpStatusCode = 502,
+            reason = "cast_fallback_blocked",
+            failedUrl = castSession.mediaUrl,
+            failurePosMs = castSession.recoveryResumePositionMs.coerceAtLeast(castSession.startPositionMs)
+          )
         },
         modifier = Modifier.fillMaxSize()
       )
+
+      if (castSession.isRecovering || castSession.recoveryStatusMessage.isNotBlank()) {
+        Surface(
+          color = AppColors.ToolbarButtonBg,
+          shape = AppRadius.PillShape,
+          border = BorderStroke(1.dp, if (castSession.isRecovering) AppColors.Accent else AppColors.Warning),
+          modifier = Modifier
+            .align(Alignment.BottomCenter)
+            .padding(bottom = 28.dp)
+        ) {
+          Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+          ) {
+            if (castSession.isRecovering) {
+              CircularProgressIndicator(
+                color = AppColors.Accent,
+                strokeWidth = 2.dp,
+                modifier = Modifier.size(16.dp)
+              )
+            }
+            Text(
+              text = castSession.recoveryStatusMessage.toWesternDigits(),
+              color = AppColors.TextPrimary,
+              fontSize = 12.5.sp,
+              fontWeight = FontWeight.SemiBold
+            )
+          }
+        }
+      }
     }
   }
 
@@ -8985,18 +9184,41 @@ fun MainScreen(
           isFullscreen = isFullscreenVideo,
           onToggleFullscreen = { toggleVideoFullscreen(!isFullscreenVideo) },
           onOpenDiagnostics = { showDiagnosticsDialog = true },
-          onCastToTv = { posMs, _ ->
+          onCastToTv = { posMs, _, activeHeight ->
+            val sportsCastHeaders = com.example.cast.CastTvPlaybackCoordinator.buildCastHeadersWithOptionalCookie(
+              refererUrl = sportsPlayback.refererUrl,
+              userAgent = desktopChromeUa,
+              mediaUrl = sportsPlayback.playbackUrl,
+              existingHeaders = sportsPlayback.headers
+            )
+            val sportsAlts = sportsPlayback.allStreams.map { opt ->
+              com.example.cast.CastAlternativeServer(
+                name = "${opt.sourceName} • ${opt.serverName}",
+                embedUrl = opt.streamUrl,
+                isDirectEmbed = true,
+                directStreamUrl = if (opt.id == sportsPlayback.streamOption.id) sportsPlayback.playbackUrl else ""
+              )
+            }
             castManager.castNowOrPrompt(
               request = com.example.cast.CastPlayRequest(
                 mediaUrl = sportsPlayback.playbackUrl,
                 title = "${sportsPlayback.matchTitle} • ${sportsPlayback.streamOption.serverName}",
                 refererUrl = sportsPlayback.refererUrl,
                 userAgent = desktopChromeUa,
-                headers = sportsPlayback.headers,
+                headers = sportsCastHeaders,
                 startPositionMs = posMs,
-                isLive = true
+                isLive = true,
+                serverName = sportsPlayback.streamOption.serverName,
+                selectedServerIndex = sportsPlayback.allStreams.indexOfFirst { it.id == sportsPlayback.streamOption.id },
+                alternativeServers = sportsAlts,
+                selectedQuality = if (activeHeight > 0) activeHeight.toString() else TvPreferencesRepository.QUALITY_AUTO
               ),
-              onToast = { msg -> SafeToast.show(context, msg) }
+              onToast = { msg -> SafeToast.show(context, msg) },
+              onCastDispatched = {
+                // Clean phone hand-off: release local sports ExoPlayer after TV accepts /play (HTTP 200)
+                if (isFullscreenVideo) toggleVideoFullscreen(false)
+                activeSportsPlayback = null
+              }
             )
           },
           audioBoostPercent = audioBoostPercent,

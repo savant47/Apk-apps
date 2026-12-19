@@ -10,7 +10,7 @@ object CastProtocol {
   const val HTTP_SERVER_PORT = 47892
   const val DISCOVER_PREFIX = "ASSER_TV_DISCOVER|"
   const val HEADER_ACCOUNT_TOKEN = "X-Account-Token"
-  const val MAX_HTTP_BODY_BYTES = 64 * 1024
+  const val MAX_HTTP_BODY_BYTES = 128 * 1024
   const val MAX_UDP_PACKET_BYTES = 4096
 }
 
@@ -40,6 +40,13 @@ data class CastPlaybackStatus(
   val isMuted: Boolean = false
 )
 
+data class CastAlternativeServer(
+  val name: String = "",
+  val embedUrl: String = "",
+  val isDirectEmbed: Boolean = true,
+  val directStreamUrl: String = ""
+)
+
 data class CastPlayRequest(
   val mediaUrl: String,
   val title: String = "",
@@ -49,7 +56,13 @@ data class CastPlayRequest(
   val headers: Map<String, String> = emptyMap(),
   val subtitleUrl: String = "",
   val startPositionMs: Long = 0L,
-  val isLive: Boolean = false
+  val isLive: Boolean = false,
+  val watchPageUrl: String = "",
+  val portalId: String = "",
+  val serverName: String = "",
+  val selectedServerIndex: Int = -1,
+  val alternativeServers: List<CastAlternativeServer> = emptyList(),
+  val selectedQuality: String = ""
 )
 
 enum class CastControlAction(val wireName: String) {

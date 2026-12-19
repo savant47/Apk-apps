@@ -306,7 +306,8 @@ fun NativeTvExoPlayer(
   activeServerName: String = "",
   onCdnHttpRecoveryRequested: ((attemptId: Long, httpStatusCode: Int, reason: String, failedUrl: String, failurePosMs: Long) -> Unit)? = null,
   onRecoveryPlaybackConfirmed: ((attemptId: Long) -> Unit)? = null,
-  onCastToTv: ((positionMs: Long, isPlaying: Boolean) -> Unit)? = null,
+  isCastPlaybackMode: Boolean = false,
+  onCastToTv: ((positionMs: Long, isPlaying: Boolean, activeHeight: Int) -> Unit)? = null,
   onFallbackToWebPlayer: () -> Unit = onDismiss
 ) {
   val context = LocalContext.current
@@ -335,6 +336,7 @@ fun NativeTvExoPlayer(
   val latestActiveServerName by rememberUpdatedState(activeServerName)
   val latestOnCdnHttpRecoveryRequested by rememberUpdatedState(onCdnHttpRecoveryRequested)
   val latestOnRecoveryPlaybackConfirmed by rememberUpdatedState(onRecoveryPlaybackConfirmed)
+  val latestIsCastPlaybackMode by rememberUpdatedState(isCastPlaybackMode)
   val latestOnFallbackToWebPlayer by rememberUpdatedState(onFallbackToWebPlayer)
 
   var currentAudioBoostPercent by remember { mutableIntStateOf(CleanAudioBoostMath.clampBoostPercent(audioBoostPercent)) }
@@ -355,6 +357,9 @@ fun NativeTvExoPlayer(
   }
 
   var retryAttempt by remember(videoUrl) { mutableIntStateOf(0) }
+  var hasReachedReadyOnce by remember(videoUrl) { mutableStateOf(false) }
+  var castTransientRetryCount by remember(videoUrl) { mutableIntStateOf(0) }
+  var pendingRetryBackoffMs by remember(videoUrl) { mutableLongStateOf(0L) }
   // Reset controller visibility cleanly whenever a new media item loads or the player is recreated
   var isControllerVisible by remember(videoUrl) { mutableStateOf(true) }
   var isPlayerPaused by remember(videoUrl) { mutableStateOf(false) }
@@ -417,6 +422,12 @@ fun NativeTvExoPlayer(
     val recoveryCb = latestOnCdnHttpRecoveryRequested
     if (recoveryCb != null) {
       recoveryCb(expectedAttemptId, httpStatusCode, reason, latestVideoUrl, failurePosMs.coerceAtLeast(0L))
+    } else if (latestIsCastPlaybackMode) {
+      AppDiagnosticsLogger.log(
+        "CastRecovery",
+        "[CastRecovery] Recovery callback unavailable in cast mode (reason=$reason, pos=${failurePosMs}ms) — keeping player alive instead of dead WebView fallback",
+        isError = true
+      )
     } else {
       AppDiagnosticsLogger.activePlayerMode = "WebView Fallback (بسبب $reason)"
       latestOnFallbackToWebPlayer()
@@ -1396,6 +1407,9 @@ fun NativeTvExoPlayer(
       override fun onPlaybackStateChanged(playbackState: Int) {
         playerPlaybackState = playbackState
         if (playbackState == Player.STATE_READY) {
+          hasReachedReadyOnce = true
+          castTransientRetryCount = 0
+          pendingRetryBackoffMs = 0L
           AppDiagnosticsLogger.clearPlayerError()
           val playingNow = try { player.isPlaying } catch (_: Throwable) { false }
           isPlayerActivelyPlaying = playingNow
@@ -1574,13 +1588,35 @@ fun NativeTvExoPlayer(
 
         val isHttp429 = httpStatusCode == 429 || causeMsg.contains("response code: 429") || causeMsg.contains("429 too many")
         val isCdnHttpError = httpStatusCode in setOf(502, 503, 504, 403)
+        val isTransientCastMidStreamError = latestIsCastPlaybackMode &&
+          (hasReachedReadyOnce || failurePosMs > 0L) &&
+          (httpStatusCode in setOf(502, 503, 504) || error.errorCode == PlaybackException.ERROR_CODE_TIMEOUT)
 
         AppDiagnosticsLogger.log(
           "ExoPlayerError",
-          "Attempt $retryAttempt failed ($httpCode, eof=$isUnexpectedEof, pos=${failurePosMs}ms): ${cause?.message ?: error.message} | URL=$videoUrl",
+          "Attempt $retryAttempt failed ($httpCode, eof=$isUnexpectedEof, pos=${failurePosMs}ms, cast=$latestIsCastPlaybackMode): ${cause?.message ?: error.message} | URL=$videoUrl",
           isError = true
         )
         AppDiagnosticsLogger.recordBreadcrumb(context, "EXOPLAYER_ERR", "$httpCode attempt=$retryAttempt")
+
+        // Smart mid-stream retry on Cast: retry SAME track up to 3 times with backoff (1.2s, 2.5s, 4s)
+        // before declaring no_live_alt or switching servers.
+        if (isTransientCastMidStreamError && castTransientRetryCount < 3) {
+          val backoffSchedule = longArrayOf(1200L, 2500L, 4000L)
+          val backoffMs = backoffSchedule[castTransientRetryCount.coerceIn(0, backoffSchedule.lastIndex)]
+          castTransientRetryCount += 1
+          pendingRetryBackoffMs = backoffMs
+          activeRecoverySeekMs = failurePosMs
+          hasAppliedRecoverySeek = false
+          lastKnownGoodPositionMs = failurePosMs
+          AppDiagnosticsLogger.log(
+            "CastRecovery",
+            "[CastRetry] same_track attempt=$castTransientRetryCount/3 backoff=${backoffMs}ms http=$httpCode pos=${failurePosMs}ms host=${extractHostForRecoveryLog(videoUrl)}"
+          )
+          retryAttempt += 1
+          return
+        }
+
         val isSurfaceOrDecoderFailure =
           error.errorCode == PlaybackException.ERROR_CODE_TIMEOUT ||
           error.errorCode == PlaybackException.ERROR_CODE_DECODING_FAILED ||
@@ -1706,6 +1742,12 @@ fun NativeTvExoPlayer(
           escalateRecoveryOnce(
             httpStatusCode = httpStatusCode,
             reason = "recovery_error_${error.errorCodeName.lowercase()}",
+            failurePosMs = failurePosMs
+          )
+        } else if (latestIsCastPlaybackMode) {
+          escalateRecoveryOnce(
+            httpStatusCode = httpStatusCode,
+            reason = "cast_${error.errorCodeName.lowercase()}",
             failurePosMs = failurePosMs
           )
         } else {
@@ -2136,7 +2178,9 @@ fun NativeTvExoPlayer(
       } catch (_: Throwable) {
         ""
       }
-      val combinedCookie = listOf(videoCookie, refererCookie)
+      val existingCookie = capturedHeaders.entries
+        .firstOrNull { it.key.equals("cookie", ignoreCase = true) }?.value.orEmpty()
+      val combinedCookie = listOf(videoCookie, refererCookie, existingCookie)
         .filter { it.isNotBlank() }
         .distinct()
         .joinToString("; ")
@@ -2166,7 +2210,9 @@ fun NativeTvExoPlayer(
         try {
           streamingOkHttpClient.connectionPool.evictAll()
         } catch (_: Exception) {}
-        delay(650L)
+        val waitMs = if (pendingRetryBackoffMs > 0L) pendingRetryBackoffMs else 650L
+        pendingRetryBackoffMs = 0L
+        delay(waitMs)
       }
 
       httpDataSourceFactory.setUserAgent(effectiveUa)
@@ -3167,7 +3213,8 @@ fun NativeTvExoPlayer(
                       showGearSettingsMenu = false
                       val pos = try { player.currentPosition.coerceAtLeast(0L) } catch (_: Throwable) { currentPlaybackPosMs }
                       val playing = try { player.isPlaying } catch (_: Throwable) { isPlayerActivelyPlaying }
-                      onCastToTv(pos, playing)
+                      val heightNow = currentActiveVideoHeight.takeIf { it > 0 } ?: 0
+                      onCastToTv(pos, playing, heightNow)
                     },
                     testTag = "btn_player_top_cast_tv"
                   )

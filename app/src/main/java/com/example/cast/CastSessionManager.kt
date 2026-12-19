@@ -44,6 +44,8 @@ class CastSessionManager private constructor(context: Context) {
   private val _pendingCastRequestFlow = MutableStateFlow<CastPlayRequest?>(null)
   val pendingCastRequestFlow: StateFlow<CastPlayRequest?> = _pendingCastRequestFlow.asStateFlow()
 
+  private var pendingOnCastDispatched: (() -> Unit)? = null
+
   val receiverServer = TvCastReceiverServer(
     context = appContext,
     activeEmailProvider = { _activeEmailFlow.value },
@@ -132,9 +134,14 @@ class CastSessionManager private constructor(context: Context) {
    * One-tap "تشغيل على الشاشة": if already linked to a TV (or last linked TV responds on the
    * same email account), immediately sends /play and opens the Remote Control sheet.
    */
-  fun castNowOrPrompt(request: CastPlayRequest, onToast: ((String) -> Unit)? = null) {
+  fun castNowOrPrompt(
+    request: CastPlayRequest,
+    onToast: ((String) -> Unit)? = null,
+    onCastDispatched: (() -> Unit)? = null
+  ) {
     _statusMessageFlow.value = null
     _pendingCastRequestFlow.value = request
+    pendingOnCastDispatched = onCastDispatched
     val token = getActiveAccountToken()
     if (token.isEmpty()) {
       _showSheetFlow.value = true
@@ -185,6 +192,7 @@ class CastSessionManager private constructor(context: Context) {
 
   fun clearPendingCastRequest() {
     _pendingCastRequestFlow.value = null
+    pendingOnCastDispatched = null
   }
 
   fun startDiscovery(autoConnectIfSingle: Boolean = false) {
@@ -285,8 +293,12 @@ class CastSessionManager private constructor(context: Context) {
   ): Boolean {
     return when (val result = LanCastClient.sendPlay(device, token, request)) {
       is CastApiResult.Success -> {
+        val dispatchedCb = pendingOnCastDispatched
+        pendingOnCastDispatched = null
         _pendingCastRequestFlow.value = null
         _statusMessageFlow.value = "تم إرسال التشغيل إلى ${device.deviceName}"
+        // Release phone-side local ExoPlayer only AFTER TV confirms HTTP 200 for /play
+        try { dispatchedCb?.invoke() } catch (_: Throwable) {}
         refreshRemoteStatus()
         true
       }
