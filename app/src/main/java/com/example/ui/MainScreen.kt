@@ -864,7 +864,7 @@ fun MainScreen(
         }
       } else if (action.equals("stop", ignoreCase = true) && progressPercent >= 85f) {
         if (!isEpisode) {
-          repository.removeMovieFromContinueWatching(cleanTitle, activeWatchPageUrl)
+          repository.removeMovieFromContinueWatching(cleanTitle)
         }
         triggerFullTraktSync(showToast = false, forceRefresh = true)
       }

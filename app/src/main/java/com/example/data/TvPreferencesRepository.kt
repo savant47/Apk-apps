@@ -2130,12 +2130,12 @@ class TvPreferencesRepository(context: Context) {
     durationMs: Long = -1L
   ) {
     val effectiveTitleHint = title.ifBlank { titleHint }
-    val isObviousMovie = isLegacyOrObviousMovie(rawTitle = effectiveTitleHint, watchUrl = cleanWatchUrl)
-    val resolvedSeason = if (isObviousMovie) 0 else (seasonNumber ?: 0).coerceAtLeast(0)
-    val resolvedEpisode = if (isObviousMovie) 0 else (episodeNumber ?: 0).coerceAtLeast(0)
     val prePortal = resolveCanonicalPortal(watchUrl, portal)
     val cleanWatchUrl = StreamingPortal.sanitizePortalWatchUrl(watchUrl, prePortal)
     if (cleanWatchUrl.isBlank() || StreamingPortal.isEmbedIframeUrl(cleanWatchUrl)) return
+    val isObviousMovie = isLegacyOrObviousMovie(rawTitle = effectiveTitleHint, watchUrl = cleanWatchUrl)
+    val resolvedSeason = if (isObviousMovie) 0 else (seasonNumber ?: 0).coerceAtLeast(0)
+    val resolvedEpisode = if (isObviousMovie) 0 else (episodeNumber ?: 0).coerceAtLeast(0)
     val resolvedPortal = resolveCanonicalPortal(cleanWatchUrl, prePortal)
     val current = _historyFlow.value.toMutableList()
     val candidateBaseTitle = sanitizeRealMediaTitle(
