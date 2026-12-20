@@ -1055,49 +1055,64 @@ class TraktSyncService {
     accessToken: String,
     movieTitle: String,
     traktMovieId: Long = 0L,
-    imdbId: String = ""
+    imdbId: String = "",
+    tmdbId: Long = 0L
   ): Boolean = withContext(Dispatchers.IO) {
     if (clientId.isBlank() || accessToken.isBlank() || movieTitle.isBlank()) return@withContext false
-    try {
-      val cleanCandidates = buildCleanTraktTitleCandidates(movieTitle)
-      val cleanTitle = cleanCandidates.firstOrNull().orEmpty().ifBlank { movieTitle.trim() }
-      val resolvedTraktId = if (traktMovieId > 0L) {
-        traktMovieId
-      } else {
-        resolveTraktMediaIdCached(clientId, accessToken, "movie", movieTitle)
-      }
-      val watchedAtIso = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US).apply {
-        timeZone = java.util.TimeZone.getTimeZone("UTC")
-      }.format(Date())
-
-      val movieObj = JSONObject()
-        .put("title", cleanTitle)
-        .put("watched_at", watchedAtIso)
-      val idsObj = JSONObject()
-      if (resolvedTraktId > 0L) idsObj.put("trakt", resolvedTraktId)
-      if (imdbId.isNotBlank()) idsObj.put("imdb", imdbId)
-      if (idsObj.length() > 0) movieObj.put("ids", idsObj)
-
-      val bodyJson = JSONObject().put("movies", JSONArray().put(movieObj))
-      val req = buildTraktRequest("$API_BASE/sync/history", clientId, accessToken)
-        .post(bodyJson.toString().toRequestBody(jsonMediaType))
-        .build()
-
-      client.newCall(req).execute().use { resp ->
-        AppDiagnosticsLogger.log("TraktAPI", "POST /sync/history movie='$cleanTitle' (id=$resolvedTraktId) -> HTTP ${resp.code}")
-        invalidateUpNextCache()
-        resp.isSuccessful || resp.code == 201
-      }
-    } catch (e: Exception) {
-      AppDiagnosticsLogger.log("TraktAPI", "markMovieWatched failed: ${e.message}", isError = true)
-      false
+    val cleanCandidates = buildCleanTraktTitleCandidates(movieTitle)
+    val cleanTitle = cleanCandidates.firstOrNull().orEmpty().ifBlank { movieTitle.trim() }
+    val resolvedTraktId = if (traktMovieId > 0L) {
+      traktMovieId
+    } else {
+      resolveTraktMediaIdCached(clientId, accessToken, "movie", movieTitle)
     }
+    val watchedAtIso = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US).apply {
+      timeZone = java.util.TimeZone.getTimeZone("UTC")
+    }.format(Date())
+
+    val movieObj = JSONObject()
+      .put("title", cleanTitle)
+      .put("watched_at", watchedAtIso)
+    val idsObj = JSONObject()
+    if (resolvedTraktId > 0L) idsObj.put("trakt", resolvedTraktId)
+    if (tmdbId > 0L) idsObj.put("tmdb", tmdbId)
+    if (imdbId.isNotBlank()) idsObj.put("imdb", imdbId)
+    if (idsObj.length() > 0) movieObj.put("ids", idsObj)
+
+    val bodyJson = JSONObject().put("movies", JSONArray().put(movieObj))
+    repeat(2) { attempt ->
+      try {
+        val req = buildTraktRequest("$API_BASE/sync/history", clientId, accessToken)
+          .post(bodyJson.toString().toRequestBody(jsonMediaType))
+          .build()
+
+        val outcome = client.newCall(req).execute().use { resp ->
+          val raw = resp.body?.string().orEmpty()
+          val addedMovies = try { JSONObject(raw).optJSONObject("added")?.optInt("movies", 0) ?: 0 } catch (_: Exception) { 0 }
+          AppDiagnosticsLogger.log(
+            "TraktAPI",
+            "POST /sync/history movie='$cleanTitle' (trakt=$resolvedTraktId tmdb=$tmdbId try=${attempt + 1}) -> HTTP ${resp.code} added=$addedMovies",
+            isError = resp.code >= 400
+          )
+          invalidateUpNextCache()
+          Pair(resp.isSuccessful || resp.code == 201, resp.code)
+        }
+        if (outcome.first) return@withContext true
+        if (outcome.second in 400..499 && outcome.second != 429) return@withContext false
+      } catch (e: Exception) {
+        AppDiagnosticsLogger.log("TraktAPI", "markMovieWatched try=${attempt + 1} failed: ${e.message}", isError = attempt == 1)
+      }
+      if (attempt == 0) {
+        try { kotlinx.coroutines.delay(900L) } catch (_: Throwable) {}
+      }
+    }
+    false
   }
 
   /**
    * Official Trakt Movie Scrobble API v2 (`POST /scrobble/start`, `POST /scrobble/pause`, `POST /scrobble/stop`).
    * Enables cross-device Continue Watching sync for Movies in addition to TV Episodes.
-   * When `action == "stop"` and `progressPercent >= 85f` (including >= 90%), also records the movie in `/sync/history`.
+   * When `action == "stop"` and `progressPercent >= 85f`, also records the movie in `/sync/history`.
    */
   suspend fun scrobbleMovie(
     clientId: String,
@@ -1106,7 +1121,8 @@ class TraktSyncService {
     movieTitle: String,
     progressPercent: Float,
     traktMovieId: Long = 0L,
-    imdbId: String = ""
+    imdbId: String = "",
+    tmdbId: Long = 0L
   ): Boolean = withContext(Dispatchers.IO) {
     if (clientId.isBlank() || accessToken.isBlank() || movieTitle.isBlank()) return@withContext false
     val cleanAction = action.lowercase(Locale.US).trim()
@@ -1118,6 +1134,7 @@ class TraktSyncService {
       val movieObj = JSONObject().put("title", cleanTitle)
       val idsObj = JSONObject()
       if (resolvedTraktId > 0L) idsObj.put("trakt", resolvedTraktId)
+      if (tmdbId > 0L) idsObj.put("tmdb", tmdbId)
       if (imdbId.isNotBlank()) idsObj.put("imdb", imdbId)
       if (idsObj.length() > 0) movieObj.put("ids", idsObj)
 
@@ -1135,18 +1152,18 @@ class TraktSyncService {
           cleanAction == "pause" && resp.code == 422 -> " (ignored during switch)"
           else -> ""
         }
-        AppDiagnosticsLogger.log("TraktAPI", "POST /scrobble/$cleanAction movie='$cleanTitle' (${clampedProgress.toInt()}%) -> HTTP ${resp.code}$statusNote")
+        AppDiagnosticsLogger.log("TraktAPI", "POST /scrobble/$cleanAction movie='$cleanTitle' (trakt=$resolvedTraktId tmdb=$tmdbId ${clampedProgress.toInt()}%) -> HTTP ${resp.code}$statusNote")
         isAcceptableScrobbleResponse(cleanAction, resp.code)
       }
       if (cleanAction == "stop" && clampedProgress >= 85f) {
-        val historyOk = markMovieWatched(clientId, accessToken, cleanTitle, resolvedTraktId, imdbId)
+        val historyOk = markMovieWatched(clientId, accessToken, cleanTitle, resolvedTraktId, imdbId, tmdbId)
         return@withContext scrobbleOk || historyOk
       }
       scrobbleOk
     } catch (e: Exception) {
       AppDiagnosticsLogger.log("TraktAPI", "scrobbleMovie($cleanAction) failed: ${e.message}", isError = false)
       if (cleanAction == "stop" && clampedProgress >= 85f) {
-        markMovieWatched(clientId, accessToken, cleanTitle, resolvedTraktId, imdbId)
+        markMovieWatched(clientId, accessToken, cleanTitle, resolvedTraktId, imdbId, tmdbId)
       } else {
         false
       }
@@ -1499,7 +1516,7 @@ class TraktSyncService {
           val obj = arr.optJSONObject(i) ?: continue
           val playbackId = obj.optLong("id", 0L)
           val progress = obj.optDouble("progress", 0.0).toFloat()
-          if (progress < 1.0f || progress >= 95.0f) continue
+          if (progress < 1.0f || progress >= 85.0f) continue
           val pausedAtMs = parseIsoUtcMsStatic(obj.optString("paused_at", ""))
           val type = obj.optString("type", "").lowercase(Locale.US)
 

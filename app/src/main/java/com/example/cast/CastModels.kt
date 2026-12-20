@@ -38,7 +38,24 @@ data class CastPlaybackStatus(
   val positionMs: Long = 0L,
   val durationMs: Long = 0L,
   val volumePercent: Int = 0,
-  val isMuted: Boolean = false
+  val isMuted: Boolean = false,
+  // Rich native TV playback telemetry for Phone Remote Controller & Continue Watching mirror
+  val watchPageUrl: String = "",
+  val portalId: String = "",
+  val mediaType: String = "",
+  val seasonNumber: Int = 0,
+  val episodeNumber: Int = 0,
+  val activeServerName: String = "",
+  val activeServerIndex: Int = -1,
+  val availableServers: List<CastAlternativeServer> = emptyList(),
+  val selectedQuality: String = "",
+  val detectedQualities: List<String> = emptyList(),
+  val hasNextEpisode: Boolean = false,
+  val nextEpisodeTitle: String = "",
+  val isWatched: Boolean = false,
+  val subtitleLabel: String = "",
+  val isRecovering: Boolean = false,
+  val recoveryStatusMessage: String = ""
 )
 
 data class CastAlternativeServer(
@@ -55,8 +72,12 @@ data class CastEpisodeSummary(
   val seasonNumber: Int = 0
 )
 
+/**
+ * Primary LAN Cast contract: true Link-Handover (`watchPageUrl` + metadata + IDs + preferred server + resume pos).
+ * `mediaUrl` is optional/empty so the phone never needs to open WebView or scrape IP-bound URLs first.
+ */
 data class CastPlayRequest(
-  val mediaUrl: String,
+  val mediaUrl: String = "",
   val title: String = "",
   val posterUrl: String = "",
   val refererUrl: String = "",
@@ -78,8 +99,23 @@ data class CastPlayRequest(
   val episodeNumber: Int = 0,
   val episodes: List<CastEpisodeSummary> = emptyList(),
   val nextEpisodeUrl: String = "",
-  val nextEpisodeTitle: String = ""
-)
+  val nextEpisodeTitle: String = "",
+  // True link-handover metadata fields
+  val traktId: Long = 0L,
+  val tmdbId: Long = 0L,
+  val preferredServerName: String = "",
+  val resumePositionMs: Long = 0L
+) {
+  val effectivePreferredServerName: String
+    get() = preferredServerName.ifBlank { serverName }
+
+  val effectiveResumePositionMs: Long
+    get() = maxOf(resumePositionMs, startPositionMs).coerceAtLeast(0L)
+
+  val isWatchLinkHandover: Boolean
+    get() = watchPageUrl.startsWith("http://", ignoreCase = true) ||
+      watchPageUrl.startsWith("https://", ignoreCase = true)
+}
 
 enum class CastControlAction(val wireName: String) {
   PLAY_PAUSE("play_pause"),
@@ -89,7 +125,12 @@ enum class CastControlAction(val wireName: String) {
   VOLUME_UP("volume_up"),
   VOLUME_DOWN("volume_down"),
   MUTE("mute"),
-  STOP("stop");
+  STOP("stop"),
+  SELECT_SERVER("select_server"),
+  SELECT_QUALITY("select_quality"),
+  NEXT_EPISODE("next_episode"),
+  MARK_WATCHED("mark_watched"),
+  TOGGLE_SUBTITLES("toggle_subtitles");
 
   companion object {
     fun fromWire(raw: String?): CastControlAction? {

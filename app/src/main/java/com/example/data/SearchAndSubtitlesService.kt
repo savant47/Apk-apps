@@ -567,7 +567,10 @@ class SearchAndSubtitlesService {
       StreamingPortal.TOP_CINEMA -> {
         try {
           if (targetSeason > 0 && !normalizedMediaType.equals("movie", ignoreCase = true)) {
+            val rawBaseNorm = cleanQuery.lowercase().replace(whitespaceRegex, " ").trim()
             val targetedQueries = ArabicSeasonSearchHelper.buildTargetedSeasonQueries(cleanQuery, targetSeason)
+              .filter { it.lowercase().replace(whitespaceRegex, " ").trim() != rawBaseNorm }
+              .distinctBy { it.lowercase().replace(whitespaceRegex, " ").trim() }
             coroutineScope {
               val primaryDef = async(Dispatchers.IO) { searchTopCinema(cleanQuery, normalizedMediaType) }
               val targetedDefs = targetedQueries.map { tq ->
@@ -597,14 +600,24 @@ class SearchAndSubtitlesService {
       StreamingPortal.AKWAM -> {
         try {
           if (targetSeason > 0 && !normalizedMediaType.equals("movie", ignoreCase = true)) {
-            val targetedQueries = ArabicSeasonSearchHelper.buildTargetedSeasonQueries(cleanQuery, targetSeason)
+            val baseAkwamQuery = stripEpisodeAndSeasonSuffix(cleanQuery).ifBlank { cleanQuery }.trim()
+            val seenQueryUrls = LinkedHashSet<String>()
+            val baseUrlKey = "${akwamBaseUrl()}/search?q=${URLEncoder.encode(baseAkwamQuery, "UTF-8").lowercase()}"
+            seenQueryUrls.add(baseUrlKey)
+            val targetedQueries = ArabicSeasonSearchHelper.buildTargetedSeasonQueries(baseAkwamQuery, targetSeason)
+              .filter { tq ->
+                val urlKey = "${akwamBaseUrl()}/search?q=${URLEncoder.encode(tq.trim(), "UTF-8").lowercase()}"
+                seenQueryUrls.add(urlKey)
+              }
             coroutineScope {
               val primaryDef = async(Dispatchers.IO) {
-                searchAkwam(cleanQuery, normalizedMediaType) { !isActive }
+                searchAkwam(baseAkwamQuery, normalizedMediaType, preserveSeasonKeywords = false) { !isActive }
               }
               val targetedDefs = targetedQueries.map { tq ->
                 async(Dispatchers.IO) {
-                  try { searchAkwam(tq, normalizedMediaType) { !isActive } } catch (_: Exception) { emptyList() }
+                  try {
+                    searchAkwam(tq, normalizedMediaType, preserveSeasonKeywords = true) { !isActive }
+                  } catch (_: Exception) { emptyList() }
                 }
               }
               val primaryItems = primaryDef.await()
@@ -1353,10 +1366,15 @@ class SearchAndSubtitlesService {
   private fun searchAkwam(
     query: String,
     mediaType: String? = null,
+    preserveSeasonKeywords: Boolean = false,
     shouldStop: () -> Boolean = { false }
   ): List<SearchResultItem> {
     lastAkwamSearchFetchFailed = false
-    val cleanQuery = stripEpisodeAndSeasonSuffix(query).ifBlank { query.trim() }
+    val cleanQuery = if (preserveSeasonKeywords) {
+      query.replace(whitespaceRegex, " ").trim()
+    } else {
+      stripEpisodeAndSeasonSuffix(query).ifBlank { query.trim() }
+    }
     if (cleanQuery.isBlank() || shouldStop()) return emptyList()
     val encoded = URLEncoder.encode(cleanQuery, "UTF-8")
     val base = akwamBaseUrl()

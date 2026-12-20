@@ -20,12 +20,29 @@ data class LocalPlaybackSnapshot(
   val title: String = "",
   val mediaUrl: String = "",
   val positionMs: Long = 0L,
-  val durationMs: Long = 0L
+  val durationMs: Long = 0L,
+  val watchPageUrl: String = "",
+  val portalId: String = "",
+  val mediaType: String = "",
+  val seasonNumber: Int = 0,
+  val episodeNumber: Int = 0,
+  val activeServerName: String = "",
+  val activeServerIndex: Int = -1,
+  val availableServers: List<CastAlternativeServer> = emptyList(),
+  val selectedQuality: String = "",
+  val detectedQualities: List<String> = emptyList(),
+  val hasNextEpisode: Boolean = false,
+  val nextEpisodeTitle: String = "",
+  val isWatched: Boolean = false,
+  val subtitleLabel: String = "",
+  val isRecovering: Boolean = false,
+  val recoveryStatusMessage: String = ""
 )
 
 data class IncomingControlCommand(
   val action: CastControlAction,
   val positionMs: Long = 0L,
+  val value: String = "",
   val timestampMs: Long = System.currentTimeMillis()
 )
 
@@ -45,6 +62,17 @@ object CastPlaybackBridge {
   private val _incomingControlCommands = MutableSharedFlow<IncomingControlCommand>(extraBufferCapacity = 16)
   val incomingControlCommands: SharedFlow<IncomingControlCommand> = _incomingControlCommands.asSharedFlow()
 
+  /**
+   * When true on the phone, local Trakt scrobbling is suppressed so the phone never sends
+   * duplicate `/scrobble/start` or `/scrobble/stop` events alongside the TV.
+   */
+  private val _isPhoneScrobbleSuppressedFlow = MutableStateFlow(false)
+  val isPhoneScrobbleSuppressedFlow: StateFlow<Boolean> = _isPhoneScrobbleSuppressedFlow.asStateFlow()
+
+  fun setPhoneScrobbleSuppressed(suppressed: Boolean) {
+    _isPhoneScrobbleSuppressedFlow.value = suppressed
+  }
+
   fun updateLocalPlayback(
     isPlaying: Boolean,
     title: String,
@@ -52,12 +80,54 @@ object CastPlaybackBridge {
     positionMs: Long,
     durationMs: Long
   ) {
-    _localPlaybackFlow.value = LocalPlaybackSnapshot(
+    val cur = _localPlaybackFlow.value
+    _localPlaybackFlow.value = cur.copy(
       isPlaying = isPlaying,
-      title = title,
-      mediaUrl = mediaUrl,
+      title = title.ifBlank { cur.title },
+      mediaUrl = mediaUrl.ifBlank { cur.mediaUrl },
       positionMs = positionMs.coerceAtLeast(0L),
       durationMs = durationMs.coerceAtLeast(0L)
+    )
+  }
+
+  fun updateLocalPlaybackMeta(
+    title: String? = null,
+    watchPageUrl: String? = null,
+    portalId: String? = null,
+    mediaType: String? = null,
+    seasonNumber: Int? = null,
+    episodeNumber: Int? = null,
+    activeServerName: String? = null,
+    activeServerIndex: Int? = null,
+    availableServers: List<CastAlternativeServer>? = null,
+    selectedQuality: String? = null,
+    detectedQualities: List<String>? = null,
+    hasNextEpisode: Boolean? = null,
+    nextEpisodeTitle: String? = null,
+    isWatched: Boolean? = null,
+    subtitleLabel: String? = null,
+    isRecovering: Boolean? = null,
+    recoveryStatusMessage: String? = null
+  ) {
+    val cur = _localPlaybackFlow.value
+    _localPlaybackFlow.value = cur.copy(
+      title = title ?: cur.title,
+      watchPageUrl = watchPageUrl ?: cur.watchPageUrl,
+      portalId = portalId ?: cur.portalId,
+      mediaType = mediaType ?: cur.mediaType,
+      seasonNumber = seasonNumber ?: cur.seasonNumber,
+      episodeNumber = episodeNumber ?: cur.episodeNumber,
+      activeServerName = activeServerName ?: cur.activeServerName,
+      activeServerIndex = activeServerIndex ?: cur.activeServerIndex,
+      availableServers = availableServers ?: cur.availableServers,
+      selectedQuality = selectedQuality ?: cur.selectedQuality,
+      detectedQualities = detectedQualities ?: cur.detectedQualities,
+      hasNextEpisode = hasNextEpisode ?: cur.hasNextEpisode,
+      nextEpisodeTitle = nextEpisodeTitle ?: cur.nextEpisodeTitle,
+      isWatched = isWatched ?: cur.isWatched,
+      subtitleLabel = subtitleLabel ?: cur.subtitleLabel,
+      isRecovering = isRecovering ?: cur.isRecovering,
+      recoveryStatusMessage = recoveryStatusMessage ?: cur.recoveryStatusMessage
     )
   }
 
@@ -69,7 +139,7 @@ object CastPlaybackBridge {
     _incomingPlayRequests.tryEmit(request)
   }
 
-  fun dispatchControl(context: Context, action: CastControlAction, positionMs: Long = 0L) {
+  fun dispatchControl(context: Context, action: CastControlAction, positionMs: Long = 0L, value: String = "") {
     when (action) {
       CastControlAction.VOLUME_UP -> adjustVolume(context, AudioManager.ADJUST_RAISE)
       CastControlAction.VOLUME_DOWN -> adjustVolume(context, AudioManager.ADJUST_LOWER)
@@ -78,8 +148,13 @@ object CastPlaybackBridge {
       CastControlAction.SEEK_FORWARD,
       CastControlAction.SEEK_BACKWARD,
       CastControlAction.SEEK_TO,
-      CastControlAction.STOP -> {
-        _incomingControlCommands.tryEmit(IncomingControlCommand(action, positionMs))
+      CastControlAction.STOP,
+      CastControlAction.SELECT_SERVER,
+      CastControlAction.SELECT_QUALITY,
+      CastControlAction.NEXT_EPISODE,
+      CastControlAction.MARK_WATCHED,
+      CastControlAction.TOGGLE_SUBTITLES -> {
+        _incomingControlCommands.tryEmit(IncomingControlCommand(action, positionMs, value))
       }
     }
   }

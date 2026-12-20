@@ -45,7 +45,11 @@ data class CastTvPlaybackSession(
   val failedStreamUrls: Set<String> = emptySet(),
   val isRecovering: Boolean = false,
   val recoveryStatusMessage: String = "",
-  val hasAttemptedPageRescrape: Boolean = false
+  val hasAttemptedPageRescrape: Boolean = false,
+  val traktId: Long = 0L,
+  val tmdbId: Long = 0L,
+  val preferredServerName: String = "",
+  val detectedQualities: List<String> = emptyList()
 ) {
   val isSeriesSession: Boolean
     get() = !isLive &&
@@ -93,6 +97,7 @@ data class CastTvPlaybackSession(
         SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix(req.title).ifBlank { req.title }
       }
       val cleanKey = "cast_${req.watchPageUrl.ifBlank { req.title.ifBlank { req.mediaUrl } }.hashCode()}_s${req.seasonNumber}e${req.episodeNumber}"
+      val prefSrv = req.effectivePreferredServerName
       return CastTvPlaybackSession(
         mediaUrl = req.mediaUrl,
         title = req.title.ifBlank { "Asser TV Cast" },
@@ -104,7 +109,7 @@ data class CastTvPlaybackSession(
         isLive = req.isLive,
         watchPageUrl = req.watchPageUrl,
         portalId = req.portalId,
-        activeServerName = req.serverName,
+        activeServerName = prefSrv,
         activeServerIndex = req.selectedServerIndex,
         alternativeServers = req.alternativeServers,
         selectedQuality = req.selectedQuality,
@@ -115,7 +120,10 @@ data class CastTvPlaybackSession(
         episodes = req.episodes,
         nextEpisodeUrl = req.nextEpisodeUrl,
         nextEpisodeTitle = req.nextEpisodeTitle,
-        recoveryEpisodeKey = cleanKey
+        recoveryEpisodeKey = cleanKey,
+        traktId = req.traktId,
+        tmdbId = req.tmdbId,
+        preferredServerName = prefSrv
       )
     }
   }
@@ -217,6 +225,197 @@ object CastTvPlaybackCoordinator {
 
   private fun serverKey(srv: CastAlternativeServer, idx: Int): String =
     "${idx}|${srv.name.trim().lowercase()}|${srv.embedUrl.trim().ifBlank { srv.directStreamUrl.trim() }}"
+
+  /**
+   * Attempt-0 TV-side Link-Handover resolver: scrapes `watchPageUrl` directly on the TV's own IP
+   * (servers, episodes, nextEpisode, direct stream URL) so the TV never wastes 20s failing on
+   * phone-IP HTTP 403 URLs.
+   */
+  suspend fun resolveInitialWatchLinkOnTv(
+    session: CastTvPlaybackSession,
+    searchService: SearchAndSubtitlesService,
+    resumePosMs: Long
+  ): CastRecoveryOutcome = withContext(Dispatchers.IO) {
+    val safePos = resumePosMs.coerceAtLeast(0L)
+    if (!session.watchPageUrl.startsWith("http", ignoreCase = true)) {
+      return@withContext CastRecoveryOutcome.Exhausted(
+        updatedSession = session.copy(isRecovering = false),
+        message = "رابط المشاهدة غير متاح"
+      )
+    }
+    val portal = StreamingPortal.fromIdOrNull(session.portalId) ?: StreamingPortal.fromUrl(session.watchPageUrl)
+    val preferredName = session.preferredServerName.ifBlank { session.activeServerName }
+    AppDiagnosticsLogger.log(
+      "CastLinkHandover",
+      "[CastHandover] Attempt 0 resolving on TV IP | portal=${portal.id} type=${session.mediaType} S${session.seasonNumber}E${session.episodeNumber} prefSrv='$preferredName' url=${session.watchPageUrl}"
+    )
+
+    val scraped = try {
+      searchService.scrapeSeasonsAndEpisodes(
+        pageUrl = session.watchPageUrl,
+        portal = portal,
+        titleHint = session.normalizedShowTitle.ifBlank { session.title },
+        selectedSeasonNumber = if (session.isSeriesSession) session.seasonNumber.coerceAtLeast(1) else 0,
+        selectedEpisodeNumber = if (session.isSeriesSession) session.episodeNumber.coerceAtLeast(0) else 0,
+        preferredServerName = preferredName
+      )
+    } catch (t: Throwable) {
+      AppDiagnosticsLogger.log("CastLinkHandover", "Attempt 0 scrape error: ${t.message}", isError = true)
+      null
+    }
+
+    if (scraped != null) {
+      val hydratedAlts = scraped.watchServers.map {
+        CastAlternativeServer(
+          name = it.name,
+          embedUrl = it.embedUrl,
+          isDirectEmbed = it.isDirectEmbed,
+          directStreamUrl = it.directStreamUrl
+        )
+      }
+      val hydratedEps = scraped.episodes
+        .filter { it.url.isNotBlank() && it.episodeNumber > 0 }
+        .take(CastProtocol.MAX_CAST_EPISODES)
+        .map {
+          CastEpisodeSummary(
+            number = it.episodeNumber,
+            title = it.title,
+            url = it.url,
+            seasonNumber = if (it.seasonNumber > 0) it.seasonNumber else session.seasonNumber.coerceAtLeast(1)
+          )
+        }
+      val resolvedIsSeries = session.isSeriesSession ||
+        (scraped.isSeries && !session.mediaType.equals("movie", ignoreCase = true) && !session.watchPageUrl.contains("/movie/", ignoreCase = true))
+      val resolvedSeason = if (resolvedIsSeries) (if (session.seasonNumber > 0) session.seasonNumber else scraped.selectedSeasonNumber.coerceAtLeast(1)) else 0
+      val resolvedEpisode = if (resolvedIsSeries) (if (session.episodeNumber > 0) session.episodeNumber else scraped.currentEpisodeNumber.coerceAtLeast(0)) else 0
+      val resolvedTitle = when {
+        session.title.isNotBlank() && !session.title.equals("Asser TV Cast", ignoreCase = true) -> session.title
+        resolvedIsSeries && resolvedEpisode > 0 -> buildEpisodeDisplayTitle(scraped.seriesTitle.ifBlank { session.normalizedShowTitle }, resolvedSeason, resolvedEpisode, scraped.seriesTitle)
+        scraped.seriesTitle.isNotBlank() -> scraped.seriesTitle
+        else -> session.title
+      }
+      val resolvedNext = if (resolvedIsSeries) scraped.nextEpisode else null
+      val freshDirect = scraped.directStreamUrl.trim()
+
+      val baseHydrated = session.copy(
+        title = resolvedTitle,
+        portalId = portal.id,
+        mediaType = if (resolvedIsSeries) "tv" else "movie",
+        seriesTitle = session.seriesTitle.ifBlank { scraped.seriesTitle },
+        seasonNumber = resolvedSeason,
+        episodeNumber = resolvedEpisode,
+        episodes = hydratedEps.ifEmpty { session.episodes },
+        alternativeServers = hydratedAlts.ifEmpty { session.alternativeServers },
+        nextEpisodeUrl = session.nextEpisodeUrl.ifBlank { resolvedNext?.url.orEmpty() },
+        nextEpisodeTitle = session.nextEpisodeTitle.ifBlank {
+          resolvedNext?.let {
+            buildEpisodeDisplayTitle(session.normalizedShowTitle.ifBlank { scraped.seriesTitle }, it.seasonNumber, it.episodeNumber, it.title)
+          }.orEmpty()
+        },
+        hasHydratedEpisodesInBackground = true,
+        hasAttemptedPageRescrape = true
+      )
+
+      if (freshDirect.startsWith("http", ignoreCase = true)) {
+        val ref = scraped.directStreamReferer.ifBlank { session.watchPageUrl }
+        val matchedIdx = hydratedAlts.indexOfFirst {
+          preferredName.isNotBlank() && it.name.equals(preferredName, ignoreCase = true)
+        }.takeIf { it >= 0 } ?: 0
+        val matchedName = hydratedAlts.getOrNull(matchedIdx)?.name.orEmpty().ifBlank { preferredName }
+        return@withContext CastRecoveryOutcome.Recovered(
+          updatedSession = baseHydrated.copy(
+            mediaUrl = freshDirect,
+            refererUrl = ref,
+            headers = buildCastHeadersWithOptionalCookie(
+              refererUrl = ref,
+              userAgent = session.userAgent,
+              explicitOrigin = scraped.directStreamOrigin,
+              mediaUrl = freshDirect,
+              existingHeaders = session.headers
+            ),
+            activeServerName = matchedName,
+            activeServerIndex = matchedIdx,
+            recoveryAttemptId = session.recoveryAttemptId + 1L,
+            recoveryResumePositionMs = safePos,
+            isRecovering = false,
+            recoveryStatusMessage = ""
+          ),
+          toastMessage = "تم التشغيل مباشرة على الشاشة${if (matchedName.isNotBlank()) " ($matchedName)" else ""}"
+        )
+      }
+
+      // Walk scraped servers on TV's own IP (preferred server first)
+      val ordered = hydratedAlts.sortedByDescending {
+        preferredName.isNotBlank() && it.name.equals(preferredName, ignoreCase = true)
+      }
+      for (srv in ordered) {
+        if (srv.directStreamUrl.startsWith("http", ignoreCase = true)) {
+          val ref = srv.embedUrl.ifBlank { session.watchPageUrl }
+          val idx = hydratedAlts.indexOfFirst { it.embedUrl == srv.embedUrl && it.name == srv.name }.coerceAtLeast(0)
+          return@withContext CastRecoveryOutcome.Recovered(
+            updatedSession = baseHydrated.copy(
+              mediaUrl = srv.directStreamUrl,
+              refererUrl = ref,
+              headers = buildCastHeadersWithOptionalCookie(ref, session.userAgent, mediaUrl = srv.directStreamUrl, existingHeaders = session.headers),
+              activeServerName = srv.name,
+              activeServerIndex = idx,
+              recoveryAttemptId = session.recoveryAttemptId + 1L,
+              recoveryResumePositionMs = safePos,
+              isRecovering = false,
+              recoveryStatusMessage = ""
+            ),
+            toastMessage = "تم التشغيل على الشاشة (${srv.name})"
+          )
+        }
+        if (srv.embedUrl.isNotBlank()) {
+          val res = try {
+            searchService.extractDirectStreamFromServer(
+              embedUrl = srv.embedUrl,
+              refererUrl = session.watchPageUrl,
+              userAgentOverride = session.userAgent
+            )
+          } catch (_: Throwable) {
+            null
+          }
+          val extractedUrl = res?.primaryStreamUrl.orEmpty().trim()
+          if (extractedUrl.startsWith("http", ignoreCase = true)) {
+            val ref = res?.refererUrl.orEmpty().ifBlank { srv.embedUrl.ifBlank { session.watchPageUrl } }
+            val idx = hydratedAlts.indexOfFirst { it.embedUrl == srv.embedUrl && it.name == srv.name }.coerceAtLeast(0)
+            return@withContext CastRecoveryOutcome.Recovered(
+              updatedSession = baseHydrated.copy(
+                mediaUrl = extractedUrl,
+                refererUrl = ref,
+                headers = buildCastHeadersWithOptionalCookie(
+                  refererUrl = ref,
+                  userAgent = session.userAgent,
+                  explicitOrigin = res?.originUrl.orEmpty(),
+                  mediaUrl = extractedUrl,
+                  existingHeaders = session.headers
+                ),
+                activeServerName = srv.name,
+                activeServerIndex = idx,
+                recoveryAttemptId = session.recoveryAttemptId + 1L,
+                recoveryResumePositionMs = safePos,
+                isRecovering = false,
+                recoveryStatusMessage = ""
+              ),
+              toastMessage = "تم التشغيل على الشاشة (${srv.name})"
+            )
+          }
+        }
+      }
+    }
+
+    // Fallback to recoverOnTv (covers any pre-populated alternativeServers)
+    recoverOnTv(
+      session = session,
+      searchService = searchService,
+      httpStatusCode = 0,
+      reason = "handover_attempt_0_fallback",
+      failedUrl = "",
+      failurePosMs = safePos
+    )
+  }
 
   suspend fun recoverOnTv(
     session: CastTvPlaybackSession,

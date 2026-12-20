@@ -12,6 +12,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
@@ -245,6 +246,21 @@ class TvCastReceiverServer(
   private fun buildStatusJson(activeEmail: String, accountToken: String): String {
     val snapshot = CastPlaybackBridge.localPlaybackFlow.value
     val (volumePercent, isMuted) = CastPlaybackBridge.getVolumeState(appContext)
+    val serversArr = JSONArray()
+    for (srv in snapshot.availableServers) {
+      serversArr.put(
+        JSONObject().apply {
+          put("name", srv.name)
+          put("embedUrl", srv.embedUrl)
+          put("isDirectEmbed", srv.isDirectEmbed)
+          put("directStreamUrl", srv.directStreamUrl)
+        }
+      )
+    }
+    val qualitiesArr = JSONArray()
+    for (q in snapshot.detectedQualities) {
+      if (q.isNotBlank()) qualitiesArr.put(q)
+    }
     return JSONObject().apply {
       put("ok", true)
       put("deviceName", deviceNameProvider())
@@ -260,6 +276,22 @@ class TvCastReceiverServer(
       put("durationMs", snapshot.durationMs)
       put("volumePercent", volumePercent)
       put("isMuted", isMuted)
+      put("watchPageUrl", snapshot.watchPageUrl)
+      put("portalId", snapshot.portalId)
+      put("mediaType", snapshot.mediaType)
+      put("seasonNumber", snapshot.seasonNumber)
+      put("episodeNumber", snapshot.episodeNumber)
+      put("activeServerName", snapshot.activeServerName)
+      put("activeServerIndex", snapshot.activeServerIndex)
+      put("availableServers", serversArr)
+      put("selectedQuality", snapshot.selectedQuality)
+      put("detectedQualities", qualitiesArr)
+      put("hasNextEpisode", snapshot.hasNextEpisode)
+      put("nextEpisodeTitle", snapshot.nextEpisodeTitle)
+      put("isWatched", snapshot.isWatched)
+      put("subtitleLabel", snapshot.subtitleLabel)
+      put("isRecovering", snapshot.isRecovering)
+      put("recoveryStatusMessage", snapshot.recoveryStatusMessage)
     }.toString()
   }
 
@@ -273,10 +305,14 @@ class TvCastReceiverServer(
 
     val mediaUrl = json.optString("mediaUrl", "").trim()
       .ifBlank { json.optString("url", "").trim() }
-    if (!mediaUrl.startsWith("http://", ignoreCase = true) &&
-      !mediaUrl.startsWith("https://", ignoreCase = true)
-    ) {
-      writeJsonResponse(output, 400, "Bad Request", errorJson("رابط البث غير صالح"))
+    val watchPageUrl = json.optString("watchPageUrl", "").trim()
+    val hasValidMediaUrl = mediaUrl.startsWith("http://", ignoreCase = true) ||
+      mediaUrl.startsWith("https://", ignoreCase = true)
+    val hasValidWatchLink = watchPageUrl.startsWith("http://", ignoreCase = true) ||
+      watchPageUrl.startsWith("https://", ignoreCase = true)
+    // Primary Link-Handover contract: accept watchPageUrl even when mediaUrl is empty!
+    if (!hasValidWatchLink && !hasValidMediaUrl) {
+      writeJsonResponse(output, 400, "Bad Request", errorJson("رابط المشاهدة أو البث غير صالح"))
       return
     }
 
@@ -344,8 +380,14 @@ class TvCastReceiverServer(
       }
     }
 
+    val preferredServerName = json.optString("preferredServerName", "").trim()
+      .ifBlank { json.optString("serverName", "").trim() }
+    val resumePosMs = maxOf(
+      json.optLong("resumePositionMs", 0L),
+      json.optLong("startPositionMs", 0L)
+    ).coerceAtLeast(0L)
     val playRequest = CastPlayRequest(
-      mediaUrl = mediaUrl,
+      mediaUrl = if (hasValidMediaUrl) mediaUrl else "",
       title = json.optString("title", "").trim(),
       posterUrl = json.optString("posterUrl", "").trim()
         .ifBlank { json.optString("poster", "").trim() },
@@ -354,11 +396,11 @@ class TvCastReceiverServer(
       headers = headersMap,
       subtitleUrl = json.optString("subtitleUrl", "").trim()
         .ifBlank { json.optString("subtitle", "").trim() },
-      startPositionMs = json.optLong("startPositionMs", 0L).coerceAtLeast(0L),
+      startPositionMs = resumePosMs,
       isLive = json.optBoolean("isLive", false),
-      watchPageUrl = json.optString("watchPageUrl", "").trim(),
+      watchPageUrl = if (hasValidWatchLink) watchPageUrl else "",
       portalId = json.optString("portalId", "").trim(),
-      serverName = json.optString("serverName", "").trim(),
+      serverName = preferredServerName,
       selectedServerIndex = json.optInt("selectedServerIndex", -1),
       alternativeServers = altServers,
       selectedQuality = json.optString("selectedQuality", "").trim(),
@@ -368,13 +410,17 @@ class TvCastReceiverServer(
       episodeNumber = json.optInt("episodeNumber", 0).coerceAtLeast(0),
       episodes = episodesList,
       nextEpisodeUrl = json.optString("nextEpisodeUrl", "").trim(),
-      nextEpisodeTitle = json.optString("nextEpisodeTitle", "").trim()
+      nextEpisodeTitle = json.optString("nextEpisodeTitle", "").trim(),
+      traktId = json.optLong("traktId", 0L).coerceAtLeast(0L),
+      tmdbId = json.optLong("tmdbId", 0L).coerceAtLeast(0L),
+      preferredServerName = preferredServerName,
+      resumePositionMs = resumePosMs
     )
 
     CastPlaybackBridge.emitPlayRequest(playRequest)
     AppDiagnosticsLogger.log(
       "CastReceiver",
-      "Accepted /play: ${playRequest.title.ifBlank { mediaUrl.take(80) }} | type=${playRequest.mediaType.ifBlank { "auto" }} S${playRequest.seasonNumber}E${playRequest.episodeNumber} eps=${episodesList.size} srv=#${playRequest.selectedServerIndex}(${playRequest.serverName}) alts=${altServers.size} q=${playRequest.selectedQuality.ifBlank { "auto" }} pos=${playRequest.startPositionMs}ms"
+      "Accepted /play (mode=${if (hasValidWatchLink && !hasValidMediaUrl) "LINK_HANDOVER" else "STREAM"}): ${playRequest.title.ifBlank { watchPageUrl.ifBlank { mediaUrl }.take(80) }} | type=${playRequest.mediaType.ifBlank { "auto" }} S${playRequest.seasonNumber}E${playRequest.episodeNumber} trakt=${playRequest.traktId} tmdb=${playRequest.tmdbId} eps=${episodesList.size} srv=#${playRequest.selectedServerIndex}(${playRequest.effectivePreferredServerName}) alts=${altServers.size} q=${playRequest.selectedQuality.ifBlank { "auto" }} pos=${resumePosMs}ms"
     )
     writeJsonResponse(
       output,
@@ -402,7 +448,8 @@ class TvCastReceiverServer(
       return
     }
     val positionMs = json.optLong("positionMs", 0L).coerceAtLeast(0L)
-    CastPlaybackBridge.dispatchControl(appContext, action, positionMs)
+    val value = json.optString("value", "").trim()
+    CastPlaybackBridge.dispatchControl(appContext, action, positionMs, value)
     writeJsonResponse(
       output,
       200,
@@ -410,6 +457,7 @@ class TvCastReceiverServer(
       JSONObject().apply {
         put("ok", true)
         put("action", action.wireName)
+        if (value.isNotBlank()) put("value", value)
       }.toString()
     )
   }

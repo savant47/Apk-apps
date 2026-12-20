@@ -1,7 +1,9 @@
 package com.example.ui
 
 import android.app.ActivityManager
+import android.app.UiModeManager
 import android.content.Context
+import android.content.res.Configuration
 import android.graphics.Typeface
 import android.net.Uri
 import android.os.Build
@@ -353,6 +355,10 @@ fun NativeTvExoPlayer(
   var activeAudioDspLabel by remember { mutableStateOf("صوت أصلي نقي") }
   var showQuickAudioPanel by remember { mutableStateOf(false) }
   var hasAutoMarkedWatched by remember(videoUrl, contentKey) { mutableStateOf(false) }
+  var lastScrobbleActionState by remember(videoUrl, contentKey) { mutableStateOf("") }
+  var lastScrobbleSentAtMsState by remember(videoUrl, contentKey) { mutableLongStateOf(0L) }
+  var hasSentScrobbleStartForSession by remember(videoUrl, contentKey) { mutableStateOf(false) }
+  val playerRootFocusRequester = remember { FocusRequester() }
 
   LaunchedEffect(audioBoostPercent) {
     val clamped = CleanAudioBoostMath.clampBoostPercent(audioBoostPercent)
@@ -553,25 +559,26 @@ fun NativeTvExoPlayer(
     }
   }
 
-  // RAM-aware anti-stutter LoadControl:
-  // - Low-RAM TV boxes (<= 256MB heap / isLowRamDevice, e.g. 1GB BeoutQ): cap buffer at 16 MB with
-  //   prioritizeTimeOverSizeThresholds = false so 240p-480p STILL gets the full 35s smooth cushion
-  //   (only ~2-4 MB) while 1080p never exceeds 16 MB and never triggers Android LMK SIGKILL.
-  // - Higher-RAM devices: 25-50s cushion capped at 28 MB.
+  // Native RAM-disciplined LoadControl:
+  // - TV / low-RAM boxes (e.g. 160MB MiTV-AESP0): explicitly cap native buffer memory at 16 MB
+  //   with minBufferMs=10s / maxBufferMs=20s so onLowMemory() never kills playback.
+  // - Higher-RAM devices: 20-45s cushion capped at 24 MB.
   val balancedLowRamLoadControl = remember(context) {
     val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
-    val isLowRamDevice = (am?.isLowRamDevice == true) ||
+    val uiMode = (context.getSystemService(Context.UI_MODE_SERVICE) as? UiModeManager)?.currentModeType
+    val isTvOrLowRam = (uiMode == Configuration.UI_MODE_TYPE_TELEVISION) ||
+      (am?.isLowRamDevice == true) ||
       (Runtime.getRuntime().maxMemory() <= 256L * 1024L * 1024L)
     DefaultLoadControl.Builder()
       .setBufferDurationsMs(
-        if (isLowRamDevice) 15_000 else 20_000, // minBufferMs
-        if (isLowRamDevice) 30_000 else 45_000, // maxBufferMs
-        1_500,                                   // bufferForPlaybackMs (fast start)
-        3_000                                    // bufferForPlaybackAfterRebufferMs (low-RAM anti-oscillation)
+        if (isTvOrLowRam) 10_000 else 20_000, // minBufferMs
+        if (isTvOrLowRam) 20_000 else 45_000, // maxBufferMs
+        1_500,                                // bufferForPlaybackMs (fast start)
+        3_000                                 // bufferForPlaybackAfterRebufferMs (anti-oscillation)
       )
-      .setTargetBufferBytes(if (isLowRamDevice) 10 * 1024 * 1024 else 24 * 1024 * 1024)
+      .setTargetBufferBytes(if (isTvOrLowRam) 16 * 1024 * 1024 else 24 * 1024 * 1024)
       .setPrioritizeTimeOverSizeThresholds(false)
-      .setBackBuffer(if (isLowRamDevice) 2_000 else 6_000, false)
+      .setBackBuffer(if (isTvOrLowRam) 2_000 else 6_000, false)
       .build()
   }
 
@@ -818,20 +825,22 @@ fun NativeTvExoPlayer(
     try {
       val pos = maxOf(lastKnownGoodPositionMs, player.currentPosition.coerceAtLeast(0L))
       val dur = player.duration.coerceAtLeast(0L)
-      if (dur > 30_000L && pos >= (dur * 0.90).toLong() && !hasAutoMarkedWatched) {
+      if (dur > 30_000L && pos >= (dur * 0.85).toLong() && !hasAutoMarkedWatched) {
         hasAutoMarkedWatched = true
         latestOnAutoMarkWatched()
-        AppDiagnosticsLogger.log("AutoWatched", "تم تسجيل المشاهدة عند تخطي 90% قبل الحفظ ($title)")
+        AppDiagnosticsLogger.log("AutoWatched", "تم تسجيل المشاهدة عند تخطي 85% قبل الحفظ ($title)")
       }
-      if (pos > 15_000L || (dur > 0L && pos >= (dur * 0.90).toLong())) {
+      if (pos > 15_000L || (dur > 0L && pos >= (dur * 0.85).toLong())) {
         latestOnSavePlaybackProgress(pos, dur)
-        if (sendTraktPauseScrobble &&
+        val suppressScrobble = !latestIsCastPlaybackMode && com.example.cast.CastPlaybackBridge.isPhoneScrobbleSuppressedFlow.value
+        if (!suppressScrobble &&
+            sendTraktPauseScrobble &&
             !hasAutoMarkedWatched &&
             dur > 30_000L &&
             pos > 15_000L &&
-            pos < (dur * 0.90).toLong()
+            pos < (dur * 0.85).toLong()
         ) {
-          val pct = ((pos.toDouble() / dur.toDouble()) * 100.0).toFloat().coerceIn(1f, 89f)
+          val pct = ((pos.toDouble() / dur.toDouble()) * 100.0).toFloat().coerceIn(1f, 84f)
           latestOnScrobbleEvent("pause", pct)
         }
       }
@@ -965,16 +974,17 @@ fun NativeTvExoPlayer(
           pendingRetryBackoffMs = 0L
         }
 
-        // Persist cross-source playback progress every 10 seconds during playback
+        // Persist cross-source playback progress every 20 seconds during playback
         val nowWall = System.currentTimeMillis()
-        if (!showResumePrompt && player.isPlaying && pos > 15_000L && (nowWall - lastProgressSaveWallMs >= 10_000L)) {
+        if (!showResumePrompt && player.isPlaying && pos > 15_000L && (nowWall - lastProgressSaveWallMs >= 20_000L)) {
           lastProgressSaveWallMs = nowWall
           latestOnSavePlaybackProgress(pos, dur)
         }
 
         // Lightweight periodic Trakt cross-device checkpoint (every 90s when progress shifts >= 3%)
-        if (!showResumePrompt && !hasAutoMarkedWatched && player.isPlaying && dur > 60_000L && pos > 20_000L && pos < (dur * 0.90).toLong()) {
-          val pct = ((pos.toDouble() / dur.toDouble()) * 100.0).toFloat().coerceIn(1f, 89f)
+        val suppressScrobble = !latestIsCastPlaybackMode && com.example.cast.CastPlaybackBridge.isPhoneScrobbleSuppressedFlow.value
+        if (!suppressScrobble && !showResumePrompt && !hasAutoMarkedWatched && player.isPlaying && dur > 60_000L && pos > 20_000L && pos < (dur * 0.85).toLong()) {
+          val pct = ((pos.toDouble() / dur.toDouble()) * 100.0).toFloat().coerceIn(1f, 84f)
           if (nowWall - lastScrobbleCheckpointWallMs >= 90_000L && abs(pct - lastScrobbleCheckpointPct) >= 3f) {
             lastScrobbleCheckpointWallMs = nowWall
             lastScrobbleCheckpointPct = pct
@@ -982,17 +992,17 @@ fun NativeTvExoPlayer(
           }
         }
 
-        // Instant Auto-Watched Tracker at >= 90% completion (strictly guarded against stale episode position)
+        // Instant Auto-Watched Tracker at >= 85% completion (end-credits safe, guarded against stale episode position)
         if (!hasAutoMarkedWatched &&
             !showResumePrompt &&
             hasReachedReadyForUrl &&
             hasActivelyAdvancedForUrl &&
             dur > 30_000L &&
-            pos >= (dur * 0.90).toLong()
+            pos >= (dur * 0.85).toLong()
         ) {
           hasAutoMarkedWatched = true
           latestOnAutoMarkWatched()
-          AppDiagnosticsLogger.log("AutoWatched", "تم تسجيل المشاهدة ومزامنة Trakt تلقائياً فور تخطي 90% ($title)")
+          AppDiagnosticsLogger.log("AutoWatched", "تم تسجيل المشاهدة ومزامنة Trakt تلقائياً فور تخطي 85% ($title)")
         }
 
         if (!latestNextEpisodeTitle.isNullOrBlank() &&
@@ -1383,6 +1393,9 @@ fun NativeTvExoPlayer(
             "Detected real video tracks: ${sorted.joinToString { "${it}p" }}"
           )
           latestOnQualitiesDetected(options)
+          com.example.cast.CastPlaybackBridge.updateLocalPlaybackMeta(
+            detectedQualities = sorted.map { "${it}p" }
+          )
           val normalizedPref = resolveEffectiveSessionQualityId(latestSelectedQuality)
           val sig = "$normalizedPref|${sorted.joinToString(",")}"
           if (normalizedPref != TvPreferencesRepository.QUALITY_AUTO && lastTrackOverrideSignature != sig) {
@@ -1603,8 +1616,15 @@ fun NativeTvExoPlayer(
         }
       }
 
-      private var lastScrobbleAction: String = ""
-      private var lastScrobbleAtMs: Long = 0L
+      override fun onPositionDiscontinuity(
+        oldPosition: Player.PositionInfo,
+        newPosition: Player.PositionInfo,
+        reason: Int
+      ) {
+        if (reason == Player.DISCONTINUITY_REASON_SEEK && !showResumePrompt && hasReachedReadyForUrl) {
+          persistPlaybackProgressNow(sendTraktPauseScrobble = false)
+        }
+      }
 
       override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
         if (!playWhenReady && reason == Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST) {
@@ -1620,22 +1640,28 @@ fun NativeTvExoPlayer(
         if (isPlaying) {
           controllerAutoHideResetNonce += 1
         }
+        val suppressScrobble = !latestIsCastPlaybackMode && com.example.cast.CastPlaybackBridge.isPhoneScrobbleSuppressedFlow.value
         if (!showResumePrompt && player.playbackState == Player.STATE_READY) {
           val dur = try { player.duration.coerceAtLeast(0L) } catch (_: Throwable) { 0L }
           val pos = try { player.currentPosition.coerceAtLeast(0L) } catch (_: Throwable) { 0L }
           val pct = if (dur > 0L) ((pos.toDouble() / dur.toDouble()) * 100.0).toFloat().coerceIn(1f, 99f) else 1f
           val nowMs = System.currentTimeMillis()
           if (isPlaying) {
-            if (lastScrobbleAction != "start" || (nowMs - lastScrobbleAtMs) >= 5_000L) {
-              lastScrobbleAction = "start"
-              lastScrobbleAtMs = nowMs
+            // Strict dedupe: fire POST /scrobble/start once per session (or after explicit pause + 15s cooldown)
+            // so toggling fullscreen/focus never bursts duplicate start calls.
+            val canSendStart = !hasSentScrobbleStartForSession ||
+              (lastScrobbleActionState == "pause" && (nowMs - lastScrobbleSentAtMsState) >= 15_000L)
+            if (!suppressScrobble && canSendStart) {
+              hasSentScrobbleStartForSession = true
+              lastScrobbleActionState = "start"
+              lastScrobbleSentAtMsState = nowMs
               latestOnScrobbleEvent("start", pct)
             }
           } else if (!player.playWhenReady) {
             persistPlaybackProgressNow()
-            if (!hasAutoMarkedWatched && pct < 90f && (lastScrobbleAction != "pause" || (nowMs - lastScrobbleAtMs) >= 3_000L)) {
-              lastScrobbleAction = "pause"
-              lastScrobbleAtMs = nowMs
+            if (!suppressScrobble && !hasAutoMarkedWatched && pct < 85f && (lastScrobbleActionState != "pause" || (nowMs - lastScrobbleSentAtMsState) >= 5_000L)) {
+              lastScrobbleActionState = "pause"
+              lastScrobbleSentAtMsState = nowMs
               latestOnScrobbleEvent("pause", pct)
             }
           }
@@ -2236,8 +2262,45 @@ fun NativeTvExoPlayer(
             player.seekTo(target)
           }
           com.example.cast.CastControlAction.STOP -> {
+            persistPlaybackProgressNow(sendTraktPauseScrobble = true)
             onDismiss()
           }
+          com.example.cast.CastControlAction.SELECT_QUALITY -> {
+            val targetQ = TvPreferencesRepository.normalizeQualityId(cmd.value)
+            sessionExplicitQualityId = targetQ
+            hasReloadedForExplicitQuality = false
+            lastTrackOverrideSignature = ""
+            applyQualityToTrackSelector(targetQ, null)
+            com.example.cast.CastPlaybackBridge.updateLocalPlaybackMeta(selectedQuality = targetQ)
+            val matchedOpt = latestAvailableQualities.firstOrNull {
+              it.id.equals(targetQ, ignoreCase = true) ||
+                (targetQ.toIntOrNull() != null && it.height == targetQ.toIntOrNull())
+            } ?: VideoQualityOption(
+              id = targetQ,
+              label = if (targetQ == TvPreferencesRepository.QUALITY_AUTO) "تلقائي" else if (targetQ == TvPreferencesRepository.QUALITY_LOWEST) "توفير" else "${targetQ}p",
+              height = targetQ.toIntOrNull() ?: 0,
+              isAuto = targetQ == TvPreferencesRepository.QUALITY_AUTO
+            )
+            latestOnSelectQualityOption(matchedOpt)
+          }
+          com.example.cast.CastControlAction.NEXT_EPISODE -> {
+            if (!latestNextEpisodeTitle.isNullOrBlank()) {
+              if (!hasAutoMarkedWatched) {
+                hasAutoMarkedWatched = true
+                latestOnAutoMarkWatched()
+              }
+              latestOnPlayNextEpisode()
+            }
+          }
+          com.example.cast.CastControlAction.MARK_WATCHED -> {
+            hasAutoMarkedWatched = true
+            latestOnAutoMarkWatched()
+            com.example.cast.CastPlaybackBridge.updateLocalPlaybackMeta(isWatched = true)
+          }
+          com.example.cast.CastControlAction.TOGGLE_SUBTITLES -> {
+            onOpenSubtitles()
+          }
+          com.example.cast.CastControlAction.SELECT_SERVER,
           com.example.cast.CastControlAction.VOLUME_UP,
           com.example.cast.CastControlAction.VOLUME_DOWN,
           com.example.cast.CastControlAction.MUTE -> Unit
@@ -2426,6 +2489,29 @@ fun NativeTvExoPlayer(
     }
   }
 
+  val rootFocusManager = androidx.compose.ui.platform.LocalFocusManager.current
+
+  fun hideControlsAndRestoreRootFocus() {
+    showBottomVolumePopover = false
+    try {
+      playerViewRef?.hideController()
+    } catch (_: Throwable) {}
+    isControllerVisible = false
+    try {
+      rootFocusManager.clearFocus(force = false)
+    } catch (_: Throwable) {}
+    requestFocusSafely(playerRootFocusRequester)
+  }
+
+  fun wakeControlsAndResetTimer() {
+    if (videoUrl.isBlank() || isPlayerReleased) return
+    controllerAutoHideResetNonce += 1
+    try {
+      playerViewRef?.showController()
+    } catch (_: Throwable) {}
+    isControllerVisible = true
+  }
+
   BackHandler {
     if (showBottomVolumePopover) {
       showBottomVolumePopover = false
@@ -2438,9 +2524,12 @@ fun NativeTvExoPlayer(
     } else if (showNextEpisodeCountdown) {
       userCancelledNextEpisode = true
       showNextEpisodeCountdown = false
-    } else if (isFullscreen) {
-      onToggleFullscreen()
+    } else if (isControllerVisible && videoUrl.isNotBlank() && isPlayerActivelyPlaying && !isPlayerPaused) {
+      // First Back hides visible controls and returns focus to root player container
+      hideControlsAndRestoreRootFocus()
     } else {
+      // Second Back exits playback cleanly
+      persistPlaybackProgressNow(sendTraktPauseScrobble = true)
       onDismiss()
     }
   }
@@ -2555,10 +2644,8 @@ fun NativeTvExoPlayer(
           isPlayerActivelyPlaying &&
           !isPlayerPaused
       ) {
-        try {
-          playerViewRef?.hideController()
-        } catch (_: Throwable) {}
-        isControllerVisible = false
+        // Move focus back to root player container even if a button inside exo_top held focus
+        hideControlsAndRestoreRootFocus()
       }
     }
   }
@@ -2673,6 +2760,11 @@ fun NativeTvExoPlayer(
               showNextEpisodeCountdown = false
               return@onPreviewKeyEvent true
             }
+            if (isControllerVisible && !showResumePrompt && !showQuickAudioPanel && !showGearSettingsMenu) {
+              // First Back hides visible controls; second Back exits playback
+              hideControlsAndRestoreRootFocus()
+              return@onPreviewKeyEvent true
+            }
           }
           return@onPreviewKeyEvent false
         }
@@ -2686,14 +2778,14 @@ fun NativeTvExoPlayer(
                 player.play()
                 isPlayerPaused = false
               }
-              playerViewRef?.showController()
+              wakeControlsAndResetTimer()
               true
             } else false
           }
           Key.DirectionLeft -> {
             if (keyEvent.nativeKeyEvent.action == android.view.KeyEvent.ACTION_DOWN) {
               player.seekTo(maxOf(0L, player.currentPosition - 10_000L))
-              playerViewRef?.showController()
+              wakeControlsAndResetTimer()
               true
             } else false
           }
@@ -2702,14 +2794,14 @@ fun NativeTvExoPlayer(
               val dur = player.duration
               val targetPos = if (dur > 0L) minOf(dur, player.currentPosition + 10_000L) else player.currentPosition + 10_000L
               player.seekTo(targetPos)
-              playerViewRef?.showController()
+              wakeControlsAndResetTimer()
               true
             } else false
           }
           Key.DirectionUp, Key.DirectionDown -> {
             if (keyEvent.nativeKeyEvent.action == android.view.KeyEvent.ACTION_DOWN) {
-              playerViewRef?.showController()
-              false
+              wakeControlsAndResetTimer()
+              true
             } else false
           }
           Key.Back -> {
@@ -2725,9 +2817,10 @@ fun NativeTvExoPlayer(
               } else if (showNextEpisodeCountdown) {
                 userCancelledNextEpisode = true
                 showNextEpisodeCountdown = false
-              } else if (isFullscreen) {
-                onToggleFullscreen()
+              } else if (isControllerVisible && videoUrl.isNotBlank() && isPlayerActivelyPlaying && !isPlayerPaused) {
+                hideControlsAndRestoreRootFocus()
               } else {
+                persistPlaybackProgressNow(sendTraktPauseScrobble = true)
                 onDismiss()
               }
               true
@@ -2736,6 +2829,7 @@ fun NativeTvExoPlayer(
           else -> false
         }
       }
+      .focusRequester(playerRootFocusRequester)
       .focusable(enabled = !isAnyOverlaySheetOrMenuOpen)
   ) {
     if (videoUrl.isNotBlank()) {
@@ -3010,14 +3104,14 @@ fun NativeTvExoPlayer(
       }
     }
 
-    // Coordinated Top Overlay Bar:
-    // Left = Title Pill (when wide/fullscreen or loading), Right = [Aspect Ratio] [Fullscreen] [الحلقات] [Next Episode] [Volume 🔊 + Popover] [Settings Gear ⚙️] [Clock]
+    // Coordinated Top Overlay Bar driven by the SINGLE isControllerVisible state (plus paused state).
+    // When controls auto-hide during playback, ONLY the compact clock pill remains visible.
     val cleanDisplayTitle = title.trim().takeIf {
       it.isNotBlank() && !it.equals("Asser TV", ignoreCase = true)
     } ?: ""
-    val showTopControlsBar = videoUrl.isNotBlank() && (isControllerVisible || isPlayerPaused) && !isAnyOverlaySheetOrMenuOpen
+    val showTopControlsBar = videoUrl.isNotBlank() && isControllerVisible && !isAnyOverlaySheetOrMenuOpen
     val showTopTitlePill = cleanDisplayTitle.isNotBlank() &&
-      (isControllerVisible || isPlayerPaused || videoUrl.isBlank()) &&
+      (isControllerVisible || videoUrl.isBlank()) &&
       !isAnyOverlaySheetOrMenuOpen
     val showTopEpisodesButton = onOpenEpisodesSheet != null && showTopControlsBar
     val isBoostActive = currentAudioBoostPercent > 100
@@ -3222,6 +3316,25 @@ fun NativeTvExoPlayer(
                       onPlayNextEpisode()
                     },
                     testTag = "btn_player_top_next_episode"
+                  )
+                }
+
+                // 4b. Manual "✓ تمت المشاهدة" button right inside exo_top
+                if (contentKey.isNotBlank() || title.isNotBlank()) {
+                  PlayerToolbarCapsuleButton(
+                    icon = AppIcons.Check,
+                    label = if (isCurrentEpisodeWatched || hasAutoMarkedWatched) "تمت" else "مشاهدة",
+                    contentDescription = if (isCurrentEpisodeWatched || hasAutoMarkedWatched) "تمت المشاهدة" else "تعليم كمُشاهد",
+                    isActive = isCurrentEpisodeWatched || hasAutoMarkedWatched,
+                    iconTint = if (isCurrentEpisodeWatched || hasAutoMarkedWatched) AppColors.Success else null,
+                    onClick = {
+                      controllerAutoHideResetNonce += 1
+                      showBottomVolumePopover = false
+                      onToggleWatchedManual()
+                      resizeHudMessage = if (!isCurrentEpisodeWatched) "✓ تمت المشاهدة" else "تم إلغاء المشاهدة"
+                      resizeHudNonce += 1
+                    },
+                    testTag = "btn_player_top_mark_watched"
                   )
                 }
 

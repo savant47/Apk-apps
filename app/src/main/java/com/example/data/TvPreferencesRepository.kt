@@ -1985,15 +1985,16 @@ class TvPreferencesRepository(context: Context) {
       currentEpisodeHint = episodeNumber
     )
 
-    val resolvedIsSeries = isSeries || parsedInfo.isSeries || seasonNumber > 0 || episodeNumber > 0
-    val resolvedSeason = when {
+    val isObviousMovie = isLegacyOrObviousMovie(rawTitle = rawTitle, watchUrl = canonicalUrl)
+    val resolvedIsSeries = !isObviousMovie && (isSeries || parsedInfo.isSeries || seasonNumber > 0 || episodeNumber > 0)
+    val resolvedSeason = if (!resolvedIsSeries) 0 else when {
       seasonNumber > 0 -> seasonNumber
-      resolvedIsSeries && (parsedInfo.seasonNumber ?: 0) > 0 -> parsedInfo.seasonNumber ?: 1
+      (parsedInfo.seasonNumber ?: 0) > 0 -> parsedInfo.seasonNumber ?: 1
       else -> 0
     }
-    val resolvedEpisode = when {
+    val resolvedEpisode = if (!resolvedIsSeries) 0 else when {
       episodeNumber > 0 -> episodeNumber
-      resolvedIsSeries && (parsedInfo.episodeNumber ?: 0) > 0 -> parsedInfo.episodeNumber ?: 1
+      (parsedInfo.episodeNumber ?: 0) > 0 -> parsedInfo.episodeNumber ?: 1
       else -> 0
     }
     val candidateClean = if (parsedInfo.cleanTitle.isNotBlank() &&
@@ -2129,8 +2130,9 @@ class TvPreferencesRepository(context: Context) {
     durationMs: Long = -1L
   ) {
     val effectiveTitleHint = title.ifBlank { titleHint }
-    val resolvedSeason = (seasonNumber ?: 0).coerceAtLeast(0)
-    val resolvedEpisode = (episodeNumber ?: 0).coerceAtLeast(0)
+    val isObviousMovie = isLegacyOrObviousMovie(rawTitle = effectiveTitleHint, watchUrl = cleanWatchUrl)
+    val resolvedSeason = if (isObviousMovie) 0 else (seasonNumber ?: 0).coerceAtLeast(0)
+    val resolvedEpisode = if (isObviousMovie) 0 else (episodeNumber ?: 0).coerceAtLeast(0)
     val prePortal = resolveCanonicalPortal(watchUrl, portal)
     val cleanWatchUrl = StreamingPortal.sanitizePortalWatchUrl(watchUrl, prePortal)
     if (cleanWatchUrl.isBlank() || StreamingPortal.isEmbedIframeUrl(cleanWatchUrl)) return
@@ -2172,7 +2174,7 @@ class TvPreferencesRepository(context: Context) {
         portal = resolvedPortal,
         seasonNumber = if (resolvedSeason > 0) resolvedSeason else existing.seasonNumber,
         episodeNumber = if (resolvedEpisode > 0) resolvedEpisode else existing.episodeNumber,
-        isSeries = isSeries || existing.isSeries || resolvedSeason > 0 || resolvedEpisode > 0,
+        isSeries = !isObviousMovie && (isSeries || existing.isSeries || resolvedSeason > 0 || resolvedEpisode > 0),
         serverName = serverName.trim().ifBlank { existing.serverName },
         serverIndex = if (serverIndex >= 0) serverIndex else existing.serverIndex,
         serverEmbedUrl = serverEmbedUrl.trim().ifBlank { existing.serverEmbedUrl },
@@ -2288,11 +2290,12 @@ class TvPreferencesRepository(context: Context) {
         val rawUrl = obj.optString("url", obj.optString("watchUrl", "")).trim()
         // Strictly ignore Trakt-only entries that have no local watchUrl so Continue Watching never triggers search
         if (rawUrl.isBlank()) continue
-        val prePortal = resolveCanonicalPortal(rawUrl, declaredPortal)
-        val sanitizedUrl = StreamingPortal.sanitizePortalWatchUrl(rawUrl, prePortal)
+        val isTraktCrossDeviceUrl = rawUrl.startsWith("trakt://", ignoreCase = true)
+        val prePortal = if (isTraktCrossDeviceUrl) declaredPortal else resolveCanonicalPortal(rawUrl, declaredPortal)
+        val sanitizedUrl = if (isTraktCrossDeviceUrl) rawUrl else StreamingPortal.sanitizePortalWatchUrl(rawUrl, prePortal)
         if (sanitizedUrl.isBlank()) continue
-        val portal = resolveCanonicalPortal(sanitizedUrl, prePortal)
-        if (portal != declaredPortal) {
+        val portal = if (isTraktCrossDeviceUrl) declaredPortal else resolveCanonicalPortal(sanitizedUrl, prePortal)
+        if (!isTraktCrossDeviceUrl && portal != declaredPortal) {
           selfHealedAnyPortal = true
         }
         val rawTitle = obj.optString("title", "")
@@ -2300,12 +2303,16 @@ class TvPreferencesRepository(context: Context) {
         val storedEpisode = obj.optInt("episodeNumber", obj.optInt("episode", 0))
         val storedIsSeries = obj.optBoolean("isSeries", false)
 
-        val parsedInfo = if (storedSeason <= 0 || storedEpisode <= 0) {
+        // Strip legacy corrupt S01E01 / season=1, episode=1 tags from any saved movie entry
+        // (e.g., title/URL containing فيلم or /movie/ like "فيلم Proxies 2026")
+        val looksLikeMovie = isLegacyOrObviousMovie(rawTitle = rawTitle, watchUrl = sanitizedUrl)
+
+        val parsedInfo = if (!looksLikeMovie && (storedSeason <= 0 || storedEpisode <= 0)) {
           SearchAndSubtitlesService.formatStandardizedEpisodeInfo(
             seriesTitle = SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix(rawTitle),
             pageTitle = rawTitle,
             lastSearchQuery = "",
-            watchPageUrl = sanitizedUrl,
+            watchPageUrl = if (isTraktCrossDeviceUrl) "" else sanitizedUrl,
             embedUrl = "",
             serverName = "",
             isSeriesHint = storedIsSeries || storedSeason > 0 || storedEpisode > 0,
@@ -2316,14 +2323,17 @@ class TvPreferencesRepository(context: Context) {
           null
         }
 
-        val resolvedIsSeries = storedIsSeries || (parsedInfo?.isSeries == true) || storedSeason > 0 || storedEpisode > 0
-        val resolvedSeason = if (storedSeason > 0) storedSeason else if (resolvedIsSeries) (parsedInfo?.seasonNumber ?: 0) else 0
-        val resolvedEpisode = if (storedEpisode > 0) storedEpisode else if (resolvedIsSeries) (parsedInfo?.episodeNumber ?: 0) else 0
+        val resolvedIsSeries = !looksLikeMovie && (storedIsSeries || (parsedInfo?.isSeries == true) || storedSeason > 0 || storedEpisode > 0)
+        val resolvedSeason = if (resolvedIsSeries) (if (storedSeason > 0) storedSeason else (parsedInfo?.seasonNumber ?: 0)) else 0
+        val resolvedEpisode = if (resolvedIsSeries) (if (storedEpisode > 0) storedEpisode else (parsedInfo?.episodeNumber ?: 0)) else 0
+        if (looksLikeMovie && (storedIsSeries || storedSeason > 0 || storedEpisode > 0)) {
+          selfHealedAnyPortal = true
+        }
         val strippedRaw = SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix(rawTitle).ifBlank { rawTitle }
         val cleanTitle = sanitizeRealMediaTitle(
           candidateTitle = strippedRaw,
           fallbackHint = parsedInfo?.cleanTitle.orEmpty(),
-          watchUrl = sanitizedUrl
+          watchUrl = if (isTraktCrossDeviceUrl) "" else sanitizedUrl
         ).ifBlank { strippedRaw }
 
         if (resolvedIsSeries) {
@@ -2361,6 +2371,51 @@ class TvPreferencesRepository(context: Context) {
     _historyFlow.value = list
     if (selfHealedAnyPortal && list.isNotEmpty()) {
       saveHistory(list)
+    }
+  }
+
+  @Synchronized
+  fun removeMovieFromContinueWatching(title: String, watchUrl: String = "") {
+    val updated = removeMovieFromHistoryList(_historyFlow.value, title, watchUrl)
+    if (updated.size != _historyFlow.value.size) {
+      saveHistory(updated)
+    }
+  }
+
+  @Synchronized
+  fun advanceHistoryToNextEpisode(
+    showTitle: String,
+    currentSeason: Int,
+    currentEpisode: Int,
+    nextSeason: Int = currentSeason,
+    nextEpisode: Int = currentEpisode + 1,
+    nextEpUrl: String = "",
+    portal: StreamingPortal? = null
+  ) {
+    if (showTitle.isBlank() || currentEpisode <= 0 || nextEpisode <= 0) return
+    val baseKey = buildNormalizedContentKey(showTitle, null, null, isSeries = false)
+    if (baseKey.isBlank()) return
+    val current = _historyFlow.value.toMutableList()
+    val idx = current.indexOfFirst { entry ->
+      val entryBase = SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix(entry.title).ifBlank { entry.title }
+      buildNormalizedContentKey(entryBase, null, null, isSeries = false) == baseKey
+    }
+    if (idx >= 0) {
+      val prev = current[idx]
+      val updatedUrl = nextEpUrl.trim().takeIf { it.startsWith("http", ignoreCase = true) } ?: prev.url
+      current[idx] = prev.copy(
+        url = updatedUrl,
+        portal = portal ?: prev.portal,
+        seasonNumber = nextSeason.coerceAtLeast(1),
+        episodeNumber = nextEpisode.coerceAtLeast(1),
+        isSeries = true,
+        positionMs = 0L,
+        durationMs = 0L,
+        traktProgressPercent = 0f,
+        fromTraktSync = false,
+        timestamp = System.currentTimeMillis()
+      )
+      saveHistory(current)
     }
   }
 
@@ -2913,10 +2968,45 @@ class TvPreferencesRepository(context: Context) {
     }
 
     /**
+     * Removes a finished movie from Continue Watching (`كمل مشاهدة`) once marked watched (>= 85% / manual / STATE_ENDED).
+     */
+    fun removeMovieFromHistoryList(
+      existingHistory: List<HistoryEntry>,
+      title: String,
+      watchUrl: String = ""
+    ): List<HistoryEntry> {
+      val cleanUrl = watchUrl.trim()
+      val baseKey = buildNormalizedContentKey(title, null, null, isSeries = false)
+      return existingHistory.filterNot { entry ->
+        if (cleanUrl.isNotBlank() && entry.url == cleanUrl) return@filterNot true
+        if (!entry.isSeries && baseKey.isNotBlank()) {
+          val entryBase = SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix(entry.title).ifBlank { entry.title }
+          buildNormalizedContentKey(entryBase, null, null, isSeries = false) == baseKey
+        } else {
+          false
+        }
+      }
+    }
+
+    /**
+     * Strict guard detecting movie entries (even legacy ones that wrongly saved S01E01).
+     */
+    fun isLegacyOrObviousMovie(rawTitle: String, watchUrl: String): Boolean {
+      val lt = rawTitle.lowercase()
+      val lu = watchUrl.lowercase()
+      return lt.contains("فيلم") ||
+        lu.contains("فيلم") ||
+        lu.contains("/movie/") ||
+        lu.contains("/movies/") ||
+        lu.contains("/film/") ||
+        lu.startsWith("trakt://movie/")
+    }
+
+    /**
      * Pure helper that merges Trakt paused playback items into local Continue Watching history
-     * WITHOUT ever overwriting or clearing locally saved `watchUrl` (`url`), `portalId` (`portal`),
-     * `serverName`, `serverIndex`, or `serverEmbedUrl`, and WITHOUT inserting unlinked Trakt items
-     * that have no local playback record (`watchUrl` is blank).
+     * WITHOUT ever overwriting locally saved `watchUrl`, `portal`, or `serverName`.
+     * Unmatched cross-device Trakt items (watched on TV while browsing on phone, or vice versa)
+     * are ALSO surfaced in `كمل مشاهدة` using a `trakt://` virtual key so both devices stay in sync.
      */
     fun mergeTraktPlaybackIntoHistory(
       existingHistory: List<HistoryEntry>,
@@ -2925,11 +3015,13 @@ class TvPreferencesRepository(context: Context) {
     ): List<HistoryEntry> {
       val result = existingHistory.filter { it.url.isNotBlank() }.toMutableList()
       for (tItem in traktItems) {
+        if (tItem.progressPercent >= 85.0f) continue
         val traktBaseKey = buildNormalizedContentKey(tItem.title, null, null, isSeries = false)
         if (traktBaseKey.isBlank()) continue
 
         val matchIndex = result.indexOfFirst { entry ->
-          val entryIsSeries = entry.isSeries || entry.seasonNumber > 0 || entry.episodeNumber > 0
+          val entryIsSeries = !isLegacyOrObviousMovie(entry.title, entry.url) &&
+            (entry.isSeries || entry.seasonNumber > 0 || entry.episodeNumber > 0)
           if (entryIsSeries == tItem.isMovie) return@indexOfFirst false
           val entryBase = SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix(entry.title).ifBlank { entry.title }
           val entryKey = buildNormalizedContentKey(entryBase, null, null, isSeries = false)
@@ -2966,6 +3058,35 @@ class TvPreferencesRepository(context: Context) {
               existing.traktProgressPercent
             },
             traktRuntimeMinutes = if (tItem.runtimeMinutes > 0) tItem.runtimeMinutes else existing.traktRuntimeMinutes
+          )
+        } else {
+          // Cross-device Continue Watching item from the other device via Trakt /sync/playback
+          val virtualUrl = if (tItem.isMovie) {
+            "trakt://movie/${if (tItem.traktId > 0L) tItem.traktId else tItem.playbackId}"
+          } else {
+            "trakt://show/${if (tItem.traktId > 0L) tItem.traktId else tItem.playbackId}/s${tItem.seasonNumber}/e${tItem.episodeNumber}"
+          }
+          val estimatedDurMs = if (tItem.runtimeMinutes > 0) tItem.runtimeMinutes.toLong() * 60_000L else 0L
+          val estimatedPosMs = if (estimatedDurMs > 0L) {
+            (estimatedDurMs * (tItem.progressPercent / 100.0)).toLong()
+          } else 0L
+          result.add(
+            HistoryEntry(
+              id = "trakt_pb_${tItem.playbackId}_${traktBaseKey.hashCode()}",
+              title = tItem.title,
+              url = virtualUrl,
+              portal = defaultPortal,
+              timestamp = tItem.pausedAtMs,
+              seasonNumber = if (tItem.isMovie) 0 else tItem.seasonNumber.coerceAtLeast(1),
+              episodeNumber = if (tItem.isMovie) 0 else tItem.episodeNumber.coerceAtLeast(1),
+              isSeries = !tItem.isMovie,
+              positionMs = estimatedPosMs,
+              durationMs = estimatedDurMs,
+              fromTraktSync = true,
+              traktPlaybackId = tItem.playbackId,
+              traktProgressPercent = tItem.progressPercent,
+              traktRuntimeMinutes = tItem.runtimeMinutes
+            )
           )
         }
         // Do NOT insert Trakt items that lack a local playback record (empty watchUrl) into Continue Watching!

@@ -473,7 +473,10 @@ fun MainScreen(
   val currentAccount by accountRepository.currentAccountFlow.collectAsState()
   val castManager = remember(context) { com.example.cast.CastSessionManager.getInstance(context.applicationContext) }
   val connectedCastDevice by castManager.connectedDeviceFlow.collectAsState()
+  val isCastRemoteSessionActive by castManager.isCastRemoteSessionActiveFlow.collectAsState()
+  val remoteCastStatus by castManager.remoteStatusFlow.collectAsState()
   val showCastSheet by castManager.showSheetFlow.collectAsState()
+  val isTvHardware = remember(context) { com.example.cast.CastAccountIdentity.isTvDevice(context) }
   var activeCastSession by remember { mutableStateOf<com.example.cast.CastTvPlaybackSession?>(null) }
   var castRecoveryJob by remember { mutableStateOf<Job?>(null) }
   var showCastEpisodesSheet by remember { mutableStateOf(false) }
@@ -785,7 +788,11 @@ fun MainScreen(
     val cleanTitle = traktSyncService.buildCleanTraktTitleCandidates(showTitle).firstOrNull().orEmpty()
       .ifBlank { SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix(showTitle).ifBlank { showTitle }.trim() }
     if (cleanTitle.isBlank()) return
-    if (episodeNumber > 0 && progressPercent >= 90f) {
+    // Suppress phone-side Trakt scrobbling while TV owns playback (eliminates duplicate phone+TV /scrobble/start spam)
+    if (activeCastSession == null && com.example.cast.CastPlaybackBridge.isPhoneScrobbleSuppressedFlow.value) {
+      return
+    }
+    if (episodeNumber > 0 && progressPercent >= 85f) {
       updateLocalWatchedEpisodeState(
         rawShowTitle = cleanTitle,
         seasonNumber = seasonNumber,
@@ -799,8 +806,8 @@ fun MainScreen(
     val isPauseAction = action.equals("pause", ignoreCase = true)
     val dedupKey = "${cleanTitle.lowercase()}|s${seasonNumber}e${episodeNumber}"
     if (isPauseAction) {
-      // Never send a pause scrobble if this episode/movie was already auto-marked watched at >=90%
-      if (autoMarkedWatchedSessionKeysRef.contains(dedupKey) || progressPercent >= 90f) {
+      // Never send a pause scrobble if this episode/movie was already auto-marked watched at >=85%
+      if (autoMarkedWatchedSessionKeysRef.contains(dedupKey) || progressPercent >= 85f) {
         return
       }
       val nowMs = System.currentTimeMillis()
@@ -856,6 +863,9 @@ fun MainScreen(
           repository.setTraktLastSyncError(errMsg)
         }
       } else if (action.equals("stop", ignoreCase = true) && progressPercent >= 85f) {
+        if (!isEpisode) {
+          repository.removeMovieFromContinueWatching(cleanTitle, activeWatchPageUrl)
+        }
         triggerFullTraktSync(showToast = false, forceRefresh = true)
       }
     }
@@ -1613,6 +1623,27 @@ fun MainScreen(
     hardDestroyWebView("stopBackgroundWebViewVideo -> freeing Chromium RAM")
   }
 
+  fun toggleVideoFullscreen(enable: Boolean) {
+    isFullscreenVideo = enable
+    isBarVisible = !enable
+
+    (activity ?: context.findActivity())?.let { act ->
+      val window = act.window
+      val insetsController = WindowCompat.getInsetsController(window, window.decorView)
+      insetsController.systemBarsBehavior =
+        WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+      if (enable) {
+        insetsController.hide(WindowInsetsCompat.Type.systemBars())
+        act.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+      } else {
+        insetsController.show(WindowInsetsCompat.Type.systemBars())
+        act.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+      }
+    }
+
+    AppDiagnosticsLogger.log("PLAYER", "تبديل وضع ملء الشاشة للفيديو: fullscreen=$enable")
+  }
+
   // Listen for incoming Cast /play requests after hardDestroyWebView & desktopChromeUa are in scope.
   // Performs ZERO-WAIT immediate start + full native state hydration + smart resume check.
   // Frees any hidden WebView immediately to stay lightweight on 160MB RAM TV boxes (e.g. MiTV-AESP0).
@@ -1691,42 +1722,120 @@ fun MainScreen(
         )
       }
 
-      // Proactive autonomous TV-side resolution for IP/Referer-bound portals (TopCinema/VidTube)
-      // so the TV resolves the stream on its own IP/session before ExoPlayer risks ERROR_CODE_IO_UNSPECIFIED.
-      if (com.example.cast.CastTvPlaybackCoordinator.isIpOrRefererBoundCastPortal(hydratedSession)) {
+      // Sync live TV Cast playback metadata to phone remote status endpoint
+      com.example.cast.CastPlaybackBridge.updateLocalPlaybackMeta(
+        title = hydratedSession.title,
+        watchPageUrl = hydratedSession.watchPageUrl,
+        portalId = hydratedSession.portalId,
+        mediaType = hydratedSession.mediaType,
+        seasonNumber = hydratedSession.seasonNumber,
+        episodeNumber = hydratedSession.episodeNumber,
+        activeServerName = hydratedSession.activeServerName,
+        activeServerIndex = hydratedSession.activeServerIndex,
+        availableServers = hydratedSession.alternativeServers,
+        selectedQuality = hydratedSession.selectedQuality.ifBlank { currentVideoQuality },
+        detectedQualities = emptyList(),
+        hasNextEpisode = com.example.cast.CastTvPlaybackCoordinator.resolveNextEpisode(hydratedSession) != null,
+        nextEpisodeTitle = hydratedSession.nextEpisodeTitle,
+        isWatched = false,
+        subtitleLabel = activeSubtitleItem?.languageName.orEmpty()
+      )
+
+      // Always enter fullscreen by default on TV Cast handover
+      if (!isFullscreenVideo) {
+        toggleVideoFullscreen(true)
+      }
+      detectedVideoQualities = emptyList()
+
+      // True Link-Handover: if watchPageUrl is present and mediaUrl is empty OR portal is IP-bound,
+      // scrape servers & episodes directly on the TV's own IP on Attempt 0 (zero 20s HTTP 403 failover loop!).
+      val needsTvAttemptZeroResolve = hydratedSession.watchPageUrl.startsWith("http", ignoreCase = true) &&
+        (hydratedSession.mediaUrl.isBlank() || com.example.cast.CastTvPlaybackCoordinator.isIpOrRefererBoundCastPortal(hydratedSession))
+      if (needsTvAttemptZeroResolve) {
         activeCastSession = hydratedSession.copy(
           mediaUrl = "",
+          isRecovering = true,
+          recoveryStatusMessage = "جارٍ تجهيز البث على الشاشة..."
+        )
+        com.example.cast.CastPlaybackBridge.updateLocalPlaybackMeta(
           isRecovering = true,
           recoveryStatusMessage = "جارٍ تجهيز البث على الشاشة..."
         )
         AppDiagnosticsLogger.clearPlayerError()
         AppDiagnosticsLogger.log(
           "CastResolve",
-          "Proactive TV-side resolution started for IP-bound portal=${hydratedSession.portalId} title=${hydratedSession.title}"
+          "Attempt-0 TV-side link handover resolve started | portal=${hydratedSession.portalId} title=${hydratedSession.title} url=${hydratedSession.watchPageUrl}"
         )
         castRecoveryJob = scope.launch {
-          val tvResolved = com.example.cast.CastTvPlaybackCoordinator.recoverOnTv(
+          val tvResolved = com.example.cast.CastTvPlaybackCoordinator.resolveInitialWatchLinkOnTv(
             session = hydratedSession,
             searchService = searchService,
-            httpStatusCode = 0,
-            reason = "proactive_tv_ip_resolve",
-            failedUrl = "",
-            failurePosMs = resolvedStartPosMs
+            resumePosMs = resolvedStartPosMs
           )
           when (tvResolved) {
             is com.example.cast.CastRecoveryOutcome.Recovered -> {
-              activeCastSession = tvResolved.updatedSession
-              activeEmbedRefererUrl = tvResolved.updatedSession.refererUrl
-              activeServerName = tvResolved.updatedSession.activeServerName
-              SafeToast.show(context, "جاري تشغيل: ${tvResolved.updatedSession.title.ifBlank { "البث المُرسَل" }}")
-            }
-            else -> {
-              // Fall back cleanly to the phone-supplied URL if TV-side extraction returned nothing
-              activeCastSession = hydratedSession.copy(
+              val ready = tvResolved.updatedSession
+              activeCastSession = ready
+              activeWatchPageUrl = ready.watchPageUrl
+              activeEmbedRefererUrl = ready.refererUrl
+              activeServerName = ready.activeServerName
+              pageTitle = ready.title
+              if (ready.alternativeServers.isNotEmpty() || ready.episodes.isNotEmpty()) {
+                seriesStructure = seriesStructure.copy(
+                  isSeries = ready.isSeriesSession,
+                  seriesTitle = ready.normalizedShowTitle,
+                  selectedSeasonNumber = if (ready.isSeriesSession) ready.seasonNumber.coerceAtLeast(1) else 0,
+                  currentEpisodeNumber = if (ready.isSeriesSession) ready.episodeNumber.coerceAtLeast(0) else 0,
+                  episodes = ready.episodes.map { ep ->
+                    ScrapedEpisodeItem(
+                      episodeNumber = ep.number,
+                      title = ep.title,
+                      url = ep.url,
+                      seasonNumber = if (ep.seasonNumber > 0) ep.seasonNumber else ready.seasonNumber.coerceAtLeast(1)
+                    )
+                  }.ifEmpty { seriesStructure.episodes },
+                  watchServers = ready.alternativeServers.mapIndexed { idx, srv ->
+                    ScrapedWatchServer(
+                      id = "cast_srv_$idx",
+                      name = srv.name,
+                      embedUrl = srv.embedUrl,
+                      isDirectEmbed = srv.isDirectEmbed,
+                      directStreamUrl = srv.directStreamUrl
+                    )
+                  }.ifEmpty { seriesStructure.watchServers }
+                )
+              }
+              com.example.cast.CastPlaybackBridge.updateLocalPlaybackMeta(
+                title = ready.title,
+                watchPageUrl = ready.watchPageUrl,
+                portalId = ready.portalId,
+                mediaType = ready.mediaType,
+                seasonNumber = ready.seasonNumber,
+                episodeNumber = ready.episodeNumber,
+                activeServerName = ready.activeServerName,
+                activeServerIndex = ready.activeServerIndex,
+                availableServers = ready.alternativeServers,
+                hasNextEpisode = com.example.cast.CastTvPlaybackCoordinator.resolveNextEpisode(ready) != null,
+                nextEpisodeTitle = ready.nextEpisodeTitle,
                 isRecovering = false,
                 recoveryStatusMessage = ""
               )
-              SafeToast.show(context, "جاري تشغيل: ${hydratedSession.title.ifBlank { "البث المُرسَل" }}")
+              SafeToast.show(context, tvResolved.toastMessage)
+            }
+            is com.example.cast.CastRecoveryOutcome.Exhausted -> {
+              if (hydratedSession.mediaUrl.startsWith("http", ignoreCase = true)) {
+                activeCastSession = hydratedSession.copy(
+                  isRecovering = false,
+                  recoveryStatusMessage = ""
+                )
+              } else {
+                activeCastSession = tvResolved.updatedSession
+              }
+              com.example.cast.CastPlaybackBridge.updateLocalPlaybackMeta(
+                isRecovering = false,
+                recoveryStatusMessage = tvResolved.updatedSession.recoveryStatusMessage
+              )
+              SafeToast.show(context, tvResolved.message, isLong = true)
             }
           }
         }
@@ -1735,6 +1844,83 @@ fun MainScreen(
         AppDiagnosticsLogger.clearPlayerError()
         SafeToast.show(context, "جاري تشغيل: ${hydratedSession.title.ifBlank { "البث المُرسَل" }}")
       }
+    }
+  }
+
+  // Keep phone remote status metadata synced whenever activeCastSession updates on the TV
+  LaunchedEffect(
+    activeCastSession?.activeServerName,
+    activeCastSession?.activeServerIndex,
+    activeCastSession?.alternativeServers,
+    activeCastSession?.detectedQualities,
+    activeCastSession?.selectedQuality,
+    activeCastSession?.isRecovering,
+    activeCastSession?.recoveryStatusMessage,
+    activeCastSession?.episodes,
+    activeSubtitleItem?.languageName
+  ) {
+    val cur = activeCastSession ?: return@LaunchedEffect
+    val nextEp = com.example.cast.CastTvPlaybackCoordinator.resolveNextEpisode(cur)
+    com.example.cast.CastPlaybackBridge.updateLocalPlaybackMeta(
+      title = cur.title,
+      watchPageUrl = cur.watchPageUrl,
+      portalId = cur.portalId,
+      mediaType = cur.mediaType,
+      seasonNumber = cur.seasonNumber,
+      episodeNumber = cur.episodeNumber,
+      activeServerName = cur.activeServerName,
+      activeServerIndex = cur.activeServerIndex,
+      availableServers = cur.alternativeServers,
+      selectedQuality = cur.selectedQuality.ifBlank { currentVideoQuality },
+      detectedQualities = cur.detectedQualities,
+      hasNextEpisode = nextEp != null,
+      nextEpisodeTitle = nextEp?.title.orEmpty(),
+      subtitleLabel = activeSubtitleItem?.languageName.orEmpty(),
+      isRecovering = cur.isRecovering,
+      recoveryStatusMessage = cur.recoveryStatusMessage
+    )
+  }
+
+  // Mirror live TV Cast playback progress into the PHONE's local Continue Watching (كمل مشاهدة)
+  LaunchedEffect(
+    connectedCastDevice?.endpointKey,
+    remoteCastStatus.watchPageUrl,
+    remoteCastStatus.positionMs / 10_000L,
+    remoteCastStatus.isPlaying
+  ) {
+    if (activeCastSession != null || connectedCastDevice == null) return@LaunchedEffect
+    val st = remoteCastStatus
+    if (st.positionMs > 15_000L && st.watchPageUrl.startsWith("http", ignoreCase = true) && st.title.isNotBlank()) {
+      val portal = StreamingPortal.fromIdOrNull(st.portalId) ?: StreamingPortal.fromUrl(st.watchPageUrl)
+      val isSeries = !TvPreferencesRepository.isLegacyOrObviousMovie(st.title, st.watchPageUrl) &&
+        (st.mediaType.equals("tv", ignoreCase = true) || st.episodeNumber > 0)
+      val cleanShow = SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix(st.title).ifBlank { st.title }
+      val contentKey = TvPreferencesRepository.buildNormalizedContentKey(
+        rawTitle = cleanShow,
+        seasonNumber = if (isSeries) st.seasonNumber.coerceAtLeast(1) else null,
+        episodeNumber = if (isSeries && st.episodeNumber > 0) st.episodeNumber else null,
+        isSeries = isSeries
+      )
+      if (contentKey.isNotBlank()) {
+        repository.savePlaybackProgress(
+          contentKey = contentKey,
+          displayTitle = st.title,
+          positionMs = st.positionMs,
+          durationMs = st.durationMs
+        )
+      }
+      repository.updateHistoryPlaybackMemory(
+        watchUrl = st.watchPageUrl,
+        portal = portal,
+        title = cleanShow,
+        seasonNumber = if (isSeries) st.seasonNumber.coerceAtLeast(1) else 0,
+        episodeNumber = if (isSeries) st.episodeNumber else 0,
+        isSeries = isSeries,
+        serverName = st.activeServerName,
+        serverIndex = st.activeServerIndex,
+        positionMs = st.positionMs,
+        durationMs = st.durationMs
+      )
     }
   }
 
@@ -1865,6 +2051,51 @@ fun MainScreen(
         castRecoveryJob = null
       }
     }
+  }
+
+  // Handle TV server-switch remote command (/control action=select_server) from paired phone
+  LaunchedEffect(Unit) {
+    com.example.cast.CastPlaybackBridge.incomingControlCommands.collect { cmd ->
+      if (cmd.action == com.example.cast.CastControlAction.SELECT_SERVER) {
+        val curCast = activeCastSession ?: return@collect
+        val alts = curCast.alternativeServers
+        val targetIdx = cmd.value.toIntOrNull()
+          ?: alts.indexOfFirst { it.name.equals(cmd.value, ignoreCase = true) }
+        val targetSrv = alts.getOrNull(targetIdx) ?: return@collect
+        switchCastSessionServer(targetSrv, targetIdx)
+      }
+    }
+  }
+
+  /**
+   * Synchronously clears all player/stream/Cast/diagnostics state on exit to Home so
+   * Diagnostics and focus state never leak zombie player values after ExoPlayer release.
+   */
+  fun resetPlayerStateOnExit(clearWebView: Boolean = true) {
+    castRecoveryJob?.cancel()
+    castRecoveryJob = null
+    showCastEpisodesSheet = false
+    if (isFullscreenVideo) {
+      toggleVideoFullscreen(false)
+    }
+    activeCastSession = null
+    playNativeVideoUrl = null
+    detectedVideoUrl = null
+    detectedVideoHeaders = emptyMap()
+    detectedVideoQualities = emptyList()
+    activeWatchPageUrl = ""
+    activeEmbedRefererUrl = ""
+    activeServerName = ""
+    com.example.cast.CastPlaybackBridge.clearLocalPlayback()
+    AppDiagnosticsLogger.activePlayerMode = "الشاشة الرئيسية (وضع توفير الرام)"
+    AppDiagnosticsLogger.extractedStreamUrl = ""
+    AppDiagnosticsLogger.activeWatchUrl = "الشاشة الرئيسية"
+    AppDiagnosticsLogger.activeServerName = ""
+    AppDiagnosticsLogger.detectedQualitiesSummary = "لم يتم التقاط جودات بعد"
+    if (clearWebView) {
+      hardDestroyWebView("Player exited cleanly — reset zombie state")
+    }
+    isHomeActive = true
   }
 
   // Ensure FLAG_KEEP_SCREEN_ON stays active on the TV window throughout independent Cast playback.
@@ -2205,27 +2436,6 @@ fun MainScreen(
         AppDiagnosticsLogger.log("LowRamGuard", "[PERIODIC_RAM_TRIM] 10m")
       }
     }
-  }
-
-  fun toggleVideoFullscreen(enable: Boolean) {
-    isFullscreenVideo = enable
-    isBarVisible = !enable
-
-    (activity ?: context.findActivity())?.let { act ->
-      val window = act.window
-      val insetsController = WindowCompat.getInsetsController(window, window.decorView)
-      insetsController.systemBarsBehavior =
-        WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-      if (enable) {
-        insetsController.hide(WindowInsetsCompat.Type.systemBars())
-        act.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-      } else {
-        insetsController.show(WindowInsetsCompat.Type.systemBars())
-        act.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-      }
-    }
-
-    AppDiagnosticsLogger.log("PLAYER", "تبديل وضع ملء الشاشة للفيديو: fullscreen=$enable")
   }
 
   fun applyVideoQualityInPlayer(qualityId: String, qualityLabel: String, directVariantUrl: String = "") {
@@ -3458,6 +3668,9 @@ fun MainScreen(
       )
     }
     isHomeActive = false
+    if (!isGeneralBrowser && isTvHardware && !isFullscreenVideo) {
+      toggleVideoFullscreen(true)
+    }
 
     if (isGeneralBrowser) {
       val wv = webViewRef
@@ -3530,6 +3743,32 @@ fun MainScreen(
     activeBackgroundPortalSearchJob = null
     isScrapingSeries = false
 
+    // Direct Link-Handover on Phone: if Trakt item already has a watch URL and TV Cast is connected, send it directly!
+    if (!isTvHardware && connectedCastDevice != null && directWatchUrl.startsWith("http", ignoreCase = true)) {
+      val epSuffix = if (!isMovie && targetEp > 0) {
+        " S${targetSeason.toString().padStart(2, '0')}E${targetEp.toString().padStart(2, '0')}"
+      } else ""
+      castManager.castWatchLink(
+        watchPageUrl = directWatchUrl,
+        portalId = preferredPortal.id,
+        mediaType = if (isMovie) "movie" else "tv",
+        title = "$cleanShow$epSuffix",
+        seriesTitle = cleanShow,
+        seasonNumber = if (isMovie) 0 else targetSeason,
+        episodeNumber = if (isMovie) 0 else targetEp,
+        resumePositionMs = resumeSeekMs,
+        onToast = { msg -> SafeToast.show(context, msg) },
+        onCastDispatched = {
+          hardDestroyWebView("Link-handover Cast dispatched from Trakt")
+          playNativeVideoUrl = null
+          detectedVideoUrl = null
+          activeSportsPlayback = null
+          isHomeActive = true
+        }
+      )
+      return
+    }
+
     // Always open the visible search & sources screen so the user sees the active search
     // and chooses the exact source/provider they want instead of auto-launching silently.
     openMovieSearchScreen(
@@ -3548,18 +3787,35 @@ fun MainScreen(
     val targetWatchUrl = entry.url.trim().ifBlank { entry.serverEmbedUrl.trim() }
     val realEntryTitle = TvPreferencesRepository.sanitizeRealMediaTitle(
       rawTitle = entry.title,
-      watchUrl = targetWatchUrl,
+      watchUrl = if (targetWatchUrl.startsWith("trakt://", ignoreCase = true)) "" else targetWatchUrl,
       fallbackTitle = lastSearchQuery
     )
     val cleanShowTitle = SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix(realEntryTitle)
       .ifBlank { realEntryTitle }
       .trim()
-    val isSeriesEntry = !entry.url.contains("/movie/", ignoreCase = true) &&
-      !entry.url.contains("فيلم") &&
-      !realEntryTitle.contains("فيلم") &&
+    val isSeriesEntry = !TvPreferencesRepository.isLegacyOrObviousMovie(realEntryTitle, targetWatchUrl) &&
       (entry.isSeries || entry.seasonNumber > 0 || entry.episodeNumber > 0)
     val targetSeason = if (isSeriesEntry) entry.seasonNumber.coerceAtLeast(1) else 0
     val targetEpisode = if (isSeriesEntry) entry.episodeNumber.coerceAtLeast(1) else 0
+
+    // Cross-device Trakt /sync/playback entry (no local watchUrl yet): search & pick source cleanly
+    if (targetWatchUrl.startsWith("trakt://", ignoreCase = true)) {
+      isMovieSearchScreenOpen = false
+      isWatchSidePanelOpen = false
+      val traktIdNum = targetWatchUrl.substringAfter("trakt://movie/", "")
+        .ifBlank { targetWatchUrl.substringAfter("trakt://show/", "").substringBefore("/") }
+        .toLongOrNull() ?: 0L
+      val estimatedResumeMs = entry.positionMs.coerceAtLeast(0L)
+      resolveAndLaunchShowEpisode(
+        showTitle = cleanShowTitle.ifBlank { realEntryTitle },
+        seasonNumber = if (isSeriesEntry) targetSeason else null,
+        episodeNumber = if (isSeriesEntry) targetEpisode else null,
+        isMovie = !isSeriesEntry,
+        preferredPortal = entry.portal,
+        resumeSeekMs = estimatedResumeMs
+      )
+      return
+    }
     val resumeContentKey = TvPreferencesRepository.buildNormalizedContentKey(
       rawTitle = cleanShowTitle.ifBlank { realEntryTitle },
       seasonNumber = if (isSeriesEntry) targetSeason else null,
@@ -3622,6 +3878,32 @@ fun MainScreen(
 
     activePortal = targetPortal
     repository.setActivePortal(targetPortal)
+
+    // True Link-Handover on Phone: when TV Cast is connected, send watchPageUrl immediately
+    // WITHOUT opening WebView or starting ExoPlayer on the phone first!
+    if (!isTvHardware && connectedCastDevice != null && targetWatchUrl.startsWith("http", ignoreCase = true)) {
+      castManager.castWatchLink(
+        watchPageUrl = targetWatchUrl,
+        portalId = targetPortal.id,
+        mediaType = if (isSeriesEntry) "tv" else "movie",
+        title = realEntryTitle,
+        seriesTitle = cleanShowTitle,
+        seasonNumber = targetSeason,
+        episodeNumber = targetEpisode,
+        preferredServerName = entry.serverName,
+        resumePositionMs = resumeSeekMs,
+        selectedQuality = restoredQualityId,
+        onToast = { msg -> SafeToast.show(context, msg) },
+        onCastDispatched = {
+          hardDestroyWebView("Link-handover Cast dispatched from Continue Watching")
+          playNativeVideoUrl = null
+          detectedVideoUrl = null
+          activeSportsPlayback = null
+          isHomeActive = true
+        }
+      )
+      return
+    }
 
     // Open the player DIRECTLY with full playback memory (portalId, watchUrl, season, episode, serverName/serverIndex, qualityId, positionMs)
     // and strictly NEVER redirect to the search screen (allowAutoPortalRecovery = false).
@@ -4458,7 +4740,7 @@ fun MainScreen(
       pageTitle
     )
     AppDiagnosticsLogger.log(
-      "AutoWatched90",
+      "AutoWatched85",
       "Marking watched immediately ($reason): title='$cleanShow' S${if (resolvedEpNum > 0) resolvedSeasonNum else 0}E$resolvedEpNum"
     )
     if (resolvedEpNum > 0) {
@@ -4471,6 +4753,18 @@ fun MainScreen(
         showToast = showToast,
         extraAliases = aliases
       )
+      val nextForHist = nextEpisodeItem
+      if (nextForHist != null) {
+        repository.advanceHistoryToNextEpisode(
+          showTitle = cleanShow,
+          currentSeason = resolvedSeasonNum,
+          currentEpisode = resolvedEpNum,
+          nextSeason = nextForHist.seasonNumber,
+          nextEpisode = nextForHist.episodeNumber,
+          nextEpUrl = nextForHist.url,
+          portal = activePortal
+        )
+      }
     } else {
       sendPlayerScrobbleToTrakt(
         showTitle = cleanShow,
@@ -4480,6 +4774,7 @@ fun MainScreen(
         progressPercent = 100f,
         extraAliases = aliases
       )
+      repository.removeMovieFromContinueWatching(cleanShow, currentWatchUrlForKey)
     }
   }
 
@@ -7746,25 +8041,12 @@ fun MainScreen(
             showDiagnosticsDialog = true
           },
           onCastToTv = { posMs, _, activeHeight ->
+            val watchUrlSnapshot = activeWatchPageUrl.ifBlank { currentUrl }
             val streamUrl = playNativeVideoUrl.orEmpty()
-            if (streamUrl.isNotBlank()) {
+            val hasWatchLink = watchUrlSnapshot.startsWith("http", ignoreCase = true)
+            if (hasWatchLink || streamUrl.isNotBlank()) {
               val refererForCast = activeEmbedRefererUrl.ifBlank { currentUrl.ifBlank { activeWatchPageUrl } }
-              val castHeaders = com.example.cast.CastTvPlaybackCoordinator.buildCastHeadersWithOptionalCookie(
-                refererUrl = refererForCast,
-                userAgent = desktopChromeUa,
-                mediaUrl = streamUrl,
-                existingHeaders = detectedVideoHeaders
-              )
-              val altServers = seriesStructure.watchServers.map { srv ->
-                com.example.cast.CastAlternativeServer(
-                  name = srv.name,
-                  embedUrl = srv.embedUrl,
-                  isDirectEmbed = srv.isDirectEmbed,
-                  directStreamUrl = srv.directStreamUrl
-                )
-              }
               val effectiveQuality = if (activeHeight > 0) activeHeight.toString() else currentVideoQuality
-              val watchUrlSnapshot = activeWatchPageUrl.ifBlank { currentUrl }
               val titleSnapshot = standardizedMediaInfo.displayTitle.ifBlank { pageTitle }
               val isSeriesCast = !isMoviePlaybackNow && (seriesStructure.isSeries || activeEpNumResolved > 0)
               val castEpisodes = if (isSeriesCast) {
@@ -7783,18 +8065,38 @@ fun MainScreen(
                 emptyList()
               }
               val nextCastEpItem = nextEpisodeItem
+              // Prefer True Link-Handover (mediaUrl = "" when watchPageUrl is valid) so TV scrapes on its OWN IP!
+              val sendMediaUrl = if (hasWatchLink) "" else streamUrl
+              val castHeaders = if (sendMediaUrl.isNotBlank()) {
+                com.example.cast.CastTvPlaybackCoordinator.buildCastHeadersWithOptionalCookie(
+                  refererUrl = refererForCast,
+                  userAgent = desktopChromeUa,
+                  mediaUrl = sendMediaUrl,
+                  existingHeaders = detectedVideoHeaders
+                )
+              } else emptyMap()
+              val altServers = seriesStructure.watchServers.map { srv ->
+                com.example.cast.CastAlternativeServer(
+                  name = srv.name,
+                  embedUrl = srv.embedUrl,
+                  isDirectEmbed = srv.isDirectEmbed,
+                  directStreamUrl = if (hasWatchLink) "" else srv.directStreamUrl
+                )
+              }
               castManager.castNowOrPrompt(
                 request = com.example.cast.CastPlayRequest(
-                  mediaUrl = streamUrl,
+                  mediaUrl = sendMediaUrl,
                   title = titleSnapshot,
-                  refererUrl = refererForCast,
+                  refererUrl = if (hasWatchLink) "" else refererForCast,
                   userAgent = desktopChromeUa,
                   headers = castHeaders,
                   subtitleUrl = activeSubtitleItem?.downloadUrl.orEmpty(),
                   startPositionMs = posMs,
+                  resumePositionMs = posMs,
                   watchPageUrl = watchUrlSnapshot,
                   portalId = activePortal.id,
                   serverName = activeServerName,
+                  preferredServerName = activeServerName,
                   selectedServerIndex = activeSrvIdxForPlayer,
                   alternativeServers = altServers,
                   selectedQuality = effectiveQuality,
@@ -7810,8 +8112,8 @@ fun MainScreen(
                 ),
                 onToast = { msg -> SafeToast.show(context, msg) },
                 onCastDispatched = {
-                  // Clean phone hand-off: save exact timestamp & release local ExoPlayer so phone and TV
-                  // never contend over the same signed CDN token or waste bandwidth.
+                  // Clean phone hand-off: save exact timestamp, release local ExoPlayer/WebView,
+                  // and keep phone on Remote Controller sheet (NEVER dump back to Search!).
                   if (activeContentKey.isNotBlank() && posMs > 15_000L) {
                     repository.savePlaybackProgress(
                       contentKey = activeContentKey,
@@ -7820,10 +8122,7 @@ fun MainScreen(
                       durationMs = 0L
                     )
                   }
-                  if (isFullscreenVideo) toggleVideoFullscreen(false)
-                  playNativeVideoUrl = null
-                  detectedVideoUrl = null
-                  isHomeActive = true
+                  resetPlayerStateOnExit(clearWebView = true)
                 }
               )
             }
@@ -7847,21 +8146,34 @@ fun MainScreen(
           },
           onAutoMarkWatched = {
             markCurrentPlayingMediaWatchedOnTraktNow(
-              reason = "exoplayer_90_percent",
+              reason = "exoplayer_85_percent",
               showToast = true
             )
           },
           onToggleWatchedManual = {
-            if (activeEpNumResolved > 0 && activeShowCleanForWatched.isNotBlank()) {
-              syncPlayerEpisodeWithTrakt(
-                showTitle = activeShowCleanForWatched,
-                seasonNumber = activeSeasonResolved,
-                episodeNumber = activeEpNumResolved,
-                markWatched = !isCurrentEpWatchedInPlayer,
-                useScrobbleStop = false,
-                showToast = true,
-                extraAliases = listOf(seriesStructure.seriesTitle, standardizedMediaInfo.cleanTitle, lastSearchQuery, pageTitle)
-              )
+            if (activeShowCleanForWatched.isNotBlank()) {
+              if (activeEpNumResolved > 0) {
+                syncPlayerEpisodeWithTrakt(
+                  showTitle = activeShowCleanForWatched,
+                  seasonNumber = activeSeasonResolved,
+                  episodeNumber = activeEpNumResolved,
+                  markWatched = !isCurrentEpWatchedInPlayer,
+                  useScrobbleStop = false,
+                  showToast = true,
+                  extraAliases = listOf(seriesStructure.seriesTitle, standardizedMediaInfo.cleanTitle, lastSearchQuery, pageTitle)
+                )
+              } else {
+                sendPlayerScrobbleToTrakt(
+                  showTitle = activeShowCleanForWatched,
+                  seasonNumber = 0,
+                  episodeNumber = 0,
+                  action = "stop",
+                  progressPercent = 100f,
+                  extraAliases = listOf(seriesStructure.seriesTitle, standardizedMediaInfo.cleanTitle, lastSearchQuery, pageTitle)
+                )
+                repository.removeMovieFromContinueWatching(activeShowCleanForWatched, activeWatchPageUrl)
+                SafeToast.show(context, "تم تسجيل الفيلم كمُشاهد ✓")
+              }
             }
           },
           externalPause = showSubtitlesDialog,
@@ -7933,14 +8245,11 @@ fun MainScreen(
             )
           },
           onDismiss = {
-            if (isFullscreenVideo) {
+            if (isTvHardware || activePortal == StreamingPortal.AKWAM) {
+              // Strictly clean reset on exit: release ExoPlayer, clear zombie diagnostics/state, return to Home
+              resetPlayerStateOnExit(clearWebView = true)
+            } else if (isFullscreenVideo) {
               toggleVideoFullscreen(false)
-            } else if (activePortal == StreamingPortal.AKWAM) {
-              // Strictly NO WebView for Akwam: dismissing the player returns cleanly to Home without creating a WebView
-              playNativeVideoUrl = null
-              detectedVideoUrl = null
-              hardDestroyWebView("Dismissed Akwam ExoPlayer (no WebView allowed)")
-              isHomeActive = true
             } else {
               userManuallyDismissedNativePlayer = true
               preferNativePlayer = false
@@ -8072,8 +8381,15 @@ fun MainScreen(
     }
   }
 
+  // Unmount Scaffold / HomeDashboardScreen completely while full-screen TV player is active
+  // to free GPU/Compose/Coil native memory on 160MB RAM Xiaomi boxes (MiTV-AESP0).
+  val isFullScreenPlayerActive = activeCastSession != null ||
+    activeSportsPlayback != null ||
+    (isTvHardware && isFullscreenVideo && playNativeVideoUrl != null && !isHomeActive)
+
   CompositionLocalProvider(LocalDensity provides boostedDensity) {
   Box(modifier = Modifier.fillMaxSize()) {
+  if (!isFullScreenPlayerActive) {
   Scaffold(
     modifier = modifier
       .fillMaxSize()
@@ -8470,18 +8786,43 @@ fun MainScreen(
                   } else {
                     ""
                   }
-                  navigateTo(
-                    url = targetUrl,
-                    portal = portal,
-                    title = if (epSuffix.isNotBlank() && !title.contains("S${targetSeason.toString().padStart(2, '0')}", ignoreCase = true)) "$title$epSuffix" else title,
-                    isGeneralBrowser = false,
-                    autoScrapeAndLoadEmbed = true,
-                    selectedSeasonNum = targetSeason,
-                    selectedEpisodeNum = targetEpisode,
-                    isMovieHint = targetIsMovie,
-                    resumeSeekMs = targetResumeMs,
-                    showPrePlayQualitySheet = (portal != StreamingPortal.WATCH_SERIES)
-                  )
+                  val finalTitle = if (epSuffix.isNotBlank() && !title.contains("S${targetSeason.toString().padStart(2, '0')}", ignoreCase = true)) "$title$epSuffix" else title
+                  // Direct Link-Handover on Phone: when TV Cast is connected, send watchPageUrl immediately
+                  // without opening WebView or starting ExoPlayer on the phone first!
+                  if (!isTvHardware && connectedCastDevice != null && targetUrl.startsWith("http", ignoreCase = true)) {
+                    castManager.castWatchLink(
+                      watchPageUrl = targetUrl,
+                      portalId = portal.id,
+                      mediaType = if (targetIsMovie) "movie" else "tv",
+                      title = finalTitle,
+                      seriesTitle = title,
+                      seasonNumber = targetSeason,
+                      episodeNumber = targetEpisode,
+                      resumePositionMs = targetResumeMs,
+                      onToast = { msg -> SafeToast.show(context, msg) },
+                      onCastDispatched = {
+                        hardDestroyWebView("Link-handover Cast dispatched from Search")
+                        playNativeVideoUrl = null
+                        detectedVideoUrl = null
+                        activeSportsPlayback = null
+                        isMovieSearchScreenOpen = false
+                        isHomeActive = true
+                      }
+                    )
+                  } else {
+                    navigateTo(
+                      url = targetUrl,
+                      portal = portal,
+                      title = finalTitle,
+                      isGeneralBrowser = false,
+                      autoScrapeAndLoadEmbed = true,
+                      selectedSeasonNum = targetSeason,
+                      selectedEpisodeNum = targetEpisode,
+                      isMovieHint = targetIsMovie,
+                      resumeSeekMs = targetResumeMs,
+                      showPrePlayQualitySheet = (portal != StreamingPortal.WATCH_SERIES)
+                    )
+                  }
                 },
                 onCloseSearch = {
                   isMovieSearchScreenOpen = false
@@ -9077,6 +9418,17 @@ fun MainScreen(
       }
     }
   }
+  } else if (activeCastSession == null && activeSportsPlayback == null && playNativeVideoUrl != null) {
+    // Render native player directly without HomeDashboardScreen / Scaffold mounted behind it
+    // to free GPU/Compose/Coil native memory on 160MB RAM Xiaomi boxes (MiTV-AESP0).
+    Box(
+      modifier = Modifier
+        .fillMaxSize()
+        .background(Color.Black)
+    ) {
+      movablePlayerBox()
+    }
+  }
 
   // Dialogs
   // Render autonomous TV Cast playback BEFORE dialogs (Subtitles, Diagnostics, Settings, Remote)
@@ -9144,11 +9496,7 @@ fun MainScreen(
         videoUrl = castSession.mediaUrl,
         title = castSession.title.ifBlank { "Asser TV Cast" },
         onDismiss = {
-          castRecoveryJob?.cancel()
-          castRecoveryJob = null
-          showCastEpisodesSheet = false
-          if (isFullscreenVideo) toggleVideoFullscreen(false)
-          activeCastSession = null
+          resetPlayerStateOnExit(clearWebView = true)
         },
         refererUrl = castSession.refererUrl,
         capturedHeaders = castSession.headers,
@@ -9201,6 +9549,32 @@ fun MainScreen(
             repository.clearPlaybackProgress(castSession.contentKey)
           }
         },
+        onQualitiesDetected = { exoQualities ->
+          val realHeights = exoQualities
+            .filter {
+              it.height > 0 && !it.isAuto &&
+                it.id != TvPreferencesRepository.QUALITY_AUTO &&
+                it.id != TvPreferencesRepository.QUALITY_LOWEST
+            }
+            .map { "${it.height}p" }
+            .distinct()
+          mergeDetectedQualities(exoQualities)
+          if (realHeights.isNotEmpty()) {
+            val cur = activeCastSession
+            if (cur != null && cur.detectedQualities != realHeights) {
+              activeCastSession = cur.copy(detectedQualities = realHeights)
+            }
+            com.example.cast.CastPlaybackBridge.updateLocalPlaybackMeta(
+              detectedQualities = realHeights
+            )
+          }
+        },
+        onSelectQualityOption = { opt ->
+          val qId = TvPreferencesRepository.normalizeQualityId(opt.id)
+          repository.setPreferredQuality(qId)
+          activeCastSession = activeCastSession?.copy(selectedQuality = qId)
+          com.example.cast.CastPlaybackBridge.updateLocalPlaybackMeta(selectedQuality = qId)
+        },
         isCurrentEpisodeWatched = isCastEpWatched,
         onAutoMarkWatched = {
           if (!castSession.isLive && castSession.normalizedShowTitle.isNotBlank()) {
@@ -9214,6 +9588,18 @@ fun MainScreen(
                 showToast = true,
                 extraAliases = listOf(castSession.seriesTitle, castSession.title)
               )
+              val nextForHistory = com.example.cast.CastTvPlaybackCoordinator.resolveNextEpisode(castSession)
+              if (nextForHistory != null) {
+                repository.advanceHistoryToNextEpisode(
+                  showTitle = castSession.normalizedShowTitle,
+                  currentSeason = castSession.seasonNumber.coerceAtLeast(1),
+                  currentEpisode = castSession.episodeNumber,
+                  nextSeason = if (nextForHistory.seasonNumber > 0) nextForHistory.seasonNumber else castSession.seasonNumber.coerceAtLeast(1),
+                  nextEpisode = nextForHistory.number,
+                  nextEpUrl = nextForHistory.url,
+                  portal = castPortal
+                )
+              }
             } else {
               sendPlayerScrobbleToTrakt(
                 showTitle = castSession.normalizedShowTitle,
@@ -9223,20 +9609,37 @@ fun MainScreen(
                 progressPercent = 100f,
                 extraAliases = listOf(castSession.seriesTitle, castSession.title)
               )
+              repository.removeMovieFromContinueWatching(castSession.normalizedShowTitle, castSession.watchPageUrl)
             }
+            com.example.cast.CastPlaybackBridge.updateLocalPlaybackMeta(isWatched = true)
           }
         },
         onToggleWatchedManual = {
-          if (castSession.isSeriesSession && castSession.episodeNumber > 0 && castSession.normalizedShowTitle.isNotBlank()) {
-            syncPlayerEpisodeWithTrakt(
-              showTitle = castSession.normalizedShowTitle,
-              seasonNumber = castSession.seasonNumber.coerceAtLeast(1),
-              episodeNumber = castSession.episodeNumber,
-              markWatched = !isCastEpWatched,
-              useScrobbleStop = false,
-              showToast = true,
-              extraAliases = listOf(castSession.seriesTitle, castSession.title)
-            )
+          if (!castSession.isLive && castSession.normalizedShowTitle.isNotBlank()) {
+            if (castSession.isSeriesSession && castSession.episodeNumber > 0) {
+              syncPlayerEpisodeWithTrakt(
+                showTitle = castSession.normalizedShowTitle,
+                seasonNumber = castSession.seasonNumber.coerceAtLeast(1),
+                episodeNumber = castSession.episodeNumber,
+                markWatched = !isCastEpWatched,
+                useScrobbleStop = false,
+                showToast = true,
+                extraAliases = listOf(castSession.seriesTitle, castSession.title)
+              )
+              com.example.cast.CastPlaybackBridge.updateLocalPlaybackMeta(isWatched = !isCastEpWatched)
+            } else {
+              sendPlayerScrobbleToTrakt(
+                showTitle = castSession.normalizedShowTitle,
+                seasonNumber = 0,
+                episodeNumber = 0,
+                action = "stop",
+                progressPercent = 100f,
+                extraAliases = listOf(castSession.seriesTitle, castSession.title)
+              )
+              repository.removeMovieFromContinueWatching(castSession.normalizedShowTitle, castSession.watchPageUrl)
+              com.example.cast.CastPlaybackBridge.updateLocalPlaybackMeta(isWatched = true)
+              SafeToast.show(context, "تم تسجيل الفيلم كمُشاهد ✓")
+            }
           }
         },
         onScrobbleEvent = { action, progressPct ->
@@ -9747,20 +10150,24 @@ fun MainScreen(
                 emptyList()
               }
               val prePlayNextEp = if (isPrePlaySeries) nextEpisodeItem else null
+              val hasPrePlayWatchLink = castWatchUrl.startsWith("http", ignoreCase = true)
+              val sendPrePlayMediaUrl = if (hasPrePlayWatchLink) "" else castUrl
               prePlayQualitySheet = null
               castManager.castNowOrPrompt(
                 request = com.example.cast.CastPlayRequest(
-                  mediaUrl = castUrl,
+                  mediaUrl = sendPrePlayMediaUrl,
                   title = castTitle,
-                  refererUrl = castReferer,
+                  refererUrl = if (hasPrePlayWatchLink) "" else castReferer,
                   userAgent = desktopChromeUa,
-                  headers = castHeaders,
+                  headers = if (hasPrePlayWatchLink) emptyMap() else castHeaders,
                   startPositionMs = castResumeMs,
+                  resumePositionMs = castResumeMs,
                   watchPageUrl = castWatchUrl,
                   portalId = sheet.portal.id,
                   serverName = sheet.serverName,
+                  preferredServerName = sheet.serverName,
                   selectedServerIndex = castSrvIdx,
-                  alternativeServers = castAlts,
+                  alternativeServers = if (hasPrePlayWatchLink) castAlts.map { it.copy(directStreamUrl = "") } else castAlts,
                   selectedQuality = sheet.selectedQualityId,
                   mediaType = if (isPrePlaySeries) "tv" else "movie",
                   seriesTitle = seriesStructure.seriesTitle.ifBlank {
@@ -9774,7 +10181,10 @@ fun MainScreen(
                     buildCleanEpisodeNavTitle(ep.seasonNumber, ep.episodeNumber, ep.title)
                   }.orEmpty()
                 ),
-                onToast = { msg -> SafeToast.show(context, msg) }
+                onToast = { msg -> SafeToast.show(context, msg) },
+                onCastDispatched = {
+                  resetPlayerStateOnExit(clearWebView = true)
+                }
               )
             },
             testTag = "btn_preplay_cast_tv"

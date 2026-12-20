@@ -44,6 +44,9 @@ class CastSessionManager private constructor(context: Context) {
   private val _pendingCastRequestFlow = MutableStateFlow<CastPlayRequest?>(null)
   val pendingCastRequestFlow: StateFlow<CastPlayRequest?> = _pendingCastRequestFlow.asStateFlow()
 
+  private val _isCastRemoteSessionActiveFlow = MutableStateFlow(false)
+  val isCastRemoteSessionActiveFlow: StateFlow<Boolean> = _isCastRemoteSessionActiveFlow.asStateFlow()
+
   private var pendingOnCastDispatched: (() -> Unit)? = null
 
   val receiverServer = TvCastReceiverServer(
@@ -284,6 +287,50 @@ class CastSessionManager private constructor(context: Context) {
     _connectedDeviceFlow.value = null
     _remoteStatusFlow.value = CastPlaybackStatus()
     _statusMessageFlow.value = null
+    _isCastRemoteSessionActiveFlow.value = false
+    CastPlaybackBridge.setPhoneScrobbleSuppressed(false)
+  }
+
+  /**
+   * Direct Watch-Link Handover convenience helper: sends `watchPageUrl` + metadata immediately
+   * without opening WebView or starting ExoPlayer on the phone.
+   */
+  fun castWatchLink(
+    watchPageUrl: String,
+    portalId: String,
+    mediaType: String,
+    title: String,
+    seasonNumber: Int = 0,
+    episodeNumber: Int = 0,
+    traktId: Long = 0L,
+    tmdbId: Long = 0L,
+    preferredServerName: String = "",
+    resumePositionMs: Long = 0L,
+    seriesTitle: String = "",
+    selectedQuality: String = "",
+    onToast: ((String) -> Unit)? = null,
+    onCastDispatched: (() -> Unit)? = null
+  ) {
+    val isSeries = mediaType.equals("tv", ignoreCase = true) ||
+      mediaType.equals("series", ignoreCase = true)
+    val req = CastPlayRequest(
+      mediaUrl = "",
+      watchPageUrl = watchPageUrl,
+      portalId = portalId,
+      mediaType = if (isSeries) "tv" else "movie",
+      title = title,
+      seriesTitle = seriesTitle.ifBlank { title },
+      seasonNumber = if (isSeries) seasonNumber.coerceAtLeast(1) else 0,
+      episodeNumber = if (isSeries) episodeNumber.coerceAtLeast(0) else 0,
+      traktId = traktId,
+      tmdbId = tmdbId,
+      preferredServerName = preferredServerName,
+      serverName = preferredServerName,
+      resumePositionMs = resumePositionMs.coerceAtLeast(0L),
+      startPositionMs = resumePositionMs.coerceAtLeast(0L),
+      selectedQuality = selectedQuality
+    )
+    castNowOrPrompt(req, onToast = onToast, onCastDispatched = onCastDispatched)
   }
 
   private suspend fun castToDeviceInternal(
@@ -296,8 +343,12 @@ class CastSessionManager private constructor(context: Context) {
         val dispatchedCb = pendingOnCastDispatched
         pendingOnCastDispatched = null
         _pendingCastRequestFlow.value = null
+        _isCastRemoteSessionActiveFlow.value = true
+        // Suppress phone-side Trakt scrobbling once handover succeeds (TV owns scrobbling now!)
+        CastPlaybackBridge.setPhoneScrobbleSuppressed(true)
         _statusMessageFlow.value = "تم إرسال التشغيل إلى ${device.deviceName}"
-        // Release phone-side local ExoPlayer only AFTER TV confirms HTTP 200 for /play
+        _showSheetFlow.value = true
+        // Release phone-side local ExoPlayer/WebView only AFTER TV confirms HTTP 200 for /play
         try { dispatchedCb?.invoke() } catch (_: Throwable) {}
         refreshRemoteStatus()
         true
@@ -306,6 +357,8 @@ class CastSessionManager private constructor(context: Context) {
         _statusMessageFlow.value = result.message
         if (result.statusCode == 403) {
           _connectedDeviceFlow.value = null
+          _isCastRemoteSessionActiveFlow.value = false
+          CastPlaybackBridge.setPhoneScrobbleSuppressed(false)
         }
         false
       }
@@ -322,15 +375,19 @@ class CastSessionManager private constructor(context: Context) {
     }
   }
 
-  fun sendControl(action: CastControlAction, positionMs: Long = 0L) {
+  fun sendControl(action: CastControlAction, positionMs: Long = 0L, value: String = "") {
     val device = _connectedDeviceFlow.value ?: return
     val token = getActiveAccountToken()
     if (token.isEmpty()) return
     scope.launch {
-      val result = LanCastClient.sendControl(device, token, action, positionMs)
+      val result = LanCastClient.sendControl(device, token, action, positionMs, value)
       if (result is CastApiResult.Error) {
         _statusMessageFlow.value = result.message
       } else {
+        if (action == CastControlAction.STOP) {
+          _isCastRemoteSessionActiveFlow.value = false
+          CastPlaybackBridge.setPhoneScrobbleSuppressed(false)
+        }
         refreshRemoteStatus()
       }
     }

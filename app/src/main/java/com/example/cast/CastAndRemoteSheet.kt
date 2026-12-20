@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -511,6 +512,55 @@ fun CastAndRemoteSheet(
                 overflow = TextOverflow.Ellipsis
               )
 
+              if (remoteStatus.isRecovering || remoteStatus.recoveryStatusMessage.isNotBlank()) {
+                Row(
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.spacedBy(8.dp),
+                  modifier = Modifier.fillMaxWidth()
+                ) {
+                  if (remoteStatus.isRecovering) {
+                    CircularProgressIndicator(
+                      color = AppColors.Accent,
+                      strokeWidth = 2.dp,
+                      modifier = Modifier.size(14.dp)
+                    )
+                  }
+                  Text(
+                    text = remoteStatus.recoveryStatusMessage.ifBlank { "جارٍ تجهيز البث على الشاشة..." }.toWesternDigits(),
+                    color = AppColors.Accent,
+                    fontSize = 11.5.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                  )
+                }
+              }
+
+              val statusMeta = buildString {
+                if (remoteStatus.activeServerName.isNotBlank()) append("سيرفر: ${remoteStatus.activeServerName}")
+                if (remoteStatus.selectedQuality.isNotBlank()) {
+                  if (isNotEmpty()) append(" • ")
+                  val qLabel = when (remoteStatus.selectedQuality.lowercase()) {
+                    "lowest" -> "توفير"
+                    "auto" -> "تلقائي"
+                    else -> "${remoteStatus.selectedQuality.removeSuffix("p")}p"
+                  }
+                  append("الجودة: $qLabel")
+                }
+                if (remoteStatus.subtitleLabel.isNotBlank()) {
+                  if (isNotEmpty()) append(" • ")
+                  append("ترجمة: ${remoteStatus.subtitleLabel}")
+                }
+              }
+              if (statusMeta.isNotBlank()) {
+                Text(
+                  text = statusMeta.toWesternDigits(),
+                  color = AppColors.TextSecondary,
+                  fontSize = 11.sp,
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis
+                )
+              }
+
               val durationMs = remoteStatus.durationMs.coerceAtLeast(0L)
               val displayPosMs = if (isDraggingSeek) dragSeekMs.toLong() else remoteStatus.positionMs
               if (durationMs > 0L) {
@@ -621,6 +671,133 @@ fun CastAndRemoteSheet(
               modifier = Modifier.weight(1f),
               testTag = "btn_remote_vol_up"
             )
+          }
+
+          // Quick TV Remote Actions: Subtitles, Next Episode, Manual Mark Watched
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+          ) {
+            RemoteTileButton(
+              icon = AppIcons.Subtitles,
+              label = "الترجمة",
+              tint = if (remoteStatus.subtitleLabel.isNotBlank()) AppColors.Accent else AppColors.TextPrimary,
+              onClick = { castManager.sendControl(CastControlAction.TOGGLE_SUBTITLES) },
+              modifier = Modifier.weight(1f),
+              testTag = "btn_remote_subtitles"
+            )
+            RemoteTileButton(
+              icon = AppIcons.Check,
+              label = if (remoteStatus.isWatched) "✓ تمت المشاهدة" else "تمت المشاهدة",
+              tint = if (remoteStatus.isWatched) AppColors.Success else AppColors.TextPrimary,
+              onClick = { castManager.sendControl(CastControlAction.MARK_WATCHED) },
+              modifier = Modifier.weight(1.25f),
+              testTag = "btn_remote_mark_watched"
+            )
+            if (remoteStatus.hasNextEpisode) {
+              RemoteTileButton(
+                icon = AppIcons.SkipNext,
+                label = "الحلقة التالية",
+                tint = AppColors.Accent,
+                onClick = { castManager.sendControl(CastControlAction.NEXT_EPISODE) },
+                modifier = Modifier.weight(1.1f),
+                testTag = "btn_remote_next_episode"
+              )
+            }
+          }
+
+          // TV Server Switcher (populated live from TV's own scrape)
+          if (remoteStatus.availableServers.isNotEmpty()) {
+            AppGroupLabel(text = "سيرفرات الشاشة")
+            Row(
+              modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+              horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+              remoteStatus.availableServers.forEachIndexed { idx, srv ->
+                val isSelected = idx == remoteStatus.activeServerIndex ||
+                  (remoteStatus.activeServerName.isNotBlank() && srv.name.equals(remoteStatus.activeServerName, ignoreCase = true))
+                Surface(
+                  onClick = {
+                    castManager.sendControl(
+                      action = CastControlAction.SELECT_SERVER,
+                      value = idx.toString()
+                    )
+                  },
+                  color = if (isSelected) AppColors.AccentSubtle else AppColors.Surface,
+                  shape = AppRadius.PillShape,
+                  border = BorderStroke(
+                    width = if (isSelected) 1.5.dp else 1.dp,
+                    color = if (isSelected) AppColors.Accent else AppColors.Border
+                  ),
+                  modifier = Modifier.testTag("btn_remote_server_$idx")
+                ) {
+                  Text(
+                    text = srv.name.toWesternDigits(),
+                    color = if (isSelected) AppColors.Accent else AppColors.TextPrimary,
+                    fontSize = 12.sp,
+                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                    maxLines = 1,
+                    softWrap = false,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+                  )
+                }
+              }
+            }
+          }
+
+          // TV Quality Switcher (synced from ExoPlayerTracks on the TV)
+          if (remoteStatus.detectedQualities.isNotEmpty() || remoteStatus.title.isNotBlank()) {
+            AppGroupLabel(text = "جودة الشاشة")
+            val qualityChoices = remember(remoteStatus.detectedQualities) {
+              val list = mutableListOf<Pair<String, String>>()
+              list.add("lowest" to "توفير")
+              list.add("auto" to "تلقائي")
+              remoteStatus.detectedQualities.forEach { q ->
+                val id = q.lowercase().removeSuffix("p").trim()
+                if (id.isNotBlank() && id != "auto" && id != "lowest") {
+                  list.add(id to "${id}p")
+                }
+              }
+              list.distinctBy { it.first }
+            }
+            Row(
+              modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+              horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+              qualityChoices.forEach { (qId, qLabel) ->
+                val normalizedCurrent = remoteStatus.selectedQuality.lowercase().removeSuffix("p").trim()
+                val isSelected = normalizedCurrent == qId || (normalizedCurrent.isBlank() && qId == "auto")
+                Surface(
+                  onClick = {
+                    castManager.sendControl(
+                      action = CastControlAction.SELECT_QUALITY,
+                      value = qId
+                    )
+                  },
+                  color = if (isSelected) AppColors.AccentSubtle else AppColors.Surface,
+                  shape = AppRadius.PillShape,
+                  border = BorderStroke(
+                    width = if (isSelected) 1.5.dp else 1.dp,
+                    color = if (isSelected) AppColors.Accent else AppColors.Border
+                  ),
+                  modifier = Modifier.testTag("btn_remote_quality_$qId")
+                ) {
+                  Text(
+                    text = qLabel.toWesternDigits(),
+                    color = if (isSelected) AppColors.Accent else AppColors.TextPrimary,
+                    fontSize = 12.sp,
+                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                    maxLines = 1,
+                    softWrap = false,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+                  )
+                }
+              }
+            }
           }
 
           // Crisp D-Pad navigation pad

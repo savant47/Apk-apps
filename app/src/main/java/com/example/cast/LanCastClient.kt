@@ -213,6 +213,34 @@ object LanCastClient {
       httpClient.newCall(request).execute().use { resp ->
         if (!resp.isSuccessful) return@withContext null
         val obj = JSONObject(resp.body?.string().orEmpty())
+        val serversList = mutableListOf<CastAlternativeServer>()
+        val serversArr = obj.optJSONArray("availableServers")
+        if (serversArr != null) {
+          for (i in 0 until serversArr.length()) {
+            val sObj = serversArr.optJSONObject(i) ?: continue
+            val sName = sObj.optString("name", "").trim()
+            val sEmbed = sObj.optString("embedUrl", "").trim()
+            val sDirect = sObj.optString("directStreamUrl", "").trim()
+            if (sName.isNotBlank() || sEmbed.isNotBlank() || sDirect.isNotBlank()) {
+              serversList.add(
+                CastAlternativeServer(
+                  name = sName.ifBlank { "Server ${i + 1}" },
+                  embedUrl = sEmbed,
+                  isDirectEmbed = sObj.optBoolean("isDirectEmbed", true),
+                  directStreamUrl = sDirect
+                )
+              )
+            }
+          }
+        }
+        val qualitiesList = mutableListOf<String>()
+        val qArr = obj.optJSONArray("detectedQualities")
+        if (qArr != null) {
+          for (i in 0 until qArr.length()) {
+            val q = qArr.optString(i, "").trim()
+            if (q.isNotBlank() && !qualitiesList.contains(q)) qualitiesList.add(q)
+          }
+        }
         CastPlaybackStatus(
           deviceName = obj.optString("deviceName", device.deviceName),
           ip = obj.optString("ip", device.ip),
@@ -225,7 +253,23 @@ object LanCastClient {
           positionMs = obj.optLong("positionMs", 0L).coerceAtLeast(0L),
           durationMs = obj.optLong("durationMs", 0L).coerceAtLeast(0L),
           volumePercent = obj.optInt("volumePercent", 0).coerceIn(0, 100),
-          isMuted = obj.optBoolean("isMuted", false)
+          isMuted = obj.optBoolean("isMuted", false),
+          watchPageUrl = obj.optString("watchPageUrl", ""),
+          portalId = obj.optString("portalId", ""),
+          mediaType = obj.optString("mediaType", ""),
+          seasonNumber = obj.optInt("seasonNumber", 0).coerceAtLeast(0),
+          episodeNumber = obj.optInt("episodeNumber", 0).coerceAtLeast(0),
+          activeServerName = obj.optString("activeServerName", ""),
+          activeServerIndex = obj.optInt("activeServerIndex", -1),
+          availableServers = serversList,
+          selectedQuality = obj.optString("selectedQuality", ""),
+          detectedQualities = qualitiesList,
+          hasNextEpisode = obj.optBoolean("hasNextEpisode", false),
+          nextEpisodeTitle = obj.optString("nextEpisodeTitle", ""),
+          isWatched = obj.optBoolean("isWatched", false),
+          subtitleLabel = obj.optString("subtitleLabel", ""),
+          isRecovering = obj.optBoolean("isRecovering", false),
+          recoveryStatusMessage = obj.optString("recoveryStatusMessage", "")
         )
       }
     } catch (_: Throwable) {
@@ -291,6 +335,10 @@ object LanCastClient {
       put("episodes", episodesArray)
       put("nextEpisodeUrl", playRequest.nextEpisodeUrl)
       put("nextEpisodeTitle", playRequest.nextEpisodeTitle)
+      put("traktId", playRequest.traktId)
+      put("tmdbId", playRequest.tmdbId)
+      put("preferredServerName", playRequest.effectivePreferredServerName)
+      put("resumePositionMs", playRequest.effectiveResumePositionMs)
     }
     postJson(device, "/play", accountToken, payload)
   }
@@ -299,12 +347,16 @@ object LanCastClient {
     device: CastDeviceInfo,
     accountToken: String,
     action: CastControlAction,
-    positionMs: Long = 0L
+    positionMs: Long = 0L,
+    value: String = ""
   ): CastApiResult = withContext(Dispatchers.IO) {
     val payload = JSONObject().apply {
       put("action", action.wireName)
       if (action == CastControlAction.SEEK_TO) {
         put("positionMs", positionMs.coerceAtLeast(0L))
+      }
+      if (value.isNotBlank()) {
+        put("value", value)
       }
     }
     postJson(device, "/control", accountToken, payload)
