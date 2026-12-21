@@ -95,6 +95,7 @@ import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.example.data.AppDiagnosticsLogger
 import com.example.data.AppDisplayMode
+import com.example.data.EgyptianCatalogCache
 import com.example.data.SearchAndSubtitlesService
 import com.example.data.TvPreferencesRepository
 import com.example.model.CatalogMediaItem
@@ -148,6 +149,7 @@ fun HomeDashboardScreen(
   onDeleteHistoryEntry: ((HistoryEntry) -> Unit)? = null,
   onClearHistoryAll: (() -> Unit)? = null,
   onOpenMovieSearch: ((query: String, mediaType: String?, source: String) -> Unit)? = null,
+  onOpenCatalogSearch: ((query: String, mediaType: String?, source: String, year: String, tmdbId: Int, preferArabicPortals: Boolean) -> Unit)? = null,
   searchFocusRequester: FocusRequester? = null,
   modifier: Modifier = Modifier,
   searchService: SearchAndSubtitlesService? = null
@@ -167,16 +169,23 @@ fun HomeDashboardScreen(
   val trendingListState = rememberLazyListState()
   val top10MoviesListState = rememberLazyListState()
   val top10TvListState = rememberLazyListState()
+  val top10EgyptianMoviesListState = rememberLazyListState()
+  val top10EgyptianTvListState = rememberLazyListState()
 
   var searchQuery by remember { mutableStateOf("") }
   var localSearchOpen by remember { mutableStateOf(false) }
   var localSearchInitialQuery by remember { mutableStateOf("") }
   var localSearchMediaType by remember { mutableStateOf<String?>(null) }
+  var localSearchTargetYear by remember { mutableStateOf("") }
+  var localSearchTargetTmdbId by remember { mutableIntStateOf(0) }
+  var localSearchPreferArabic by remember { mutableStateOf(false) }
   var localSearchNonce by remember { mutableIntStateOf(0) }
 
   var trendingItems by remember { mutableStateOf<List<CatalogMediaItem>>(emptyList()) }
   var top10Movies by remember { mutableStateOf<List<CatalogMediaItem>>(emptyList()) }
   var top10TvSeries by remember { mutableStateOf<List<CatalogMediaItem>>(emptyList()) }
+  var top10EgyptianMovies by remember { mutableStateOf<List<CatalogMediaItem>>(emptyList()) }
+  var top10EgyptianTvSeries by remember { mutableStateOf<List<CatalogMediaItem>>(emptyList()) }
   var isLoadingCatalog by remember { mutableStateOf(true) }
   var catalogRefreshTrigger by remember { mutableIntStateOf(0) }
 
@@ -203,13 +212,26 @@ fun HomeDashboardScreen(
   LaunchedEffect(catalogRefreshTrigger) {
     isLoadingCatalog = true
     if (catalogRefreshTrigger == 0) {
+      // Hydrate Egyptian Top 10 immediately from lightweight 8h local cache (zero network wait)
+      val cachedEgyptian = withContext(Dispatchers.IO) {
+        EgyptianCatalogCache.loadFresh(context)
+      }
+      if (cachedEgyptian != null) {
+        top10EgyptianMovies = cachedEgyptian.movies
+        top10EgyptianTvSeries = cachedEgyptian.tvSeries
+      }
       val startupDelayMs = if (com.example.AppRuntimeMemoryGuard.isLowRamDevice(context)) 2_200L else 1_500L
       kotlinx.coroutines.delay(startupDelayMs)
     }
-    val bundle = effectiveSearchService.fetchHomeCatalogBundle(forceRefresh = catalogRefreshTrigger > 0)
+    val bundle = effectiveSearchService.fetchHomeCatalogBundle(
+      forceRefresh = catalogRefreshTrigger > 0,
+      context = context
+    )
     trendingItems = bundle.trending
     top10Movies = bundle.top10Movies
     top10TvSeries = bundle.top10TvSeries
+    top10EgyptianMovies = bundle.top10EgyptianMovies
+    top10EgyptianTvSeries = bundle.top10EgyptianTvSeries
     isLoadingCatalog = false
   }
 
@@ -228,25 +250,40 @@ fun HomeDashboardScreen(
     )
   }
 
-  fun openMovieSearch(query: String, mediaType: String?, source: String) {
+  fun openMovieSearch(
+    query: String,
+    mediaType: String?,
+    source: String,
+    targetYear: String = "",
+    targetTmdbId: Int = 0,
+    preferArabicPortals: Boolean = false
+  ) {
     val cleanQuery = query.trim()
     keyboardController?.hide()
     focusManager.clearFocus()
-    if (onOpenMovieSearch != null) {
+    if (onOpenCatalogSearch != null && (preferArabicPortals || targetYear.isNotBlank() || targetTmdbId > 0)) {
+      onOpenCatalogSearch(cleanQuery, mediaType, source, targetYear, targetTmdbId, preferArabicPortals)
+    } else if (onOpenMovieSearch != null) {
       onOpenMovieSearch(cleanQuery, mediaType, source)
     } else {
-      val providers = SearchAndSubtitlesService.resolveSearchPortals(mediaType)
+      val providers = SearchAndSubtitlesService.resolveSearchPortals(
+        mediaType = mediaType,
+        preferArabicPortals = preferArabicPortals
+      )
       AppDiagnosticsLogger.recordBreadcrumb(
         context,
         "SEARCH_TAP",
-        "activePortal=${repository.getActivePortal().id}, source=$source, mediaType=${mediaType ?: "all"}, providers=${providers.joinToString(",") { it.id }}"
+        "activePortal=${repository.getActivePortal().id}, source=$source, mediaType=${mediaType ?: "all"}, year=$targetYear, tmdbId=$targetTmdbId, providers=${providers.joinToString(",") { it.id }}"
       )
       AppDiagnosticsLogger.log(
         "Search",
-        "[SEARCH_TAP] activePortal=${repository.getActivePortal().id}, source=$source, mediaType=${mediaType ?: "all"}"
+        "[SEARCH_TAP] activePortal=${repository.getActivePortal().id}, source=$source, mediaType=${mediaType ?: "all"}, year=$targetYear, tmdbId=$targetTmdbId"
       )
       localSearchInitialQuery = cleanQuery
       localSearchMediaType = mediaType
+      localSearchTargetYear = targetYear
+      localSearchTargetTmdbId = targetTmdbId
+      localSearchPreferArabic = preferArabicPortals
       localSearchNonce += 1
       localSearchOpen = true
     }
@@ -262,6 +299,9 @@ fun HomeDashboardScreen(
       searchService = effectiveSearchService,
       onLaunchResultWithSources = onLaunchResultWithSources,
       onCloseSearch = { localSearchOpen = false },
+      targetYear = localSearchTargetYear,
+      targetTmdbId = localSearchTargetTmdbId,
+      preferArabicPortals = localSearchPreferArabic,
       modifier = modifier
     )
     return
@@ -282,6 +322,8 @@ fun HomeDashboardScreen(
         trendingItems.isNotEmpty() -> "trending"
         top10Movies.isNotEmpty() -> "top10_movies"
         top10TvSeries.isNotEmpty() -> "top10_tv"
+        top10EgyptianMovies.isNotEmpty() -> "top10_eg_movies"
+        top10EgyptianTvSeries.isNotEmpty() -> "top10_eg_tv"
         else -> ""
       }
 
@@ -419,7 +461,13 @@ fun HomeDashboardScreen(
         }
 
         // 3. Poster Rows (2:3 ratio, 200x300 bounded posters, #1/#2 chip ONLY on Top 10)
-        if (isLoadingCatalog && trendingItems.isEmpty() && top10Movies.isEmpty() && top10TvSeries.isEmpty()) {
+        if (isLoadingCatalog &&
+          trendingItems.isEmpty() &&
+          top10Movies.isEmpty() &&
+          top10TvSeries.isEmpty() &&
+          top10EgyptianMovies.isEmpty() &&
+          top10EgyptianTvSeries.isEmpty()
+        ) {
           item(key = "home_catalog_loading") {
             AppStatusState(
               message = "جاري تحميل القوائم اليومية...",
@@ -570,6 +618,116 @@ fun HomeDashboardScreen(
               )
             }
           }
+
+          // Top 10 Egyptian Movies Trending Now (TMDB ar-EG, cached 8h, routes to TopCinema/Akwam)
+          if (top10EgyptianMovies.isNotEmpty()) {
+            item(key = "row_top10_egyptian_movies") {
+              HomePosterRow(
+                title = "Top 10 أفلام مصرية رائجة الآن",
+                items = top10EgyptianMovies.take(10),
+                showRankChip = true,
+                posterWidth = posterWidth,
+                rowListState = top10EgyptianMoviesListState,
+                firstItemFocusRequester = if (firstContentRowKey == "top10_eg_movies") firstContentRowFocusRequester else null,
+                onItemClick = { media ->
+                  openMovieSearch(
+                    query = media.searchTitle.ifBlank { media.title },
+                    mediaType = "movie",
+                    source = "top10_egyptian_movies",
+                    targetYear = media.year,
+                    targetTmdbId = media.tmdbId,
+                    preferArabicPortals = true
+                  )
+                },
+                onItemLongClick = { media ->
+                  activeCardMenu = HomeCardMenuState(
+                    title = media.title,
+                    subtitle = media.year,
+                    actions = listOf(
+                      AppMenuAction(
+                        label = "بحث في توب سينما وأكوام",
+                        icon = AppIcons.Search,
+                        onClick = {
+                          openMovieSearch(
+                            query = media.searchTitle.ifBlank { media.title },
+                            mediaType = "movie",
+                            source = "top10_egyptian_movies_menu",
+                            targetYear = media.year,
+                            targetTmdbId = media.tmdbId,
+                            preferArabicPortals = true
+                          )
+                        }
+                      ),
+                      AppMenuAction(
+                        label = "إضافة للمفضلة",
+                        icon = AppIcons.Bookmark,
+                        onClick = {
+                          val defaultPortal = StreamingPortal.TOP_CINEMA
+                          repository.addBookmark(media.title, defaultPortal.buildSearchUrl(media.title), defaultPortal)
+                          SafeToast.show(context, "تمت الإضافة للمفضلة")
+                        }
+                      )
+                    )
+                  )
+                }
+              )
+            }
+          }
+
+          // Top 10 Egyptian TV Series Trending Now (TMDB ar-EG, cached 8h, routes to TopCinema/Akwam)
+          if (top10EgyptianTvSeries.isNotEmpty()) {
+            item(key = "row_top10_egyptian_tv") {
+              HomePosterRow(
+                title = "Top 10 مسلسلات مصرية رائجة الآن",
+                items = top10EgyptianTvSeries.take(10),
+                showRankChip = true,
+                posterWidth = posterWidth,
+                rowListState = top10EgyptianTvListState,
+                firstItemFocusRequester = if (firstContentRowKey == "top10_eg_tv") firstContentRowFocusRequester else null,
+                onItemClick = { media ->
+                  openMovieSearch(
+                    query = media.searchTitle.ifBlank { media.title },
+                    mediaType = "tv",
+                    source = "top10_egyptian_tv",
+                    targetYear = media.year,
+                    targetTmdbId = media.tmdbId,
+                    preferArabicPortals = true
+                  )
+                },
+                onItemLongClick = { media ->
+                  activeCardMenu = HomeCardMenuState(
+                    title = media.title,
+                    subtitle = media.year,
+                    actions = listOf(
+                      AppMenuAction(
+                        label = "بحث في توب سينما وأكوام",
+                        icon = AppIcons.Search,
+                        onClick = {
+                          openMovieSearch(
+                            query = media.searchTitle.ifBlank { media.title },
+                            mediaType = "tv",
+                            source = "top10_egyptian_tv_menu",
+                            targetYear = media.year,
+                            targetTmdbId = media.tmdbId,
+                            preferArabicPortals = true
+                          )
+                        }
+                      ),
+                      AppMenuAction(
+                        label = "إضافة للمفضلة",
+                        icon = AppIcons.Bookmark,
+                        onClick = {
+                          val defaultPortal = StreamingPortal.TOP_CINEMA
+                          repository.addBookmark(media.title, defaultPortal.buildSearchUrl(media.title), defaultPortal)
+                          SafeToast.show(context, "تمت الإضافة للمفضلة")
+                        }
+                      )
+                    )
+                  )
+                }
+              )
+            }
+          }
         }
       }
 
@@ -620,6 +778,9 @@ fun MovieSearchScreen(
   pendingTargetLabel: String? = null,
   targetSeason: Int = 0,
   targetEpisode: Int = 0,
+  targetYear: String = "",
+  targetTmdbId: Int = 0,
+  preferArabicPortals: Boolean = false,
   searchFocusRequester: FocusRequester? = null,
   modifier: Modifier = Modifier
 ) {
@@ -681,7 +842,10 @@ fun MovieSearchScreen(
   }
 
   LaunchedEffect(Unit) {
-    val usedProviders = SearchAndSubtitlesService.resolveSearchPortals(activeMediaType)
+    val usedProviders = SearchAndSubtitlesService.resolveSearchPortals(
+      mediaType = activeMediaType,
+      preferArabicPortals = preferArabicPortals
+    )
     val providerIds = usedProviders.joinToString(",") { it.id }
     AppDiagnosticsLogger.recordBreadcrumb(
       context,
@@ -779,7 +943,10 @@ fun MovieSearchScreen(
     hasSearched = true
     spellingSuggestion = getSpellingSuggestion(q)
 
-    val usedProviders = SearchAndSubtitlesService.resolveSearchPortals(normalizedType)
+    val usedProviders = SearchAndSubtitlesService.resolveSearchPortals(
+      mediaType = normalizedType,
+      preferArabicPortals = preferArabicPortals
+    )
     searchingPortals = usedProviders.toSet()
     portalResultsMap = emptyMap()
     portalNextPageMap = emptyMap()
@@ -787,7 +954,7 @@ fun MovieSearchScreen(
     portalLoadingMoreSet = emptySet()
     AppDiagnosticsLogger.log(
       "Search",
-      "Progressive parallel search #$mySeq query='$q' mediaType=${normalizedType ?: "all"} S${targetSeason}E${targetEpisode} providers=${usedProviders.joinToString(",") { it.id }}"
+      "Progressive parallel search #$mySeq query='$q' mediaType=${normalizedType ?: "all"} year=${targetYear.ifBlank { "-" }} tmdbId=$targetTmdbId S${targetSeason}E${targetEpisode} providers=${usedProviders.joinToString(",") { it.id }}"
     )
 
     val job = scope.launch(Dispatchers.IO) {
@@ -796,7 +963,10 @@ fun MovieSearchScreen(
           query = q,
           mediaType = normalizedType,
           targetSeason = targetSeason,
-          targetEpisode = targetEpisode
+          targetEpisode = targetEpisode,
+          targetYear = targetYear,
+          targetTmdbId = targetTmdbId,
+          preferArabicPortals = preferArabicPortals
         ) { portal, items ->
           withContext(Dispatchers.Main) {
             if (searchSeq == mySeq) {
@@ -839,8 +1009,11 @@ fun MovieSearchScreen(
     activeSearchJob = job
   }
 
-  val orderedProviders = remember(activeMediaType) {
-    SearchAndSubtitlesService.resolveSearchPortals(activeMediaType)
+  val orderedProviders = remember(activeMediaType, preferArabicPortals) {
+    SearchAndSubtitlesService.resolveSearchPortals(
+      mediaType = activeMediaType,
+      preferArabicPortals = preferArabicPortals
+    )
   }
 
   CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {

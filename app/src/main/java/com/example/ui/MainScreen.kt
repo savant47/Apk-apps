@@ -1060,6 +1060,9 @@ fun MainScreen(
   var isMovieSearchScreenOpen by remember { mutableStateOf(false) }
   var movieSearchInitialQuery by remember { mutableStateOf("") }
   var movieSearchMediaType by remember { mutableStateOf<String?>(null) }
+  var movieSearchTargetYear by remember { mutableStateOf("") }
+  var movieSearchTargetTmdbId by remember { mutableIntStateOf(0) }
+  var movieSearchPreferArabicPortals by remember { mutableStateOf(false) }
   var movieSearchRequestNonce by remember { mutableIntStateOf(0) }
   var pendingSourcePickShowTitle by remember { mutableStateOf("") }
   var pendingSourcePickSeason by remember { mutableIntStateOf(0) }
@@ -1090,19 +1093,25 @@ fun MainScreen(
     targetEpisode: Int = 0,
     targetIsMovie: Boolean = false,
     targetResumeMs: Long = 0L,
-    preservePendingTarget: Boolean = false
+    preservePendingTarget: Boolean = false,
+    targetYear: String = "",
+    targetTmdbId: Int = 0,
+    preferArabicPortals: Boolean = false
   ) {
     val cleanQuery = query.trim()
     val normalizedType = mediaType?.trim()?.lowercase()?.ifBlank { null }
-    val providers = SearchAndSubtitlesService.resolveSearchPortals(normalizedType)
+    val providers = SearchAndSubtitlesService.resolveSearchPortals(
+      mediaType = normalizedType,
+      preferArabicPortals = preferArabicPortals
+    )
     AppDiagnosticsLogger.recordBreadcrumb(
       context,
       "SEARCH_TAP",
-      "activePortal=${activePortal.id}, source=$source, mediaType=${normalizedType ?: "all"}, providers=${providers.joinToString(",") { it.id }}"
+      "activePortal=${activePortal.id}, source=$source, mediaType=${normalizedType ?: "all"}, year=$targetYear, tmdbId=$targetTmdbId, providers=${providers.joinToString(",") { it.id }}"
     )
     AppDiagnosticsLogger.log(
       "Search",
-      "[SEARCH_TAP] activePortal=${activePortal.id}, source=$source, mediaType=${normalizedType ?: "all"}"
+      "[SEARCH_TAP] activePortal=${activePortal.id}, source=$source, mediaType=${normalizedType ?: "all"}, year=$targetYear, tmdbId=$targetTmdbId"
     )
     if (preservePendingTarget && cleanQuery.isNotBlank()) {
       pendingSourcePickShowTitle = cleanQuery
@@ -1123,6 +1132,9 @@ fun MainScreen(
     isHomeActive = true
     movieSearchInitialQuery = cleanQuery
     movieSearchMediaType = normalizedType
+    movieSearchTargetYear = targetYear.trim()
+    movieSearchTargetTmdbId = targetTmdbId
+    movieSearchPreferArabicPortals = preferArabicPortals
     movieSearchRequestNonce += 1
     isMovieSearchScreenOpen = true
   }
@@ -8756,6 +8768,9 @@ fun MainScreen(
                 pendingTargetLabel = pendingBannerText,
                 targetSeason = if (pendingMatchesQuery && !pendingSourcePickIsMovie) pendingSourcePickSeason else 0,
                 targetEpisode = if (pendingMatchesQuery && !pendingSourcePickIsMovie) pendingSourcePickEpisode else 0,
+                targetYear = movieSearchTargetYear,
+                targetTmdbId = movieSearchTargetTmdbId,
+                preferArabicPortals = movieSearchPreferArabicPortals,
                 onLaunchResultWithSources = { url, portal, title, query, resultsMap ->
                   lastSearchQuery = query
                   lastSearchPortalResults = resultsMap
@@ -8903,6 +8918,16 @@ fun MainScreen(
                 },
                 onOpenMovieSearch = { query, mediaType, source ->
                   openMovieSearchScreen(query = query, mediaType = mediaType, source = source)
+                },
+                onOpenCatalogSearch = { query, mediaType, source, year, tmdbId, preferArabicPortals ->
+                  openMovieSearchScreen(
+                    query = query,
+                    mediaType = mediaType,
+                    source = source,
+                    targetYear = year,
+                    targetTmdbId = tmdbId,
+                    preferArabicPortals = preferArabicPortals
+                  )
                 },
                 searchFocusRequester = homeSearchFocusRequester,
                 modifier = Modifier.weight(1f),

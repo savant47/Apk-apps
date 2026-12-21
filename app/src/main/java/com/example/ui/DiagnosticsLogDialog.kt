@@ -9,11 +9,19 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusGroup
+import androidx.compose.foundation.focusable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
@@ -21,12 +29,13 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -47,6 +56,7 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -79,9 +89,12 @@ fun DiagnosticsLogDialog(
   val context = LocalContext.current
   val scope = rememberCoroutineScope()
   val logs by AppDiagnosticsLogger.logsFlow.collectAsState()
+  val mainListState = rememberLazyListState()
 
   var lastCrashLog by remember { mutableStateOf(AppDiagnosticsLogger.loadLastCrashLog(context)) }
   var lastBreadcrumbs by remember { mutableStateOf(AppDiagnosticsLogger.loadLastBreadcrumbs(context)) }
+  var isCrashExpanded by remember { mutableStateOf(false) }
+  var isBreadcrumbsExpanded by remember { mutableStateOf(false) }
 
   var isUploadingQr by remember { mutableStateOf(false) }
   var uploadedPasteUrl by remember { mutableStateOf<String?>(null) }
@@ -131,22 +144,56 @@ fun DiagnosticsLogDialog(
       isUploadingQr = false
       result.onSuccess { shortUrl ->
         uploadedPasteUrl = shortUrl
+        runCatching { mainListState.animateScrollToItem(0) }
       }.onFailure { err ->
         val statusOnly = err.message?.takeIf { it.startsWith("HTTP ") } ?: "HTTP 0"
         uploadQrError = statusOnly
         SafeToast.show(context, statusOnly, isLong = true)
         copyReportToClipboard()
         shareLogFileForTv()
+        runCatching { mainListState.animateScrollToItem(0) }
       }
     }
   }
 
   val backFocusRequester = remember { FocusRequester() }
-  val copyLogFocusRequester = remember { FocusRequester() }
+  val uploadQrFocusRequester = remember { FocusRequester() }
+
+  val formattedCrashText = remember(lastCrashLog) {
+    lastCrashLog?.let { AppDiagnosticsLogger.formatCrashLogWithExceptionFirst(it) }
+  }
+  val primaryCrashException = remember(formattedCrashText) {
+    formattedCrashText?.let { AppDiagnosticsLogger.extractPrimaryCrashException(it) }
+  }
+  val crashLines = remember(formattedCrashText) {
+    formattedCrashText?.lines().orEmpty()
+  }
+  val crashPreviewText = remember(crashLines) {
+    val preview = crashLines.take(12).joinToString("\n")
+    if (crashLines.size > 12) "$preview\n..." else preview
+  }
+  val crashChunks = remember(crashLines) {
+    if (crashLines.isEmpty()) emptyList()
+    else crashLines.chunked(12).map { it.joinToString("\n") }
+  }
+
+  val breadcrumbLines = remember(lastBreadcrumbs) {
+    lastBreadcrumbs?.lines().orEmpty()
+  }
+  val breadcrumbPreviewText = remember(breadcrumbLines) {
+    val preview = breadcrumbLines.takeLast(6).joinToString("\n")
+    if (breadcrumbLines.size > 6) "...\n$preview" else preview
+  }
+  val breadcrumbChunks = remember(breadcrumbLines) {
+    if (breadcrumbLines.isEmpty()) emptyList()
+    else breadcrumbLines.chunked(10).map { it.joinToString("\n") }
+  }
+
+  val reversedLogs = remember(logs) { logs.reversed() }
 
   CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
     TvOverlayFocusTrap(
-      initialFocusRequester = copyLogFocusRequester,
+      initialFocusRequester = uploadQrFocusRequester,
       fallbackFocusRequester = backFocusRequester,
       modifier = modifier
         .fillMaxSize()
@@ -158,7 +205,7 @@ fun DiagnosticsLogDialog(
       Column(
         modifier = Modifier
           .fillMaxSize()
-          .widthIn(max = 720.dp)
+          .widthIn(max = 960.dp)
           .align(Alignment.TopCenter)
       ) {
         AppFullScreenHeader(
@@ -169,412 +216,711 @@ fun DiagnosticsLogDialog(
           testTag = "diagnostics_header"
         )
 
-        Column(
+        // Pinned compact horizontal action bar directly under header:
+        // Always visible on TV/Landscape and reachable with 1 D-Pad press regardless of crash height.
+        BoxWithConstraints(
           modifier = Modifier
-            .fillMaxSize()
-            .padding(horizontal = 16.dp, vertical = 12.dp),
-          verticalArrangement = Arrangement.spacedBy(10.dp)
+            .fillMaxWidth()
+            .background(AppColors.Surface)
+            .testTag("diagnostics_pinned_action_bar")
         ) {
-          // 1. Saved Fatal Crash Report Card
-          val crashText = lastCrashLog
-          if (!crashText.isNullOrBlank()) {
-            AppCardContainer(
-              borderColor = AppColors.Danger,
-              backgroundColor = AppColors.Surface,
-              modifier = Modifier.testTag("last_crash_log_card")
-            ) {
-              Column(
-                modifier = Modifier.padding(10.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
-              ) {
-                Row(
-                  modifier = Modifier.fillMaxWidth(),
-                  horizontalArrangement = Arrangement.SpaceBetween,
-                  verticalAlignment = Alignment.CenterVertically
-                ) {
-                  Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    modifier = Modifier.weight(1f)
-                  ) {
-                    Icon(
-                      imageVector = AppIcons.AlertCircle,
-                      contentDescription = "تقرير آخر انهيار",
-                      tint = AppColors.Danger,
-                      modifier = Modifier.size(18.dp)
-                    )
-                    Text(
-                      text = "آخر انهيار محفوظ",
-                      color = AppColors.Danger,
-                      fontSize = 14.sp,
-                      fontWeight = FontWeight.Bold
-                    )
-                  }
-                  AppOutlineButton(
-                    text = "مسح",
-                    icon = AppIcons.Trash,
-                    borderColor = AppColors.Danger,
-                    contentColor = AppColors.Danger,
-                    onClick = {
-                      AppDiagnosticsLogger.clearLastCrashLog(context)
-                      lastCrashLog = null
-                      SafeToast.show(context, "تم مسح سجل الانهيار")
-                    },
-                    testTag = "btn_clear_last_crash_log"
-                  )
-                }
-
-                Box(
-                  modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 52.dp, max = 110.dp)
-                    .clip(AppRadius.ButtonShape)
-                    .background(AppColors.Background)
-                    .padding(8.dp)
-                    .verticalScroll(rememberScrollState())
-                ) {
-                  CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
-                    Text(
-                      text = crashText,
-                      color = AppColors.Danger,
-                      fontSize = 11.5.sp,
-                      fontFamily = FontFamily.Monospace,
-                      lineHeight = 16.sp
-                    )
-                  }
-                }
-              }
-            }
-          }
-
-          // 2. Persistent Breadcrumbs Card
-          val breadcrumbText = lastBreadcrumbs
-          if (!breadcrumbText.isNullOrBlank()) {
-            AppCardContainer(
-              borderColor = AppColors.Border,
-              backgroundColor = AppColors.Surface,
-              modifier = Modifier.testTag("last_breadcrumbs_card")
-            ) {
-              Column(
-                modifier = Modifier.padding(10.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
-              ) {
-                Row(
-                  modifier = Modifier.fillMaxWidth(),
-                  horizontalArrangement = Arrangement.SpaceBetween,
-                  verticalAlignment = Alignment.CenterVertically
-                ) {
-                  Text(
-                    text = "آخر خطوات التشغيل",
-                    color = AppColors.Accent,
-                    fontSize = 13.5.sp,
-                    fontWeight = FontWeight.Bold
-                  )
-                  AppOutlineButton(
-                    text = "مسح",
-                    onClick = {
-                      AppDiagnosticsLogger.clearLastBreadcrumbs(context)
-                      lastBreadcrumbs = null
-                      SafeToast.show(context, "تم المسح")
-                    },
-                    testTag = "btn_clear_breadcrumbs"
-                  )
-                }
-                Box(
-                  modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 44.dp, max = 90.dp)
-                    .clip(AppRadius.ButtonShape)
-                    .background(AppColors.Background)
-                    .padding(8.dp)
-                    .verticalScroll(rememberScrollState())
-                ) {
-                  CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
-                    Text(
-                      text = breadcrumbText,
-                      color = AppColors.TextSecondary,
-                      fontSize = 11.sp,
-                      fontFamily = FontFamily.Monospace,
-                      lineHeight = 15.sp
-                    )
-                  }
-                }
-              }
-            }
-          }
-
-          // 3. Action Buttons Row 1: Copy + Clear
-          Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-          ) {
-            AppPrimaryButton(
-              text = "نسخ اللوج",
-              icon = AppIcons.Copy,
-              onClick = { copyReportToClipboard() },
+          val isWide = maxWidth >= 520.dp
+          if (isWide) {
+            Row(
               modifier = Modifier
-                .weight(1f)
-                .focusRequester(copyLogFocusRequester),
-              testTag = "btn_copy_diagnostics_log"
-            )
-            AppOutlineButton(
-              text = "مسح",
-              icon = AppIcons.Trash,
-              onClick = { AppDiagnosticsLogger.clear() },
-              testTag = "btn_clear_diagnostics_log"
-            )
-          }
-
-          // 4. Action Buttons Row 2: Share File + Upload QR
-          Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-          ) {
-            AppOutlineButton(
-              text = "مشاركة ملف",
-              icon = AppIcons.Download,
-              borderColor = AppColors.Accent,
-              contentColor = AppColors.Accent,
-              onClick = { shareLogFileForTv() },
-              modifier = Modifier.weight(1f),
-              testTag = "btn_share_log_file"
-            )
-            AppPrimaryButton(
-              text = if (isUploadingQr) "جاري الرفع..." else "رفع QR",
-              icon = AppIcons.Globe,
-              enabled = !isUploadingQr,
-              onClick = { uploadAndShowQrCode() },
-              modifier = Modifier.weight(1f),
-              testTag = "btn_upload_qr_log"
-            )
-          }
-
-          // 5. QR Upload Result Card
-          val shortUrl = uploadedPasteUrl
-          if (!shortUrl.isNullOrBlank()) {
-            val qrImageBitmap by produceState<ImageBitmap?>(initialValue = null, key1 = shortUrl) {
-              value = withContext(Dispatchers.Default) {
-                generateLocalQrBitmap(shortUrl, sizePx = 360)?.asImageBitmap()
-              }
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 8.dp)
+                .focusGroup(),
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
+              verticalAlignment = Alignment.CenterVertically
+            ) {
+              DiagnosticsActionBarButton(
+                text = if (isUploadingQr) "جاري الرفع..." else "رفع QR",
+                icon = AppIcons.Globe,
+                isPrimary = true,
+                enabled = !isUploadingQr,
+                onClick = { uploadAndShowQrCode() },
+                modifier = Modifier
+                  .weight(1.1f)
+                  .focusRequester(uploadQrFocusRequester),
+                testTag = "btn_upload_qr_log"
+              )
+              DiagnosticsActionBarButton(
+                text = "نسخ اللوج",
+                icon = AppIcons.Copy,
+                onClick = { copyReportToClipboard() },
+                modifier = Modifier.weight(1.1f),
+                testTag = "btn_copy_diagnostics_log"
+              )
+              DiagnosticsActionBarButton(
+                text = "مشاركة ملف",
+                icon = AppIcons.Download,
+                borderColor = AppColors.Accent,
+                contentColor = AppColors.Accent,
+                onClick = { shareLogFileForTv() },
+                modifier = Modifier.weight(1.1f),
+                testTag = "btn_share_log_file"
+              )
+              DiagnosticsActionBarButton(
+                text = "مسح",
+                icon = AppIcons.Trash,
+                borderColor = AppColors.Danger,
+                contentColor = AppColors.Danger,
+                onClick = {
+                  AppDiagnosticsLogger.clear()
+                  SafeToast.show(context, "تم مسح سجل الأحداث")
+                },
+                modifier = Modifier.weight(0.8f),
+                testTag = "btn_clear_diagnostics_log"
+              )
             }
-
-            AppCardContainer(
-              borderColor = AppColors.Accent,
-              modifier = Modifier.testTag("qr_upload_result_card")
+          } else {
+            Column(
+              modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 8.dp)
+                .focusGroup(),
+              verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
               Row(
-                modifier = Modifier
-                  .fillMaxWidth()
-                  .padding(10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
               ) {
-                Box(
+                DiagnosticsActionBarButton(
+                  text = if (isUploadingQr) "جاري الرفع..." else "رفع QR",
+                  icon = AppIcons.Globe,
+                  isPrimary = true,
+                  enabled = !isUploadingQr,
+                  onClick = { uploadAndShowQrCode() },
                   modifier = Modifier
-                    .size(120.dp)
-                    .clip(AppRadius.ButtonShape)
-                    .background(Color.White)
-                    .padding(6.dp),
-                  contentAlignment = Alignment.Center
-                ) {
-                  val bmp = qrImageBitmap
-                  if (bmp != null) {
-                    Image(
-                      bitmap = bmp,
-                      contentDescription = "QR Code للرابط $shortUrl",
-                      contentScale = ContentScale.Fit,
-                      modifier = Modifier.size(108.dp)
-                    )
-                  } else {
-                    CircularProgressIndicator(
-                      color = AppColors.OnAccent,
-                      strokeWidth = 2.dp,
-                      modifier = Modifier.size(26.dp)
-                    )
-                  }
-                }
-
-                Column(
+                    .weight(1f)
+                    .focusRequester(uploadQrFocusRequester),
+                  testTag = "btn_upload_qr_log"
+                )
+                DiagnosticsActionBarButton(
+                  text = "نسخ اللوج",
+                  icon = AppIcons.Copy,
+                  onClick = { copyReportToClipboard() },
                   modifier = Modifier.weight(1f),
-                  verticalArrangement = Arrangement.spacedBy(6.dp)
+                  testTag = "btn_copy_diagnostics_log"
+                )
+              }
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+              ) {
+                DiagnosticsActionBarButton(
+                  text = "مشاركة ملف",
+                  icon = AppIcons.Download,
+                  borderColor = AppColors.Accent,
+                  contentColor = AppColors.Accent,
+                  onClick = { shareLogFileForTv() },
+                  modifier = Modifier.weight(1f),
+                  testTag = "btn_share_log_file"
+                )
+                DiagnosticsActionBarButton(
+                  text = "مسح",
+                  icon = AppIcons.Trash,
+                  borderColor = AppColors.Danger,
+                  contentColor = AppColors.Danger,
+                  onClick = {
+                    AppDiagnosticsLogger.clear()
+                    SafeToast.show(context, "تم مسح سجل الأحداث")
+                  },
+                  modifier = Modifier.weight(0.75f),
+                  testTag = "btn_clear_diagnostics_log"
+                )
+              }
+            }
+          }
+        }
+        HorizontalDivider(color = AppColors.Border, thickness = 1.dp)
+
+        // Single vertically scrollable D-Pad container (automatic bringIntoView on TV focus)
+        LazyColumn(
+          state = mainListState,
+          modifier = Modifier
+            .weight(1f)
+            .fillMaxWidth()
+            .focusGroup(),
+          contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+          verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+          // 1. QR Upload Result or Error Card right under the pinned bar
+          val shortUrl = uploadedPasteUrl
+          if (!shortUrl.isNullOrBlank()) {
+            item(key = "qr_upload_result") {
+              val qrImageBitmap by produceState<ImageBitmap?>(initialValue = null, key1 = shortUrl) {
+                value = withContext(Dispatchers.Default) {
+                  generateLocalQrBitmap(shortUrl, sizePx = 360)?.asImageBitmap()
+                }
+              }
+
+              AppCardContainer(
+                borderColor = AppColors.Accent,
+                modifier = Modifier.testTag("qr_upload_result_card")
+              ) {
+                Row(
+                  modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(12.dp),
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                  Text(
-                    text = "امسح الكود بهاتفك",
-                    color = AppColors.Success,
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.Bold
-                  )
-                  Surface(
-                    color = AppColors.Background,
-                    shape = AppRadius.ButtonShape,
-                    border = BorderStroke(1.dp, AppColors.Border)
+                  Box(
+                    modifier = Modifier
+                      .size(120.dp)
+                      .clip(AppRadius.ButtonShape)
+                      .background(Color.White)
+                      .padding(6.dp),
+                    contentAlignment = Alignment.Center
                   ) {
-                    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
-                      Text(
-                        text = shortUrl,
-                        color = AppColors.Accent,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Bold,
-                        fontFamily = FontFamily.Monospace,
-                        textAlign = TextAlign.Center,
-                        modifier = Modifier
-                          .fillMaxWidth()
-                          .padding(horizontal = 8.dp, vertical = 6.dp)
+                    val bmp = qrImageBitmap
+                    if (bmp != null) {
+                      Image(
+                        bitmap = bmp,
+                        contentDescription = "QR Code للرابط $shortUrl",
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier.size(108.dp)
+                      )
+                    } else {
+                      CircularProgressIndicator(
+                        color = AppColors.OnAccent,
+                        strokeWidth = 2.dp,
+                        modifier = Modifier.size(26.dp)
                       )
                     }
                   }
-                  Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    AppOutlineButton(
-                      text = "نسخ",
-                      borderColor = AppColors.Accent,
-                      contentColor = AppColors.Accent,
-                      onClick = {
-                        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                        clipboard?.setPrimaryClip(ClipData.newPlainText("AsserTV Paste URL", shortUrl))
-                        SafeToast.show(context, "تم نسخ الرابط")
+
+                  Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                  ) {
+                    Text(
+                      text = "امسح الكود بهاتفك",
+                      color = AppColors.Success,
+                      fontSize = 14.sp,
+                      fontWeight = FontWeight.Bold
+                    )
+                    Surface(
+                      color = AppColors.Background,
+                      shape = AppRadius.ButtonShape,
+                      border = BorderStroke(1.dp, AppColors.Border)
+                    ) {
+                      CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                        Text(
+                          text = shortUrl,
+                          color = AppColors.Accent,
+                          fontSize = 13.5.sp,
+                          fontWeight = FontWeight.Bold,
+                          fontFamily = FontFamily.Monospace,
+                          textAlign = TextAlign.Center,
+                          modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 8.dp, vertical = 6.dp)
+                        )
                       }
-                    )
-                    AppOutlineButton(
-                      text = "إخفاء",
-                      onClick = { uploadedPasteUrl = null }
-                    )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                      DiagnosticsActionBarButton(
+                        text = "نسخ الرابط",
+                        icon = AppIcons.Copy,
+                        borderColor = AppColors.Accent,
+                        contentColor = AppColors.Accent,
+                        onClick = {
+                          val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                          clipboard?.setPrimaryClip(ClipData.newPlainText("AsserTV Paste URL", shortUrl))
+                          SafeToast.show(context, "تم نسخ الرابط")
+                        }
+                      )
+                      DiagnosticsActionBarButton(
+                        text = "إخفاء",
+                        onClick = { uploadedPasteUrl = null }
+                      )
+                    }
                   }
                 }
               }
             }
           } else if (!uploadQrError.isNullOrBlank()) {
-            AppCardContainer(
-              borderColor = AppColors.Danger,
-              backgroundColor = AppColors.Surface,
-              modifier = Modifier.testTag("qr_upload_error_card")
-            ) {
-              Row(
-                modifier = Modifier
-                  .fillMaxWidth()
-                  .padding(10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            item(key = "qr_upload_error") {
+              AppCardContainer(
+                borderColor = AppColors.Danger,
+                backgroundColor = AppColors.Surface,
+                modifier = Modifier.testTag("qr_upload_error_card")
               ) {
-                Icon(
-                  imageVector = AppIcons.AlertCircle,
-                  contentDescription = "فشل الرفع",
-                  tint = AppColors.Danger,
-                  modifier = Modifier.size(20.dp)
-                )
-                Column(
-                  modifier = Modifier.weight(1f),
-                  verticalArrangement = Arrangement.spacedBy(2.dp)
+                Row(
+                  modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(10.dp),
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                  Text(
-                    text = uploadQrError.orEmpty().toWesternDigits(),
-                    color = AppColors.Danger,
-                    fontSize = 12.5.sp,
-                    fontWeight = FontWeight.Bold
+                  Icon(
+                    imageVector = AppIcons.AlertCircle,
+                    contentDescription = "فشل الرفع",
+                    tint = AppColors.Danger,
+                    modifier = Modifier.size(20.dp)
                   )
-                  Text(
-                    text = "السجل الكامل متاح بالأسفل — يمكنك نسخه مباشرة.",
-                    color = AppColors.TextSecondary,
-                    fontSize = 12.sp
-                  )
-                }
-                AppOutlineButton(
-                  text = "نسخ اللوج",
-                  icon = AppIcons.Copy,
-                  borderColor = AppColors.Accent,
-                  contentColor = AppColors.Accent,
-                  onClick = { copyReportToClipboard() },
-                  testTag = "btn_copy_log_after_upload_error"
-                )
-              }
-            }
-          }
-
-          // 6. Live State Summary
-          AppCardContainer(backgroundColor = AppColors.Surface) {
-            Column(
-              modifier = Modifier.padding(10.dp),
-              verticalArrangement = Arrangement.spacedBy(3.dp)
-            ) {
-              Text(
-                text = "المشغل: ${AppDiagnosticsLogger.activePlayerMode}",
-                color = AppColors.Success,
-                fontSize = 13.sp,
-                fontWeight = FontWeight.Bold
-              )
-              Text(
-                text = "السيرفر: ${AppDiagnosticsLogger.activeServerName.ifBlank { "افتراضي" }} · الدقة: ${AppDiagnosticsLogger.actualPlayingResolution}".toWesternDigits(),
-                color = AppColors.TextPrimary,
-                fontSize = 12.5.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-              )
-              Text(
-                text = "الجودات: ${AppDiagnosticsLogger.detectedQualitiesSummary}".toWesternDigits(),
-                color = AppColors.Accent,
-                fontSize = 12.5.sp,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-              )
-              Text(
-                text = "البث: ${AppDiagnosticsLogger.extractedStreamUrl.ifBlank { "—" }}",
-                color = AppColors.TextSecondary,
-                fontSize = 12.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-              )
-              if (AppDiagnosticsLogger.lastPlayerError != "لا توجد أخطاء") {
-                Text(
-                  text = "الخطأ: ${AppDiagnosticsLogger.lastPlayerError}",
-                  color = AppColors.Danger,
-                  fontSize = 12.5.sp,
-                  fontWeight = FontWeight.Bold,
-                  maxLines = 2,
-                  overflow = TextOverflow.Ellipsis
-                )
-              }
-            }
-          }
-
-          // 7. Live Log List
-          Surface(
-            color = AppColors.Surface,
-            shape = AppRadius.CardShape,
-            border = BorderStroke(1.dp, AppColors.Border),
-            modifier = Modifier
-              .fillMaxWidth()
-              .weight(1f)
-          ) {
-            if (logs.isEmpty()) {
-              Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                AppStatusState(message = "لا توجد أحداث مسجلة بعد", icon = AppIcons.Bug)
-              }
-            } else {
-              LazyColumn(
-                contentPadding = PaddingValues(8.dp),
-                verticalArrangement = Arrangement.spacedBy(5.dp)
-              ) {
-                items(logs.reversed()) { entry ->
-                  Row(
-                    modifier = Modifier
-                      .fillMaxWidth()
-                      .clip(AppRadius.ButtonShape)
-                      .background(AppColors.SurfaceAlt)
-                      .padding(horizontal = 8.dp, vertical = 5.dp)
+                  Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
                   ) {
                     Text(
-                      text = "${entry.timestamp} [${entry.tag}] ${entry.message}".toWesternDigits(),
-                      color = if (entry.isError) AppColors.Danger else AppColors.TextPrimary,
-                      fontSize = 12.sp,
-                      fontFamily = FontFamily.Monospace
+                      text = uploadQrError.orEmpty().toWesternDigits(),
+                      color = AppColors.Danger,
+                      fontSize = 12.5.sp,
+                      fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                      text = "السجل الكامل متاح بالأسفل — يمكنك نسخه أو مشاركته مباشرة.",
+                      color = AppColors.TextSecondary,
+                      fontSize = 12.sp
                     )
                   }
+                  DiagnosticsActionBarButton(
+                    text = "نسخ اللوج",
+                    icon = AppIcons.Copy,
+                    borderColor = AppColors.Accent,
+                    contentColor = AppColors.Accent,
+                    onClick = { copyReportToClipboard() },
+                    testTag = "btn_copy_log_after_upload_error"
+                  )
+                }
+              }
+            }
+          }
+
+          // 2. Saved Fatal Crash Report Card (Exception-first + expandable full stacktrace chunks)
+          val crashText = formattedCrashText
+          if (!crashText.isNullOrBlank()) {
+            item(key = "last_crash_header") {
+              AppCardContainer(
+                borderColor = AppColors.Danger,
+                backgroundColor = AppColors.Surface,
+                modifier = Modifier.testTag("last_crash_log_card")
+              ) {
+                Column(
+                  modifier = Modifier.padding(10.dp),
+                  verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                  Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                  ) {
+                    Row(
+                      verticalAlignment = Alignment.CenterVertically,
+                      horizontalArrangement = Arrangement.spacedBy(6.dp),
+                      modifier = Modifier.weight(1f)
+                    ) {
+                      Icon(
+                        imageVector = AppIcons.AlertCircle,
+                        contentDescription = "تقرير آخر انهيار",
+                        tint = AppColors.Danger,
+                        modifier = Modifier.size(18.dp)
+                      )
+                      Text(
+                        text = "آخر انهيار محفوظ (${crashLines.size} سطر)".toWesternDigits(),
+                        color = AppColors.Danger,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                      )
+                    }
+                    Row(
+                      horizontalArrangement = Arrangement.spacedBy(6.dp),
+                      verticalAlignment = Alignment.CenterVertically
+                    ) {
+                      if (crashLines.size > 12) {
+                        DiagnosticsActionBarButton(
+                          text = if (isCrashExpanded) "طي التقرير" else "توسيع الكل",
+                          icon = if (isCrashExpanded) AppIcons.ChevronUp else AppIcons.ChevronDown,
+                          borderColor = AppColors.Accent,
+                          contentColor = AppColors.Accent,
+                          onClick = { isCrashExpanded = !isCrashExpanded },
+                          testTag = "btn_toggle_crash_expand"
+                        )
+                      }
+                      DiagnosticsActionBarButton(
+                        text = "مسح الانهيار",
+                        icon = AppIcons.Trash,
+                        borderColor = AppColors.Danger,
+                        contentColor = AppColors.Danger,
+                        onClick = {
+                          AppDiagnosticsLogger.clearLastCrashLog(context)
+                          lastCrashLog = null
+                          isCrashExpanded = false
+                          SafeToast.show(context, "تم مسح سجل الانهيار")
+                        },
+                        testTag = "btn_clear_last_crash_log"
+                      )
+                    }
+                  }
+
+                  // Highlighted primary exception summary right at the top
+                  if (!primaryCrashException.isNullOrBlank()) {
+                    Box(
+                      modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(AppRadius.ButtonShape)
+                        .background(AppColors.Danger.copy(alpha = 0.14f))
+                        .border(1.dp, AppColors.Danger.copy(alpha = 0.65f), AppRadius.ButtonShape)
+                        .padding(horizontal = 10.dp, vertical = 7.dp)
+                    ) {
+                      CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                        Text(
+                          text = primaryCrashException,
+                          color = AppColors.Danger,
+                          fontSize = 12.sp,
+                          fontWeight = FontWeight.Bold,
+                          fontFamily = FontFamily.Monospace,
+                          lineHeight = 17.sp,
+                          modifier = Modifier.fillMaxWidth()
+                        )
+                      }
+                    }
+                  }
+
+                  if (!isCrashExpanded) {
+                    FocusableMonoLogBlock(
+                      text = crashPreviewText,
+                      textColor = AppColors.TextPrimary,
+                      onClick = if (crashLines.size > 12) ({ isCrashExpanded = true }) else null,
+                      testTag = "crash_log_preview_block"
+                    )
+                  }
+                }
+              }
+            }
+
+            if (isCrashExpanded) {
+              itemsIndexed(
+                items = crashChunks,
+                key = { index, _ -> "crash_chunk_$index" }
+              ) { index, chunkText ->
+                FocusableMonoLogBlock(
+                  text = chunkText,
+                  textColor = AppColors.Danger,
+                  borderColor = AppColors.Danger.copy(alpha = 0.45f),
+                  label = if (index == 0) "التقرير الكامل (1/${crashChunks.size})" else "(${index + 1}/${crashChunks.size})",
+                  testTag = "crash_log_chunk_$index"
+                )
+              }
+            }
+          }
+
+          // 3. Persistent Breadcrumbs Card
+          if (breadcrumbLines.isNotEmpty()) {
+            item(key = "last_breadcrumbs_header") {
+              AppCardContainer(
+                borderColor = AppColors.Border,
+                backgroundColor = AppColors.Surface,
+                modifier = Modifier.testTag("last_breadcrumbs_card")
+              ) {
+                Column(
+                  modifier = Modifier.padding(10.dp),
+                  verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                  Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                  ) {
+                    Text(
+                      text = "آخر خطوات التشغيل (${breadcrumbLines.size})".toWesternDigits(),
+                      color = AppColors.Accent,
+                      fontSize = 13.5.sp,
+                      fontWeight = FontWeight.Bold
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                      if (breadcrumbLines.size > 6) {
+                        DiagnosticsActionBarButton(
+                          text = if (isBreadcrumbsExpanded) "طي" else "توسيع",
+                          icon = if (isBreadcrumbsExpanded) AppIcons.ChevronUp else AppIcons.ChevronDown,
+                          borderColor = AppColors.Accent,
+                          contentColor = AppColors.Accent,
+                          onClick = { isBreadcrumbsExpanded = !isBreadcrumbsExpanded }
+                        )
+                      }
+                      DiagnosticsActionBarButton(
+                        text = "مسح",
+                        onClick = {
+                          AppDiagnosticsLogger.clearLastBreadcrumbs(context)
+                          lastBreadcrumbs = null
+                          isBreadcrumbsExpanded = false
+                          SafeToast.show(context, "تم المسح")
+                        },
+                        testTag = "btn_clear_breadcrumbs"
+                      )
+                    }
+                  }
+                  if (!isBreadcrumbsExpanded) {
+                    FocusableMonoLogBlock(
+                      text = breadcrumbPreviewText,
+                      textColor = AppColors.TextSecondary,
+                      onClick = if (breadcrumbLines.size > 6) ({ isBreadcrumbsExpanded = true }) else null
+                    )
+                  }
+                }
+              }
+            }
+
+            if (isBreadcrumbsExpanded) {
+              itemsIndexed(
+                items = breadcrumbChunks,
+                key = { index, _ -> "breadcrumb_chunk_$index" }
+              ) { _, chunkText ->
+                FocusableMonoLogBlock(
+                  text = chunkText,
+                  textColor = AppColors.TextSecondary
+                )
+              }
+            }
+          }
+
+          // 4. Live State Summary
+          item(key = "live_state_summary") {
+            AppCardContainer(backgroundColor = AppColors.Surface) {
+              Column(
+                modifier = Modifier.padding(10.dp),
+                verticalArrangement = Arrangement.spacedBy(3.dp)
+              ) {
+                Text(
+                  text = "المشغل: ${AppDiagnosticsLogger.activePlayerMode}",
+                  color = AppColors.Success,
+                  fontSize = 13.sp,
+                  fontWeight = FontWeight.Bold
+                )
+                Text(
+                  text = "السيرفر: ${AppDiagnosticsLogger.activeServerName.ifBlank { "افتراضي" }} · الدقة: ${AppDiagnosticsLogger.actualPlayingResolution}".toWesternDigits(),
+                  color = AppColors.TextPrimary,
+                  fontSize = 12.5.sp,
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                  text = "الجودات: ${AppDiagnosticsLogger.detectedQualitiesSummary}".toWesternDigits(),
+                  color = AppColors.Accent,
+                  fontSize = 12.5.sp,
+                  fontWeight = FontWeight.SemiBold,
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                  text = "البث: ${AppDiagnosticsLogger.extractedStreamUrl.ifBlank { "—" }}",
+                  color = AppColors.TextSecondary,
+                  fontSize = 12.sp,
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis
+                )
+                if (AppDiagnosticsLogger.lastPlayerError != "لا توجد أخطاء") {
+                  Text(
+                    text = "الخطأ: ${AppDiagnosticsLogger.lastPlayerError}",
+                    color = AppColors.Danger,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                  )
+                }
+              }
+            }
+          }
+
+          // 5. Live Log Section Header & Scrollable Items
+          item(key = "live_logs_header") {
+            Text(
+              text = "أحداث التشغيل الحية (${reversedLogs.size})".toWesternDigits(),
+              color = AppColors.TextSecondary,
+              fontSize = 12.5.sp,
+              fontWeight = FontWeight.Bold,
+              modifier = Modifier.padding(top = 4.dp, bottom = 2.dp)
+            )
+          }
+
+          if (reversedLogs.isEmpty()) {
+            item(key = "live_logs_empty") {
+              AppCardContainer(backgroundColor = AppColors.Surface) {
+                Box(
+                  modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 12.dp),
+                  contentAlignment = Alignment.Center
+                ) {
+                  AppStatusState(message = "لا توجد أحداث مسجلة بعد", icon = AppIcons.Bug)
+                }
+              }
+            }
+          } else {
+            itemsIndexed(
+              items = reversedLogs,
+              key = { index, entry -> "live_log_${index}_${entry.timestamp}_${entry.tag}" }
+            ) { _, entry ->
+              val rowInteraction = remember { MutableInteractionSource() }
+              val isFocused by rowInteraction.collectIsFocusedAsState()
+              CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                Row(
+                  modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(AppRadius.ButtonShape)
+                    .background(if (isFocused) AppColors.SurfaceAlt else AppColors.Surface)
+                    .border(
+                      width = if (isFocused) 1.5.dp else 1.dp,
+                      color = if (isFocused) AppColors.AccentFocus else AppColors.Border,
+                      shape = AppRadius.ButtonShape
+                    )
+                    .focusable(interactionSource = rowInteraction)
+                    .padding(horizontal = 10.dp, vertical = 6.dp)
+                ) {
+                  Text(
+                    text = "${entry.timestamp} [${entry.tag}] ${entry.message}".toWesternDigits(),
+                    color = if (entry.isError) AppColors.Danger else AppColors.TextPrimary,
+                    fontSize = 11.5.sp,
+                    fontFamily = FontFamily.Monospace,
+                    lineHeight = 16.sp
+                  )
                 }
               }
             }
           }
         }
       }
+    }
+  }
+}
+
+@Composable
+private fun DiagnosticsActionBarButton(
+  text: String,
+  onClick: () -> Unit,
+  modifier: Modifier = Modifier,
+  icon: ImageVector? = null,
+  isPrimary: Boolean = false,
+  enabled: Boolean = true,
+  borderColor: Color = AppColors.Border,
+  contentColor: Color = AppColors.TextPrimary,
+  testTag: String? = null
+) {
+  val interactionSource = remember { MutableInteractionSource() }
+  val isFocused by interactionSource.collectIsFocusedAsState()
+
+  val bgColor = when {
+    !enabled -> AppColors.SurfaceAlt
+    isPrimary -> if (isFocused) AppColors.AccentFocus else AppColors.Accent
+    isFocused -> AppColors.SurfaceAlt
+    else -> AppColors.Background
+  }
+  val resolvedContentColor = when {
+    !enabled -> AppColors.TextSecondary
+    isPrimary -> AppColors.OnAccent
+    else -> contentColor
+  }
+  val resolvedBorderColor = when {
+    isPrimary -> if (isFocused) AppColors.TextPrimary else AppColors.Accent
+    isFocused -> AppColors.AccentFocus
+    else -> borderColor
+  }
+
+  Surface(
+    color = bgColor,
+    shape = AppRadius.ButtonShape,
+    border = BorderStroke(if (isFocused) 2.dp else 1.dp, resolvedBorderColor),
+    modifier = modifier
+      .heightIn(min = 40.dp)
+      .clip(AppRadius.ButtonShape)
+      .clickable(
+        enabled = enabled,
+        interactionSource = interactionSource,
+        indication = null,
+        onClick = onClick
+      )
+      .focusable(enabled = enabled, interactionSource = interactionSource)
+      .then(if (testTag != null) Modifier.testTag(testTag) else Modifier)
+  ) {
+    Row(
+      modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.Center
+    ) {
+      if (icon != null) {
+        Icon(
+          imageVector = icon,
+          contentDescription = null,
+          tint = resolvedContentColor,
+          modifier = Modifier.size(16.dp)
+        )
+        Spacer(modifier = Modifier.width(5.dp))
+      }
+      Text(
+        text = text.toWesternDigits(),
+        color = resolvedContentColor,
+        fontSize = 12.5.sp,
+        fontWeight = if (isPrimary) FontWeight.Bold else FontWeight.SemiBold,
+        maxLines = 1,
+        softWrap = false,
+        overflow = TextOverflow.Ellipsis
+      )
+    }
+  }
+}
+
+@Composable
+private fun FocusableMonoLogBlock(
+  text: String,
+  textColor: Color,
+  borderColor: Color = AppColors.Border,
+  label: String? = null,
+  onClick: (() -> Unit)? = null,
+  testTag: String? = null
+) {
+  val interactionSource = remember { MutableInteractionSource() }
+  val isFocused by interactionSource.collectIsFocusedAsState()
+
+  Column(
+    modifier = Modifier
+      .fillMaxWidth()
+      .clip(AppRadius.ButtonShape)
+      .background(AppColors.Background)
+      .border(
+        width = if (isFocused) 2.dp else 1.dp,
+        color = if (isFocused) AppColors.AccentFocus else borderColor,
+        shape = AppRadius.ButtonShape
+      )
+      .then(
+        if (onClick != null) {
+          Modifier.clickable(
+            interactionSource = interactionSource,
+            indication = null,
+            onClick = onClick
+          )
+        } else {
+          Modifier
+        }
+      )
+      .focusable(interactionSource = interactionSource)
+      .padding(horizontal = 10.dp, vertical = 8.dp)
+      .then(if (testTag != null) Modifier.testTag(testTag) else Modifier),
+    verticalArrangement = Arrangement.spacedBy(4.dp)
+  ) {
+    if (!label.isNullOrBlank()) {
+      Text(
+        text = label.toWesternDigits(),
+        color = AppColors.TextSecondary,
+        fontSize = 10.5.sp,
+        fontWeight = FontWeight.SemiBold
+      )
+    }
+    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+      Text(
+        text = text,
+        color = textColor,
+        fontSize = 11.5.sp,
+        fontFamily = FontFamily.Monospace,
+        lineHeight = 16.sp,
+        modifier = Modifier.fillMaxWidth()
+      )
     }
   }
 }

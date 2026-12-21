@@ -53,7 +53,9 @@ import javax.net.ssl.X509TrustManager
 data class HomeCatalogBundle(
   val trending: List<CatalogMediaItem>,
   val top10Movies: List<CatalogMediaItem>,
-  val top10TvSeries: List<CatalogMediaItem>
+  val top10TvSeries: List<CatalogMediaItem>,
+  val top10EgyptianMovies: List<CatalogMediaItem> = emptyList(),
+  val top10EgyptianTvSeries: List<CatalogMediaItem> = emptyList()
 )
 
 class SearchAndSubtitlesService {
@@ -160,6 +162,12 @@ class SearchAndSubtitlesService {
   private var cachedCatalogBundle: HomeCatalogBundle? = null
   @Volatile
   private var cachedCatalogTimestampMs: Long = 0L
+  @Volatile
+  private var cachedEgyptianMovies: List<CatalogMediaItem> = emptyList()
+  @Volatile
+  private var cachedEgyptianTvSeries: List<CatalogMediaItem> = emptyList()
+  @Volatile
+  private var cachedEgyptianTimestampMs: Long = 0L
 
   private fun normalizeHttpUrlForFetch(rawUrl: String): String {
     val trimmed = rawUrl.trim()
@@ -242,7 +250,10 @@ class SearchAndSubtitlesService {
    * - Fetches lightweight TMDB JSON endpoints first (~15KB each, fast & low-RAM on 160MB Android 9 TV).
    * - Avoids downloading 4 multi-MB IMDb HTML pages simultaneously at cold start.
    */
-  suspend fun fetchHomeCatalogBundle(forceRefresh: Boolean = false): HomeCatalogBundle = withContext(Dispatchers.IO) {
+  suspend fun fetchHomeCatalogBundle(
+    forceRefresh: Boolean = false,
+    context: Context? = null
+  ): HomeCatalogBundle = withContext(Dispatchers.IO) {
     val now = System.currentTimeMillis()
     val existing = cachedCatalogBundle
     if (!forceRefresh && existing != null && (now - cachedCatalogTimestampMs) < 30L * 60_000L && existing.trending.isNotEmpty()) {
@@ -329,16 +340,237 @@ class SearchAndSubtitlesService {
       }
     }
 
+    val (egyptianMovies, egyptianTv) = fetchEgyptianTop10Catalog(
+      forceRefresh = forceRefresh,
+      context = context
+    )
+
     val bundle = HomeCatalogBundle(
       trending = trending,
       top10Movies = topMovies,
-      top10TvSeries = topTv
+      top10TvSeries = topTv,
+      top10EgyptianMovies = egyptianMovies,
+      top10EgyptianTvSeries = egyptianTv
     )
-    if (trending.isNotEmpty() || topMovies.isNotEmpty() || topTv.isNotEmpty()) {
+    if (trending.isNotEmpty() || topMovies.isNotEmpty() || topTv.isNotEmpty() || egyptianMovies.isNotEmpty() || egyptianTv.isNotEmpty()) {
       cachedCatalogBundle = bundle
       cachedCatalogTimestampMs = System.currentTimeMillis()
     }
     bundle
+  }
+
+  /**
+   * Fetches "Top 10 Egyptian Movies & TV Series Trending Now" from TMDB with 8-hour local caching.
+   * Gracefully returns empty lists if TMDB is unreachable so Home never crashes.
+   */
+  suspend fun fetchEgyptianTop10Catalog(
+    forceRefresh: Boolean = false,
+    context: Context? = null
+  ): Pair<List<CatalogMediaItem>, List<CatalogMediaItem>> = withContext(Dispatchers.IO) {
+    val now = System.currentTimeMillis()
+    val hasFreshMemory = (now - cachedEgyptianTimestampMs) in 0L until EgyptianCatalogCache.CACHE_TTL_MS &&
+      (cachedEgyptianMovies.isNotEmpty() || cachedEgyptianTvSeries.isNotEmpty())
+    if (!forceRefresh && hasFreshMemory) {
+      return@withContext cachedEgyptianMovies to cachedEgyptianTvSeries
+    }
+
+    if (!forceRefresh && context != null) {
+      val diskFresh = EgyptianCatalogCache.loadFresh(context, now)
+      if (diskFresh != null) {
+        cachedEgyptianMovies = diskFresh.movies
+        cachedEgyptianTvSeries = diskFresh.tvSeries
+        cachedEgyptianTimestampMs = diskFresh.updatedAtMs
+        return@withContext diskFresh.movies to diskFresh.tvSeries
+      }
+    }
+
+    val (minDate, todayDate) = EgyptianCatalogCache.computeRecentDateRange(monthsBack = 24, nowMs = now)
+    val (fetchedMovies, fetchedTv) = coroutineScope {
+      val moviesDef = async(Dispatchers.IO) {
+        withTimeoutOrNull(5500L) {
+          fetchEgyptianTmdbMovies(minDate = minDate, todayDate = todayDate, limit = 10)
+        } ?: emptyList()
+      }
+      val tvDef = async(Dispatchers.IO) {
+        withTimeoutOrNull(5500L) {
+          fetchEgyptianTmdbTvSeries(minDate = minDate, todayDate = todayDate, limit = 10)
+        } ?: emptyList()
+      }
+      moviesDef.await() to tvDef.await()
+    }
+
+    if (fetchedMovies.isNotEmpty() || fetchedTv.isNotEmpty()) {
+      val resolvedMovies = fetchedMovies.take(10).mapIndexed { idx, item -> item.copy(rank = idx + 1) }
+      val resolvedTv = fetchedTv.take(10).mapIndexed { idx, item -> item.copy(rank = idx + 1) }
+      cachedEgyptianMovies = resolvedMovies
+      cachedEgyptianTvSeries = resolvedTv
+      cachedEgyptianTimestampMs = System.currentTimeMillis()
+      if (context != null) {
+        EgyptianCatalogCache.save(context, resolvedMovies, resolvedTv, cachedEgyptianTimestampMs)
+      }
+      AppDiagnosticsLogger.log(
+        "Catalog",
+        "[EGYPTIAN_TOP10] loaded movies=${resolvedMovies.size} tv=${resolvedTv.size} range=$minDate..$todayDate"
+      )
+      return@withContext resolvedMovies to resolvedTv
+    }
+
+    // Graceful offline fallback: serve any stale cached Egyptian lists rather than crashing
+    val staleDisk = context?.let { EgyptianCatalogCache.loadAny(it) }
+    val fallbackMovies = cachedEgyptianMovies.ifEmpty { staleDisk?.movies.orEmpty() }
+    val fallbackTv = cachedEgyptianTvSeries.ifEmpty { staleDisk?.tvSeries.orEmpty() }
+    fallbackMovies to fallbackTv
+  }
+
+  private fun fetchEgyptianTmdbMovies(
+    minDate: String,
+    todayDate: String,
+    limit: Int
+  ): List<CatalogMediaItem> {
+    val url = "https://api.themoviedb.org/3/discover/movie" +
+      "?api_key=$tmdbKey" +
+      "&with_origin_country=EG" +
+      "&language=ar-EG" +
+      "&sort_by=popularity.desc" +
+      "&include_adult=false" +
+      "&primary_release_date.gte=$minDate" +
+      "&primary_release_date.lte=$todayDate" +
+      "&page=1"
+    return fetchEgyptianTmdbDiscoverList(url, mediaType = "movie", limit = limit)
+  }
+
+  private fun fetchEgyptianTmdbTvSeries(
+    minDate: String,
+    todayDate: String,
+    limit: Int
+  ): List<CatalogMediaItem> {
+    val firstAirUrl = "https://api.themoviedb.org/3/discover/tv" +
+      "?api_key=$tmdbKey" +
+      "&with_origin_country=EG" +
+      "&language=ar-EG" +
+      "&sort_by=popularity.desc" +
+      "&include_adult=false" +
+      "&first_air_date.gte=$minDate" +
+      "&first_air_date.lte=$todayDate" +
+      "&page=1"
+    val results = fetchEgyptianTmdbDiscoverList(firstAirUrl, mediaType = "tv", limit = limit).toMutableList()
+    if (results.size < limit) {
+      val seenIds = results.map { it.tmdbId }.toHashSet()
+      val recentAirUrl = "https://api.themoviedb.org/3/discover/tv" +
+        "?api_key=$tmdbKey" +
+        "&with_origin_country=EG" +
+        "&language=ar-EG" +
+        "&sort_by=popularity.desc" +
+        "&include_adult=false" +
+        "&air_date.gte=$minDate" +
+        "&air_date.lte=$todayDate" +
+        "&page=1"
+      fetchEgyptianTmdbDiscoverList(recentAirUrl, mediaType = "tv", limit = limit).forEach { extra ->
+        if (results.size < limit && seenIds.add(extra.tmdbId)) {
+          results.add(extra.copy(rank = results.size + 1))
+        }
+      }
+    }
+    return results.take(limit)
+  }
+
+  private fun fetchEgyptianTmdbDiscoverList(
+    apiUrl: String,
+    mediaType: String,
+    limit: Int
+  ): List<CatalogMediaItem> {
+    val out = mutableListOf<CatalogMediaItem>()
+    val seenIds = HashSet<Int>()
+    try {
+      val request = Request.Builder().url(apiUrl).header("User-Agent", desktopUserAgent).build()
+      fastManifestClient.newCall(request).execute().use { response ->
+        if (!response.isSuccessful) return emptyList()
+        val body = response.body?.string().orEmpty()
+        if (body.isBlank()) return emptyList()
+        val results = JSONObject(body).optJSONArray("results") ?: return emptyList()
+        for (i in 0 until results.length()) {
+          if (out.size >= limit) break
+          val obj = results.optJSONObject(i) ?: continue
+          val parsed = parseEgyptianTmdbCatalogItem(obj, mediaType, rank = out.size + 1) ?: continue
+          if (seenIds.add(parsed.tmdbId)) {
+            out.add(parsed)
+          }
+        }
+      }
+    } catch (_: Throwable) {
+      // Gracefully skip if TMDB is temporarily unreachable
+    }
+    return out
+  }
+
+  private fun parseEgyptianTmdbCatalogItem(
+    item: JSONObject,
+    mediaType: String,
+    rank: Int
+  ): CatalogMediaItem? {
+    val tmdbId = item.optInt("id", 0)
+    if (tmdbId <= 0) return null
+
+    val localizedTitle = if (mediaType == "movie") {
+      item.optString("title", "").trim()
+    } else {
+      item.optString("name", "").trim()
+    }
+    val originalTitle = if (mediaType == "movie") {
+      item.optString("original_title", "").trim()
+    } else {
+      item.optString("original_name", "").trim()
+    }
+    val displayTitle = localizedTitle.ifBlank { originalTitle }
+    if (displayTitle.isBlank()) return null
+
+    val posterPath = item.optString("poster_path", "").trim()
+    if (posterPath.isBlank() || posterPath == "null") return null
+    val backdropPath = item.optString("backdrop_path", "").trim()
+    // Compact w342 poster sizing for low-RAM Android TV
+    val posterUrl = "https://image.tmdb.org/t/p/w342$posterPath"
+    val backdropUrl = if (backdropPath.isNotBlank() && backdropPath != "null") {
+      "https://image.tmdb.org/t/p/w500$backdropPath"
+    } else {
+      posterUrl
+    }
+
+    val releaseDate = item.optString("release_date", item.optString("first_air_date", "")).trim()
+    val year = if (releaseDate.length >= 4) releaseDate.substring(0, 4) else ""
+    val vote = item.optDouble("vote_average", 0.0)
+    val rating = if (vote > 0.0) String.format(java.util.Locale.US, "%.1f", vote) else ""
+    val overview = item.optString("overview", "").trim()
+
+    val genreIds = item.optJSONArray("genre_ids")
+    val genres = mutableListOf<String>()
+    if (genreIds != null) {
+      for (g in 0 until minOf(genreIds.length(), 2)) {
+        val gName = genreMap[genreIds.optInt(g)]
+        if (gName != null) genres.add(gName)
+      }
+    }
+    val genreStr = if (genres.isNotEmpty()) {
+      genres.joinToString(" • ")
+    } else if (mediaType == "movie") {
+      "فيلم مصري"
+    } else {
+      "مسلسل مصري"
+    }
+
+    return CatalogMediaItem(
+      id = "eg_${mediaType}_$tmdbId",
+      title = displayTitle,
+      searchTitle = displayTitle,
+      posterUrl = posterUrl,
+      backdropUrl = backdropUrl,
+      rating = rating,
+      year = year,
+      genre = genreStr,
+      overview = overview,
+      mediaType = mediaType,
+      rank = rank,
+      tmdbId = tmdbId
+    )
   }
 
   private fun fetchTmdbList(apiUrl: String, mediaType: String, limit: Int): List<CatalogMediaItem> {
@@ -544,7 +776,8 @@ class SearchAndSubtitlesService {
       genre = genreStr,
       overview = overview,
       mediaType = mediaType,
-      rank = rank
+      rank = rank,
+      tmdbId = id
     )
   }
 
@@ -771,6 +1004,9 @@ class SearchAndSubtitlesService {
     mediaType: String? = null,
     targetSeason: Int = 0,
     targetEpisode: Int = 0,
+    targetYear: String = "",
+    targetTmdbId: Int = 0,
+    preferArabicPortals: Boolean = false,
     onPortalCompleted: suspend (StreamingPortal, List<SearchResultItem>) -> Unit
   ): Map<StreamingPortal, List<SearchResultItem>> = coroutineScope {
     val cleanQuery = query.trim()
@@ -778,18 +1014,29 @@ class SearchAndSubtitlesService {
       return@coroutineScope emptyMap()
     }
     val normalizedMediaType = mediaType?.trim()?.lowercase()?.ifBlank { null }
-    val activePortals = resolveSearchPortals(normalizedMediaType)
+    val activePortals = resolveSearchPortals(normalizedMediaType, preferArabicPortals = preferArabicPortals)
+    if (preferArabicPortals || targetTmdbId > 0 || targetYear.isNotBlank()) {
+      AppDiagnosticsLogger.log(
+        "Search",
+        "[ARABIC_PORTAL_ROUTE] query='$cleanQuery' mediaType=${normalizedMediaType ?: "all"} year=${targetYear.ifBlank { "-" }} tmdbId=$targetTmdbId portals=${activePortals.joinToString(",") { it.id }}"
+      )
+    }
     val resultStore = java.util.concurrent.ConcurrentHashMap<StreamingPortal, List<SearchResultItem>>()
 
     val jobs = activePortals.map { portal ->
       launch(Dispatchers.IO) {
-        val items = searchSinglePortal(
+        val rawItems = searchSinglePortal(
           portal = portal,
           query = cleanQuery,
           mediaType = normalizedMediaType,
           targetSeason = targetSeason,
           targetEpisode = targetEpisode
         )
+        val items = if (targetYear.isNotBlank()) {
+          EgyptianCatalogCache.boostResultsByYear(rawItems, targetYear)
+        } else {
+          rawItems
+        }
         resultStore[portal] = items
         onPortalCompleted(portal, items)
       }
@@ -6127,7 +6374,16 @@ class SearchAndSubtitlesService {
     @Volatile
     var lastAkwamSearchFetchFailed: Boolean = false
 
-    fun resolveSearchPortals(mediaType: String? = null): List<StreamingPortal> {
+    fun resolveSearchPortals(
+      mediaType: String? = null,
+      preferArabicPortals: Boolean = false
+    ): List<StreamingPortal> {
+      if (preferArabicPortals) {
+        return listOf(
+          StreamingPortal.TOP_CINEMA,
+          StreamingPortal.AKWAM
+        )
+      }
       return when (mediaType?.trim()?.lowercase()) {
         "movie" -> listOf(
           StreamingPortal.TOP_CINEMA,

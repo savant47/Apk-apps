@@ -233,6 +233,8 @@ object AppDiagnosticsLogger {
       sb.appendLine("App Version: v${BuildConfig.VERSION_NAME} (code ${BuildConfig.VERSION_CODE})")
       sb.appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL} (Android ${Build.VERSION.RELEASE}, SDK ${Build.VERSION.SDK_INT})")
       sb.appendLine("Thread: $threadName")
+      sb.appendLine("Exception: ${throwable.javaClass.name}: ${throwable.message ?: "No message"}")
+      sb.appendLine("-----------------------------------------")
       sb.appendLine("Last Active Portal: ${activePortalName.ifBlank { "N/A" }}")
       sb.appendLine("Last Watch URL: ${maskSensitiveLogData(activeWatchUrl.ifBlank { "N/A" })}")
       sb.appendLine("Last WebView URL: ${maskSensitiveLogData(currentWebViewUrl.ifBlank { "N/A" })}")
@@ -240,8 +242,7 @@ object AppDiagnosticsLogger {
       sb.appendLine("Active Player Mode: $activePlayerMode")
       sb.appendLine("Last Direct Stream: ${maskSensitiveLogData(extractedStreamUrl.ifBlank { "NONE" })}")
       sb.appendLine("-----------------------------------------")
-      sb.appendLine("Exception: ${throwable.javaClass.name}: ${throwable.message}")
-      sb.appendLine(stackTrace)
+      sb.appendLine(stackTrace.trimEnd())
       val recentEvents = _logsFlow.value.takeLast(15)
       if (recentEvents.isNotEmpty()) {
         sb.appendLine("-----------------------------------------")
@@ -264,6 +265,47 @@ object AppDiagnosticsLogger {
     } catch (_: Throwable) {
       // Never throw inside UncaughtExceptionHandler
     }
+  }
+
+  /**
+   * Extracts the primary exception class & message line from a saved crash report
+   * (supporting both new exception-first format and older saved reports).
+   */
+  fun extractPrimaryCrashException(rawCrash: String): String? {
+    if (rawCrash.isBlank()) return null
+    val lines = rawCrash.lines()
+    lines.firstOrNull { it.trimStart().startsWith("Exception:") }?.trim()?.let {
+      return it
+    }
+    lines.firstOrNull {
+      val trimmed = it.trim()
+      trimmed.contains("Exception") || trimmed.contains("Error:") || trimmed.startsWith("Caused by:")
+    }?.trim()?.let { return it }
+    return null
+  }
+
+  /**
+   * Ensures `Exception: <ClassName>: <message>` is always positioned immediately after
+   * `Thread: ...` (before long portal/URL/stream metadata), even for legacy crash files.
+   */
+  fun formatCrashLogWithExceptionFirst(rawCrash: String): String {
+    if (rawCrash.isBlank()) return rawCrash
+    val lines = rawCrash.lines()
+    val threadIdx = lines.indexOfFirst { it.trimStart().startsWith("Thread:") }
+    val exceptionIdx = lines.indexOfFirst { it.trimStart().startsWith("Exception:") }
+    if (threadIdx < 0 || exceptionIdx < 0 || exceptionIdx == threadIdx + 1) {
+      return rawCrash
+    }
+    val exceptionLine = lines[exceptionIdx]
+    val reordered = mutableListOf<String>()
+    lines.forEachIndexed { index, line ->
+      if (index == exceptionIdx) return@forEachIndexed
+      reordered.add(line)
+      if (index == threadIdx) {
+        reordered.add(exceptionLine)
+      }
+    }
+    return reordered.joinToString("\n")
   }
 
   fun loadLastCrashLog(context: Context): String? {

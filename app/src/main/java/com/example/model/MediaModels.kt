@@ -24,7 +24,8 @@ data class CatalogMediaItem(
   val genre: String = "Drama • Action",
   val overview: String = "",
   val mediaType: String = "tv", // "movie" or "tv"
-  val rank: Int? = null
+  val rank: Int? = null,
+  val tmdbId: Int = 0
 )
 
 data class VideoQualityOption(
