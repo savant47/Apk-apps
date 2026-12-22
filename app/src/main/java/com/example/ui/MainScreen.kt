@@ -1194,7 +1194,6 @@ fun MainScreen(
   var rendererCrashCount by remember { mutableIntStateOf(0) }
   var detectedVideoUrl by remember { mutableStateOf<String?>(null) }
   var detectedVideoHeaders by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
-  var capturedEmbedSubtitles by remember { mutableStateOf<List<com.example.data.ExtractedSubtitleTrack>>(emptyList()) }
   var turboCaptureStartMs by remember { mutableLongStateOf(0L) }
   var activeTvWebViewClientRef by remember { mutableStateOf<TvWebViewClient?>(null) }
   var playNativeVideoUrl by remember { mutableStateOf<String?>(null) }
@@ -1227,29 +1226,14 @@ fun MainScreen(
   val webViewVisiblePlaybackRef = remember { AtomicBoolean(false) }
   val webViewActiveUrlRef = remember { AtomicReference("") }
   val webViewHasPlayableVideoRef = remember { AtomicBoolean(false) }
-  fun isVisiblePlaybackEmbedUrl(url: String): Boolean {
-    val l = url.trim().lowercase()
-    if (l.isBlank()) return false
-    return l.contains("bingeapi.") ||
-      l.contains("watchseries") ||
-      l.contains("vidfast.") ||
-      l.contains("vidlink.") ||
-      l.contains("flixer.") ||
-      l.contains("autoembed.") ||
-      l.contains("2embed.") ||
-      l.contains("multiembed.") ||
-      l.contains("superembed.") ||
-      l.contains("videasy.") ||
-      l.contains("vidsrc.") ||
-      l.contains("vidrock.") ||
-      l.contains("smashystream.") ||
-      l.contains("mapple.")
-  }
   SideEffect {
     webViewPageModeRef.set(isWebPageMode)
     webViewGeneralBrowserRef.set(isGeneralBrowserSession)
     webViewVisiblePlaybackRef.set(
-      isWebPageMode || !preferNativePlayer || isVisiblePlaybackEmbedUrl(currentUrl) || webPlayableVideoDetected
+      isWebPageMode ||
+        !preferNativePlayer ||
+        com.example.tv.TurboStrippedWebViewHelper.isVisiblePlaybackEmbedUrl(currentUrl) ||
+        webPlayableVideoDetected
     )
     webViewActiveUrlRef.set(currentUrl)
     webViewHasPlayableVideoRef.set(webPlayableVideoDetected)
@@ -1409,90 +1393,51 @@ fun MainScreen(
       }
       val resolvedSub = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
         try {
-          val effectiveQuery = if (!info.isSeries && info.year.isNotBlank()) {
-            "$subQuery ${info.year}"
-          } else {
-            subQuery
-          }
-          var results = searchService.searchAllSubtitles(
-            query = effectiveQuery,
+          val results = searchService.searchAllSubtitles(
+            query = subQuery,
             languageCode = "ar",
             sourceFilter = com.example.model.SubtitleSourceFilter.ALL,
-            explicitSeason = if (info.isSeries) info.seasonNumber else null,
-            explicitEpisode = if (info.isSeries) info.episodeNumber else null
+            explicitSeason = info.seasonNumber,
+            explicitEpisode = info.episodeNumber
           )
-          if (results.isEmpty() && effectiveQuery != subQuery) {
-            results = searchService.searchAllSubtitles(
-              query = subQuery,
-              languageCode = "ar",
-              sourceFilter = com.example.model.SubtitleSourceFilter.ALL,
-              explicitSeason = if (info.isSeries) info.seasonNumber else null,
-              explicitEpisode = if (info.isSeries) info.episodeNumber else null
-            )
-          }
           val normCleanTitle = info.cleanTitle.lowercase()
             .replace(Regex("[^a-z0-9\\u0621-\\u064A]+"), " ")
             .trim()
-          val titleTokens = normCleanTitle.split(Regex("\\s+")).filter { it.isNotBlank() }
+          val titleTokens = normCleanTitle.split(Regex("\\s+")).filter { it.length >= 2 }
           val seTagRegex = Regex("\\bS0*([0-9]{1,2})\\s*E0*([0-9]{1,3})\\b", RegexOption.IGNORE_CASE)
           val xTagRegex = Regex("\\b0*([0-9]{1,2})x0*([0-9]{1,3})\\b", RegexOption.IGNORE_CASE)
           val epOnlyRegex = Regex("\\bE0*([0-9]{1,3})\\b", RegexOption.IGNORE_CASE)
-          val movieSeriesMarkerRegex = Regex("\\b(?:season|episode)\\s*0*[0-9]{1,3}\\b", RegexOption.IGNORE_CASE)
 
-          val matchingCandidates = results.filter { sub ->
+          val firstSub = results.firstOrNull { sub ->
             val hasValidPayload = sub.downloadUrl.startsWith("http", ignoreCase = true) || sub.rawVttDataUri.isNotBlank()
-            if (!hasValidPayload) return@filter false
-            if (sub.source.contains("مدمج", ignoreCase = true)) return@filter true
+            if (!hasValidPayload) return@firstOrNull false
+            if (sub.source.contains("مدمج", ignoreCase = true)) return@firstOrNull true
 
             val normRelease = sub.releaseName.lowercase()
               .replace(Regex("[^a-z0-9\\u0621-\\u064A]+"), " ")
               .trim()
-            val matchesTitle = titleTokens.isNotEmpty() && titleTokens.all { token ->
-              if (token.length == 1 && token[0].isDigit()) {
-                Regex("(^|\\s)$token(\\s|$)").containsMatchIn(normRelease)
-              } else {
-                normRelease.contains(token)
-              }
-            }
-            if (!matchesTitle) return@filter false
-
-            val sePairs = (seTagRegex.findAll(sub.releaseName) + xTagRegex.findAll(sub.releaseName)).mapNotNull { m ->
-              val s = m.groupValues[1].toIntOrNull()
-              val e = m.groupValues[2].toIntOrNull()
-              if (s != null && e != null) s to e else null
-            }.toList()
-            val epOnlyMatches = epOnlyRegex.findAll(sub.releaseName).mapNotNull { it.groupValues[1].toIntOrNull() }.toList()
+            val matchesTitle = titleTokens.isNotEmpty() && titleTokens.all { token -> normRelease.contains(token) }
+            if (!matchesTitle) return@firstOrNull false
 
             if (info.isSeries && info.episodeNumber != null && info.episodeNumber > 0) {
               val targetS = (info.seasonNumber ?: 1).coerceAtLeast(1)
               val targetE = info.episodeNumber
+              val sePairs = (seTagRegex.findAll(sub.releaseName) + xTagRegex.findAll(sub.releaseName)).mapNotNull { m ->
+                val s = m.groupValues[1].toIntOrNull()
+                val e = m.groupValues[2].toIntOrNull()
+                if (s != null && e != null) s to e else null
+              }.toList()
+              val epOnlyMatches = epOnlyRegex.findAll(sub.releaseName).mapNotNull { it.groupValues[1].toIntOrNull() }.toList()
               when {
                 sePairs.isNotEmpty() -> sePairs.any { (s, e) -> s == targetS && e == targetE }
                 epOnlyMatches.isNotEmpty() -> epOnlyMatches.contains(targetE)
-                else -> true
+                else -> true // No conflicting episode tag present
               }
             } else {
-              // Movie guard: reject TV episode subtitles (e.g. S04E01, 1x02, Season 1, Episode 3)
-              sePairs.isEmpty() &&
-                epOnlyMatches.isEmpty() &&
-                !movieSeriesMarkerRegex.containsMatchIn(sub.releaseName)
+              true
             }
-          }.take(5)
-
-          var validParsed: SubtitleItem? = null
-          for (candidate in matchingCandidates) {
-            val parsed = searchService.resolveAndParseSubtitleItem(context, candidate)
-            if (parsed.parsedCues.isNotEmpty()) {
-              validParsed = parsed
-              break
-            } else {
-              AppDiagnosticsLogger.log(
-                "AutoSubWS",
-                "[AUTO_SUB_WS] skipped_zero_cues='${candidate.releaseName}'"
-              )
-            }
-          }
-          validParsed
+          } ?: return@withContext null
+          searchService.resolveAndParseSubtitleItem(context, firstSub)
         } catch (_: Throwable) {
           null
         }
@@ -1502,7 +1447,7 @@ fun MainScreen(
       val currentCheckEp = (standardizedMediaInfo.episodeNumber ?: seriesStructure.currentEpisodeNumber).coerceAtLeast(0)
       val currentCheckKey = "${activePortal.id}|$currentCheckUrl|S${currentCheckSeason}E$currentCheckEp"
       if (resolvedSub != null &&
-        resolvedSub.parsedCues.isNotEmpty() &&
+        (resolvedSub.parsedCues.isNotEmpty() || resolvedSub.localFileUri.isNotBlank()) &&
         currentCheckKey == episodeSubKey &&
         episodeSubKey != manualSubtitleEpisodeKey
       ) {
@@ -2213,7 +2158,6 @@ fun MainScreen(
     playNativeVideoUrl = null
     detectedVideoUrl = null
     detectedVideoHeaders = emptyMap()
-    capturedEmbedSubtitles = emptyList()
     detectedVideoQualities = emptyList()
     activeWatchPageUrl = ""
     activeEmbedRefererUrl = ""
@@ -2844,21 +2788,21 @@ fun MainScreen(
     }
 
     if (!isGeneralBrowserSession && preferNativePlayer && !userManuallyDismissedNativePlayer) {
-      isWebPageMode = false
-      webViewPageModeRef.set(false)
-      showEmbedNoVideoBar = false
+      val modeTag = if (webViewVisiblePlaybackRef.get()) "visible" else "hidden"
       val blockedCount = activeTvWebViewClientRef?.getAndResetBlockedCount() ?: 0
       val captureElapsedMs = if (turboCaptureStartMs > 0L) {
         (android.os.SystemClock.elapsedRealtime() - turboCaptureStartMs).coerceAtLeast(0L)
       } else 0L
-      val capturedHost = com.example.data.HostHeaderProfileCache.extractHost(resolvedUrl).ifBlank { "unknown" }
+      val host = com.example.tv.TurboStrippedWebViewHelper.extractHostForLog(resolvedUrl)
       AppDiagnosticsLogger.log(
         "TurboWebView",
-        "[TURBO_WEBVIEW_CAPTURED] host=$capturedHost blockedRequests=$blockedCount timeMs=$captureElapsedMs source=$sourceTag"
+        "[TURBO_WEBVIEW_CAPTURED] mode=$modeTag host=$host blockedRequests=$blockedCount timeMs=$captureElapsedMs"
       )
+      isWebPageMode = false
+      webViewPageModeRef.set(false)
+      showEmbedNoVideoBar = false
       AppDiagnosticsLogger.recordBreadcrumb(context, "STREAM_CAPTURED", "$sourceTag -> ExoPlayer")
       val captureGen = episodeRecoveryGeneration
-      // Synchronously destroy WebView and yield 200ms BEFORE initializing ExoPlayer (1GB RAM critical)
       hardDestroyWebView("Direct stream captured via $sourceTag")
       scope.launch {
         kotlinx.coroutines.delay(200L)
@@ -2893,15 +2837,13 @@ fun MainScreen(
 
     val isVisiblePlayback = webViewPageModeRef.get() ||
       !preferNativePlayer ||
-      isVisiblePlaybackEmbedUrl(cleanTargetUrl) ||
+      com.example.tv.TurboStrippedWebViewHelper.isVisiblePlaybackEmbedUrl(cleanTargetUrl) ||
       webPlayableVideoDetected
     webViewVisiblePlaybackRef.set(isVisiblePlayback)
-    val isTurboCapture = !isGeneralBrowser && !isVisiblePlayback
-    if (isTurboCapture) {
-      turboCaptureStartMs = android.os.SystemClock.elapsedRealtime()
-      activeTvWebViewClientRef?.resetCaptureMetrics()
-    }
-    com.example.tv.TurboStrippedWebViewHelper.applyTurboCaptureSettings(wv, isTurboCapture)
+    val isHiddenCapture = !isGeneralBrowser && !isVisiblePlayback
+    turboCaptureStartMs = android.os.SystemClock.elapsedRealtime()
+    activeTvWebViewClientRef?.resetCaptureMetrics()
+    com.example.tv.TurboStrippedWebViewHelper.applyModeSettings(wv, isHiddenCaptureMode = isHiddenCapture)
     wv.settings.userAgentString = resolveWebViewUserAgent(cleanTargetUrl, displayMode, isGeneralBrowser)
 
     if (isGeneralBrowser) {
@@ -3966,7 +3908,6 @@ fun MainScreen(
     webViewStatusBannerMessage = null
     detectedVideoUrl = null
     detectedVideoHeaders = emptyMap()
-    capturedEmbedSubtitles = emptyList()
     detectedVideoQualities = emptyList()
     playNativeVideoUrl = null
     AppDiagnosticsLogger.extractedStreamUrl = ""
@@ -4698,9 +4639,6 @@ fun MainScreen(
         AppDiagnosticsLogger.activeServerName = activeServerName
         activeEmbedRefererUrl = streamReferer
         detectedVideoUrl = chosenDirectUrl
-        if (scraped.extractedSubtitles.isNotEmpty()) {
-          capturedEmbedSubtitles = scraped.extractedSubtitles
-        }
         detectedVideoHeaders = buildSourceBoundHeaders(
           refererUrl = streamReferer,
           userAgent = desktopChromeUa,
@@ -4816,9 +4754,6 @@ fun MainScreen(
                 }
               }
               detectedVideoUrl = chosenDirect
-              if (resolution.extractedSubtitles.isNotEmpty()) {
-                capturedEmbedSubtitles = resolution.extractedSubtitles
-              }
               detectedVideoHeaders = buildSourceBoundHeaders(
                 refererUrl = activeEmbedRefererUrl,
                 userAgent = desktopChromeUa,
@@ -5463,10 +5398,11 @@ fun MainScreen(
     }
     isWebPageMode = true
     webViewPageModeRef.set(true)
-    isWebPlayerControlsVisible = true
+    webViewVisiblePlaybackRef.set(true)
     webViewRef?.let {
-      com.example.tv.TurboStrippedWebViewHelper.applyTurboCaptureSettings(it, isTurboCaptureMode = false)
+      com.example.tv.TurboStrippedWebViewHelper.applyModeSettings(it, isHiddenCaptureMode = false)
     }
+    isWebPlayerControlsVisible = true
     AppDiagnosticsLogger.log(
       "PageMode",
       "[PAGE_MODE] server=$srvLabel url=$currentUrl reason=$reason"
@@ -5554,9 +5490,6 @@ fun MainScreen(
           }
         }
         detectedVideoUrl = chosenUrl
-        if (resolution.extractedSubtitles.isNotEmpty()) {
-          capturedEmbedSubtitles = resolution.extractedSubtitles
-        }
         detectedVideoHeaders = buildSourceBoundHeaders(
           refererUrl = activeEmbedRefererUrl,
           userAgent = desktopChromeUa,
@@ -5834,17 +5767,15 @@ fun MainScreen(
 
                 userAgentString = resolveWebViewUserAgent(currentUrl, displayMode, isGeneralBrowserSession)
               }
-              val isInitialTurboCapture = !webViewGeneralBrowserRef.get() &&
+              val isInitialHiddenCapture = !webViewGeneralBrowserRef.get() &&
                 !webViewPageModeRef.get() &&
                 !webViewVisiblePlaybackRef.get() &&
-                !isVisiblePlaybackEmbedUrl(currentUrl)
-              com.example.tv.TurboStrippedWebViewHelper.applyTurboCaptureSettings(
+                !com.example.tv.TurboStrippedWebViewHelper.isVisiblePlaybackEmbedUrl(currentUrl)
+              turboCaptureStartMs = android.os.SystemClock.elapsedRealtime()
+              com.example.tv.TurboStrippedWebViewHelper.applyModeSettings(
                 this,
-                isTurboCaptureMode = isInitialTurboCapture
+                isHiddenCaptureMode = isInitialHiddenCapture
               )
-              if (isInitialTurboCapture) {
-                turboCaptureStartMs = android.os.SystemClock.elapsedRealtime()
-              }
 
               addJavascriptInterface(
                 TvPlayerBridge(
@@ -5958,7 +5889,7 @@ fun MainScreen(
                 isAdBlockEnabled = { repository.isAdBlockEnabled() },
                 isStrictIframeSandboxEnabled = { repository.isStrictIframeSandboxEnabled() },
                 isGeneralBrowserMode = { webViewGeneralBrowserRef.get() },
-                isTurboCaptureMode = {
+                isHiddenCaptureMode = {
                   !webViewGeneralBrowserRef.get() &&
                     !webViewPageModeRef.get() &&
                     !webViewVisiblePlaybackRef.get()
@@ -6125,13 +6056,6 @@ fun MainScreen(
                     )
                   }
                 },
-                onSubtitleDetectedCallback = { subTrack ->
-                  post {
-                    if (capturedEmbedSubtitles.none { it.url.equals(subTrack.url, ignoreCase = true) }) {
-                      capturedEmbedSubtitles = capturedEmbedSubtitles + subTrack
-                    }
-                  }
-                },
                 onServerLoadIssueCallback = { failedUrl, isHumanCheck, detail ->
                   post {
                     if (isHomeActive || isGeneralBrowserSession || playNativeVideoUrl != null) return@post
@@ -6224,12 +6148,26 @@ fun MainScreen(
                   if (webViewPageModeRef.get() ||
                     webViewGeneralBrowserRef.get() ||
                     webViewVisiblePlaybackRef.get()
-                  ) {
-                    return true
-                  }
-                  return host.contains("cloudflare") ||
-                    host.contains("challenges.cloudflare.com") ||
-                    host.contains("gstatic")
+                  ) return true
+                  val activeLower = webViewActiveUrlRef.get().lowercase()
+                  val combined = "$host $activeLower"
+                  return combined.contains("bingeapi") ||
+                    combined.contains("watchseries") ||
+                    combined.contains("vidfast") ||
+                    combined.contains("vidlink") ||
+                    combined.contains("flixer") ||
+                    combined.contains("2embed") ||
+                    combined.contains("multiembed") ||
+                    combined.contains("superembed") ||
+                    combined.contains("autoembed") ||
+                    combined.contains("videasy") ||
+                    combined.contains("vidsrc") ||
+                    combined.contains("vidrock") ||
+                    combined.contains("smashystream") ||
+                    combined.contains("mapple") ||
+                    combined.contains("cloudflare") ||
+                    combined.contains("challenges.cloudflare.com") ||
+                    combined.contains("gstatic")
                 }
 
                 private fun isCloudflareNativeBypass(uri: Uri?): Boolean {
@@ -6856,12 +6794,11 @@ fun MainScreen(
           !isPageModeBarDismissed &&
           !isPageModeBarAutoHidden
         val showWebFloatingControls = isWebPlayerControlsVisible && !showWebGearSettingsSheet && !isWatchSidePanelOpen && !isOfflinePlaybackError
-        val renderedFloatingButtons = remember(isSeriesContentForNext, canShowNextEpisodeButton, showPageModeActionBar, isTvPlaybackMode) {
+        val renderedFloatingButtons = remember(isSeriesContentForNext, canShowNextEpisodeButton, showPageModeActionBar) {
           buildList {
             add("back")
             if (isSeriesContentForNext) add("episodes")
             if (canShowNextEpisodeButton) add("next_episode")
-            if (!isTvPlaybackMode) add("fullscreen")
             add("settings")
             if (showPageModeActionBar) {
               add("switch_server")
@@ -6989,21 +6926,7 @@ fun MainScreen(
                       )
                     }
 
-                    // 3. Fullscreen / Rotate (Smartphones & Tablets ONLY — hidden on Android TV)
-                    if (!isTvPlaybackMode) {
-                      PlayerToolbarCapsuleButton(
-                        icon = if (isFullscreenVideo) Icons.Default.FullscreenExit else Icons.Default.Fullscreen,
-                        contentDescription = if (isFullscreenVideo) "إنهاء ملء الشاشة" else "ملء الشاشة",
-                        isActive = isFullscreenVideo,
-                        onClick = {
-                          webControlsAutoHideNonce += 1
-                          toggleVideoFullscreen(!isFullscreenVideo)
-                        },
-                        testTag = "btn_webview_top_fullscreen"
-                      )
-                    }
-
-                    // 4. EXACT SAME Unified Settings Gear icon opening the Unified Settings menu
+                    // 3. EXACT SAME Unified Settings Gear icon opening the Unified Settings menu
                     PlayerToolbarCapsuleButton(
                       icon = AppIcons.Settings,
                       contentDescription = "إعدادات المشغل والسيرفرات",
@@ -7555,21 +7478,10 @@ fun MainScreen(
                   !isNativeStreamFailed(detectedVideoUrl)
                 if (canUseNative) {
                   preferNativePlayer = true
-                  val targetNativeUrl = detectedVideoUrl
                   hardDestroyWebView("Gear toggle switched to player mode")
-                  scope.launch {
-                    kotlinx.coroutines.delay(200L)
-                    if (!isHomeActive && targetNativeUrl != null) {
-                      playNativeVideoUrl = targetNativeUrl
-                    }
-                  }
-                } else {
-                  webViewRef?.let {
-                    com.example.tv.TurboStrippedWebViewHelper.applyTurboCaptureSettings(it, isTurboCaptureMode = !isGeneralBrowserSession)
-                  }
-                  if (webPlayableVideoDetected) {
-                    applyWebViewVideoIsolationCss(webViewRef, webResizeNormalized)
-                  }
+                  playNativeVideoUrl = detectedVideoUrl
+                } else if (webPlayableVideoDetected) {
+                  applyWebViewVideoIsolationCss(webViewRef, webResizeNormalized)
                 }
               } else {
                 preferNativePlayer = false
@@ -7818,7 +7730,6 @@ fun MainScreen(
           title = standardizedMediaInfo.displayTitle,
           refererUrl = activeEmbedRefererUrl.ifBlank { currentUrl.ifBlank { activeWatchPageUrl } },
           capturedHeaders = detectedVideoHeaders,
-          extractedSubtitles = capturedEmbedSubtitles,
           userAgent = desktopChromeUa,
           selectedQuality = currentVideoQuality,
           selectedResizeMode = currentVideoResizeMode,

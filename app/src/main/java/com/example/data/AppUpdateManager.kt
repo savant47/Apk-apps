@@ -290,11 +290,6 @@ class AppUpdateManager(private val context: Context) {
           val responseBody = response.body
             ?: return@withContext Result.failure(Exception("الملف المُنزّل فارغ."))
 
-          val contentTypeHeader = response.header("Content-Type")
-          if (PayloadGuard.isHtmlOrErrorContentType(contentTypeHeader)) {
-            return@withContext Result.failure(Exception("استجاب السيرفر بصفحة HTML بدلاً من ملف APK (تحقق من الاتصال أو البوابة)."))
-          }
-
           val totalBytes = responseBody.contentLength()
           val totalMBText = if (totalBytes > 0L) {
             String.format(Locale.US, "%.1f", totalBytes / (1024f * 1024f))
@@ -310,17 +305,8 @@ class AppUpdateManager(private val context: Context) {
           responseBody.byteStream().use { inputStream ->
             BufferedOutputStream(FileOutputStream(tempFile), DOWNLOAD_BUFFER_SIZE).use { outputStream ->
               var bytesRead: Int
-              var checkedHeaderMagic = false
               while (inputStream.read(buffer).also { bytesRead = it } != -1) {
                 ensureActive()
-                if (!checkedHeaderMagic) {
-                  checkedHeaderMagic = true
-                  if (PayloadGuard.looksLikeHtmlBytes(buffer, bytesRead) ||
-                    (bytesRead >= 4 && !PayloadGuard.isZipOrApkMagic(buffer, bytesRead))
-                  ) {
-                    return@withContext Result.failure(Exception("الملف المُنزّل ليس حزمة APK صالحة (قد يكون صفحة خطأ HTML)."))
-                  }
-                }
                 outputStream.write(buffer, 0, bytesRead)
                 totalBytesRead += bytesRead
 

@@ -288,12 +288,7 @@ class TvCinemaApplication : Application(), ImageLoaderFactory {
   override fun onTrimMemory(level: Int) {
     super.onTrimMemory(level)
     try {
-      // Evict memory caches ONLY on genuine memory pressure (NOT TRIM_MEMORY_UI_HIDDEN=20)
-      if (level == TRIM_MEMORY_RUNNING_LOW ||
-        level == TRIM_MEMORY_RUNNING_CRITICAL ||
-        level >= TRIM_MEMORY_MODERATE
-      ) {
-        com.example.data.InMemoryScrapeCache.evictAll("onTrimMemory_$level")
+      if (level >= TRIM_MEMORY_RUNNING_LOW || level == TRIM_MEMORY_UI_HIDDEN) {
         val availMb = AppRuntimeMemoryGuard.getAvailableMemoryMb(applicationContext)
         AppDiagnosticsLogger.recordBreadcrumb(
           context = applicationContext,
@@ -314,7 +309,6 @@ class TvCinemaApplication : Application(), ImageLoaderFactory {
   override fun onLowMemory() {
     super.onLowMemory()
     try {
-      com.example.data.InMemoryScrapeCache.evictAll("onLowMemory")
       AppDiagnosticsLogger.recordBreadcrumb(
         context = applicationContext,
         stage = "LOW_MEMORY",

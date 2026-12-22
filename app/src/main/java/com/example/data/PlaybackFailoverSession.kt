@@ -56,7 +56,6 @@ data class PlaybackFailoverSession(
 
     val CROSS_PORTAL_FAILOVER_ORDER: List<StreamingPortal> = listOf(
       StreamingPortal.TOP_CINEMA,
-      StreamingPortal.ARAB_SEED,
       StreamingPortal.AKWAM,
       StreamingPortal.WATCH_SERIES
     )

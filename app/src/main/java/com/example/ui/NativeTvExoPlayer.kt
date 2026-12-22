@@ -64,20 +64,16 @@ import androidx.compose.material.icons.filled.Autorenew
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Forward10
 import androidx.compose.material.icons.filled.Fullscreen
 import androidx.compose.material.icons.filled.FullscreenExit
 import androidx.compose.material.icons.filled.HighQuality
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Palette
-import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Replay
-import androidx.compose.material.icons.filled.Replay10
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.Speed
-import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Subtitles
 import androidx.compose.material.icons.filled.VolumeMute
 import androidx.compose.material.icons.filled.VolumeOff
@@ -349,11 +345,9 @@ fun NativeTvExoPlayer(
   activePortal: StreamingPortal = StreamingPortal.TOP_CINEMA,
   availablePortals: List<StreamingPortal> = listOf(
     StreamingPortal.TOP_CINEMA,
-    StreamingPortal.ARAB_SEED,
     StreamingPortal.AKWAM,
     StreamingPortal.WATCH_SERIES
   ),
-  extractedSubtitles: List<com.example.data.ExtractedSubtitleTrack> = emptyList(),
   onSwitchPortal: ((StreamingPortal) -> Unit)? = null,
   availableServers: List<PlayerGearServerOption> = emptyList(),
   isTvMode: Boolean = false,
@@ -424,8 +418,6 @@ fun NativeTvExoPlayer(
   }
 
   var retryAttempt by remember(videoUrl, recoveryAttemptId) { mutableIntStateOf(0) }
-  var headerProfileOverrideClean by remember(videoUrl) { mutableStateOf<Boolean?>(null) }
-  var hasAttemptedHeaderFlipForUrl by remember(videoUrl) { mutableStateOf(false) }
   var hasReachedReadyOnce by remember(videoUrl) { mutableStateOf(false) }
   // NEVER reset castSameTrackRetryCount / lastCdnErrorPosMs / failedTrackHeightsAtSamePos on STATE_READY!
   // Only reset after playback genuinely advances continuously >= 5000ms past lastCdnErrorPosMs while playing.
@@ -461,7 +453,6 @@ fun NativeTvExoPlayer(
   var embeddedAudioTracks by remember(videoUrl) { mutableStateOf<List<PlayerGearTrackOption>>(emptyList()) }
   var embeddedSubtitleTracks by remember(videoUrl) { mutableStateOf<List<PlayerGearTrackOption>>(emptyList()) }
   var currentPlaybackPosMs by remember(videoUrl, contentKey, recoveryEpisodeKey) { mutableLongStateOf(0L) }
-  var currentDurationMs by remember(videoUrl, contentKey, recoveryEpisodeKey) { mutableLongStateOf(0L) }
   var lastKnownGoodPositionMs by remember(videoUrl, contentKey, recoveryEpisodeKey) {
     mutableLongStateOf(recoveryResumePositionMs.coerceAtLeast(0L))
   }
@@ -744,8 +735,6 @@ fun NativeTvExoPlayer(
       .setMediaSourceFactory(mediaSourceFactory)
       .setTrackSelector(trackSelector)
       .setLoadControl(balancedLowRamLoadControl)
-      .setSeekBackIncrementMs(10_000L)
-      .setSeekForwardIncrementMs(10_000L)
       .build().apply {
         playWhenReady = true
         videoScalingMode = if (activeResizeMode == TvPreferencesRepository.RESIZE_MODE_FILL) {
@@ -1042,9 +1031,6 @@ fun NativeTvExoPlayer(
         val pos = player.currentPosition.coerceAtLeast(0L)
         val dur = player.duration.coerceAtLeast(0L)
         currentPlaybackPosMs = pos
-        if (dur > 0L) {
-          currentDurationMs = dur
-        }
         if (player.isPlaying && (pos - readyStartPosMsForUrl) >= 1_500L) {
           hasActivelyAdvancedForUrl = true
         }
@@ -1620,15 +1606,6 @@ fun NativeTvExoPlayer(
           playerPlaybackState = playbackState
         }
         if (playbackState == Player.STATE_READY) {
-          val curHeaderCleanOverride = headerProfileOverrideClean
-          if (curHeaderCleanOverride != null) {
-            com.example.data.HostHeaderProfileCache.recordLearnedProfile(
-              urlOrHost = latestVideoUrl,
-              useClean = curHeaderCleanOverride,
-              context = context
-            )
-            headerProfileOverrideClean = null
-          }
           hasReachedReadyOnce = true
           hasReachedReadyForUrl = true
           if (readyStartPosMsForUrl <= 0L) {
@@ -1853,24 +1830,6 @@ fun NativeTvExoPlayer(
         val isTransientCastMidStreamError = latestIsCastPlaybackMode &&
           (hasReachedReadyOnce || failurePosMs > 0L) &&
           (httpStatusCode in setOf(502, 503, 504) || error.errorCode == PlaybackException.ERROR_CODE_TIMEOUT || isIoUnspecified)
-
-        // One-shot HostHeaderProfileCache auto-flip on HTTP 403 or 502 BEFORE escalating to failover
-        if (httpStatusCode in setOf(403, 502) && !hasAttemptedHeaderFlipForUrl) {
-          hasAttemptedHeaderFlipForUrl = true
-          val currentClean = headerProfileOverrideClean
-            ?: com.example.data.HostHeaderProfileCache.shouldUseCleanHeaders(curUrl)
-          val flippedClean = !currentClean
-          headerProfileOverrideClean = flippedClean
-          activeRecoverySeekMs = failurePosMs
-          hasAppliedRecoverySeek = false
-          lastKnownGoodPositionMs = failurePosMs
-          AppDiagnosticsLogger.log(
-            "HostProfile",
-            "[HOST_PROFILE_FLIP] host=${extractHostForRecoveryLog(curUrl)} http=$httpStatusCode newMode=${if (flippedClean) "CLEAN_NO_HEADERS" else "WITH_REFERER"} pos=${failurePosMs}ms"
-          )
-          retryAttempt += 1
-          return
-        }
 
         AppDiagnosticsLogger.log(
           "ExoPlayerError",
@@ -2479,11 +2438,9 @@ fun NativeTvExoPlayer(
 
   // Note: activeSubtitle is intentionally NOT a key here so selecting/changing subtitles
   // or changing subtitle colors/sizes NEVER reloads or re-buffers the video stream!
-  LaunchedEffect(videoUrl, refererUrl, capturedHeaders, userAgent, retryAttempt, recoveryAttemptId, headerProfileOverrideClean) {
+  LaunchedEffect(videoUrl, refererUrl, capturedHeaders, userAgent, retryAttempt, recoveryAttemptId) {
     if (videoUrl.isNotBlank()) {
       AppDiagnosticsLogger.extractedStreamUrl = videoUrl
-      val useCleanHeaders = headerProfileOverrideClean
-        ?: com.example.data.HostHeaderProfileCache.shouldUseCleanHeaders(videoUrl)
       val videoHostOrigin = try {
         val vUri = Uri.parse(videoUrl)
         "${vUri.scheme}://${vUri.host}"
@@ -2506,27 +2463,23 @@ fun NativeTvExoPlayer(
         "$videoHostOrigin/"
       }
 
-      // Always preserve the exact original Referer and Origin across all retries of the same URL,
-      // unless HostHeaderProfileCache specifies CLEAN_NO_HEADERS for this CDN host.
-      val effectiveReferer = if (useCleanHeaders) "" else capturedReferer.ifBlank { capturedRefererOrigin }
-      AppDiagnosticsLogger.streamReferer = if (useCleanHeaders) "CLEAN_NO_HEADERS" else effectiveReferer
+      // Always preserve the exact original Referer and Origin across all retries of the same URL.
+      // Never swap Referer to the CDN host and never drop Origin to none.
+      val effectiveReferer = capturedReferer.ifBlank { capturedRefererOrigin }
+      AppDiagnosticsLogger.streamReferer = effectiveReferer
 
-      val effectiveOrigin = if (useCleanHeaders) {
-        ""
-      } else {
-        (capturedHeaders["Origin"]
-          ?: capturedHeaders["origin"]
-          ?: try {
-            val rUri = Uri.parse(effectiveReferer)
-            if (!rUri.scheme.isNullOrBlank() && !rUri.host.isNullOrBlank()) {
-              "${rUri.scheme}://${rUri.host}"
-            } else {
-              ""
-            }
-          } catch (_: Exception) {
+      val effectiveOrigin = (capturedHeaders["Origin"]
+        ?: capturedHeaders["origin"]
+        ?: try {
+          val rUri = Uri.parse(effectiveReferer)
+          if (!rUri.scheme.isNullOrBlank() && !rUri.host.isNullOrBlank()) {
+            "${rUri.scheme}://${rUri.host}"
+          } else {
             ""
-          }).trim()
-      }
+          }
+        } catch (_: Exception) {
+          ""
+        }).trim()
 
       val standardDesktopUa =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
@@ -2534,7 +2487,7 @@ fun NativeTvExoPlayer(
         ?: capturedHeaders["user-agent"]
         ?: userAgent.ifBlank { standardDesktopUa }
 
-      val cookieManager = if (!useCleanHeaders && com.example.AppRuntimeMemoryGuard.hasWebViewBeenCreated) {
+      val cookieManager = if (com.example.AppRuntimeMemoryGuard.hasWebViewBeenCreated) {
         try {
           CookieManager.getInstance()
         } catch (_: Throwable) {
@@ -2543,17 +2496,17 @@ fun NativeTvExoPlayer(
       } else {
         null
       }
-      val videoCookie = if (useCleanHeaders) "" else try {
+      val videoCookie = try {
         cookieManager?.getCookie(videoUrl) ?: ""
       } catch (_: Throwable) {
         ""
       }
-      val refererCookie = if (useCleanHeaders) "" else try {
+      val refererCookie = try {
         cookieManager?.getCookie(effectiveReferer) ?: ""
       } catch (_: Throwable) {
         ""
       }
-      val existingCookie = if (useCleanHeaders) "" else capturedHeaders.entries
+      val existingCookie = capturedHeaders.entries
         .firstOrNull { it.key.equals("cookie", ignoreCase = true) }?.value.orEmpty()
       val combinedCookie = listOf(videoCookie, refererCookie, existingCookie)
         .filter { it.isNotBlank() }
@@ -2561,27 +2514,23 @@ fun NativeTvExoPlayer(
         .joinToString("; ")
 
       val headersMap = mutableMapOf<String, String>()
-      if (!useCleanHeaders) {
-        for ((k, v) in capturedHeaders) {
-          val kl = k.lowercase()
-          if (kl != "host" && kl != "connection" && kl != "range" && kl != "accept-encoding" && v.isNotBlank()) {
-            headersMap[k] = v
-          }
-        }
-        if (effectiveReferer.isNotBlank()) {
-          headersMap["Referer"] = effectiveReferer
+      for ((k, v) in capturedHeaders) {
+        val kl = k.lowercase()
+        if (kl != "host" && kl != "connection" && kl != "range" && kl != "accept-encoding" && v.isNotBlank()) {
+          headersMap[k] = v
         }
       }
+      headersMap["Referer"] = effectiveReferer
       headersMap["Accept"] = "*/*"
       headersMap["Accept-Language"] = "ar,en-US;q=0.9,en;q=0.8"
       // Force clean socket termination on TopCinema / CDN streams to prevent OkHttp "unexpected end of stream" EOF freezes
       headersMap["Connection"] = "close"
 
-      if (!useCleanHeaders && effectiveOrigin.isNotBlank()) {
+      if (effectiveOrigin.isNotBlank()) {
         headersMap["Origin"] = effectiveOrigin
       }
 
-      if (!useCleanHeaders && combinedCookie.isNotBlank()) {
+      if (combinedCookie.isNotBlank()) {
         headersMap["Cookie"] = combinedCookie
       }
 
@@ -2621,25 +2570,6 @@ fun NativeTvExoPlayer(
       try {
         val lowerUrl = videoUrl.lowercase()
         val mediaItemBuilder = MediaItem.Builder().setUri(videoUrl)
-        if (extractedSubtitles.isNotEmpty()) {
-          val subConfigs = extractedSubtitles.mapNotNull { sub ->
-            val subUri = try { Uri.parse(sub.url) } catch (_: Throwable) { null } ?: return@mapNotNull null
-            val mimeType = if (sub.url.lowercase().substringBefore('?').endsWith(".srt")) {
-              MimeTypes.APPLICATION_SUBRIP
-            } else {
-              MimeTypes.TEXT_VTT
-            }
-            MediaItem.SubtitleConfiguration.Builder(subUri)
-              .setMimeType(mimeType)
-              .setLanguage(sub.languageCode.ifBlank { "en" })
-              .setLabel(sub.label.ifBlank { "Subtitle" })
-              .setSelectionFlags(if (sub.languageCode == "ar") C.SELECTION_FLAG_DEFAULT else 0)
-              .build()
-          }
-          if (subConfigs.isNotEmpty()) {
-            mediaItemBuilder.setSubtitleConfigurations(subConfigs)
-          }
-        }
         when {
           lowerUrl.contains(".mpd") || lowerUrl.contains("/dash/") -> {
             mediaItemBuilder.setMimeType(MimeTypes.APPLICATION_MPD)
@@ -2857,14 +2787,15 @@ fun NativeTvExoPlayer(
   val latestIsAnyOverlayOpen by rememberUpdatedState(isAnyOverlaySheetOrMenuOpen)
   val latestIsPlayerReleased by rememberUpdatedState(isPlayerReleased)
 
-  // Keep PlayerView built-in controller disabled; unified Compose exo_top + exo_bottom_transport_bar
-  // are driven 1:1 from areControlsVisible so transport buttons never vanish.
-  LaunchedEffect(playerViewRef, isPlayerReleased) {
+  // Sync Media3 PlayerView controller strictly from areControlsVisible (Single Source of Truth)
+  LaunchedEffect(areControlsVisible, playerViewRef, isAnyOverlaySheetOrMenuOpen, isPlayerReleased, videoUrl) {
     val pv = playerViewRef ?: return@LaunchedEffect
     if (isPlayerReleased) return@LaunchedEffect
+    val shouldShow = areControlsVisible && !isAnyOverlaySheetOrMenuOpen && videoUrl.isNotBlank()
     try {
-      pv.useController = false
-      if (pv.isControllerFullyVisible) {
+      if (shouldShow && !pv.isControllerFullyVisible) {
+        pv.showController()
+      } else if (!shouldShow && pv.isControllerFullyVisible) {
         pv.hideController()
       }
     } catch (_: Throwable) {}
@@ -3113,9 +3044,10 @@ fun NativeTvExoPlayer(
 
           inflated.apply {
             this.player = if (!isPlayerReleased) player else null
-            useController = false
+            useController = true
             clipChildren = true
             clipToPadding = true
+            // Disable Media3's competing internal toggle & timer completely
             controllerHideOnTouch = false
             controllerAutoShow = false
             controllerShowTimeoutMs = 0
@@ -3175,6 +3107,18 @@ fun NativeTvExoPlayer(
                 }
               }
             }
+            setControllerVisibilityListener(
+              PlayerView.ControllerVisibilityListener { visibility ->
+                val visibleNow = (visibility == View.VISIBLE)
+                // Infinite-loop guard: update state ONLY if visibility actually differs
+                if (visibleNow != latestAreControlsVisible) {
+                  areControlsVisible = visibleNow
+                }
+                if (visibleNow) {
+                  hookPlayerViewGearButton(this)
+                }
+              }
+            )
             applyCaptionStyleToPlayerView(this, subtitleStyle)
             applyResizeModeToPlayerView(
               view = this,
@@ -3184,6 +3128,9 @@ fun NativeTvExoPlayer(
             )
             post {
               hookPlayerViewGearButton(this)
+              if (latestAreControlsVisible && !latestIsAnyOverlayOpen && !isControllerFullyVisible) {
+                showController()
+              }
             }
           }
           container.addView(inflated)
@@ -3204,10 +3151,10 @@ fun NativeTvExoPlayer(
             }
             view.isFocusable = !blockBackgroundFocus
             view.isFocusableInTouchMode = !blockBackgroundFocus
-            if (view.useController) {
-              view.useController = false
-            }
-            if (view.isControllerFullyVisible) {
+            val shouldShow = areControlsVisible && !isAnyOverlaySheetOrMenuOpen
+            if (shouldShow && !view.isControllerFullyVisible) {
+              try { view.showController() } catch (_: Throwable) {}
+            } else if (!shouldShow && view.isControllerFullyVisible) {
               try { view.hideController() } catch (_: Throwable) {}
             }
             applyResizeModeToPlayerView(
@@ -3586,199 +3533,6 @@ fun NativeTvExoPlayer(
           PlayerOsClockOverlay(
             modifier = Modifier.testTag("player_os_clock_overlay")
           )
-        }
-      }
-    }
-
-    // Unified Bottom Transport Bar synced 1:1 with areControlsVisible (Play/Pause, Stop, -10s, +10s, SeekBar, Mobile Fullscreen)
-    val showBottomTransportBar = videoUrl.isNotBlank() && areControlsVisible && !isAnyOverlaySheetOrMenuOpen
-    if (showBottomTransportBar) {
-      var isScrubbing by remember(videoUrl) { mutableStateOf(false) }
-      var scrubFraction by remember(videoUrl) { mutableFloatStateOf(0f) }
-      val safeDurMs = currentDurationMs.coerceAtLeast(1_000L)
-      val displayPosMs = if (isScrubbing && currentDurationMs > 0L) {
-        (scrubFraction * safeDurMs).toLong().coerceIn(0L, safeDurMs)
-      } else {
-        currentPlaybackPosMs.coerceAtLeast(0L)
-      }
-      val sliderFrac = if (isScrubbing) {
-        scrubFraction
-      } else if (currentDurationMs > 0L) {
-        (currentPlaybackPosMs.toFloat() / safeDurMs.toFloat()).coerceIn(0f, 1f)
-      } else {
-        0f
-      }
-      val elapsedText = formatPlaybackTimestampMs(displayPosMs)
-      val durationText = if (currentDurationMs > 0L) formatPlaybackTimestampMs(currentDurationMs) else "00:00"
-
-      CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
-        Surface(
-          color = AppColors.TopBarBg,
-          shape = AppRadius.CardShape,
-          border = BorderStroke(0.5.dp, AppColors.Border),
-          modifier = Modifier
-            .align(Alignment.BottomCenter)
-            .fillMaxWidth()
-            .padding(
-              horizontal = if (isFullscreen) 16.dp else 10.dp,
-              vertical = if (isFullscreen) 10.dp else 8.dp
-            )
-            .testTag("exo_bottom_transport_bar")
-        ) {
-          Column(
-            modifier = Modifier
-              .fillMaxWidth()
-              .padding(horizontal = 12.dp, vertical = 6.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp)
-          ) {
-            // Seekbar + Elapsed / Total Time
-            Row(
-              modifier = Modifier.fillMaxWidth(),
-              verticalAlignment = Alignment.CenterVertically,
-              horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-              Text(
-                text = elapsedText,
-                color = AppColors.TextSecondary,
-                fontSize = 11.5.sp,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 1,
-                softWrap = false
-              )
-              Slider(
-                value = sliderFrac,
-                onValueChange = { frac ->
-                  controllerAutoHideResetNonce += 1
-                  isScrubbing = true
-                  scrubFraction = frac.coerceIn(0f, 1f)
-                },
-                onValueChangeFinished = {
-                  if (currentDurationMs > 0L) {
-                    val targetMs = (scrubFraction * safeDurMs).toLong().coerceIn(0L, safeDurMs)
-                    try {
-                      player.seekTo(targetMs)
-                      currentPlaybackPosMs = targetMs
-                    } catch (_: Throwable) {}
-                  }
-                  isScrubbing = false
-                },
-                colors = SliderDefaults.colors(
-                  thumbColor = AppColors.Accent,
-                  activeTrackColor = AppColors.Accent,
-                  inactiveTrackColor = AppColors.Border
-                ),
-                modifier = Modifier
-                  .weight(1f)
-                  .heightIn(min = 28.dp)
-                  .onPreviewKeyEvent { keyEv ->
-                    if (keyEv.type == KeyEventType.KeyDown) {
-                      when (keyEv.key) {
-                        Key.DirectionLeft -> {
-                          controllerAutoHideResetNonce += 1
-                          val target = maxOf(0L, currentPlaybackPosMs - 10_000L)
-                          try { player.seekTo(target); currentPlaybackPosMs = target } catch (_: Throwable) {}
-                          true
-                        }
-                        Key.DirectionRight -> {
-                          controllerAutoHideResetNonce += 1
-                          val dur = currentDurationMs
-                          val target = if (dur > 0L) minOf(dur, currentPlaybackPosMs + 10_000L) else currentPlaybackPosMs + 10_000L
-                          try { player.seekTo(target); currentPlaybackPosMs = target } catch (_: Throwable) {}
-                          true
-                        }
-                        else -> false
-                      }
-                    } else false
-                  }
-                  .testTag("exo_bottom_seekbar")
-              )
-              Text(
-                text = durationText,
-                color = AppColors.TextSecondary,
-                fontSize = 11.5.sp,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 1,
-                softWrap = false
-              )
-            }
-
-            // Core Transport Buttons: -10s | Play/Pause | Stop | +10s | Mobile Fullscreen
-            Row(
-              modifier = Modifier.fillMaxWidth(),
-              verticalAlignment = Alignment.CenterVertically,
-              horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterHorizontally)
-            ) {
-              PlayerCompactSquareBtn(
-                icon = Icons.Default.Replay10,
-                tint = AppColors.TextPrimary,
-                contentDescription = "ترجيع 10 ثوانٍ",
-                onClick = {
-                  controllerAutoHideResetNonce += 1
-                  val target = maxOf(0L, try { player.currentPosition } catch (_: Throwable) { currentPlaybackPosMs } - 10_000L)
-                  try { player.seekTo(target); currentPlaybackPosMs = target } catch (_: Throwable) {}
-                },
-                testTag = "btn_exo_rewind_10s"
-              )
-
-              PlayerCompactSquareBtn(
-                icon = if (isPlayerPaused) Icons.Default.PlayArrow else Icons.Default.Pause,
-                tint = AppColors.Accent,
-                contentDescription = if (isPlayerPaused) "تشغيل" else "إيقاف مؤقت",
-                onClick = {
-                  controllerAutoHideResetNonce += 1
-                  try {
-                    if (player.isPlaying) {
-                      player.pause()
-                      isPlayerPaused = true
-                    } else {
-                      player.play()
-                      isPlayerPaused = false
-                    }
-                  } catch (_: Throwable) {}
-                },
-                testTag = "btn_exo_play_pause"
-              )
-
-              PlayerCompactSquareBtn(
-                icon = Icons.Default.Stop,
-                tint = AppColors.Danger,
-                contentDescription = "إيقاف",
-                onClick = {
-                  persistPlaybackProgressNow(sendTraktPauseScrobble = true)
-                  try { player.stop() } catch (_: Throwable) {}
-                  onDismiss()
-                },
-                testTag = "btn_exo_stop"
-              )
-
-              PlayerCompactSquareBtn(
-                icon = Icons.Default.Forward10,
-                tint = AppColors.TextPrimary,
-                contentDescription = "تقديم 10 ثوانٍ",
-                onClick = {
-                  controllerAutoHideResetNonce += 1
-                  val cur = try { player.currentPosition } catch (_: Throwable) { currentPlaybackPosMs }
-                  val dur = try { player.duration } catch (_: Throwable) { currentDurationMs }
-                  val target = if (dur > 0L) minOf(dur, cur + 10_000L) else cur + 10_000L
-                  try { player.seekTo(target); currentPlaybackPosMs = target } catch (_: Throwable) {}
-                },
-                testTag = "btn_exo_forward_10s"
-              )
-
-              if (!isTvMode) {
-                PlayerCompactSquareBtn(
-                  icon = if (isFullscreen) Icons.Default.FullscreenExit else Icons.Default.Fullscreen,
-                  tint = AppColors.TextPrimary,
-                  contentDescription = if (isFullscreen) "إنهاء ملء الشاشة" else "ملء الشاشة",
-                  onClick = {
-                    controllerAutoHideResetNonce += 1
-                    onToggleFullscreen()
-                  },
-                  testTag = "btn_exo_fullscreen"
-                )
-              }
-            }
-          }
         }
       }
     }
@@ -4180,7 +3934,7 @@ fun ActiveSubtitleCueOverlay(
     val safeFontSizeSp = subtitleStyle.fontSizeSp.coerceIn(12f, 60f)
     val extraBottomSafeMargin = if (safeFontSizeSp >= 40f) 14 else 6
     val bottomPad = if (isControllerVisible) {
-      (subtitleStyle.bottomOffsetDp + 96 + extraBottomSafeMargin).dp
+      (subtitleStyle.bottomOffsetDp + 48 + extraBottomSafeMargin).dp
     } else {
       (subtitleStyle.bottomOffsetDp + extraBottomSafeMargin).dp
     }
