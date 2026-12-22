@@ -116,6 +116,7 @@ import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -186,23 +187,6 @@ private inline fun <reified T : Throwable> findThrowableCause(root: Throwable?):
   return null
 }
 
-/**
- * Lightweight native container around Media3 PlayerView that observes touch activity
- * for the auto-hide timer WITHOUT stealing touches from seekbar or transport buttons,
- * and avoids adding an extra fullscreen Compose pointerInput overlay on low-RAM Mali-400 devices.
- */
-private class PlayerTouchContainerFrameLayout(
-  context: Context,
-  private val onVisibleTouchInteraction: () -> Unit
-) : FrameLayout(context) {
-  override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
-    if (ev.actionMasked == MotionEvent.ACTION_DOWN || ev.actionMasked == MotionEvent.ACTION_UP) {
-      onVisibleTouchInteraction()
-    }
-    return super.dispatchTouchEvent(ev)
-  }
-}
-
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
 import com.example.ui.theme.AppColors
@@ -219,6 +203,23 @@ import com.example.ui.theme.CinemaSurfaceVariant
 import com.example.ui.theme.ClipboxWhite
 import com.example.ui.theme.LocalLightweightMode
 import com.example.ui.theme.toWesternDigits
+
+/**
+ * Lightweight native container around Media3 PlayerView that observes touch activity
+ * for the auto-hide timer WITHOUT stealing touches from seekbar or transport buttons,
+ * and avoids adding an extra fullscreen Compose pointerInput overlay on low-RAM Mali-400 devices.
+ */
+private class PlayerTouchContainerFrameLayout(
+  context: Context,
+  private val onVisibleTouchInteraction: () -> Unit
+) : FrameLayout(context) {
+  override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+    if (ev.actionMasked == MotionEvent.ACTION_DOWN || ev.actionMasked == MotionEvent.ACTION_UP) {
+      onVisibleTouchInteraction()
+    }
+    return super.dispatchTouchEvent(ev)
+  }
+}
 
 internal const val RESUME_AUTO_COUNTDOWN_SECONDS = 10
 

@@ -76,6 +76,8 @@ fun WatchSidePanel(
   activeWatchPageUrl: String = currentUrl,
   activeServerName: String = "",
   searchQuery: String,
+  seriesStructure: ScrapedSeriesStructure,
+  isScrapingSeries: Boolean,
   onSelectSeason: (ScrapedSeasonItem) -> Unit,
   onSelectEpisode: (ScrapedEpisodeItem) -> Unit,
   onRescrapePage: () -> Unit,

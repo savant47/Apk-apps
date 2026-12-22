@@ -3101,6 +3101,85 @@ fun MainScreen(
     }
   }
 
+  fun refreshSeriesSeasonsAndEpisodes(
+    targetUrl: String,
+    portal: StreamingPortal,
+    titleHint: String,
+    selectedSeasonNum: Int = 1,
+    selectedEpisodeNum: Int = 0,
+    autoLoadBestEmbed: Boolean = false,
+    force: Boolean = false,
+    allowAutoPortalRecovery: Boolean = false,
+    isMovieHint: Boolean = false,
+    preferredServerName: String = "",
+    preferredServerIndex: Int = -1,
+    preferredServerEmbedUrl: String = "",
+    preferredQualityId: String = "",
+    showPrePlayQualitySheet: Boolean = false
+  ) {
+    val normalizedKey = "${portal.id}|${targetUrl.trim().trimEnd('/').lowercase()}|s${selectedSeasonNum}e${selectedEpisodeNum}"
+    if (!force && (inFlightScrapeKeyRef.get() == normalizedKey || lastResolvedScrapeKeyRef.get() == normalizedKey)) {
+      AppDiagnosticsLogger.log("ScraperDedup", "Skipped duplicate scrape for $normalizedKey")
+      return
+    }
+
+    if (force) {
+      inFlightScrapeKeyRef.set(null)
+      lastResolvedScrapeKeyRef.set(null)
+    }
+    // Always assign a monotonically increasing nonce so late/superseded scrapes NEVER overwrite newer playback!
+    scrapeForceNonce += 1L
+
+    resetEpisodeRecoveryState(clearFailedSets = true)
+    prePlayManifestProbeJob?.cancel()
+    prePlayManifestProbeJob = null
+    prePlayQualitySheet = null
+    if (portal != activePortal) {
+      activeServerName = ""
+      AppDiagnosticsLogger.activeServerName = ""
+      activeEmbedRefererUrl = ""
+      seriesStructure = ScrapedSeriesStructure()
+    }
+
+    isScrapingSeries = true
+    detectedVideoUrl = null
+    playNativeVideoUrl = null
+    detectedVideoHeaders = emptyMap()
+    detectedVideoQualities = emptyList()
+    AppDiagnosticsLogger.extractedStreamUrl = ""
+    userManuallyDismissedNativePlayer = false
+    webViewStatusBannerMessage = null
+
+    val pureShowHint = SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix(
+      titleHint.ifBlank { seriesStructure.seriesTitle.ifBlank { lastSearchQuery.ifBlank { pageTitle } } }
+    ).ifBlank { titleHint.ifBlank { lastSearchQuery.ifBlank { pageTitle } } }
+
+    val normalizedPrefQuality = preferredQualityId.trim().takeIf { it.isNotBlank() }?.let {
+      TvPreferencesRepository.normalizeQualityId(it)
+    }.orEmpty()
+    if (normalizedPrefQuality.isNotBlank()) {
+      repository.setPreferredQuality(normalizedPrefQuality)
+      AppDiagnosticsLogger.selectedQualityId = normalizedPrefQuality
+    }
+    activeEpisodeScrapeRequest = EpisodeScrapeRequest(
+      requestKey = normalizedKey,
+      targetUrl = targetUrl,
+      portal = portal,
+      titleHint = pureShowHint,
+      selectedSeasonNum = selectedSeasonNum,
+      selectedEpisodeNum = selectedEpisodeNum,
+      autoLoadBestEmbed = autoLoadBestEmbed,
+      nonce = scrapeForceNonce,
+      allowAutoPortalRecovery = allowAutoPortalRecovery,
+      isMovieHint = isMovieHint,
+      preferredServerName = preferredServerName,
+      preferredServerIndex = preferredServerIndex,
+      preferredServerEmbedUrl = preferredServerEmbedUrl,
+      preferredQualityId = normalizedPrefQuality,
+      showPrePlayQualitySheet = showPrePlayQualitySheet
+    )
+  }
+
   fun handleCdnHttpRecovery(
     fromAttemptId: Long,
     httpStatusCode: Int,
@@ -3734,85 +3813,6 @@ fun MainScreen(
       gearMenuInitialCategory = PlayerGearCategory.SERVER_AND_PORTAL
       showWebGearSettingsSheet = true
     }
-  }
-
-  fun refreshSeriesSeasonsAndEpisodes(
-    targetUrl: String,
-    portal: StreamingPortal,
-    titleHint: String,
-    selectedSeasonNum: Int = 1,
-    selectedEpisodeNum: Int = 0,
-    autoLoadBestEmbed: Boolean = false,
-    force: Boolean = false,
-    allowAutoPortalRecovery: Boolean = false,
-    isMovieHint: Boolean = false,
-    preferredServerName: String = "",
-    preferredServerIndex: Int = -1,
-    preferredServerEmbedUrl: String = "",
-    preferredQualityId: String = "",
-    showPrePlayQualitySheet: Boolean = false
-  ) {
-    val normalizedKey = "${portal.id}|${targetUrl.trim().trimEnd('/').lowercase()}|s${selectedSeasonNum}e${selectedEpisodeNum}"
-    if (!force && (inFlightScrapeKeyRef.get() == normalizedKey || lastResolvedScrapeKeyRef.get() == normalizedKey)) {
-      AppDiagnosticsLogger.log("ScraperDedup", "Skipped duplicate scrape for $normalizedKey")
-      return
-    }
-
-    if (force) {
-      inFlightScrapeKeyRef.set(null)
-      lastResolvedScrapeKeyRef.set(null)
-    }
-    // Always assign a monotonically increasing nonce so late/superseded scrapes NEVER overwrite newer playback!
-    scrapeForceNonce += 1L
-
-    resetEpisodeRecoveryState(clearFailedSets = true)
-    prePlayManifestProbeJob?.cancel()
-    prePlayManifestProbeJob = null
-    prePlayQualitySheet = null
-    if (portal != activePortal) {
-      activeServerName = ""
-      AppDiagnosticsLogger.activeServerName = ""
-      activeEmbedRefererUrl = ""
-      seriesStructure = ScrapedSeriesStructure()
-    }
-
-    isScrapingSeries = true
-    detectedVideoUrl = null
-    playNativeVideoUrl = null
-    detectedVideoHeaders = emptyMap()
-    detectedVideoQualities = emptyList()
-    AppDiagnosticsLogger.extractedStreamUrl = ""
-    userManuallyDismissedNativePlayer = false
-    webViewStatusBannerMessage = null
-
-    val pureShowHint = SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix(
-      titleHint.ifBlank { seriesStructure.seriesTitle.ifBlank { lastSearchQuery.ifBlank { pageTitle } } }
-    ).ifBlank { titleHint.ifBlank { lastSearchQuery.ifBlank { pageTitle } } }
-
-    val normalizedPrefQuality = preferredQualityId.trim().takeIf { it.isNotBlank() }?.let {
-      TvPreferencesRepository.normalizeQualityId(it)
-    }.orEmpty()
-    if (normalizedPrefQuality.isNotBlank()) {
-      repository.setPreferredQuality(normalizedPrefQuality)
-      AppDiagnosticsLogger.selectedQualityId = normalizedPrefQuality
-    }
-    activeEpisodeScrapeRequest = EpisodeScrapeRequest(
-      requestKey = normalizedKey,
-      targetUrl = targetUrl,
-      portal = portal,
-      titleHint = pureShowHint,
-      selectedSeasonNum = selectedSeasonNum,
-      selectedEpisodeNum = selectedEpisodeNum,
-      autoLoadBestEmbed = autoLoadBestEmbed,
-      nonce = scrapeForceNonce,
-      allowAutoPortalRecovery = allowAutoPortalRecovery,
-      isMovieHint = isMovieHint,
-      preferredServerName = preferredServerName,
-      preferredServerIndex = preferredServerIndex,
-      preferredServerEmbedUrl = preferredServerEmbedUrl,
-      preferredQualityId = normalizedPrefQuality,
-      showPrePlayQualitySheet = showPrePlayQualitySheet
-    )
   }
 
   fun navigateTo(
@@ -9919,32 +9919,6 @@ fun MainScreen(
           embedUrl = sportsPlayback.playbackUrl,
           refererUrl = sportsPlayback.refererUrl,
           repository = repository,
-          isTvMode = isTvPlaybackMode,
-          isSeriesContent = false,
-          availableServers = sportsPlayback.allStreams.map { opt ->
-            PlayerGearServerOption(
-              id = opt.id,
-              name = "${opt.sourceName} • ${opt.serverName}",
-              isSelected = opt.id == sportsPlayback.streamOption.id,
-              onSelect = {
-                scope.launch {
-                  try {
-                    val res = sportsViewModel.resolvePlayableStream(opt)
-                    if (res.playbackUrl.isNotBlank()) {
-                      activeSportsPlayback = sportsPlayback.copy(
-                        streamOption = opt,
-                        playbackUrl = res.playbackUrl,
-                        refererUrl = res.refererUrl,
-                        isDirectMedia = res.isDirectMedia,
-                        headers = res.headers
-                      )
-                    }
-                  } catch (_: Throwable) {}
-                }
-              }
-            )
-          },
-          allowWebFallbackSwitch = true,
           isFullscreen = isFullscreenVideo,
           onToggleFullscreen = { toggleVideoFullscreen(!isFullscreenVideo) },
           onDirectStreamSniffed = { directUrl, hdrs ->
