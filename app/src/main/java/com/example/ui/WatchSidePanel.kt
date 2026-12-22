@@ -76,52 +76,17 @@ fun WatchSidePanel(
   activeWatchPageUrl: String = currentUrl,
   activeServerName: String = "",
   searchQuery: String,
-  portalResultsMap: Map<StreamingPortal, List<SearchResultItem>>,
-  seriesStructure: ScrapedSeriesStructure,
-  isScrapingSeries: Boolean,
-  currentQuality: String,
-  detectedQualities: List<VideoQualityOption> = emptyList(),
-  isNativePlayerActive: Boolean = false,
-  hasDetectedDirectStream: Boolean = false,
-  onSwitchToNativePlayer: () -> Unit = {},
-  onToggleVideoFullscreen: () -> Unit = {},
-  onOpenDiagnostics: () -> Unit = {},
-  onOpenUpdate: () -> Unit = {},
-  onSelectWatchServer: (ScrapedWatchServer) -> Unit = {},
-  onSelectSearchResult: (SearchResultItem, StreamingPortal) -> Unit,
-  onSwitchPortalDirect: (StreamingPortal) -> Unit,
   onSelectSeason: (ScrapedSeasonItem) -> Unit,
   onSelectEpisode: (ScrapedEpisodeItem) -> Unit,
   onRescrapePage: () -> Unit,
-  onSelectQuality: (qualityOption: VideoQualityOption) -> Unit,
-  onOpenSubtitles: () -> Unit,
+  onOpenGearSettings: (() -> Unit)? = null,
   onClosePanel: () -> Unit,
   watchedEpisodes: Set<String> = emptySet(),
   seriesTitleForWatched: String = "",
   isCurrentEpisodeWatched: Boolean = false,
   onToggleCurrentEpisodeWatched: () -> Unit = {},
-  isCompactMobileSheet: Boolean = true,
   modifier: Modifier = Modifier
 ) {
-  var selectedPortalTab by remember(activePortal) { mutableStateOf(activePortal) }
-  var isAdvancedExpanded by remember { mutableStateOf(true) }
-
-  val currentActiveServer = remember(seriesStructure.watchServers, currentUrl, activeServerName) {
-    seriesStructure.watchServers.firstOrNull {
-      (activeServerName.isNotBlank() && it.name == activeServerName) ||
-        (currentUrl.isNotBlank() && it.embedUrl == currentUrl)
-    } ?: seriesStructure.watchServers.firstOrNull()
-  }
-
-  val displayedServerLabel = remember(currentActiveServer, activeServerName, isScrapingSeries) {
-    when {
-      activeServerName.isNotBlank() && activeServerName != "تلقائي" -> activeServerName
-      currentActiveServer != null -> currentActiveServer.name
-      isScrapingSeries -> "تلقائي..."
-      else -> "تلقائي"
-    }
-  }
-
   val showNameForWatched = seriesTitleForWatched.ifBlank {
     seriesStructure.seriesTitle.ifBlank { searchQuery }
   }
@@ -130,7 +95,7 @@ fun WatchSidePanel(
   val headerSubtitle = activePortal.displayNameArabic
   val currentEpisodeFocusRequester = remember { FocusRequester() }
   val firstEpisodeFocusRequester = remember { FocusRequester() }
-  val advancedToggleFocusRequester = remember { FocusRequester() }
+  val emptyRetryFocusRequester = remember { FocusRequester() }
   val hasCurrentEpisodeMatch = remember(seriesStructure.episodes, activeWatchPageUrl, currentUrl, seriesStructure.currentEpisodeNumber) {
     seriesStructure.episodes.any { ep ->
       activeWatchPageUrl == ep.url ||
@@ -141,7 +106,7 @@ fun WatchSidePanel(
   val initialSheetFocusRequester = when {
     hasCurrentEpisodeMatch -> currentEpisodeFocusRequester
     seriesStructure.episodes.isNotEmpty() -> firstEpisodeFocusRequester
-    else -> advancedToggleFocusRequester
+    else -> emptyRetryFocusRequester
   }
 
   AppBottomSheetContainer(
@@ -308,321 +273,31 @@ fun WatchSidePanel(
                 fontWeight = FontWeight.Medium,
                 textAlign = TextAlign.Center
               )
-              AppOutlineButton(
-                text = "تغيير المصدر",
-                icon = AppIcons.Layers,
-                borderColor = AppColors.Accent,
-                contentColor = AppColors.Accent,
-                onClick = { isAdvancedExpanded = true },
-                testTag = "btn_empty_source_open_advanced"
-              )
-            }
-          }
-        }
-      }
-
-      HorizontalDivider(color = AppColors.Border, thickness = 1.dp)
-
-      // =====================================================================
-      // 2. COLLAPSED "متقدم" SECTION (SOURCES, SERVER, QUALITY)
-      // =====================================================================
-      AppListRow(
-        icon = AppIcons.Sliders,
-        title = "متقدم",
-        subtitle = "المصادر · السيرفر ($displayedServerLabel) · الجودة ($currentQuality)".toWesternDigits(),
-        isActive = isAdvancedExpanded,
-        showDivider = false,
-        trailingContent = {
-          Icon(
-            imageVector = if (isAdvancedExpanded) AppIcons.ChevronUp else AppIcons.ChevronDown,
-            contentDescription = null,
-            tint = if (isAdvancedExpanded) AppColors.Accent else AppColors.TextSecondary,
-            modifier = Modifier.size(18.dp)
-          )
-        },
-        onClick = { isAdvancedExpanded = !isAdvancedExpanded },
-        modifier = Modifier.focusRequester(advancedToggleFocusRequester),
-        testTag = "btn_toggle_advanced_player_sheet"
-      )
-
-      if (isAdvancedExpanded) {
-        Column(
-          modifier = Modifier
-            .fillMaxWidth()
-            .clip(AppRadius.CardShape)
-            .background(AppColors.SurfaceAlt)
-            .border(1.dp, AppColors.Border, AppRadius.CardShape)
-            .padding(12.dp),
-          verticalArrangement = Arrangement.spacedBy(14.dp)
-        ) {
-          // A. Sources (FlowRow)
-          Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text(
-              text = "المصادر",
-              color = AppColors.TextPrimary,
-              fontSize = 13.5.sp,
-              fontWeight = FontWeight.Bold
-            )
-
-            val enabledPortals = remember { StreamingPortal.values().filter { it.isEnabled } }
-            FlowRow(
-              modifier = Modifier.fillMaxWidth(),
-              horizontalArrangement = Arrangement.spacedBy(8.dp),
-              verticalArrangement = Arrangement.spacedBy(8.dp),
-              maxItemsInEachRow = 3
-            ) {
-              enabledPortals.forEach { portal ->
-                val count = portalResultsMap[portal]?.size ?: 0
-                val label = if (count > 0) "${portal.displayNameArabic} ($count)" else portal.displayNameArabic
-                SheetChip(
-                  label = label.toWesternDigits(),
-                  isSelected = selectedPortalTab == portal,
-                  onClick = {
-                    selectedPortalTab = portal
-                    val cached = portalResultsMap[portal]
-                    if (cached.isNullOrEmpty() && portal != activePortal) {
-                      onSwitchPortalDirect(portal)
-                    }
-                  },
-                  testTag = "portal_filter_chip_${portal.id}"
-                )
-              }
-            }
-
-            val itemsForSelectedPortal = portalResultsMap[selectedPortalTab] ?: emptyList()
-            if (itemsForSelectedPortal.isNotEmpty()) {
-              Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                itemsForSelectedPortal.take(6).forEachIndexed { idx, resultItem ->
-                  val isCurrentUrl = activeWatchPageUrl == resultItem.url || currentUrl == resultItem.url
-                  AppListRow(
-                    icon = if (isCurrentUrl) AppIcons.Check else AppIcons.Play,
-                    title = resultItem.title,
-                    subtitle = "${selectedPortalTab.displayNameArabic} · ${resultItem.type}",
-                    isActive = isCurrentUrl,
-                    showDivider = idx < itemsForSelectedPortal.take(6).lastIndex,
-                    onClick = {
-                      onSelectSearchResult(resultItem, selectedPortalTab)
-                      onClosePanel()
-                    },
-                    testTag = "side_panel_src_${selectedPortalTab.id}_$idx"
-                  )
-                }
-              }
-            } else {
-              AppOutlineButton(
-                text = "بحث في ${selectedPortalTab.displayNameArabic}",
-                icon = AppIcons.Search,
-                onClick = {
-                  onSwitchPortalDirect(selectedPortalTab)
-                },
-                modifier = Modifier.fillMaxWidth(),
-                testTag = "btn_search_selected_portal"
-              )
-            }
-          }
-
-          HorizontalDivider(color = AppColors.Border, thickness = 1.dp)
-
-          // B. Server Picker (Remembered per show)
-          Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Row(
-              modifier = Modifier.fillMaxWidth(),
-              horizontalArrangement = Arrangement.SpaceBetween,
-              verticalAlignment = Alignment.CenterVertically
-            ) {
-              Text(
-                text = "السيرفر",
-                color = AppColors.TextPrimary,
-                fontSize = 13.5.sp,
-                fontWeight = FontWeight.Bold
-              )
-              Text(
-                text = "يُحفظ لهذا العمل",
-                color = AppColors.TextSecondary,
-                fontSize = 11.5.sp
-              )
-            }
-
-            if (seriesStructure.watchServers.isNotEmpty()) {
-              FlowRow(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-                maxItemsInEachRow = 3
+              Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
               ) {
-                seriesStructure.watchServers.forEachIndexed { idx, srv ->
-                  val isSelected = (currentActiveServer != null && srv.id == currentActiveServer.id) ||
-                    (currentUrl.isNotBlank() && srv.embedUrl == currentUrl)
-                  SheetChip(
-                    label = "#${idx + 1} ${srv.name}".toWesternDigits(),
-                    isSelected = isSelected,
+                AppOutlineButton(
+                  text = "تحديث الحلقات",
+                  icon = AppIcons.Refresh,
+                  onClick = onRescrapePage,
+                  modifier = Modifier.focusRequester(emptyRetryFocusRequester),
+                  testTag = "btn_rescrape_seasons_episodes"
+                )
+                if (onOpenGearSettings != null) {
+                  AppOutlineButton(
+                    text = "تغيير المصدر",
+                    icon = AppIcons.Settings,
+                    borderColor = AppColors.Accent,
+                    contentColor = AppColors.Accent,
                     onClick = {
-                      onSelectWatchServer(srv)
                       onClosePanel()
+                      onOpenGearSettings()
                     },
-                    testTag = "side_panel_srv_${srv.id}"
+                    testTag = "btn_empty_source_open_gear"
                   )
                 }
               }
-            } else {
-              Text(
-                text = if (isScrapingSeries) "جاري فحص السيرفرات..." else "تلقائي (أفضل سيرفر متاح)",
-                color = AppColors.TextSecondary,
-                fontSize = 12.5.sp
-              )
             }
-          }
-
-          HorizontalDivider(color = AppColors.Border, thickness = 1.dp)
-
-          // C. Quality Picker (Remembered per show)
-          Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Row(
-              modifier = Modifier.fillMaxWidth(),
-              horizontalArrangement = Arrangement.SpaceBetween,
-              verticalAlignment = Alignment.CenterVertically
-            ) {
-              Text(
-                text = "الجودة",
-                color = AppColors.TextPrimary,
-                fontSize = 13.5.sp,
-                fontWeight = FontWeight.Bold
-              )
-              Text(
-                text = "يُحفظ لهذا العمل",
-                color = AppColors.TextSecondary,
-                fontSize = 11.5.sp
-              )
-            }
-
-            val realHeights = remember(detectedQualities) {
-              detectedQualities
-                .filter {
-                  it.height > 0 &&
-                    !it.id.equals(TvPreferencesRepository.QUALITY_LOWEST, ignoreCase = true) &&
-                    !it.id.equals(TvPreferencesRepository.QUALITY_AUTO, ignoreCase = true)
-                }
-                .distinctBy { it.height }
-                .sortedByDescending { it.height }
-            }
-            val qualityRows = remember(realHeights) {
-              buildList {
-                add(
-                  VideoQualityOption(
-                    id = TvPreferencesRepository.QUALITY_AUTO,
-                    label = if (realHeights.isNotEmpty()) "تلقائي (أعلى ${realHeights.first().height}p)" else "تلقائي",
-                    height = 0,
-                    streamUrl = "",
-                    isAuto = true
-                  )
-                )
-                addAll(realHeights)
-                add(
-                  VideoQualityOption(
-                    id = TvPreferencesRepository.QUALITY_LOWEST,
-                    label = "توفير الباقة (أقل جودة متاحة)",
-                    height = 0,
-                    streamUrl = "",
-                    isAuto = false
-                  )
-                )
-              }
-            }
-
-            Column(
-              modifier = Modifier.fillMaxWidth(),
-              verticalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-              qualityRows.forEach { qOption ->
-                val isSelected = currentQuality.equals(qOption.id, ignoreCase = true)
-                AppListRow(
-                  icon = when {
-                    qOption.isAuto -> AppIcons.Sliders
-                    qOption.id == TvPreferencesRepository.QUALITY_LOWEST -> AppIcons.Zap
-                    else -> AppIcons.Gauge
-                  },
-                  title = qOption.label.toWesternDigits(),
-                  subtitle = when {
-                    qOption.isAuto -> "اختيار الجودة حسب سرعة الاتصال"
-                    qOption.id == TvPreferencesRepository.QUALITY_LOWEST -> "تثبيت أقل دقة لتوفير البيانات"
-                    qOption.height >= 1080 -> "تثبيت دقة فائقة FHD"
-                    qOption.height >= 720 -> "تثبيت دقة عالية HD"
-                    else -> "تثبيت دقة قياسية SD"
-                  },
-                  isActive = isSelected,
-                  showDivider = false,
-                  trailingContent = if (isSelected) {
-                    {
-                      Icon(
-                        imageVector = AppIcons.Check,
-                        contentDescription = null,
-                        tint = AppColors.Accent,
-                        modifier = Modifier.size(18.dp)
-                      )
-                    }
-                  } else null,
-                  onClick = {
-                    onSelectQuality(qOption)
-                    onClosePanel()
-                  },
-                  testTag = "side_panel_quality_${qOption.id}"
-                )
-              }
-
-              if (detectedQualities.isEmpty()) {
-                Text(
-                  text = "جاري فحص الجودات المتاحة لهذا السيرفر...".toWesternDigits(),
-                  color = AppColors.TextSecondary,
-                  fontSize = 12.5.sp
-                )
-              } else if (realHeights.size <= 1) {
-                Text(
-                  text = "هذا السيرفر يبث بجودة واحدة فقط — لتغيير الدقة جرّب سيرفر تاني من الأعلى",
-                  color = AppColors.Warning,
-                  fontSize = 12.sp,
-                  modifier = Modifier.testTag("quality_single_variant_hint")
-                )
-              }
-            }
-          }
-
-          HorizontalDivider(color = AppColors.Border, thickness = 1.dp)
-
-          // D. Quick Actions (Subtitles, Refresh, Switch to Native Player)
-          Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-          ) {
-            AppOutlineButton(
-              text = "الترجمة",
-              icon = AppIcons.Subtitles,
-              onClick = {
-                onClosePanel()
-                onOpenSubtitles()
-              },
-              modifier = Modifier.weight(1f),
-              testTag = "side_panel_subtitles_button"
-            )
-            AppOutlineButton(
-              text = "تحديث",
-              icon = AppIcons.Refresh,
-              onClick = onRescrapePage,
-              modifier = Modifier.weight(1f),
-              testTag = "btn_rescrape_seasons_episodes"
-            )
-          }
-
-          if (hasDetectedDirectStream && !isNativePlayerActive) {
-            AppPrimaryButton(
-              text = "التحويل للمشغل الأساسي",
-              icon = AppIcons.Play,
-              onClick = {
-                onClosePanel()
-                onSwitchToNativePlayer()
-              },
-              modifier = Modifier.fillMaxWidth(),
-              testTag = "play_native_video_button"
-            )
           }
         }
       }

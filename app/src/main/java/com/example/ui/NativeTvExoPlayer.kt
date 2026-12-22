@@ -10,7 +10,9 @@ import android.os.Build
 import com.example.audio.CleanAudioBoostController
 import com.example.audio.CleanAudioBoostMath
 import android.util.TypedValue
+import android.view.GestureDetector
 import android.view.LayoutInflater
+import android.view.MotionEvent
 import android.view.SurfaceView
 import android.view.View
 import android.view.ViewGroup
@@ -47,6 +49,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -113,9 +116,6 @@ import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
-import androidx.compose.ui.input.pointer.PointerEventPass
-import androidx.compose.ui.input.pointer.PointerEventType
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -161,10 +161,48 @@ import com.example.R
 import com.example.data.AppDiagnosticsLogger
 import com.example.data.SearchAndSubtitlesService
 import com.example.data.TvPreferencesRepository
+import com.example.model.StreamingPortal
 import com.example.model.SubtitleEdgeStyle
 import com.example.model.SubtitleItem
 import com.example.model.SubtitleStyleConfig
 import com.example.model.VideoQualityOption
+import kotlinx.coroutines.delay
+import okhttp3.ConnectionPool
+import okhttp3.Protocol
+import java.io.IOException
+import java.net.SocketTimeoutException
+import java.util.concurrent.TimeUnit
+import kotlin.math.abs
+import kotlin.math.roundToInt
+
+private inline fun <reified T : Throwable> findThrowableCause(root: Throwable?): T? {
+  var cur = root
+  var depth = 0
+  while (cur != null && depth < 6) {
+    if (cur is T) return cur
+    cur = cur.cause
+    depth++
+  }
+  return null
+}
+
+/**
+ * Lightweight native container around Media3 PlayerView that observes touch activity
+ * for the auto-hide timer WITHOUT stealing touches from seekbar or transport buttons,
+ * and avoids adding an extra fullscreen Compose pointerInput overlay on low-RAM Mali-400 devices.
+ */
+private class PlayerTouchContainerFrameLayout(
+  context: Context,
+  private val onVisibleTouchInteraction: () -> Unit
+) : FrameLayout(context) {
+  override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+    if (ev.actionMasked == MotionEvent.ACTION_DOWN || ev.actionMasked == MotionEvent.ACTION_UP) {
+      onVisibleTouchInteraction()
+    }
+    return super.dispatchTouchEvent(ev)
+  }
+}
+
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
 import com.example.ui.theme.AppColors
@@ -181,13 +219,6 @@ import com.example.ui.theme.CinemaSurfaceVariant
 import com.example.ui.theme.ClipboxWhite
 import com.example.ui.theme.LocalLightweightMode
 import com.example.ui.theme.toWesternDigits
-import kotlinx.coroutines.delay
-import okhttp3.ConnectionPool
-import okhttp3.Protocol
-import java.io.IOException
-import java.util.concurrent.TimeUnit
-import kotlin.math.abs
-import kotlin.math.roundToInt
 
 internal const val RESUME_AUTO_COUNTDOWN_SECONDS = 10
 
@@ -310,6 +341,22 @@ fun NativeTvExoPlayer(
   onRecoveryPlaybackConfirmed: ((attemptId: Long) -> Unit)? = null,
   isCastPlaybackMode: Boolean = false,
   onCastToTv: ((positionMs: Long, isPlaying: Boolean, activeHeight: Int) -> Unit)? = null,
+  activePortal: StreamingPortal = StreamingPortal.TOP_CINEMA,
+  availablePortals: List<StreamingPortal> = listOf(
+    StreamingPortal.TOP_CINEMA,
+    StreamingPortal.AKWAM,
+    StreamingPortal.WATCH_SERIES
+  ),
+  onSwitchPortal: ((StreamingPortal) -> Unit)? = null,
+  availableServers: List<PlayerGearServerOption> = emptyList(),
+  isTvMode: Boolean = false,
+  externalGearRequestNonce: Int = 0,
+  externalGearInitialCategory: PlayerGearCategory? = null,
+  isSeriesContent: Boolean = onOpenEpisodesSheet != null,
+  onClearActiveSubtitle: (() -> Unit)? = null,
+  allowWebFallbackSwitch: Boolean = false,
+  isOfflineErrorVisible: Boolean = false,
+  onRetryOfflinePlayback: (() -> Unit)? = null,
   onFallbackToWebPlayer: () -> Unit = onDismiss
 ) {
   val context = LocalContext.current
@@ -353,12 +400,13 @@ fun NativeTvExoPlayer(
   }
   val audioBoostController = remember { CleanAudioBoostController() }
   var activeAudioDspLabel by remember { mutableStateOf("صوت أصلي نقي") }
-  var showQuickAudioPanel by remember { mutableStateOf(false) }
   var hasAutoMarkedWatched by remember(videoUrl, contentKey) { mutableStateOf(false) }
   var lastScrobbleActionState by remember(videoUrl, contentKey) { mutableStateOf("") }
   var lastScrobbleSentAtMsState by remember(videoUrl, contentKey) { mutableLongStateOf(0L) }
   var hasSentScrobbleStartForSession by remember(videoUrl, contentKey) { mutableStateOf(false) }
   val playerRootFocusRequester = remember { FocusRequester() }
+  val exoTopFirstFocusRequester = remember { FocusRequester() }
+  val exoTopGearFocusRequester = remember { FocusRequester() }
 
   LaunchedEffect(audioBoostPercent) {
     val clamped = CleanAudioBoostMath.clampBoostPercent(audioBoostPercent)
@@ -368,20 +416,21 @@ fun NativeTvExoPlayer(
     }
   }
 
-  var retryAttempt by remember(videoUrl) { mutableIntStateOf(0) }
+  var retryAttempt by remember(videoUrl, recoveryAttemptId) { mutableIntStateOf(0) }
   var hasReachedReadyOnce by remember(videoUrl) { mutableStateOf(false) }
   // NEVER reset castSameTrackRetryCount / lastCdnErrorPosMs / failedTrackHeightsAtSamePos on STATE_READY!
   // Only reset after playback genuinely advances continuously >= 5000ms past lastCdnErrorPosMs while playing.
   var castSameTrackRetryCount by remember(videoUrl, recoveryEpisodeKey) { mutableIntStateOf(0) }
   var lastCdnErrorPosMs by remember(videoUrl, recoveryEpisodeKey) { mutableLongStateOf(-1L) }
   val failedTrackHeightsAtSamePos = remember(videoUrl, recoveryEpisodeKey) { mutableSetOf<Int>() }
-  var pendingRetryBackoffMs by remember(videoUrl) { mutableLongStateOf(0L) }
-  // Reset controller visibility cleanly whenever a new media item loads or the player is recreated
-  var isControllerVisible by remember(videoUrl) { mutableStateOf(true) }
+  var pendingRetryBackoffMs by remember(videoUrl, recoveryAttemptId) { mutableLongStateOf(0L) }
+  // Single source of truth for BOTH exo_top and Media3 PlayerView controller visibility
+  var areControlsVisible by remember(videoUrl) { mutableStateOf(true) }
   var isPlayerPaused by remember(videoUrl) { mutableStateOf(false) }
   var playerPlaybackState by remember(videoUrl) { mutableIntStateOf(Player.STATE_IDLE) }
   var isPlayerActivelyPlaying by remember(videoUrl) { mutableStateOf(false) }
   var controllerAutoHideResetNonce by remember(videoUrl) { mutableIntStateOf(0) }
+  var wakeConsumedKeyCode by remember { mutableIntStateOf(android.view.KeyEvent.KEYCODE_UNKNOWN) }
   var activeResizeMode by remember {
     mutableStateOf(TvPreferencesRepository.normalizeVideoResizeMode(selectedResizeMode))
   }
@@ -391,8 +440,17 @@ fun NativeTvExoPlayer(
   var resizeHudNonce by remember { mutableIntStateOf(0) }
   var actualVideoResolution by remember(videoUrl) { mutableStateOf("") }
   var showGearSettingsMenu by remember { mutableStateOf(false) }
-  var showBottomVolumePopover by remember(videoUrl) { mutableStateOf(false) }
+  var activeGearInitialCategory by remember { mutableStateOf<PlayerGearCategory?>(null) }
+  LaunchedEffect(externalGearRequestNonce) {
+    if (externalGearRequestNonce > 0) {
+      activeGearInitialCategory = externalGearInitialCategory
+      showGearSettingsMenu = true
+    }
+  }
   var currentPlaybackSpeed by remember { mutableFloatStateOf(1.0f) }
+  var isPlaybackSpeedSupported by remember(videoUrl) { mutableStateOf(true) }
+  var embeddedAudioTracks by remember(videoUrl) { mutableStateOf<List<PlayerGearTrackOption>>(emptyList()) }
+  var embeddedSubtitleTracks by remember(videoUrl) { mutableStateOf<List<PlayerGearTrackOption>>(emptyList()) }
   var currentPlaybackPosMs by remember(videoUrl, contentKey, recoveryEpisodeKey) { mutableLongStateOf(0L) }
   var lastKnownGoodPositionMs by remember(videoUrl, contentKey, recoveryEpisodeKey) {
     mutableLongStateOf(recoveryResumePositionMs.coerceAtLeast(0L))
@@ -521,9 +579,9 @@ fun NativeTvExoPlayer(
       .retryOnConnectionFailure(true)
       .protocols(listOf(Protocol.HTTP_1_1))
       .connectionPool(ConnectionPool(6, 3, TimeUnit.MINUTES))
-      .connectTimeout(20, TimeUnit.SECONDS)
-      .readTimeout(30, TimeUnit.SECONDS)
-      .writeTimeout(20, TimeUnit.SECONDS)
+      .connectTimeout(10, TimeUnit.SECONDS)
+      .readTimeout(12, TimeUnit.SECONDS)
+      .writeTimeout(12, TimeUnit.SECONDS)
       .build()
   }
 
@@ -531,28 +589,38 @@ fun NativeTvExoPlayer(
     OkHttpDataSource.Factory(streamingOkHttpClient)
   }
 
-  // Custom LoadErrorHandlingPolicy:
-  // - Fail fast on CDN HTTP 502/503/504/403 (cap retry count to 1 and retry delay to 1500ms)
-  // - Keep smooth retry for transient IOException / unexpected end of stream drops
+  // Targeted LoadErrorHandlingPolicy (Media3 1.5.1, API 24+ safe):
+  // - 403 / 404 / 410: immediate fast-fail (C.TIME_UNSET, 0 retries)
+  // - 502 / 503 / 504: at most 1 fast retry (1500ms), then C.TIME_UNSET on errorCount >= 2
+  // - SocketTimeoutException / transient Wi-Fi blips: preserve 2-3 retries
   val resilientLoadErrorPolicy = remember {
-    object : DefaultLoadErrorHandlingPolicy(6) {
+    object : DefaultLoadErrorHandlingPolicy(3) {
       override fun getRetryDelayMsFor(loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo): Long {
         val ex = loadErrorInfo.exception
-        val httpEx = (ex as? HttpDataSource.InvalidResponseCodeException)
-          ?: (ex.cause as? HttpDataSource.InvalidResponseCodeException)
-        if (httpEx != null && httpEx.responseCode in setOf(502, 503, 504, 403)) {
-          return if (loadErrorInfo.errorCount <= 1) 1500L else C.TIME_UNSET
+        val httpEx = findThrowableCause<HttpDataSource.InvalidResponseCodeException>(ex)
+        if (httpEx != null) {
+          when (httpEx.responseCode) {
+            403, 404, 410 -> return C.TIME_UNSET
+            502, 503, 504 -> return if (loadErrorInfo.errorCount <= 1) 1500L else C.TIME_UNSET
+          }
         }
+        val isSocketTimeout = findThrowableCause<SocketTimeoutException>(ex) != null
         val msg = (ex.message ?: ex.cause?.message ?: "").lowercase()
-        val isTransientStreamDrop = ex is IOException && (
-          msg.contains("unexpected end of stream") ||
-          msg.contains("eof") ||
-          msg.contains("reset") ||
-          msg.contains("closed") ||
-          msg.contains("timeout")
-        )
-        if (isTransientStreamDrop && loadErrorInfo.errorCount <= 6) {
-          return (loadErrorInfo.errorCount * 800L).coerceAtMost(3500L)
+        val isTransientWifiBlip = isSocketTimeout || (
+          ex is IOException && (
+            msg.contains("unexpected end of stream") ||
+              msg.contains("eof") ||
+              msg.contains("reset") ||
+              msg.contains("closed") ||
+              msg.contains("timeout")
+            )
+          )
+        if (isTransientWifiBlip) {
+          return if (loadErrorInfo.errorCount <= 3) {
+            (loadErrorInfo.errorCount * 800L).coerceAtMost(2400L)
+          } else {
+            C.TIME_UNSET
+          }
         }
         return super.getRetryDelayMsFor(loadErrorInfo)
       }
@@ -678,14 +746,16 @@ fun NativeTvExoPlayer(
 
   fun resizeModeShortLabel(mode: String): String = when (TvPreferencesRepository.normalizeVideoResizeMode(mode)) {
     TvPreferencesRepository.RESIZE_MODE_FIT -> "ملاءمة"
-    TvPreferencesRepository.RESIZE_MODE_STRETCH -> "ملء"
-    else -> "تكبير"
+    TvPreferencesRepository.RESIZE_MODE_STRETCH -> "تمديد"
+    TvPreferencesRepository.RESIZE_MODE_ZOOM -> "تكبير"
+    else -> "ملء"
   }
 
   fun resizeModeHudLabel(mode: String): String = when (TvPreferencesRepository.normalizeVideoResizeMode(mode)) {
-    TvPreferencesRepository.RESIZE_MODE_FIT -> "ملاءمة الأبعاد الأصلية (ملاءمة)"
-    TvPreferencesRepository.RESIZE_MODE_STRETCH -> "ملء الشاشة بالكامل (ملء)"
-    else -> "تكبير لملء الحواف (تكبير)"
+    TvPreferencesRepository.RESIZE_MODE_FIT -> "ملاءمة الأبعاد الأصلية (Fit)"
+    TvPreferencesRepository.RESIZE_MODE_STRETCH -> "تمديد لملء الشاشة (Stretch)"
+    TvPreferencesRepository.RESIZE_MODE_ZOOM -> "تكبير الصورة (Zoom)"
+    else -> "ملء الإطار مع حفظ النسبة (Fill)"
   }
 
   /**
@@ -702,7 +772,8 @@ fun NativeTvExoPlayer(
     if (isPlayerReleased) return
     val normalized = TvPreferencesRepository.normalizeVideoResizeMode(mode)
     val targetVideoScalingMode = when (normalized) {
-      TvPreferencesRepository.RESIZE_MODE_FILL -> C.VIDEO_SCALING_MODE_SCALE_TO_FIT_WITH_CROPPING
+      TvPreferencesRepository.RESIZE_MODE_FILL,
+      TvPreferencesRepository.RESIZE_MODE_ZOOM -> C.VIDEO_SCALING_MODE_SCALE_TO_FIT_WITH_CROPPING
       else -> C.VIDEO_SCALING_MODE_SCALE_TO_FIT
     }
     // On Android 7 (SDK 25) non-fullscreen, SurfaceView ignores parent clipChildren,
@@ -711,6 +782,13 @@ fun NativeTvExoPlayer(
     val targetPvResizeMode = when (normalized) {
       TvPreferencesRepository.RESIZE_MODE_STRETCH -> AspectRatioFrameLayout.RESIZE_MODE_FILL
       TvPreferencesRepository.RESIZE_MODE_FIT -> AspectRatioFrameLayout.RESIZE_MODE_FIT
+      TvPreferencesRepository.RESIZE_MODE_FILL -> {
+        if (fullscreen || Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+          AspectRatioFrameLayout.RESIZE_MODE_FIXED_WIDTH
+        } else {
+          AspectRatioFrameLayout.RESIZE_MODE_FILL
+        }
+      }
       else -> {
         if (fullscreen || Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
           AspectRatioFrameLayout.RESIZE_MODE_ZOOM
@@ -1412,6 +1490,54 @@ fun NativeTvExoPlayer(
             }
           }
         }
+
+        // Extract embedded audio & text tracks for Unified Gear Menu
+        val audioOpts = mutableListOf<PlayerGearTrackOption>()
+        val subOpts = mutableListOf<PlayerGearTrackOption>()
+        tracks.groups.forEachIndexed { gIdx, group ->
+          if (group.type == C.TRACK_TYPE_AUDIO) {
+            for (i in 0 until group.length) {
+              if (!group.isTrackSupported(i)) continue
+              val fmt = group.getTrackFormat(i)
+              val lang = fmt.language?.trim().orEmpty()
+              val lbl = fmt.label?.trim().orEmpty()
+              val display = listOf(lbl, lang).filter { it.isNotBlank() }.distinct().joinToString(" • ")
+                .ifBlank { "مسار صوتي ${audioOpts.size + 1}" }
+              audioOpts.add(
+                PlayerGearTrackOption(
+                  id = "aud_${gIdx}_$i",
+                  groupIndex = gIdx,
+                  trackIndex = i,
+                  label = display,
+                  isSelected = group.isTrackSelected(i)
+                )
+              )
+            }
+          } else if (group.type == C.TRACK_TYPE_TEXT) {
+            for (i in 0 until group.length) {
+              if (!group.isTrackSupported(i)) continue
+              val fmt = group.getTrackFormat(i)
+              val lang = fmt.language?.trim().orEmpty()
+              val lbl = fmt.label?.trim().orEmpty()
+              val display = listOf(lbl, lang).filter { it.isNotBlank() }.distinct().joinToString(" • ")
+                .ifBlank { "ترجمة ${subOpts.size + 1}" }
+              subOpts.add(
+                PlayerGearTrackOption(
+                  id = "sub_${gIdx}_$i",
+                  groupIndex = gIdx,
+                  trackIndex = i,
+                  label = display,
+                  isSelected = group.isTrackSelected(i)
+                )
+              )
+            }
+          }
+        }
+        embeddedAudioTracks = audioOpts
+        embeddedSubtitleTracks = subOpts
+        try {
+          isPlaybackSpeedSupported = !player.isCurrentMediaItemLive
+        } catch (_: Throwable) {}
       }
 
       override fun onVideoSizeChanged(videoSize: VideoSize) {
@@ -1680,8 +1806,7 @@ fun NativeTvExoPlayer(
             error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED ||
             error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT
 
-        val invalidHttpEx = (cause as? HttpDataSource.InvalidResponseCodeException)
-          ?: (cause?.cause as? HttpDataSource.InvalidResponseCodeException)
+        val invalidHttpEx = findThrowableCause<HttpDataSource.InvalidResponseCodeException>(error)
         val parsedHttpCode = Regex("""response code:\s*(\d{3})""", RegexOption.IGNORE_CASE)
           .find(causeMsg)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
         val httpStatusCode = invalidHttpEx?.responseCode ?: parsedHttpCode
@@ -1700,7 +1825,7 @@ fun NativeTvExoPlayer(
         }
 
         val isHttp429 = httpStatusCode == 429 || causeMsg.contains("response code: 429") || causeMsg.contains("429 too many")
-        val isCdnHttpError = httpStatusCode in setOf(502, 503, 504, 403)
+        val isCdnHttpError = httpStatusCode in setOf(403, 404, 410, 502, 503, 504)
         val isTransientCastMidStreamError = latestIsCastPlaybackMode &&
           (hasReachedReadyOnce || failurePosMs > 0L) &&
           (httpStatusCode in setOf(502, 503, 504) || error.errorCode == PlaybackException.ERROR_CODE_TIMEOUT || isIoUnspecified)
@@ -1737,14 +1862,15 @@ fun NativeTvExoPlayer(
           error.errorCode == PlaybackException.ERROR_CODE_TIMEOUT ||
           error.errorCode == PlaybackException.ERROR_CODE_DECODING_FAILED ||
           error.errorCode == PlaybackException.ERROR_CODE_DECODER_INIT_FAILED
+        // LoadErrorHandlingPolicy already performed 0 retries for 403/404/410 and 1 retry for 502/503/504;
+        // escalate immediately to recovery/failover on HTTP errors so we never double-loop on attempt=1.
         val maxRetries = when {
           isHttp429 && failurePosMs == 0L -> 0
-          isCdnHttpError && latestRecoveryAttemptId > 0L -> 0 // recovery load already failed after policy retry; escalate immediately
-          isCdnHttpError -> 1 // attempt 0 -> at most 1 quick retry -> immediate recovery
+          isCdnHttpError -> 0
           isIoUnspecified && latestRecoveryAttemptId > 0L -> 0
           isIoUnspecified -> 1 // 1 clean retry with evicted pool & fresh headers -> escalate to re-resolve/next server
           latestRecoveryAttemptId > 0L -> 0 // bounded recovery load: escalate instead of stalling on retries
-          isUnexpectedEof -> 4
+          isUnexpectedEof -> 2
           isSurfaceOrDecoderFailure -> 3
           else -> 1
         }
@@ -2311,7 +2437,7 @@ fun NativeTvExoPlayer(
 
   // Note: activeSubtitle is intentionally NOT a key here so selecting/changing subtitles
   // or changing subtitle colors/sizes NEVER reloads or re-buffers the video stream!
-  LaunchedEffect(videoUrl, refererUrl, capturedHeaders, userAgent, retryAttempt) {
+  LaunchedEffect(videoUrl, refererUrl, capturedHeaders, userAgent, retryAttempt, recoveryAttemptId) {
     if (videoUrl.isNotBlank()) {
       AppDiagnosticsLogger.extractedStreamUrl = videoUrl
       val videoHostOrigin = try {
@@ -2492,43 +2618,89 @@ fun NativeTvExoPlayer(
   val rootFocusManager = androidx.compose.ui.platform.LocalFocusManager.current
 
   fun hideControlsAndRestoreRootFocus() {
-    showBottomVolumePopover = false
+    if (areControlsVisible) {
+      areControlsVisible = false
+    }
     try {
-      playerViewRef?.hideController()
+      playerViewRef?.let { pv ->
+        if (pv.isControllerFullyVisible) {
+          pv.hideController()
+        }
+      }
     } catch (_: Throwable) {}
-    isControllerVisible = false
     try {
       rootFocusManager.clearFocus(force = false)
     } catch (_: Throwable) {}
     requestFocusSafely(playerRootFocusRequester)
   }
 
-  fun wakeControlsAndResetTimer() {
+  fun showControls(moveFocusToBar: Boolean = false) {
     if (videoUrl.isBlank() || isPlayerReleased) return
     controllerAutoHideResetNonce += 1
+    if (!areControlsVisible) {
+      areControlsVisible = true
+    }
     try {
-      playerViewRef?.showController()
+      playerViewRef?.let { pv ->
+        if (!pv.isControllerFullyVisible) {
+          pv.showController()
+        }
+      }
     } catch (_: Throwable) {}
-    isControllerVisible = true
+    if (moveFocusToBar) {
+      requestFocusSafely(exoTopFirstFocusRequester, exoTopGearFocusRequester)
+    }
   }
 
+  fun selectEmbeddedAudioTrack(trackOpt: PlayerGearTrackOption) {
+    try {
+      val group = player.currentTracks.groups.getOrNull(trackOpt.groupIndex) ?: return
+      val params = trackSelector.buildUponParameters()
+        .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
+        .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, listOf(trackOpt.trackIndex)))
+        .build()
+      player.trackSelectionParameters = params
+    } catch (_: Throwable) {}
+  }
+
+  fun selectEmbeddedSubtitleTrack(trackOpt: PlayerGearTrackOption?) {
+    try {
+      val builder = trackSelector.buildUponParameters()
+      if (trackOpt == null) {
+        builder.clearOverridesOfType(C.TRACK_TYPE_TEXT)
+          .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+      } else {
+        val group = player.currentTracks.groups.getOrNull(trackOpt.groupIndex) ?: return
+        builder.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+          .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, listOf(trackOpt.trackIndex)))
+      }
+      player.trackSelectionParameters = builder.build()
+    } catch (_: Throwable) {}
+  }
+
+  fun selectPlaybackSpeedSafe(speed: Float) {
+    try {
+      player.setPlaybackSpeed(speed)
+      currentPlaybackSpeed = speed
+      resizeHudMessage = "السرعة: ${formatPlaybackSpeedBadge(speed)}"
+      resizeHudNonce += 1
+    } catch (_: Throwable) {}
+  }
+
+  // Unified BackHandler (TV Remote Back + Android 13+ Predictive Back via OnBackPressedDispatcher)
   BackHandler {
-    if (showBottomVolumePopover) {
-      showBottomVolumePopover = false
+    if (isOfflineErrorVisible) {
+      onDismiss()
     } else if (isResumeDialogVisible) {
       dismissResumePromptOnBack()
-    } else if (showQuickAudioPanel) {
-      showQuickAudioPanel = false
     } else if (showGearSettingsMenu) {
       showGearSettingsMenu = false
     } else if (showNextEpisodeCountdown) {
       userCancelledNextEpisode = true
       showNextEpisodeCountdown = false
-    } else if (isControllerVisible && videoUrl.isNotBlank() && isPlayerActivelyPlaying && !isPlayerPaused) {
-      // First Back hides visible controls and returns focus to root player container
-      hideControlsAndRestoreRootFocus()
+    } else if (!areControlsVisible && videoUrl.isNotBlank()) {
+      showControls(moveFocusToBar = isTvMode)
     } else {
-      // Second Back exits playback cleanly
       persistPlaybackProgressNow(sendTraktPauseScrobble = true)
       onDismiss()
     }
@@ -2607,16 +2779,28 @@ fun NativeTvExoPlayer(
     }
   }
 
-  val gearMenuFirstItemFocusRequester = remember { FocusRequester() }
-  val gearMenuCloseFocusRequester = remember { FocusRequester() }
-  val volumeSliderFocusRequester = remember { FocusRequester() }
-
   val isAnyOverlaySheetOrMenuOpen =
-    showGearSettingsMenu || showQuickAudioPanel || isResumeDialogVisible || showNextEpisodeCountdown || isExternalOverlayOpen
+    showGearSettingsMenu || isResumeDialogVisible || showNextEpisodeCountdown || isExternalOverlayOpen || isOfflineErrorVisible
 
-  // Deterministic 3-second auto-hide timer keyed on media/episode identity & STATE_READY.
-  // Hides controls after 3s of playback (including after auto-next and manual episode switches);
-  // never hides while paused, buffering, or while any menu/sheet/dialog is open.
+  val latestAreControlsVisible by rememberUpdatedState(areControlsVisible)
+  val latestIsAnyOverlayOpen by rememberUpdatedState(isAnyOverlaySheetOrMenuOpen)
+  val latestIsPlayerReleased by rememberUpdatedState(isPlayerReleased)
+
+  // Sync Media3 PlayerView controller strictly from areControlsVisible (Single Source of Truth)
+  LaunchedEffect(areControlsVisible, playerViewRef, isAnyOverlaySheetOrMenuOpen, isPlayerReleased, videoUrl) {
+    val pv = playerViewRef ?: return@LaunchedEffect
+    if (isPlayerReleased) return@LaunchedEffect
+    val shouldShow = areControlsVisible && !isAnyOverlaySheetOrMenuOpen && videoUrl.isNotBlank()
+    try {
+      if (shouldShow && !pv.isControllerFullyVisible) {
+        pv.showController()
+      } else if (!shouldShow && pv.isControllerFullyVisible) {
+        pv.hideController()
+      }
+    } catch (_: Throwable) {}
+  }
+
+  // Deterministic 6-second auto-hide timer paused when playback is paused or any menu/sheet is open.
   LaunchedEffect(
     videoUrl,
     title,
@@ -2624,27 +2808,24 @@ fun NativeTvExoPlayer(
     playerPlaybackState,
     isPlayerActivelyPlaying,
     isPlayerPaused,
-    isControllerVisible,
+    areControlsVisible,
     isAnyOverlaySheetOrMenuOpen,
-    showBottomVolumePopover,
     controllerAutoHideResetNonce
   ) {
     if (videoUrl.isNotBlank() &&
-        isControllerVisible &&
+        areControlsVisible &&
         playerPlaybackState == Player.STATE_READY &&
         isPlayerActivelyPlaying &&
         !isPlayerPaused &&
-        !isAnyOverlaySheetOrMenuOpen &&
-        !showBottomVolumePopover
+        !isAnyOverlaySheetOrMenuOpen
     ) {
-      delay(4000L)
+      delay(6_000L)
       if (!isPlayerReleased &&
+          areControlsVisible &&
           !isAnyOverlaySheetOrMenuOpen &&
-          !showBottomVolumePopover &&
           isPlayerActivelyPlaying &&
           !isPlayerPaused
       ) {
-        // Move focus back to root player container even if a button inside exo_top held focus
         hideControlsAndRestoreRootFocus()
       }
     }
@@ -2652,13 +2833,20 @@ fun NativeTvExoPlayer(
 
   fun hookPlayerViewGearButton(playerView: PlayerView) {
     try {
-      // Hide Media3's built-in bottom-end buttons so our Compose top bar
-      // renders cleanly without duplicates or bottom-right button clutter.
+      playerView.setShowSubtitleButton(false)
+      playerView.setShowVrButton(false)
+      playerView.setShowShuffleButton(false)
+      playerView.setShowNextButton(false)
+      playerView.setShowPreviousButton(false)
+      // Hide ALL Media3 built-in settings/subtitle/fullscreen/VR icons so they NEVER duplicate exo_top.
       val idsToHide = listOf(
         androidx.media3.ui.R.id.exo_settings,
         androidx.media3.ui.R.id.exo_fullscreen,
         androidx.media3.ui.R.id.exo_minimal_fullscreen,
-        androidx.media3.ui.R.id.exo_subtitle
+        androidx.media3.ui.R.id.exo_subtitle,
+        androidx.media3.ui.R.id.exo_vr,
+        androidx.media3.ui.R.id.exo_repeat_toggle,
+        androidx.media3.ui.R.id.exo_shuffle
       )
       for (resId in idsToHide) {
         playerView.findViewById<View>(resId)?.visibility = View.GONE
@@ -2708,123 +2896,104 @@ fun NativeTvExoPlayer(
     modifier = modifier
       .fillMaxSize()
       .background(Color.Black)
-      .pointerInput(videoUrl) {
-        awaitPointerEventScope {
-          while (true) {
-            val event = awaitPointerEvent(PointerEventPass.Final)
-            if (event.type == PointerEventType.Press) {
-              controllerAutoHideResetNonce += 1
-              if (!isControllerVisible && videoUrl.isNotBlank()) {
-                try {
-                  playerViewRef?.showController()
-                } catch (_: Throwable) {}
-                isControllerVisible = true
-              }
-            }
-          }
-        }
-      }
       .onPreviewKeyEvent { keyEvent ->
-        // Open/close Gear Settings directly via TV Remote Menu or Settings key (blocked while Resume dialog is open)
-        if (!isResumeDialogVisible && (keyEvent.key == Key.Menu || keyEvent.key == Key.Settings)) {
-          if (keyEvent.nativeKeyEvent.action == android.view.KeyEvent.ACTION_DOWN) {
-            showGearSettingsMenu = !showGearSettingsMenu
+        val nativeEv = keyEvent.nativeKeyEvent
+        val code = nativeEv.keyCode
+        val action = nativeEv.action
+
+        // Consume matching ACTION_UP for a wake press so it NEVER triggers a ghost click on a newly focused button.
+        if (action == android.view.KeyEvent.ACTION_UP &&
+            wakeConsumedKeyCode != android.view.KeyEvent.KEYCODE_UNKNOWN &&
+            code == wakeConsumedKeyCode
+        ) {
+          wakeConsumedKeyCode = android.view.KeyEvent.KEYCODE_UNKNOWN
+          return@onPreviewKeyEvent true
+        }
+
+        // Open/close Gear Settings directly via TV Remote Menu/Settings when controls are visible
+        if (!isResumeDialogVisible && !isOfflineErrorVisible &&
+            (code == android.view.KeyEvent.KEYCODE_MENU || code == android.view.KeyEvent.KEYCODE_SETTINGS)
+        ) {
+          if (action == android.view.KeyEvent.ACTION_DOWN) {
+            if (!areControlsVisible) {
+              wakeConsumedKeyCode = code
+              showControls(moveFocusToBar = true)
+            } else {
+              showGearSettingsMenu = !showGearSettingsMenu
+            }
             return@onPreviewKeyEvent true
           }
           return@onPreviewKeyEvent false
         }
-        // Let the D-pad navigate freely inside Resume Playback, Quick Audio Panel, Gear Settings, Next Episode banner, or ExoPlayer built-in bottom controller
-        if (isResumeDialogVisible || showQuickAudioPanel || showGearSettingsMenu || showNextEpisodeCountdown || isControllerVisible) {
-          if (isControllerVisible && !isResumeDialogVisible && keyEvent.nativeKeyEvent.action == android.view.KeyEvent.ACTION_DOWN) {
-            controllerAutoHideResetNonce += 1
-          }
-          if (keyEvent.key == Key.Back && keyEvent.nativeKeyEvent.action == android.view.KeyEvent.ACTION_DOWN) {
-            if (showBottomVolumePopover) {
-              showBottomVolumePopover = false
-              return@onPreviewKeyEvent true
+
+        // Hardware Media keys always work cleanly
+        if (code == android.view.KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE ||
+            code == android.view.KeyEvent.KEYCODE_MEDIA_PLAY ||
+            code == android.view.KeyEvent.KEYCODE_MEDIA_PAUSE
+        ) {
+          if (action == android.view.KeyEvent.ACTION_DOWN && !isResumeDialogVisible && !isOfflineErrorVisible) {
+            if (code == android.view.KeyEvent.KEYCODE_MEDIA_PAUSE ||
+                (code == android.view.KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE && player.isPlaying)
+            ) {
+              player.pause()
+              isPlayerPaused = true
+            } else {
+              player.play()
+              isPlayerPaused = false
             }
-            if (isResumeDialogVisible) {
-              dismissResumePromptOnBack()
-              return@onPreviewKeyEvent true
-            }
-            if (showQuickAudioPanel) {
-              showQuickAudioPanel = false
-              return@onPreviewKeyEvent true
-            }
-            if (showGearSettingsMenu) {
-              showGearSettingsMenu = false
-              return@onPreviewKeyEvent true
-            }
-            if (showNextEpisodeCountdown) {
-              userCancelledNextEpisode = true
-              showNextEpisodeCountdown = false
-              return@onPreviewKeyEvent true
-            }
-            if (isControllerVisible && !showResumePrompt && !showQuickAudioPanel && !showGearSettingsMenu) {
-              // First Back hides visible controls; second Back exits playback
-              hideControlsAndRestoreRootFocus()
-              return@onPreviewKeyEvent true
-            }
+            showControls(moveFocusToBar = false)
+            return@onPreviewKeyEvent true
           }
           return@onPreviewKeyEvent false
         }
-        when (keyEvent.key) {
-          Key.DirectionCenter, Key.Enter, Key.NumPadEnter -> {
-            if (keyEvent.nativeKeyEvent.action == android.view.KeyEvent.ACTION_DOWN) {
-              if (player.isPlaying) {
-                player.pause()
-                isPlayerPaused = true
-              } else {
-                player.play()
-                isPlayerPaused = false
-              }
-              wakeControlsAndResetTimer()
-              true
-            } else false
+
+        // Let Back flow to BackHandler / OnBackPressedDispatcher (supports both TV Remote & Android 13+ Predictive Back)
+        if (code == android.view.KeyEvent.KEYCODE_BACK) {
+          return@onPreviewKeyEvent false
+        }
+
+        // While overlays or visible controls are open, let D-Pad navigate freely and reset auto-hide timer
+        if (isAnyOverlaySheetOrMenuOpen || areControlsVisible) {
+          if (areControlsVisible && !isAnyOverlaySheetOrMenuOpen && action == android.view.KeyEvent.ACTION_DOWN) {
+            controllerAutoHideResetNonce += 1
           }
-          Key.DirectionLeft -> {
-            if (keyEvent.nativeKeyEvent.action == android.view.KeyEvent.ACTION_DOWN) {
+          return@onPreviewKeyEvent false
+        }
+
+        // Controls are hidden (!areControlsVisible): intercept wake keys and consume BOTH DOWN and UP
+        when (code) {
+          android.view.KeyEvent.KEYCODE_DPAD_UP,
+          android.view.KeyEvent.KEYCODE_DPAD_CENTER,
+          android.view.KeyEvent.KEYCODE_ENTER,
+          android.view.KeyEvent.KEYCODE_NUMPAD_ENTER -> {
+            if (action == android.view.KeyEvent.ACTION_DOWN) {
+              wakeConsumedKeyCode = code
+              showControls(moveFocusToBar = true)
+            }
+            true
+          }
+          android.view.KeyEvent.KEYCODE_DPAD_DOWN -> {
+            if (action == android.view.KeyEvent.ACTION_DOWN) {
+              wakeConsumedKeyCode = code
+              showControls(moveFocusToBar = false)
+            }
+            true
+          }
+          android.view.KeyEvent.KEYCODE_DPAD_LEFT -> {
+            if (action == android.view.KeyEvent.ACTION_DOWN) {
               player.seekTo(maxOf(0L, player.currentPosition - 10_000L))
-              wakeControlsAndResetTimer()
-              true
-            } else false
+              showControls(moveFocusToBar = false)
+            }
+            true
           }
-          Key.DirectionRight -> {
-            if (keyEvent.nativeKeyEvent.action == android.view.KeyEvent.ACTION_DOWN) {
+          android.view.KeyEvent.KEYCODE_DPAD_RIGHT -> {
+            if (action == android.view.KeyEvent.ACTION_DOWN) {
               val dur = player.duration
               val targetPos = if (dur > 0L) minOf(dur, player.currentPosition + 10_000L) else player.currentPosition + 10_000L
               player.seekTo(targetPos)
-              wakeControlsAndResetTimer()
-              true
-            } else false
-          }
-          Key.DirectionUp, Key.DirectionDown -> {
-            if (keyEvent.nativeKeyEvent.action == android.view.KeyEvent.ACTION_DOWN) {
-              wakeControlsAndResetTimer()
-              true
-            } else false
-          }
-          Key.Back -> {
-            if (keyEvent.nativeKeyEvent.action == android.view.KeyEvent.ACTION_DOWN) {
-              if (showBottomVolumePopover) {
-                showBottomVolumePopover = false
-              } else if (isResumeDialogVisible) {
-                dismissResumePromptOnBack()
-              } else if (showQuickAudioPanel) {
-                showQuickAudioPanel = false
-              } else if (showGearSettingsMenu) {
-                showGearSettingsMenu = false
-              } else if (showNextEpisodeCountdown) {
-                userCancelledNextEpisode = true
-                showNextEpisodeCountdown = false
-              } else if (isControllerVisible && videoUrl.isNotBlank() && isPlayerActivelyPlaying && !isPlayerPaused) {
-                hideControlsAndRestoreRootFocus()
-              } else {
-                persistPlaybackProgressNow(sendTraktPauseScrobble = true)
-                onDismiss()
-              }
-              true
-            } else false
+              showControls(moveFocusToBar = false)
+            }
+            true
           }
           else -> false
         }
@@ -2835,22 +3004,92 @@ fun NativeTvExoPlayer(
     if (videoUrl.isNotBlank()) {
       AndroidView(
         factory = { ctx ->
+          val container = PlayerTouchContainerFrameLayout(ctx) {
+            if (latestAreControlsVisible && !latestIsAnyOverlayOpen && !latestIsPlayerReleased) {
+              controllerAutoHideResetNonce += 1
+            }
+          }.apply {
+            layoutParams = FrameLayout.LayoutParams(
+              ViewGroup.LayoutParams.MATCH_PARENT,
+              ViewGroup.LayoutParams.MATCH_PARENT
+            )
+          }
+
           // Inflate explicit app:surface_type="surface_view" layout (NEVER texture_view)
           // for zero-drop hardware video decoding on Xiaomi TV Stick & low-RAM Android TV devices.
           val inflated = LayoutInflater.from(ctx)
-            .inflate(R.layout.exo_player_surface_view, null, false) as PlayerView
+            .inflate(R.layout.exo_player_surface_view, container, false) as PlayerView
           playerViewRef = inflated
+
+          val surfaceTapDetector = GestureDetector(
+            ctx,
+            object : GestureDetector.SimpleOnGestureListener() {
+              override fun onDown(e: MotionEvent): Boolean = true
+              override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
+                if (latestIsAnyOverlayOpen || latestIsPlayerReleased) return false
+                if (latestAreControlsVisible) {
+                  hideControlsAndRestoreRootFocus()
+                } else {
+                  showControls(moveFocusToBar = false)
+                }
+                return true
+              }
+            }
+          )
+
+          var lastHoverX = -1f
+          var lastHoverY = -1f
+          var lastHoverTriggerElapsedMs = 0L
+
           inflated.apply {
             this.player = if (!isPlayerReleased) player else null
             useController = true
             clipChildren = true
             clipToPadding = true
-            controllerAutoShow = true
-            controllerShowTimeoutMs = 4000
+            // Disable Media3's competing internal toggle & timer completely
+            controllerHideOnTouch = false
+            controllerAutoShow = false
+            controllerShowTimeoutMs = 0
             layoutParams = FrameLayout.LayoutParams(
               ViewGroup.LayoutParams.MATCH_PARENT,
               ViewGroup.LayoutParams.MATCH_PARENT
             )
+            setOnTouchListener { _, ev ->
+              // Only unconsumed touches on the empty video surface reach PlayerView's OnTouchListener;
+              // seekbar and transport buttons consume their touches natively without being stolen.
+              surfaceTapDetector.onTouchEvent(ev)
+              true
+            }
+            setOnHoverListener { _, ev ->
+              when (ev.actionMasked) {
+                MotionEvent.ACTION_HOVER_ENTER -> {
+                  lastHoverX = ev.x
+                  lastHoverY = ev.y
+                }
+                MotionEvent.ACTION_HOVER_MOVE -> {
+                  // Ignore hover events completely while controls are already visible (0 CPU/recomposition overhead)
+                  if (latestAreControlsVisible || latestIsAnyOverlayOpen || latestIsPlayerReleased) {
+                    return@setOnHoverListener false
+                  }
+                  if (lastHoverX < 0f || lastHoverY < 0f) {
+                    lastHoverX = ev.x
+                    lastHoverY = ev.y
+                    return@setOnHoverListener false
+                  }
+                  val dx = ev.x - lastHoverX
+                  val dy = ev.y - lastHoverY
+                  val distSq = dx * dx + dy * dy
+                  val nowElapsed = android.os.SystemClock.elapsedRealtime()
+                  if (distSq >= (24f * 24f) && (nowElapsed - lastHoverTriggerElapsedMs) >= 600L) {
+                    lastHoverX = ev.x
+                    lastHoverY = ev.y
+                    lastHoverTriggerElapsedMs = nowElapsed
+                    showControls(moveFocusToBar = false)
+                  }
+                }
+              }
+              false
+            }
             addOnLayoutChangeListener { v, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
               val newW = right - left
               val newH = bottom - top
@@ -2870,12 +3109,12 @@ fun NativeTvExoPlayer(
             setControllerVisibilityListener(
               PlayerView.ControllerVisibilityListener { visibility ->
                 val visibleNow = (visibility == View.VISIBLE)
-                isControllerVisible = visibleNow
+                // Infinite-loop guard: update state ONLY if visibility actually differs
+                if (visibleNow != latestAreControlsVisible) {
+                  areControlsVisible = visibleNow
+                }
                 if (visibleNow) {
-                  controllerAutoHideResetNonce += 1
                   hookPlayerViewGearButton(this)
-                } else {
-                  showBottomVolumePopover = false
                 }
               }
             )
@@ -2886,10 +3125,18 @@ fun NativeTvExoPlayer(
               fullscreen = latestIsFullscreen,
               logChange = false
             )
-            post { hookPlayerViewGearButton(this) }
+            post {
+              hookPlayerViewGearButton(this)
+              if (latestAreControlsVisible && !latestIsAnyOverlayOpen && !isControllerFullyVisible) {
+                showController()
+              }
+            }
           }
+          container.addView(inflated)
+          container
         },
-        update = { view ->
+        update = { container ->
+          val view = container.getChildAt(0) as? PlayerView ?: return@AndroidView
           if (!isPlayerReleased) {
             playerViewRef = view
             if (view.player != player) {
@@ -2903,10 +3150,11 @@ fun NativeTvExoPlayer(
             }
             view.isFocusable = !blockBackgroundFocus
             view.isFocusableInTouchMode = !blockBackgroundFocus
-            if (isResumeDialogVisible && view.isControllerFullyVisible) {
-              try {
-                view.hideController()
-              } catch (_: Throwable) {}
+            val shouldShow = areControlsVisible && !isAnyOverlaySheetOrMenuOpen
+            if (shouldShow && !view.isControllerFullyVisible) {
+              try { view.showController() } catch (_: Throwable) {}
+            } else if (!shouldShow && view.isControllerFullyVisible) {
+              try { view.hideController() } catch (_: Throwable) {}
             }
             applyResizeModeToPlayerView(
               view = view,
@@ -2918,15 +3166,20 @@ fun NativeTvExoPlayer(
             hookPlayerViewGearButton(view)
           }
         },
-        onRelease = { view ->
-          try {
-            view.videoSurfaceView?.visibility = View.GONE
-            hideSurfaceViewsRecursively(view)
-            view.visibility = View.GONE
-            view.player = null
-          } catch (_: Throwable) {}
-          if (playerViewRef === view) {
-            playerViewRef = null
+        onRelease = { container ->
+          val view = container.getChildAt(0) as? PlayerView
+          if (view != null) {
+            try {
+              view.setOnTouchListener(null)
+              view.setOnHoverListener(null)
+              view.videoSurfaceView?.visibility = View.GONE
+              hideSurfaceViewsRecursively(view)
+              view.visibility = View.GONE
+              view.player = null
+            } catch (_: Throwable) {}
+            if (playerViewRef === view) {
+              playerViewRef = null
+            }
           }
         },
         modifier = Modifier.fillMaxSize()
@@ -2937,7 +3190,7 @@ fun NativeTvExoPlayer(
         activeSubtitle = activeSubtitle,
         currentPositionMs = currentPlaybackPosMs,
         subtitleStyle = subtitleStyle,
-        isControllerVisible = isControllerVisible,
+        isControllerVisible = areControlsVisible,
         modifier = Modifier.align(Alignment.BottomCenter)
       )
 
@@ -2950,7 +3203,7 @@ fun NativeTvExoPlayer(
         exit = if (isLightweightMode) ExitTransition.None else fadeOut(),
         modifier = Modifier
           .align(Alignment.BottomEnd)
-          .padding(horizontal = 14.dp, vertical = if (isControllerVisible) 66.dp else 20.dp)
+          .padding(horizontal = 14.dp, vertical = if (areControlsVisible) 66.dp else 20.dp)
       ) {
         val nextEpPlayFocusRequester = remember { FocusRequester() }
         LaunchedEffect(showNextEpisodeCountdown, showGearSettingsMenu) {
@@ -3041,7 +3294,7 @@ fun NativeTvExoPlayer(
           }
         }
       }
-    } else {
+    } else if (!isOfflineErrorVisible) {
       // Primary Player Extraction State
       Column(
         modifier = Modifier
@@ -3070,110 +3323,63 @@ fun NativeTvExoPlayer(
           maxLines = 1,
           overflow = TextOverflow.Ellipsis
         )
-        Spacer(modifier = Modifier.height(16.dp))
-        val fallbackBtnInteraction = remember { MutableInteractionSource() }
-        val isFallbackBtnFocused by fallbackBtnInteraction.collectIsFocusedAsState()
-        Button(
-          onClick = onFallbackToWebPlayer,
-          interactionSource = fallbackBtnInteraction,
-          colors = ButtonDefaults.buttonColors(
-            containerColor = if (isFallbackBtnFocused) AppColors.SurfaceAlt else CinemaSurface,
-            contentColor = Color.White
-          ),
-          border = BorderStroke(
-            width = if (isFallbackBtnFocused) 2.5.dp else 1.dp,
-            color = if (isFallbackBtnFocused) AppColors.AccentFocus else CinemaBorder
-          ),
-          shape = RoundedCornerShape(50),
-          contentPadding = PaddingValues(horizontal = 16.dp, vertical = 9.dp),
-          modifier = Modifier.heightIn(min = 44.dp)
-        ) {
-          Icon(
-            imageVector = Icons.Default.Web,
-            contentDescription = null,
-            tint = CinemaAccent,
-            modifier = Modifier.size(18.dp)
-          )
-          Spacer(modifier = Modifier.width(6.dp))
-          Text(
-            text = "مشغل السيرفر",
-            fontSize = 14.sp,
-            fontWeight = FontWeight.Bold
-          )
+        if (allowWebFallbackSwitch) {
+          Spacer(modifier = Modifier.height(16.dp))
+          val fallbackBtnInteraction = remember { MutableInteractionSource() }
+          val isFallbackBtnFocused by fallbackBtnInteraction.collectIsFocusedAsState()
+          Button(
+            onClick = onFallbackToWebPlayer,
+            interactionSource = fallbackBtnInteraction,
+            colors = ButtonDefaults.buttonColors(
+              containerColor = if (isFallbackBtnFocused) AppColors.SurfaceAlt else CinemaSurface,
+              contentColor = Color.White
+            ),
+            border = BorderStroke(
+              width = if (isFallbackBtnFocused) 2.5.dp else 1.dp,
+              color = if (isFallbackBtnFocused) AppColors.AccentFocus else CinemaBorder
+            ),
+            shape = RoundedCornerShape(50),
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 9.dp),
+            modifier = Modifier.heightIn(min = 44.dp)
+          ) {
+            Icon(
+              imageVector = Icons.Default.Web,
+              contentDescription = null,
+              tint = CinemaAccent,
+              modifier = Modifier.size(18.dp)
+            )
+            Spacer(modifier = Modifier.width(6.dp))
+            Text(
+              text = "مشغل السيرفر",
+              fontSize = 14.sp,
+              fontWeight = FontWeight.Bold
+            )
+          }
         }
       }
     }
 
-    // Coordinated Top Overlay Bar driven by the SINGLE isControllerVisible state (plus paused state).
-    // When controls auto-hide during playback, ONLY the compact clock pill remains visible.
+    // Coordinated Top Overlay Bar driven by the SINGLE areControlsVisible state.
+    // When controls auto-hide during playback, ONLY the pinned clock remains visible.
     val cleanDisplayTitle = title.trim().takeIf {
       it.isNotBlank() && !it.equals("Asser TV", ignoreCase = true)
     } ?: ""
-    val showTopControlsBar = videoUrl.isNotBlank() && isControllerVisible && !isAnyOverlaySheetOrMenuOpen
+    val showTopControlsBar = videoUrl.isNotBlank() && areControlsVisible && !isAnyOverlaySheetOrMenuOpen
     val showTopTitlePill = cleanDisplayTitle.isNotBlank() &&
-      (isControllerVisible || videoUrl.isBlank()) &&
+      (areControlsVisible || videoUrl.isBlank()) &&
       !isAnyOverlaySheetOrMenuOpen
-    val showTopEpisodesButton = onOpenEpisodesSheet != null && showTopControlsBar
-    val isBoostActive = currentAudioBoostPercent > 100
-    val isMutedBoost = currentAudioBoostPercent == 0
+    val showTopEpisodesButton = isSeriesContent && onOpenEpisodesSheet != null && showTopControlsBar
     val hasNextEpisode = !nextEpisodeTitle.isNullOrBlank()
-    val volumeIconInteraction = remember { MutableInteractionSource() }
-    val isVolumeIconFocused by volumeIconInteraction.collectIsFocusedAsState()
-    val volumeSliderInteraction = remember { MutableInteractionSource() }
-    val isVolumeSliderFocused by volumeSliderInteraction.collectIsFocusedAsState()
-    val aspectBtnInteraction = remember { MutableInteractionSource() }
-    val isAspectBtnFocused by aspectBtnInteraction.collectIsFocusedAsState()
-    val nextEpBtnInteraction = remember { MutableInteractionSource() }
-    val isNextEpBtnFocused by nextEpBtnInteraction.collectIsFocusedAsState()
-    val gearBtnInteraction = remember { MutableInteractionSource() }
-    val isGearBtnFocused by gearBtnInteraction.collectIsFocusedAsState()
-    val fullscreenBtnInteraction = remember { MutableInteractionSource() }
-    val isFullscreenBtnFocused by fullscreenBtnInteraction.collectIsFocusedAsState()
 
-    val volumePopoverPositionProvider = remember {
-      object : PopupPositionProvider {
-        override fun calculatePosition(
-          anchorBounds: IntRect,
-          windowSize: IntSize,
-          layoutDirection: LayoutDirection,
-          popupContentSize: IntSize
-        ): IntOffset {
-          val marginPx = 12
-          val x = (anchorBounds.left + (anchorBounds.width - popupContentSize.width) / 2)
-            .coerceIn(marginPx, (windowSize.width - popupContentSize.width - marginPx).coerceAtLeast(marginPx))
-          val spaceBelow = windowSize.height - anchorBounds.bottom - marginPx
-          val y = if (spaceBelow >= popupContentSize.height) {
-            anchorBounds.bottom + marginPx
-          } else {
-            (anchorBounds.top - popupContentSize.height - marginPx).coerceAtLeast(marginPx)
-          }
-          return IntOffset(x, y)
-        }
-      }
-    }
-
-    fun updateBoostPercent(newPercent: Int) {
-      val clamped = CleanAudioBoostMath.clampBoostPercent(newPercent)
-      currentAudioBoostPercent = clamped
-      if (clamped > 0) {
-        preMuteAudioBoostPercent = clamped
-      }
-      onAudioBoostChanged(clamped)
-      controllerAutoHideResetNonce += 1
-    }
-
-    val renderedTopButtons = remember(hasNextEpisode, onOpenEpisodesSheet != null) {
+    val renderedTopButtons = remember(hasNextEpisode, isSeriesContent, onOpenEpisodesSheet != null) {
       buildList {
-        add("aspect_ratio")
-        add("fullscreen")
-        if (onOpenEpisodesSheet != null) add("episodes")
+        add("back")
+        if (isSeriesContent && onOpenEpisodesSheet != null) add("episodes")
         if (hasNextEpisode) add("next_episode")
-        add("volume_icon")
-        add("subtitles")
         add("settings")
       }
     }
-    LaunchedEffect(videoUrl, hasNextEpisode, onOpenEpisodesSheet != null) {
+    LaunchedEffect(videoUrl, hasNextEpisode, isSeriesContent, onOpenEpisodesSheet != null) {
       AppDiagnosticsLogger.log(
         "PlayerBar",
         "[PLAYER_BAR] exo_top rendered buttons=${renderedTopButtons.joinToString(", ")}"
@@ -3184,6 +3390,7 @@ fun NativeTvExoPlayer(
       modifier = Modifier
         .align(Alignment.TopCenter)
         .fillMaxWidth()
+        .then(if (!isTvMode && !isFullscreen) Modifier.statusBarsPadding() else Modifier)
         .then(
           if (showTopControlsBar || showTopTitlePill) {
             Modifier
@@ -3194,7 +3401,7 @@ fun NativeTvExoPlayer(
           }
         )
     ) {
-      val canFitTitleAlongsideControls = isFullscreen || videoUrl.isBlank() || maxWidth >= 560.dp
+      val canFitTitleAlongsideControls = isFullscreen || videoUrl.isBlank() || maxWidth >= 480.dp
 
       CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
         Row(
@@ -3212,6 +3419,19 @@ fun NativeTvExoPlayer(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
           ) {
+            if (showTopControlsBar || videoUrl.isBlank()) {
+              PlayerToolbarCapsuleButton(
+                icon = AppIcons.ArrowLeft,
+                contentDescription = "رجوع",
+                onClick = {
+                  persistPlaybackProgressNow(sendTraktPauseScrobble = true)
+                  onDismiss()
+                },
+                modifier = Modifier.focusRequester(exoTopFirstFocusRequester),
+                testTag = "btn_player_top_back"
+              )
+            }
+
             if (canFitTitleAlongsideControls && showTopTitlePill) {
               Box(
                 modifier = Modifier.weight(1f),
@@ -3257,57 +3477,28 @@ fun NativeTvExoPlayer(
                   .horizontalScroll(rememberScrollState())
                   .testTag("exo_top_end_controls")
               ) {
-                // 1. Aspect Ratio toggle button (36.dp capsule + 20.dp rounded icon)
-                PlayerToolbarCapsuleButton(
-                  icon = AppIcons.AspectRatio,
-                  contentDescription = "أبعاد الصورة: ${resizeModeShortLabel(activeResizeMode)}",
-                  label = resizeModeShortLabel(activeResizeMode),
-                  onClick = {
-                    controllerAutoHideResetNonce += 1
-                    showBottomVolumePopover = false
-                    cycleResizeMode()
-                  },
-                  testTag = "btn_player_top_aspect_ratio"
-                )
-
-                // 2. Fullscreen toggle button (36.dp capsule + 20.dp rounded icon)
-                PlayerToolbarCapsuleButton(
-                  icon = if (isFullscreen) AppIcons.Minimize else AppIcons.Maximize,
-                  contentDescription = if (isFullscreen) "تصغير الشاشة" else "ملء الشاشة",
-                  isActive = isFullscreen,
-                  onClick = {
-                    controllerAutoHideResetNonce += 1
-                    showBottomVolumePopover = false
-                    onToggleFullscreen()
-                  },
-                  testTag = "btn_player_top_fullscreen"
-                )
-
-                // 3. الحلقات button (36.dp capsule + 20.dp rounded icon)
+                // 1. الحلقات (Series ONLY — hidden for movies)
                 if (showTopEpisodesButton && onOpenEpisodesSheet != null) {
                   PlayerToolbarCapsuleButton(
                     icon = AppIcons.ListEpisodes,
-                    contentDescription = "الحلقات والمصادر",
+                    contentDescription = "الحلقات",
                     label = "الحلقات",
                     onClick = {
-                      showBottomVolumePopover = false
                       showGearSettingsMenu = false
-                      showQuickAudioPanel = false
                       onOpenEpisodesSheet()
                     },
                     testTag = "btn_player_open_episodes_sheet"
                   )
                 }
 
-                // 4. Next Episode button (36.dp capsule + 20.dp rounded icon)
+                // 2. التالية (Shown ONLY when a next episode exists)
                 if (hasNextEpisode) {
                   PlayerToolbarCapsuleButton(
                     icon = AppIcons.SkipNext,
                     contentDescription = "الحلقة التالية",
+                    label = "التالية",
                     onClick = {
                       controllerAutoHideResetNonce += 1
-                      showBottomVolumePopover = false
-                      showQuickAudioPanel = false
                       showGearSettingsMenu = false
                       if (!hasAutoMarkedWatched) {
                         hasAutoMarkedWatched = true
@@ -3319,189 +3510,16 @@ fun NativeTvExoPlayer(
                   )
                 }
 
-                // 4b. Manual "✓ تمت المشاهدة" button right inside exo_top
-                if (contentKey.isNotBlank() || title.isNotBlank()) {
-                  PlayerToolbarCapsuleButton(
-                    icon = AppIcons.Check,
-                    label = if (isCurrentEpisodeWatched || hasAutoMarkedWatched) "تمت" else "مشاهدة",
-                    contentDescription = if (isCurrentEpisodeWatched || hasAutoMarkedWatched) "تمت المشاهدة" else "تعليم كمُشاهد",
-                    isActive = isCurrentEpisodeWatched || hasAutoMarkedWatched,
-                    iconTint = if (isCurrentEpisodeWatched || hasAutoMarkedWatched) AppColors.Success else null,
-                    onClick = {
-                      controllerAutoHideResetNonce += 1
-                      showBottomVolumePopover = false
-                      onToggleWatchedManual()
-                      resizeHudMessage = if (!isCurrentEpisodeWatched) "✓ تمت المشاهدة" else "تم إلغاء المشاهدة"
-                      resizeHudNonce += 1
-                    },
-                    testTag = "btn_player_top_mark_watched"
-                  )
-                }
-
-                // 5. Compact Speaker Icon Button + Anchored Floating Volume Popover (0%-400%)
-                Box(modifier = Modifier.testTag("player_top_volume_cluster")) {
-                  PlayerToolbarCapsuleButton(
-                    icon = if (isMutedBoost) AppIcons.VolumeMute else AppIcons.VolumeUp,
-                    contentDescription = "التحكم في الصوت (${currentAudioBoostPercent}%)",
-                    isActive = showBottomVolumePopover || isBoostActive,
-                    iconTint = if (isMutedBoost) AppColors.Danger else null,
-                    badgeText = if (isBoostActive) "$currentAudioBoostPercent%" else null,
-                    onClick = {
-                      controllerAutoHideResetNonce += 1
-                      showBottomVolumePopover = !showBottomVolumePopover
-                    },
-                    testTag = "btn_player_top_volume"
-                  )
-
-                  if (showBottomVolumePopover) {
-                    LaunchedEffect(showBottomVolumePopover) {
-                      delay(60L)
-                      requestFocusSafely(volumeSliderFocusRequester)
-                    }
-                    Popup(
-                      popupPositionProvider = volumePopoverPositionProvider,
-                      onDismissRequest = { showBottomVolumePopover = false },
-                      properties = PopupProperties(focusable = true)
-                    ) {
-                      CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
-                        Surface(
-                          color = AppColors.Surface,
-                          shape = AppRadius.CardShape,
-                          border = BorderStroke(1.dp, AppColors.Border),
-                          modifier = Modifier
-                            .width(224.dp)
-                            .testTag("player_top_volume_popover")
-                        ) {
-                          Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
-                          ) {
-                            Box(
-                              contentAlignment = Alignment.Center,
-                              modifier = Modifier
-                                .weight(1f)
-                                .heightIn(min = 40.dp)
-                                .clip(AppRadius.ButtonShape)
-                                .background(if (isVolumeSliderFocused) AppColors.SurfaceAlt else Color.Transparent)
-                                .then(
-                                  if (isVolumeSliderFocused) {
-                                    Modifier.border(2.dp, AppColors.AccentFocus, AppRadius.ButtonShape)
-                                  } else {
-                                    Modifier
-                                  }
-                                )
-                                .onPreviewKeyEvent { keyEvent ->
-                                  if (keyEvent.nativeKeyEvent.action == android.view.KeyEvent.ACTION_DOWN) {
-                                    when (keyEvent.key) {
-                                      Key.DirectionLeft -> {
-                                        updateBoostPercent(currentAudioBoostPercent - 5)
-                                        return@onPreviewKeyEvent true
-                                      }
-                                      Key.DirectionRight -> {
-                                        updateBoostPercent(currentAudioBoostPercent + 5)
-                                        return@onPreviewKeyEvent true
-                                      }
-                                      Key.Back -> {
-                                        showBottomVolumePopover = false
-                                        return@onPreviewKeyEvent true
-                                      }
-                                      else -> Unit
-                                    }
-                                  }
-                                  false
-                                }
-                                .focusRequester(volumeSliderFocusRequester)
-                                .focusable(interactionSource = volumeSliderInteraction)
-                                .testTag("slider_player_top_volume_focus_box")
-                            ) {
-                              Slider(
-                                value = currentAudioBoostPercent.toFloat(),
-                                onValueChange = { v ->
-                                  val stepped = ((v / 5f).roundToInt() * 5).coerceIn(0, 400)
-                                  updateBoostPercent(stepped)
-                                },
-                                valueRange = 0f..400f,
-                                colors = SliderDefaults.colors(
-                                  thumbColor = if (isMutedBoost) AppColors.Danger else AppColors.Accent,
-                                  activeTrackColor = if (isMutedBoost) AppColors.Danger else AppColors.Accent,
-                                  inactiveTrackColor = AppColors.Border
-                                ),
-                                modifier = Modifier
-                                  .fillMaxWidth()
-                                  .focusProperties { canFocus = false }
-                                  .testTag("slider_player_top_volume")
-                              )
-                            }
-
-                            Text(
-                              text = "$currentAudioBoostPercent%".toWesternDigits(),
-                              color = when {
-                                isMutedBoost -> AppColors.Danger
-                                isBoostActive || isVolumeSliderFocused -> AppColors.Accent
-                                else -> AppColors.TextPrimary
-                              },
-                              fontSize = 12.5.sp,
-                              fontWeight = FontWeight.Bold,
-                              maxLines = 1,
-                              softWrap = false,
-                              modifier = Modifier.testTag("txt_player_top_volume_percent")
-                            )
-                          }
-                        }
-                      }
-                    }
-                  }
-                }
-
-                // 6. Quick Subtitles CC button right next to Speaker/Volume button (36.dp capsule + CC label)
-                if (onCastToTv != null && videoUrl.isNotBlank()) {
-                  PlayerToolbarCapsuleButton(
-                    icon = com.example.cast.CastIcons.Cast,
-                    label = "شاشة",
-                    contentDescription = "تشغيل على الشاشة",
-                    onClick = {
-                      controllerAutoHideResetNonce += 1
-                      showBottomVolumePopover = false
-                      showQuickAudioPanel = false
-                      showGearSettingsMenu = false
-                      val pos = try { player.currentPosition.coerceAtLeast(0L) } catch (_: Throwable) { currentPlaybackPosMs }
-                      val playing = try { player.isPlaying } catch (_: Throwable) { isPlayerActivelyPlaying }
-                      val heightNow = currentActiveVideoHeight.takeIf { it > 0 } ?: 0
-                      onCastToTv(pos, playing, heightNow)
-                    },
-                    testTag = "btn_player_top_cast_tv"
-                  )
-                }
-
-                PlayerToolbarCapsuleButton(
-                  icon = AppIcons.Subtitles,
-                  label = "CC",
-                  contentDescription = "الترجمة (CC)",
-                  isActive = activeSubtitle != null,
-                  onClick = {
-                    controllerAutoHideResetNonce += 1
-                    showBottomVolumePopover = false
-                    showQuickAudioPanel = false
-                    showGearSettingsMenu = false
-                    onOpenSubtitles()
-                  },
-                  testTag = "btn_player_top_subtitles"
-                )
-
-                // 7. Settings Gear button (36.dp capsule + 20.dp rounded icon)
+                // 3. الإعدادات / الترس (ONE single unified entry point)
                 PlayerToolbarCapsuleButton(
                   icon = AppIcons.Settings,
                   contentDescription = "إعدادات المشغل",
                   isActive = showGearSettingsMenu,
                   onClick = {
-                    showBottomVolumePopover = false
-                    showQuickAudioPanel = false
+                    activeGearInitialCategory = null
                     showGearSettingsMenu = true
-                    try {
-                      playerViewRef?.hideController()
-                    } catch (_: Throwable) {}
                   },
+                  modifier = Modifier.focusRequester(exoTopGearFocusRequester),
                   testTag = "btn_player_top_settings"
                 )
               }
@@ -3518,9 +3536,9 @@ fun NativeTvExoPlayer(
       }
     }
 
-    // Center temporary HUD pill showing exact active Fill / Stretch / Fit mode when switched
+    // Center temporary HUD pill showing exact active Fit / Fill / Stretch / Zoom / Speed mode
     AnimatedVisibility(
-      visible = !resizeHudMessage.isNullOrBlank() && !showGearSettingsMenu && !showQuickAudioPanel,
+      visible = !resizeHudMessage.isNullOrBlank() && !showGearSettingsMenu && !isOfflineErrorVisible,
       enter = if (isLightweightMode) EnterTransition.None else fadeIn(),
       exit = if (isLightweightMode) ExitTransition.None else fadeOut(),
       modifier = Modifier.align(Alignment.Center)
@@ -3553,810 +3571,163 @@ fun NativeTvExoPlayer(
     }
 
     // =========================================================================
-    // FLOATING QUICK AUDIO & 400% CLEAN BOOST PANEL (زر الصوت بالمشغل 🔊)
+    // SINGLE UNIFIED GEAR SETTINGS MENU (SHARED ACROSS EXOPLAYER & WEBVIEW)
     // =========================================================================
-    if (showQuickAudioPanel) {
-      PlayerQuickAudioPanel(
-        boostPercent = currentAudioBoostPercent,
+    if (showGearSettingsMenu) {
+      PlayerGearSettingsSheet(
+        activePortal = activePortal,
+        activeServerName = activeServerName,
+        availablePortals = availablePortals,
+        availableServers = availableServers,
+        onSwitchPortal = onSwitchPortal,
+        selectedQualityId = selectedQuality,
+        qualityBadgeLabel = activeQualityShortBadge,
+        availableQualities = effectiveQualityList,
+        onSelectQuality = { qOpt ->
+          recoveryForcedHeight = null
+          failedTrackHeights.clear()
+          pendingAltTrackTargetHeight = 0
+          applyQualityToTrackSelector(qOpt.id)
+          onSelectQualityOption(qOpt)
+        },
+        activeSubtitle = activeSubtitle,
+        subtitleStyle = subtitleStyle,
+        onUpdateSubtitleStyle = onUpdateSubtitleStyle,
+        embeddedSubtitleTracks = embeddedSubtitleTracks,
+        onSelectEmbeddedSubtitleTrack = { trackOpt -> selectEmbeddedSubtitleTrack(trackOpt) },
+        onClearActiveSubtitle = onClearActiveSubtitle,
+        onOpenSubtitlesSearch = onOpenSubtitles,
+        isClearSubtitleOnEpisodeChange = isClearSubtitleOnEpisodeChange,
+        onToggleClearSubtitleOnEpisodeChange = onToggleClearSubtitleOnEpisodeChange,
+        activeResizeMode = activeResizeMode,
+        onSelectResizeMode = { modeId -> selectResizeModeAndPersist(modeId, showHud = true) },
+        isTvMode = isTvMode,
+        isFullscreen = isFullscreen,
+        onToggleFullscreen = if (!isTvMode) {
+          { onToggleFullscreen() }
+        } else {
+          null
+        },
+        audioTracks = embeddedAudioTracks,
+        onSelectAudioTrack = { trackOpt -> selectEmbeddedAudioTrack(trackOpt) },
+        audioBoostPercent = currentAudioBoostPercent,
         activeDspEngineLabel = activeAudioDspLabel,
-        onBoostChanged = { pct ->
+        onAudioBoostChanged = { pct ->
           val clamped = CleanAudioBoostMath.clampBoostPercent(pct)
           currentAudioBoostPercent = clamped
+          if (clamped > 0) preMuteAudioBoostPercent = clamped
           onAudioBoostChanged(clamped)
         },
-        onDismiss = { showQuickAudioPanel = false }
+        playbackSpeed = currentPlaybackSpeed,
+        isPlaybackSpeedSupported = isPlaybackSpeedSupported,
+        onSelectPlaybackSpeed = { speed -> selectPlaybackSpeedSafe(speed) },
+        modeToggleLabel = if (allowWebFallbackSwitch) "التبديل إلى مشغل السيرفر" else null,
+        modeToggleBadge = if (allowWebFallbackSwitch) "WebView" else null,
+        onModeToggleClick = if (allowWebFallbackSwitch) onFallbackToWebPlayer else null,
+        isFavorite = if (onToggleFavorite != null) isFavorite else null,
+        onToggleFavorite = onToggleFavorite,
+        isCurrentEpisodeWatched = if (contentKey.isNotBlank() || title.isNotBlank()) {
+          isCurrentEpisodeWatched || hasAutoMarkedWatched
+        } else {
+          null
+        },
+        onToggleWatchedManual = if (contentKey.isNotBlank() || title.isNotBlank()) {
+          {
+            onToggleWatchedManual()
+            resizeHudMessage = if (!isCurrentEpisodeWatched) "✓ تمت المشاهدة" else "تم إلغاء المشاهدة"
+            resizeHudNonce += 1
+          }
+        } else {
+          null
+        },
+        isAutoPlayNextEnabled = if (isSeriesContent) isAutoPlayNextEnabled else null,
+        onToggleAutoPlayNext = if (isSeriesContent) onToggleAutoPlayNext else null,
+        onCastToTv = if (onCastToTv != null && videoUrl.isNotBlank()) {
+          {
+            val pos = try { player.currentPosition.coerceAtLeast(0L) } catch (_: Throwable) { currentPlaybackPosMs }
+            val playing = try { player.isPlaying } catch (_: Throwable) { isPlayerActivelyPlaying }
+            val heightNow = currentActiveVideoHeight.takeIf { it > 0 } ?: 0
+            onCastToTv(pos, playing, heightNow)
+          }
+        } else {
+          null
+        },
+        onOpenDiagnostics = onOpenDiagnostics,
+        initialCategory = activeGearInitialCategory,
+        onDismiss = {
+          showGearSettingsMenu = false
+          activeGearInitialCategory = null
+        }
       )
     }
 
     // =========================================================================
-    // IN-PLAYER COMPACT SIDE DRAWER (السيرفرات والإعدادات ⚙️ — 4 منظمة في درج جانبي)
+    // ANDROID 7-SAFE OFFLINE OVERLAY (NEVER HANGS IN FAILOVER OR PAGE_MODE)
     // =========================================================================
-    if (showGearSettingsMenu) {
+    if (isOfflineErrorVisible) {
+      val retryOfflineFocusRequester = remember { FocusRequester() }
       TvOverlayFocusTrap(
-        initialFocusRequester = gearMenuFirstItemFocusRequester,
-        fallbackFocusRequester = gearMenuCloseFocusRequester,
+        initialFocusRequester = retryOfflineFocusRequester,
+        fallbackFocusRequester = retryOfflineFocusRequester,
         modifier = Modifier
           .fillMaxSize()
-          .background(AppColors.Scrim)
-          .pointerInput(Unit) {
-            detectTapGestures(onTap = { showGearSettingsMenu = false })
-          },
-        contentAlignment = Alignment.CenterEnd
+          .background(Color.Black.copy(alpha = 0.88f)),
+        contentAlignment = Alignment.Center
       ) {
         CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
           Surface(
             color = AppColors.Surface,
-            shape = RoundedCornerShape(topStart = 12.dp, bottomStart = 12.dp),
-            border = BorderStroke(1.dp, AppColors.Border),
+            shape = AppRadius.CardShape,
+            border = BorderStroke(1.dp, AppColors.Danger),
             modifier = Modifier
-              .widthIn(min = 320.dp, max = 360.dp)
               .fillMaxWidth(0.88f)
-              .padding(vertical = 6.dp)
-              .pointerInput(Unit) {
-                detectTapGestures(onTap = {})
-              }
-              .testTag("exo_gear_settings_sheet")
+              .widthIn(max = 440.dp)
+              .padding(16.dp)
+              .testTag("exo_offline_overlay")
           ) {
             Column(
-              modifier = Modifier
-                .padding(horizontal = 14.dp, vertical = 12.dp)
-                .verticalScroll(rememberScrollState()),
-              verticalArrangement = Arrangement.spacedBy(10.dp)
+              modifier = Modifier.padding(22.dp),
+              horizontalAlignment = Alignment.CenterHorizontally,
+              verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
-              // Drawer Header
+              Icon(
+                imageVector = AppIcons.AlertCircle,
+                contentDescription = null,
+                tint = AppColors.Danger,
+                modifier = Modifier.size(34.dp)
+              )
+              Text(
+                text = "انقطع الاتصال بالإنترنت — تأكد من الشبكة",
+                color = AppColors.TextPrimary,
+                fontSize = 16.sp,
+                fontWeight = FontWeight.Bold,
+                textAlign = TextAlign.Center
+              )
               Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
               ) {
-                Row(
-                  verticalAlignment = Alignment.CenterVertically,
-                  horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                  Icon(
-                    imageVector = AppIcons.Settings,
-                    contentDescription = null,
-                    tint = AppColors.Accent,
-                    modifier = Modifier.size(20.dp)
-                  )
-                  Column {
-                    Text(
-                      text = "السيرفرات والإعدادات",
-                      color = AppColors.TextPrimary,
-                      fontSize = 15.5.sp,
-                      fontWeight = FontWeight.Bold
-                    )
-                    if (actualVideoResolution.isNotBlank()) {
-                      Text(
-                        text = "الدقة: ${AppDiagnosticsLogger.actualPlayingResolution}",
-                        color = AppColors.TextSecondary,
-                        fontSize = 11.5.sp,
-                        fontWeight = FontWeight.SemiBold
-                      )
-                    }
-                  }
-                }
-
-                PlayerToolbarCapsuleButton(
-                  icon = AppIcons.Close,
-                  contentDescription = "إغلاق",
-                  onClick = { showGearSettingsMenu = false },
-                  modifier = Modifier.focusRequester(gearMenuCloseFocusRequester),
-                  testTag = "btn_close_exo_gear_menu"
-                )
-              }
-
-              // ===============================================================
-              // 1. قسم السيرفرات والمشغل (Chips مدمجة)
-              // ===============================================================
-              Column(
-                modifier = Modifier
-                  .fillMaxWidth()
-                  .clip(AppRadius.ButtonShape)
-                  .background(AppColors.SurfaceAlt)
-                  .border(1.dp, AppColors.Border, AppRadius.ButtonShape)
-                  .padding(10.dp),
-                verticalArrangement = Arrangement.spacedBy(7.dp)
-              ) {
-                Text(
-                  text = "1. السيرفرات والمشغل",
-                  color = AppColors.TextSecondary,
-                  fontSize = 12.sp,
-                  fontWeight = FontWeight.Bold
-                )
-                Row(
-                  modifier = Modifier.fillMaxWidth(),
-                  horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                  if (onOpenEpisodesSheet != null) {
-                    val srvSheetInteraction = remember { MutableInteractionSource() }
-                    val isSrvSheetFocused by srvSheetInteraction.collectIsFocusedAsState()
-                    Surface(
-                      onClick = {
-                        showGearSettingsMenu = false
-                        onOpenEpisodesSheet()
-                      },
-                      interactionSource = srvSheetInteraction,
-                      color = if (isSrvSheetFocused) AppColors.AccentSubtle else AppColors.Surface,
-                      shape = AppRadius.ButtonShape,
-                      border = BorderStroke(
-                        width = if (isSrvSheetFocused) 2.dp else 1.dp,
-                        color = if (isSrvSheetFocused) AppColors.AccentFocus else AppColors.Border
-                      ),
-                      modifier = Modifier
-                        .weight(1f)
-                        .heightIn(min = 38.dp)
-                    ) {
-                      Row(
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 7.dp),
-                        horizontalArrangement = Arrangement.Center,
-                        verticalAlignment = Alignment.CenterVertically
-                      ) {
-                        Icon(
-                          imageVector = AppIcons.Server,
-                          contentDescription = null,
-                          tint = AppColors.Accent,
-                          modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(modifier = Modifier.width(5.dp))
-                        Text(
-                          text = "السيرفرات والمصادر",
-                          color = AppColors.TextPrimary,
-                          fontSize = 12.sp,
-                          fontWeight = FontWeight.Bold,
-                          maxLines = 1
-                        )
-                      }
-                    }
-                  }
-
-                  val webBtnInteraction = remember { MutableInteractionSource() }
-                  val isWebBtnFocused by webBtnInteraction.collectIsFocusedAsState()
-                  Surface(
-                    onClick = {
-                      showGearSettingsMenu = false
-                      onFallbackToWebPlayer()
-                    },
-                    interactionSource = webBtnInteraction,
-                    color = if (isWebBtnFocused) AppColors.AccentSubtle else AppColors.Surface,
-                    shape = AppRadius.ButtonShape,
-                    border = BorderStroke(
-                      width = if (isWebBtnFocused) 2.dp else 1.dp,
-                      color = if (isWebBtnFocused) AppColors.AccentFocus else AppColors.Border
-                    ),
+                if (onRetryOfflinePlayback != null) {
+                  AppPrimaryButton(
+                    text = "إعادة المحاولة",
+                    icon = AppIcons.Refresh,
+                    onClick = onRetryOfflinePlayback,
                     modifier = Modifier
                       .weight(1f)
-                      .heightIn(min = 38.dp)
-                      .testTag("close_exo_player_button")
-                  ) {
-                    Row(
-                      modifier = Modifier.padding(horizontal = 8.dp, vertical = 7.dp),
-                      horizontalArrangement = Arrangement.Center,
-                      verticalAlignment = Alignment.CenterVertically
-                    ) {
-                      Icon(
-                        imageVector = AppIcons.Globe,
-                        contentDescription = null,
-                        tint = if (isWebBtnFocused) AppColors.Accent else AppColors.TextSecondary,
-                        modifier = Modifier.size(16.dp)
-                      )
-                      Spacer(modifier = Modifier.width(5.dp))
-                      Text(
-                        text = "مشغل السيرفر",
-                        color = AppColors.TextPrimary,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1
-                      )
-                    }
-                  }
+                      .focusRequester(retryOfflineFocusRequester),
+                    testTag = "btn_offline_retry"
+                  )
                 }
-              }
-
-              // ===============================================================
-              // 2. قسم الجودة والترجمة (أزرار سريعة في صف واحد + Chips الجودة)
-              // ===============================================================
-              Column(
-                modifier = Modifier
-                  .fillMaxWidth()
-                  .clip(AppRadius.ButtonShape)
-                  .background(AppColors.SurfaceAlt)
-                  .border(1.dp, AppColors.Border, AppRadius.ButtonShape)
-                  .padding(10.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-              ) {
-                Text(
-                  text = "2. الجودة والترجمة (${effectiveQualityList.size})".toWesternDigits(),
-                  color = AppColors.TextSecondary,
-                  fontSize = 12.sp,
-                  fontWeight = FontWeight.Bold
-                )
-
-                // Video Quality Chips
-                FlowRow(
-                  modifier = Modifier.fillMaxWidth(),
-                  horizontalArrangement = Arrangement.spacedBy(6.dp),
-                  verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                  effectiveQualityList.forEachIndexed { qIdx, qOpt ->
-                    val normalizedSelected = TvPreferencesRepository.normalizeQualityId(selectedQuality)
-                    val isSelected = normalizedSelected == qOpt.id ||
-                        (normalizedSelected == TvPreferencesRepository.QUALITY_AUTO && qOpt.isAuto)
-                    val qInteraction = remember { MutableInteractionSource() }
-                    val isQFocused by qInteraction.collectIsFocusedAsState()
-                    Surface(
-                      onClick = {
-                        recoveryForcedHeight = null
-                        failedTrackHeights.clear()
-                        pendingAltTrackTargetHeight = 0
-                        applyQualityToTrackSelector(qOpt.id)
-                        onSelectQualityOption(qOpt)
-                        showGearSettingsMenu = false
-                      },
-                      interactionSource = qInteraction,
-                      color = when {
-                        isQFocused || isSelected -> AppColors.AccentSubtle
-                        else -> AppColors.Surface
-                      },
-                      shape = AppRadius.ButtonShape,
-                      border = BorderStroke(
-                        width = if (isQFocused) 2.dp else 1.dp,
-                        color = when {
-                          isQFocused -> AppColors.AccentFocus
-                          isSelected -> AppColors.Accent
-                          else -> AppColors.Border
-                        }
-                      ),
-                      modifier = Modifier
-                        .heightIn(min = 36.dp)
-                        .then(if (qIdx == 0) Modifier.focusRequester(gearMenuFirstItemFocusRequester) else Modifier)
-                        .testTag("exo_gear_quality_${qOpt.id}")
-                    ) {
-                      Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                      ) {
-                        if (isSelected) {
-                          Icon(
-                            imageVector = AppIcons.Check,
-                            contentDescription = null,
-                            tint = AppColors.Accent,
-                            modifier = Modifier.size(14.dp)
-                          )
-                        }
-                        Text(
-                          text = qOpt.label.toWesternDigits(),
-                          color = if (isSelected || isQFocused) AppColors.Accent else AppColors.TextPrimary,
-                          fontSize = 12.5.sp,
-                          fontWeight = FontWeight.Bold,
-                          maxLines = 1
-                        )
-                      }
-                    }
-                  }
-                }
-
-                // Quick Subtitles Button + Subtitle Color/Size Row
-                val ccBtnInteraction = remember { MutableInteractionSource() }
-                val isCcFocused by ccBtnInteraction.collectIsFocusedAsState()
-                Surface(
-                  onClick = {
-                    showGearSettingsMenu = false
-                    onOpenSubtitles()
+                AppOutlineButton(
+                  text = "رجوع",
+                  onClick = onDismiss,
+                  modifier = if (onRetryOfflinePlayback == null) {
+                    Modifier.weight(1f).focusRequester(retryOfflineFocusRequester)
+                  } else {
+                    Modifier.weight(1f)
                   },
-                  interactionSource = ccBtnInteraction,
-                  color = if (isCcFocused || activeSubtitle != null) AppColors.AccentSubtle else AppColors.Surface,
-                  shape = AppRadius.ButtonShape,
-                  border = BorderStroke(
-                    width = if (isCcFocused) 2.dp else 1.dp,
-                    color = if (isCcFocused) AppColors.AccentFocus else if (activeSubtitle != null) AppColors.Accent else AppColors.Border
-                  ),
-                  modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 38.dp)
-                    .testTag("exo_subtitles_button")
-                ) {
-                  Row(
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
-                    horizontalArrangement = Arrangement.Center,
-                    verticalAlignment = Alignment.CenterVertically
-                  ) {
-                    Icon(
-                      imageVector = AppIcons.Subtitles,
-                      contentDescription = null,
-                      tint = AppColors.Accent,
-                      modifier = Modifier.size(17.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(
-                      text = if (activeSubtitle != null) "الترجمة والمزامنة (مفعّلة)" else "بحث ومزامنة الترجمة (CC)",
-                      color = AppColors.TextPrimary,
-                      fontSize = 12.5.sp,
-                      fontWeight = FontWeight.Bold
-                    )
-                  }
-                }
-
-                Row(
-                  modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                  horizontalArrangement = Arrangement.spacedBy(5.dp),
-                  verticalAlignment = Alignment.CenterVertically
-                ) {
-                  val quickColors = listOf(
-                    0xFFFFD700L to "أصفر",
-                    0xFFFFFFFFL to "أبيض",
-                    0xFF38BDF8L to "سماوي",
-                    0xFF22C55EL to "أخضر"
-                  )
-                  quickColors.forEach { (argb, label) ->
-                    val isSelected = subtitleStyle.textColorArgb == argb
-                    val colorInteraction = remember { MutableInteractionSource() }
-                    val isColorFocused by colorInteraction.collectIsFocusedAsState()
-                    Surface(
-                      onClick = { onUpdateSubtitleStyle(subtitleStyle.copy(textColorArgb = argb)) },
-                      interactionSource = colorInteraction,
-                      color = if (isColorFocused || isSelected) AppColors.AccentSubtle else AppColors.Surface,
-                      shape = AppRadius.ButtonShape,
-                      border = BorderStroke(
-                        width = if (isColorFocused) 2.dp else 1.dp,
-                        color = if (isColorFocused) AppColors.AccentFocus else if (isSelected) Color(argb) else AppColors.Border
-                      ),
-                      modifier = Modifier.heightIn(min = 32.dp)
-                    ) {
-                      Row(
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                      ) {
-                        Box(
-                          modifier = Modifier
-                            .size(10.dp)
-                            .clip(CircleShape)
-                            .background(Color(argb))
-                        )
-                        Text(
-                          text = label,
-                          color = Color(argb),
-                          fontSize = 11.5.sp,
-                          fontWeight = FontWeight.Bold
-                        )
-                      }
-                    }
-                  }
-
-                  val quickSizes = listOf(20f to "20", 28f to "28", 36f to "36", 48f to "48")
-                  quickSizes.forEach { (sz, lbl) ->
-                    val isSelected = subtitleStyle.fontSizeSp.toInt() == sz.toInt()
-                    val sizeInteraction = remember { MutableInteractionSource() }
-                    val isSizeFocused by sizeInteraction.collectIsFocusedAsState()
-                    Surface(
-                      onClick = { onUpdateSubtitleStyle(subtitleStyle.copy(fontSizeSp = sz)) },
-                      interactionSource = sizeInteraction,
-                      color = if (isSizeFocused || isSelected) AppColors.AccentSubtle else AppColors.Surface,
-                      shape = AppRadius.ButtonShape,
-                      border = BorderStroke(
-                        width = if (isSizeFocused) 2.dp else 1.dp,
-                        color = if (isSizeFocused) AppColors.AccentFocus else if (isSelected) AppColors.Accent else AppColors.Border
-                      ),
-                      modifier = Modifier
-                        .heightIn(min = 32.dp)
-                        .testTag("exo_gear_sub_size_${sz.toInt()}")
-                    ) {
-                      Text(
-                        text = lbl,
-                        color = if (isSizeFocused || isSelected) AppColors.Accent else AppColors.TextPrimary,
-                        fontSize = 11.5.sp,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)
-                      )
-                    }
-                  }
-                }
-              }
-
-              // ===============================================================
-              // 3. قسم الصوت والأبعاد (تعزيز الصوت 100%-400% + ملاءمة/ملء/تمديد)
-              // ===============================================================
-              Column(
-                modifier = Modifier
-                  .fillMaxWidth()
-                  .clip(AppRadius.ButtonShape)
-                  .background(AppColors.SurfaceAlt)
-                  .border(1.dp, AppColors.Border, AppRadius.ButtonShape)
-                  .padding(10.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-              ) {
-                Row(
-                  modifier = Modifier.fillMaxWidth(),
-                  horizontalArrangement = Arrangement.SpaceBetween,
-                  verticalAlignment = Alignment.CenterVertically
-                ) {
-                  Text(
-                    text = "3. الصوت والأبعاد",
-                    color = AppColors.TextSecondary,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Bold
-                  )
-                  Text(
-                    text = "$currentAudioBoostPercent%".toWesternDigits(),
-                    color = AppColors.Accent,
-                    fontSize = 12.5.sp,
-                    fontWeight = FontWeight.Bold,
-                    modifier = Modifier.testTag("txt_audio_boost_percent")
-                  )
-                }
-
-                // Audio Boost Presets (100% - 400%)
-                FlowRow(
-                  modifier = Modifier.fillMaxWidth(),
-                  horizontalArrangement = Arrangement.spacedBy(6.dp),
-                  verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                  listOf(100, 150, 200, 300, 400).forEach { preset ->
-                    val isSelected = currentAudioBoostPercent == preset
-                    val pInteraction = remember { MutableInteractionSource() }
-                    val isPFocused by pInteraction.collectIsFocusedAsState()
-                    Surface(
-                      onClick = {
-                        currentAudioBoostPercent = preset
-                        onAudioBoostChanged(preset)
-                        resizeHudMessage = "الصوت: $preset%"
-                        resizeHudNonce += 1
-                      },
-                      interactionSource = pInteraction,
-                      color = if (isPFocused || isSelected) AppColors.AccentSubtle else AppColors.Surface,
-                      shape = AppRadius.ButtonShape,
-                      border = BorderStroke(
-                        width = if (isPFocused) 2.dp else 1.dp,
-                        color = if (isPFocused) AppColors.AccentFocus else if (isSelected) AppColors.Accent else AppColors.Border
-                      ),
-                      modifier = Modifier
-                        .heightIn(min = 34.dp)
-                        .testTag("btn_audio_boost_$preset")
-                    ) {
-                      Text(
-                        text = "$preset%".toWesternDigits(),
-                        color = if (isPFocused || isSelected) AppColors.Accent else AppColors.TextPrimary,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
-                      )
-                    }
-                  }
-                }
-
-                // Aspect Ratio Selector (ملء / تمديد / ملاءمة)
-                FlowRow(
-                  modifier = Modifier.fillMaxWidth(),
-                  horizontalArrangement = Arrangement.spacedBy(6.dp),
-                  verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                  val resizeOptions = listOf(
-                    TvPreferencesRepository.RESIZE_MODE_FIT to "ملاءمة",
-                    TvPreferencesRepository.RESIZE_MODE_FILL to "ملء",
-                    TvPreferencesRepository.RESIZE_MODE_STRETCH to "تمديد"
-                  )
-                  resizeOptions.forEach { (modeId, arLabel) ->
-                    val isSelected = activeResizeMode == modeId
-                    val rInteraction = remember { MutableInteractionSource() }
-                    val isRFocused by rInteraction.collectIsFocusedAsState()
-                    Surface(
-                      onClick = {
-                        selectResizeModeAndPersist(modeId, showHud = true)
-                      },
-                      interactionSource = rInteraction,
-                      color = if (isRFocused || isSelected) AppColors.AccentSubtle else AppColors.Surface,
-                      shape = AppRadius.ButtonShape,
-                      border = BorderStroke(
-                        width = if (isRFocused) 2.dp else 1.dp,
-                        color = if (isRFocused) AppColors.AccentFocus else if (isSelected) AppColors.Accent else AppColors.Border
-                      ),
-                      modifier = Modifier
-                        .weight(1f)
-                        .heightIn(min = 36.dp)
-                        .testTag("exo_gear_resize_$modeId")
-                    ) {
-                      Row(
-                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 6.dp),
-                        horizontalArrangement = Arrangement.Center,
-                        verticalAlignment = Alignment.CenterVertically
-                      ) {
-                        if (isSelected) {
-                          Icon(
-                            imageVector = AppIcons.Check,
-                            contentDescription = null,
-                            tint = AppColors.Accent,
-                            modifier = Modifier.size(13.dp)
-                          )
-                          Spacer(modifier = Modifier.width(3.dp))
-                        }
-                        Text(
-                          text = arLabel,
-                          color = if (isSelected || isRFocused) AppColors.Accent else AppColors.TextPrimary,
-                          fontSize = 12.sp,
-                          fontWeight = FontWeight.Bold,
-                          maxLines = 1
-                        )
-                      }
-                    }
-                  }
-                }
-              }
-
-              // ===============================================================
-              // 4. قسم إجراءات سريعة (المفضلة، الحلقات والمواسم، تمت المشاهدة، ملء الشاشة)
-              // ===============================================================
-              Column(
-                modifier = Modifier
-                  .fillMaxWidth()
-                  .clip(AppRadius.ButtonShape)
-                  .background(AppColors.SurfaceAlt)
-                  .border(1.dp, AppColors.Border, AppRadius.ButtonShape)
-                  .padding(10.dp),
-                verticalArrangement = Arrangement.spacedBy(7.dp)
-              ) {
-                Text(
-                  text = "4. إجراءات سريعة",
-                  color = AppColors.TextSecondary,
-                  fontSize = 12.sp,
-                  fontWeight = FontWeight.Bold
+                  testTag = "btn_offline_back"
                 )
-
-                // Row 1: Favorite + Episodes & Seasons
-                Row(
-                  modifier = Modifier.fillMaxWidth(),
-                  horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                  if (onToggleFavorite != null) {
-                    val favBtnInteraction = remember { MutableInteractionSource() }
-                    val isFavBtnFocused by favBtnInteraction.collectIsFocusedAsState()
-                    Surface(
-                      onClick = { onToggleFavorite() },
-                      interactionSource = favBtnInteraction,
-                      color = if (isFavBtnFocused || isFavorite) AppColors.AccentSubtle else AppColors.Surface,
-                      shape = AppRadius.ButtonShape,
-                      border = BorderStroke(
-                        width = if (isFavBtnFocused) 2.dp else 1.dp,
-                        color = if (isFavBtnFocused) AppColors.AccentFocus else if (isFavorite) AppColors.Accent else AppColors.Border
-                      ),
-                      modifier = Modifier
-                        .weight(1f)
-                        .heightIn(min = 38.dp)
-                        .testTag("exo_gear_favorite_button")
-                    ) {
-                      Row(
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 7.dp),
-                        horizontalArrangement = Arrangement.Center,
-                        verticalAlignment = Alignment.CenterVertically
-                      ) {
-                        Icon(
-                          imageVector = AppIcons.Bookmark,
-                          contentDescription = null,
-                          tint = if (isFavorite || isFavBtnFocused) AppColors.Accent else AppColors.TextSecondary,
-                          modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(modifier = Modifier.width(5.dp))
-                        Text(
-                          text = if (isFavorite) "في المفضلة" else "إضافة للمفضلة",
-                          color = AppColors.TextPrimary,
-                          fontSize = 12.sp,
-                          fontWeight = FontWeight.Bold,
-                          maxLines = 1
-                        )
-                      }
-                    }
-                  }
-
-                  if (onOpenEpisodesSheet != null) {
-                    val epBtnInteraction = remember { MutableInteractionSource() }
-                    val isEpBtnFocused by epBtnInteraction.collectIsFocusedAsState()
-                    Surface(
-                      onClick = {
-                        showGearSettingsMenu = false
-                        onOpenEpisodesSheet()
-                      },
-                      interactionSource = epBtnInteraction,
-                      color = if (isEpBtnFocused) AppColors.AccentSubtle else AppColors.Surface,
-                      shape = AppRadius.ButtonShape,
-                      border = BorderStroke(
-                        width = if (isEpBtnFocused) 2.dp else 1.dp,
-                        color = if (isEpBtnFocused) AppColors.AccentFocus else AppColors.Border
-                      ),
-                      modifier = Modifier
-                        .weight(1f)
-                        .heightIn(min = 38.dp)
-                    ) {
-                      Row(
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 7.dp),
-                        horizontalArrangement = Arrangement.Center,
-                        verticalAlignment = Alignment.CenterVertically
-                      ) {
-                        Icon(
-                          imageVector = AppIcons.ListEpisodes,
-                          contentDescription = null,
-                          tint = AppColors.Accent,
-                          modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(modifier = Modifier.width(5.dp))
-                        Text(
-                          text = "الحلقات والمواسم",
-                          color = AppColors.TextPrimary,
-                          fontSize = 12.sp,
-                          fontWeight = FontWeight.Bold,
-                          maxLines = 1
-                        )
-                      }
-                    }
-                  }
-                }
-
-                // Row 2: Mark Watched + Fullscreen
-                Row(
-                  modifier = Modifier.fillMaxWidth(),
-                  horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                  val watchedBtnInteraction = remember { MutableInteractionSource() }
-                  val isWatchedFocused by watchedBtnInteraction.collectIsFocusedAsState()
-                  Surface(
-                    onClick = {
-                      onToggleWatchedManual()
-                      resizeHudMessage = if (!isCurrentEpisodeWatched) "تمت المشاهدة" else "تم إلغاء المشاهدة"
-                      resizeHudNonce += 1
-                    },
-                    interactionSource = watchedBtnInteraction,
-                    color = if (isWatchedFocused || isCurrentEpisodeWatched) AppColors.AccentSubtle else AppColors.Surface,
-                    shape = AppRadius.ButtonShape,
-                    border = BorderStroke(
-                      width = if (isWatchedFocused) 2.dp else 1.dp,
-                      color = if (isWatchedFocused) AppColors.AccentFocus else if (isCurrentEpisodeWatched) AppColors.Success else AppColors.Border
-                    ),
-                    modifier = Modifier
-                      .weight(1f)
-                      .heightIn(min = 38.dp)
-                      .testTag("exo_mark_watched_button")
-                  ) {
-                    Row(
-                      modifier = Modifier.padding(horizontal = 8.dp, vertical = 7.dp),
-                      horizontalArrangement = Arrangement.Center,
-                      verticalAlignment = Alignment.CenterVertically
-                    ) {
-                      Icon(
-                        imageVector = AppIcons.CheckCircle,
-                        contentDescription = null,
-                        tint = if (isCurrentEpisodeWatched) AppColors.Success else AppColors.Accent,
-                        modifier = Modifier.size(16.dp)
-                      )
-                      Spacer(modifier = Modifier.width(5.dp))
-                      Text(
-                        text = if (isCurrentEpisodeWatched) "تمت المشاهدة" else "تحديد كمشاهد",
-                        color = AppColors.TextPrimary,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1
-                      )
-                    }
-                  }
-
-                  val fsBtnInteraction = remember { MutableInteractionSource() }
-                  val isFsBtnFocused by fsBtnInteraction.collectIsFocusedAsState()
-                  Surface(
-                    onClick = {
-                      showGearSettingsMenu = false
-                      onToggleFullscreen()
-                    },
-                    interactionSource = fsBtnInteraction,
-                    color = if (isFsBtnFocused || isFullscreen) AppColors.AccentSubtle else AppColors.Surface,
-                    shape = AppRadius.ButtonShape,
-                    border = BorderStroke(
-                      width = if (isFsBtnFocused) 2.dp else 1.dp,
-                      color = if (isFsBtnFocused) AppColors.AccentFocus else AppColors.Border
-                    ),
-                    modifier = Modifier
-                      .weight(1f)
-                      .heightIn(min = 38.dp)
-                      .testTag("exo_fullscreen_button")
-                  ) {
-                    Row(
-                      modifier = Modifier.padding(horizontal = 8.dp, vertical = 7.dp),
-                      horizontalArrangement = Arrangement.Center,
-                      verticalAlignment = Alignment.CenterVertically
-                    ) {
-                      Icon(
-                        imageVector = if (isFullscreen) AppIcons.Minimize else AppIcons.Maximize,
-                        contentDescription = null,
-                        tint = AppColors.Accent,
-                        modifier = Modifier.size(16.dp)
-                      )
-                      Spacer(modifier = Modifier.width(5.dp))
-                      Text(
-                        text = if (isFullscreen) "تصغير الشاشة" else "ملء الشاشة",
-                        color = AppColors.TextPrimary,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1
-                      )
-                    }
-                  }
-                }
-
-                // Auto-play next toggle + Clear subtitle on episode change toggle (compact row)
-                Row(
-                  modifier = Modifier.fillMaxWidth(),
-                  horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                  val autoNextBtnInteraction = remember { MutableInteractionSource() }
-                  val isAutoNextBtnFocused by autoNextBtnInteraction.collectIsFocusedAsState()
-                  Surface(
-                    onClick = { onToggleAutoPlayNext(!isAutoPlayNextEnabled) },
-                    interactionSource = autoNextBtnInteraction,
-                    color = if (isAutoNextBtnFocused || isAutoPlayNextEnabled) AppColors.AccentSubtle else AppColors.Surface,
-                    shape = AppRadius.ButtonShape,
-                    border = BorderStroke(
-                      width = if (isAutoNextBtnFocused) 2.dp else 1.dp,
-                      color = if (isAutoNextBtnFocused) AppColors.AccentFocus else if (isAutoPlayNextEnabled) AppColors.Accent else AppColors.Border
-                    ),
-                    modifier = Modifier
-                      .weight(1f)
-                      .heightIn(min = 36.dp)
-                      .testTag("exo_gear_toggle_auto_next")
-                  ) {
-                    Row(
-                      modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
-                      horizontalArrangement = Arrangement.Center,
-                      verticalAlignment = Alignment.CenterVertically
-                    ) {
-                      Text(
-                        text = if (isAutoPlayNextEnabled) "التالية تلقائياً: مفعّل" else "التالية تلقائياً: متوقف",
-                        color = if (isAutoNextBtnFocused || isAutoPlayNextEnabled) AppColors.Accent else AppColors.TextSecondary,
-                        fontSize = 11.5.sp,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1
-                      )
-                    }
-                  }
-
-                  val diagBtnInteraction = remember { MutableInteractionSource() }
-                  val isDiagBtnFocused by diagBtnInteraction.collectIsFocusedAsState()
-                  Surface(
-                    onClick = {
-                      showGearSettingsMenu = false
-                      onOpenDiagnostics()
-                    },
-                    interactionSource = diagBtnInteraction,
-                    color = if (isDiagBtnFocused) AppColors.AccentSubtle else AppColors.Surface,
-                    shape = AppRadius.ButtonShape,
-                    border = BorderStroke(
-                      width = if (isDiagBtnFocused) 2.dp else 1.dp,
-                      color = if (isDiagBtnFocused) AppColors.AccentFocus else AppColors.Border
-                    ),
-                    modifier = Modifier
-                      .heightIn(min = 36.dp)
-                      .testTag("exo_gear_diagnostics_button")
-                  ) {
-                    Row(
-                      modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                      horizontalArrangement = Arrangement.Center,
-                      verticalAlignment = Alignment.CenterVertically
-                    ) {
-                      Icon(
-                        imageVector = AppIcons.Bug,
-                        contentDescription = "السجل والأعطال",
-                        tint = AppColors.TextSecondary,
-                        modifier = Modifier.size(14.dp)
-                      )
-                      Spacer(modifier = Modifier.width(4.dp))
-                      Text(
-                        text = "السجل",
-                        color = AppColors.TextSecondary,
-                        fontSize = 11.5.sp,
-                        fontWeight = FontWeight.Bold
-                      )
-                    }
-                  }
-                }
               }
             }
           }

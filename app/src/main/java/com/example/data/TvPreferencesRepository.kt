@@ -2716,6 +2716,7 @@ class TvPreferencesRepository(context: Context) {
     const val RESIZE_MODE_FILL = "fill"
     const val RESIZE_MODE_STRETCH = "stretch"
     const val RESIZE_MODE_FIT = "fit"
+    const val RESIZE_MODE_ZOOM = "zoom"
     const val DEFAULT_GITHUB_REPO = "savant47/Apk-apps"
 
     fun isGenericPortalOrAppTitle(rawTitle: String?): Boolean {
@@ -2825,7 +2826,8 @@ class TvPreferencesRepository(context: Context) {
       return when (raw?.trim()?.lowercase()) {
         RESIZE_MODE_STRETCH, "fill_stretch" -> RESIZE_MODE_STRETCH
         RESIZE_MODE_FIT, "original" -> RESIZE_MODE_FIT
-        RESIZE_MODE_FILL, "zoom", "crop" -> RESIZE_MODE_FILL
+        RESIZE_MODE_ZOOM -> RESIZE_MODE_ZOOM
+        RESIZE_MODE_FILL, "crop" -> RESIZE_MODE_FILL
         else -> RESIZE_MODE_FILL
       }
     }

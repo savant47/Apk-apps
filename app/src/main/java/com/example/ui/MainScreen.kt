@@ -117,6 +117,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Density
@@ -142,6 +143,8 @@ import com.example.data.AppDiagnosticsLogger
 import com.example.data.AppDisplayMode
 import com.example.data.SearchAndSubtitlesService
 import com.example.data.TraktFullSyncResult
+import com.example.data.NetworkReachabilityGuard
+import com.example.data.PlaybackFailoverSession
 import com.example.data.TraktSyncService
 import com.example.data.TvPreferencesRepository
 import com.example.data.db.AccountAuthRepository
@@ -178,6 +181,7 @@ import com.example.ui.theme.CinemaSurface
 import com.example.ui.theme.ClipboxWhite
 import com.example.ui.theme.toWesternDigits
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
@@ -492,6 +496,14 @@ fun MainScreen(
 
   // Display Mode & Dialogs
   val displayMode by repository.displayModeFlow.collectAsState()
+  val hasTouchscreenFeature = remember(context) {
+    try {
+      context.packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_TOUCHSCREEN)
+    } catch (_: Throwable) {
+      true
+    }
+  }
+  val isTvPlaybackMode = isTvHardware || displayMode == AppDisplayMode.TV || !hasTouchscreenFeature
   var showDisplayModeDialog by remember { mutableStateOf(!repository.hasSelectedDisplayMode()) }
   var showAdBlockDialog by remember { mutableStateOf(false) }
   var showFavoritesDialog by remember { mutableStateOf(false) }
@@ -1200,7 +1212,7 @@ fun MainScreen(
   var isWebPlayerControlsVisible by remember { mutableStateOf(false) }
   var webControlsAutoHideNonce by remember { mutableIntStateOf(0) }
   var showWebGearSettingsSheet by remember { mutableStateOf(false) }
-  var showWebVolumePopover by remember { mutableStateOf(false) }
+  var nativeGearOpenNonce by remember { mutableIntStateOf(0) }
   var webViewStatusBannerMessage by remember { mutableStateOf<String?>(null) }
   var webViewServerLoadNonce by remember { mutableLongStateOf(0L) }
   var isWebPageMode by remember { mutableStateOf(false) }
@@ -1287,17 +1299,25 @@ fun MainScreen(
   var activeRecoveryEpisodeKey by remember { mutableStateOf("") }
   var hasPerformedEpisodeReResolve by remember { mutableStateOf(false) }
   val handledRecoveryAttemptIds = remember { mutableSetOf<Long>() }
-  var cdnRecoveryJob by remember { mutableStateOf<Job?>(null) }
+  var activeScrapeJob by remember { mutableStateOf<Job?>(null) }
+  var activeFailoverJob by remember { mutableStateOf<Job?>(null) }
+  var failoverSession by remember { mutableStateOf<PlaybackFailoverSession?>(null) }
+  var isOfflinePlaybackError by remember { mutableStateOf(false) }
+  var lastOfflineRetryAction by remember { mutableStateOf<(() -> Unit)?>(null) }
+  var gearMenuInitialCategory by remember { mutableStateOf<PlayerGearCategory?>(null) }
 
   fun resetEpisodeRecoveryState(clearFailedSets: Boolean) {
-    cdnRecoveryJob?.cancel()
-    cdnRecoveryJob = null
+    activeFailoverJob?.cancel()
+    activeFailoverJob = null
     activeRecoveryAttemptId = 0L
     recoveryResumePosMs = 0L
     recoveryCapturedSeekPosMs = 0L
     hasPerformedEpisodeReResolve = false
     handledRecoveryAttemptIds.clear()
     if (clearFailedSets) {
+      failoverSession = null
+      isOfflinePlaybackError = false
+      lastOfflineRetryAction = null
       episodeRecoveryGeneration += 1L
       activeRecoveryEpisodeKey = ""
       failedNativeStreamUrls.clear()
@@ -1589,8 +1609,8 @@ fun MainScreen(
   }
 
   /**
-   * Idempotent, crash-safe WebView teardown that avoids triggering new renderer IPCs
-   * (`loadUrl("about:blank")`, `clearCache(true)`, global `pauseTimers()`) right before `destroy()`.
+   * Idempotent, synchronous, crash-safe WebView teardown that clears renderer state and
+   * frees native memory immediately on server/portal switch, offline fast-fail, or Back exit.
    */
   fun safelyDestroyWebView(wv: WebView?) {
     if (wv == null) return
@@ -1600,15 +1620,12 @@ fun MainScreen(
       wv.webChromeClient = null
       wv.webViewClient = com.example.tv.SafeTeardownWebViewClient
       wv.removeJavascriptInterface("AndroidTvBridge")
+      try { wv.loadUrl("about:blank") } catch (_: Throwable) {}
       wv.onPause()
       wv.visibility = View.GONE
-      (wv.parent as? ViewGroup)?.removeView(wv)
       wv.removeAllViews()
-      wv.post {
-        try {
-          wv.destroy()
-        } catch (_: Throwable) {}
-      }
+      (wv.parent as? ViewGroup)?.removeView(wv)
+      wv.destroy()
     } catch (_: Throwable) {}
   }
 
@@ -1629,6 +1646,40 @@ fun MainScreen(
       AppDiagnosticsLogger.log("WebViewDestroy", "Hard-destroyed WebView ($reason)")
       AppDiagnosticsLogger.recordBreadcrumb(context, "WEBVIEW_DESTROYED", reason)
     }
+  }
+
+  fun cancelAllPlaybackJobsAndTearDownWebView(reason: String) {
+    activeScrapeJob?.cancel()
+    activeScrapeJob = null
+    activeFailoverJob?.cancel()
+    activeFailoverJob = null
+    activeServerSelectionJob?.cancel()
+    activeServerSelectionJob = null
+    prePlayManifestProbeJob?.cancel()
+    prePlayManifestProbeJob = null
+    castRecoveryJob?.cancel()
+    castRecoveryJob = null
+    inFlightScrapeKeyRef.set(null)
+    activeEpisodeScrapeRequest = null
+    isScrapingSeries = false
+    hardDestroyWebView(reason)
+  }
+
+  fun handleOfflineDetected(detail: String, retryAction: (() -> Unit)? = null) {
+    cancelAllPlaybackJobsAndTearDownWebView("Offline detected: $detail")
+    playNativeVideoUrl = null
+    detectedVideoUrl = null
+    isWebPageMode = false
+    webViewPageModeRef.set(false)
+    showEmbedNoVideoBar = false
+    webViewStatusBannerMessage = null
+    isOfflinePlaybackError = true
+    lastOfflineRetryAction = retryAction
+    AppDiagnosticsLogger.log(
+      "OfflineGuard",
+      "[OFFLINE_DETECTED] detail=$detail",
+      isError = true
+    )
   }
 
   fun stopBackgroundWebViewVideo() {
@@ -2084,9 +2135,13 @@ fun MainScreen(
    * Diagnostics and focus state never leak zombie player values after ExoPlayer release.
    */
   fun resetPlayerStateOnExit(clearWebView: Boolean = true) {
-    castRecoveryJob?.cancel()
-    castRecoveryJob = null
+    cancelAllPlaybackJobsAndTearDownWebView(
+      if (clearWebView) "Player exited cleanly — reset zombie state" else "Player exited cleanly"
+    )
+    resetEpisodeRecoveryState(clearFailedSets = true)
     showCastEpisodesSheet = false
+    showWebGearSettingsSheet = false
+    isWatchSidePanelOpen = false
     if (isFullscreenVideo) {
       toggleVideoFullscreen(false)
     }
@@ -2104,9 +2159,6 @@ fun MainScreen(
     AppDiagnosticsLogger.activeWatchUrl = "الشاشة الرئيسية"
     AppDiagnosticsLogger.activeServerName = ""
     AppDiagnosticsLogger.detectedQualitiesSummary = "لم يتم التقاط جودات بعد"
-    if (clearWebView) {
-      hardDestroyWebView("Player exited cleanly — reset zombie state")
-    }
     isHomeActive = true
   }
 
@@ -2345,16 +2397,10 @@ fun MainScreen(
   // Ensure zero background WebView/portal execution whenever returning to Home or starting Native ExoPlayer
   LaunchedEffect(isHomeActive) {
     if (isHomeActive) {
-      activeServerSelectionJob?.cancel()
-      activeServerSelectionJob = null
+      cancelAllPlaybackJobsAndTearDownWebView("Returned to Home dashboard")
       resetEpisodeRecoveryState(clearFailedSets = true)
-      prePlayManifestProbeJob?.cancel()
-      prePlayManifestProbeJob = null
       prePlayQualitySheet = null
-      activeEpisodeScrapeRequest = null
-      inFlightScrapeKeyRef.set(null)
       lastResolvedScrapeKeyRef.set(null)
-      showWebVolumePopover = false
       showWebGearSettingsSheet = false
       isWebPageMode = false
       webPlayableVideoDetected = false
@@ -2365,7 +2411,6 @@ fun MainScreen(
       detectedVideoQualities = emptyList()
       AppDiagnosticsLogger.extractedStreamUrl = ""
       playNativeVideoUrl = null
-      hardDestroyWebView("Returned to Home dashboard")
     }
   }
 
@@ -2411,6 +2456,10 @@ fun MainScreen(
           activeServerSelectionJob?.cancel()
           activeServerSelectionJob = null
           if (isHomeActive) {
+            activeScrapeJob?.cancel()
+            activeScrapeJob = null
+            activeFailoverJob?.cancel()
+            activeFailoverJob = null
             activeEpisodeScrapeRequest = null
             inFlightScrapeKeyRef.set(null)
           }
@@ -3104,8 +3153,45 @@ fun MainScreen(
         srv.isDirectEmbed
     }
 
-    cdnRecoveryJob?.cancel()
-    cdnRecoveryJob = scope.launch {
+    activeFailoverJob?.cancel()
+    activeFailoverJob = scope.launch {
+      // Android 7-safe direct reachability check BEFORE escalating to another server or portal
+      val isReachable = NetworkReachabilityGuard.isInternetReachable(timeoutMs = 3_000)
+      if (!isActive || isHomeActive || "$episodeSubKey#$episodeRecoveryGeneration" != expectedEpisodeKey) return@launch
+      if (!isReachable) {
+        val retryUrlSnapshot = activeWatchPageUrl.ifBlank { currentUrl }
+        val retryPortalSnapshot = activePortal
+        val retryTitleSnapshot = seriesStructure.seriesTitle.ifBlank { pageTitle.ifBlank { lastSearchQuery } }
+        val retrySeasonSnapshot = seriesStructure.selectedSeasonNumber.coerceAtLeast(1)
+        val retryEpSnapshot = seriesStructure.currentEpisodeNumber
+        handleOfflineDetected("http_${httpStatusCode}_$reason") {
+          isOfflinePlaybackError = false
+          if (retryUrlSnapshot.startsWith("http", ignoreCase = true)) {
+            refreshSeriesSeasonsAndEpisodes(
+              targetUrl = retryUrlSnapshot,
+              portal = retryPortalSnapshot,
+              titleHint = retryTitleSnapshot,
+              selectedSeasonNum = retrySeasonSnapshot,
+              selectedEpisodeNum = retryEpSnapshot,
+              autoLoadBestEmbed = true,
+              force = true,
+              isMovieHint = retryEpSnapshot <= 0
+            )
+          }
+        }
+        return@launch
+      }
+
+      var session = (failoverSession?.takeIf { it.episodeKey == expectedEpisodeKey } ?: PlaybackFailoverSession(
+        episodeKey = expectedEpisodeKey,
+        currentPortal = activePortal,
+        resumePositionMs = capturedPosMs
+      )).copy(
+        currentPortal = activePortal,
+        resumePositionMs = maxOf(capturedPosMs, failoverSession?.resumePositionMs ?: 0L)
+      )
+      failoverSession = session
+
       // Stage 1: Strictly ONE same-episode re-resolution via OkHttp (never restarts on host/token change)
       val canReResolveOnce = !hasPerformedEpisodeReResolve &&
         (currentServer != null || activeWatchPageUrl.startsWith("http", ignoreCase = true))
@@ -3203,6 +3289,12 @@ fun MainScreen(
           } else {
             val nextAttemptId = ++recoveryAttemptCounter
             activeRecoveryAttemptId = nextAttemptId
+            session = session.withNextAttempt(
+              serverUrl = currentServer?.embedUrl.orEmpty(),
+              serverName = currentServerLabel,
+              posMs = capturedPosMs
+            )
+            failoverSession = session
             activeEmbedRefererUrl = freshReferer
             detectedVideoUrl = freshDirectUrl
             detectedVideoHeaders = buildSourceBoundHeaders(freshReferer, desktopChromeUa, explicitOrigin = freshOrigin)
@@ -3217,7 +3309,7 @@ fun MainScreen(
             webViewStatusBannerMessage = null
             AppDiagnosticsLogger.log(
               "ExoPlayerRecovery",
-              "[ExoPlayerRecovery] attempt=$nextAttemptId reason=$reason stage=re_resolve_load server=#$currentSrvIdx($currentServerLabel) host=${extractRecoveryHostForLog(freshDirectUrl)} pos=${capturedPosMs}ms"
+              "[FAILOVER_SERVER] attempt=${session.attemptNumber} portal=${activePortal.id} server=#$currentSrvIdx($currentServerLabel) host=${extractRecoveryHostForLog(freshDirectUrl)} pos=${capturedPosMs}ms stage=re_resolve"
             )
             hardDestroyWebView("Tier-2 OkHttp fresh-token recovery")
             playNativeVideoUrl = freshDirectUrl
@@ -3268,13 +3360,21 @@ fun MainScreen(
         if (!isActive || isHomeActive || "$episodeSubKey#$episodeRecoveryGeneration" != expectedEpisodeKey) return@launch
         val normNextUrl = nextServer.embedUrl.trim().lowercase()
         val normNextName = nextServer.name.trim().lowercase()
+        if (session.triedServerUrls.contains(normNextUrl)) continue
         val nextIdx = seriesStructure.watchServers.indexOfFirst {
           it.embedUrl == nextServer.embedUrl && it.name == nextServer.name
         }
 
+        session = session.withNextAttempt(
+          serverUrl = normNextUrl,
+          serverName = nextServer.name,
+          posMs = capturedPosMs
+        )
+        failoverSession = session
+
         AppDiagnosticsLogger.log(
           "ExoPlayerRecovery",
-          "[ExoPlayerRecovery] failover from=${currentServerLabel.ifBlank { "server#$currentSrvIdx" }} to=${nextServer.name} index=$nextIdx/${seriesStructure.watchServers.size} pos=${capturedPosMs}ms"
+          "[FAILOVER_SERVER] attempt=${session.attemptNumber} portal=${activePortal.id} from=${currentServerLabel.ifBlank { "server#$currentSrvIdx" }} to=${nextServer.name} index=$nextIdx/${seriesStructure.watchServers.size} pos=${capturedPosMs}ms"
         )
 
         val akwamRef = "${StreamingPortal.effectiveBaseUrl(StreamingPortal.AKWAM)}/"
@@ -3397,20 +3497,38 @@ fun MainScreen(
 
       if (!isActive || isHomeActive || "$episodeSubKey#$episodeRecoveryGeneration" != expectedEpisodeKey) return@launch
 
-      // Only drop to WebView AFTER every remaining scraped server has failed direct OkHttp -> ExoPlayer extraction
+      // Only drop to WebView AFTER every remaining scraped server has failed direct OkHttp -> ExoPlayer extraction,
+      // capped at MAX_WEBVIEW_ATTEMPTS_PER_PORTAL (5) per portal, and strictly releasing ExoPlayer BEFORE WebView!
       val fallbackWebServer = deferredWebViewServer
-      if (fallbackWebServer != null && deferredWebViewEmbedUrl.isNotBlank() && activePortal != StreamingPortal.AKWAM) {
+      if (fallbackWebServer != null &&
+          deferredWebViewEmbedUrl.isNotBlank() &&
+          activePortal != StreamingPortal.AKWAM &&
+          session.webViewAttemptsInCurrentPortal < PlaybackFailoverSession.MAX_WEBVIEW_ATTEMPTS_PER_PORTAL
+      ) {
         val nextAttemptId = ++recoveryAttemptCounter
         activeRecoveryAttemptId = nextAttemptId
+        session = session.withNextAttempt(
+          serverUrl = deferredWebViewEmbedUrl,
+          serverName = fallbackWebServer.name,
+          posMs = capturedPosMs,
+          incrementWebViewAttempt = true
+        )
+        failoverSession = session
         pendingTopCinemaServerClick = null
         AppDiagnosticsLogger.log(
           "ExoPlayerRecovery",
-          "[ExoPlayerRecovery] attempt=$nextAttemptId reason=$reason stage=next_server_webview server=#$deferredWebViewIdx(${fallbackWebServer.name}) host=${extractRecoveryHostForLog(deferredWebViewEmbedUrl)} pos=${capturedPosMs}ms"
+          "[FAILOVER_SERVER] attempt=${session.attemptNumber} webviewAttempt=${session.webViewAttemptsInCurrentPortal}/${PlaybackFailoverSession.MAX_WEBVIEW_ATTEMPTS_PER_PORTAL} reason=$reason stage=next_server_webview server=#$deferredWebViewIdx(${fallbackWebServer.name}) host=${extractRecoveryHostForLog(deferredWebViewEmbedUrl)} pos=${capturedPosMs}ms"
         )
         SafeToast.show(
           context,
           "تعذر السيرفر الحالي ($reasonLabel) — جاري التبديل إلى ${fallbackWebServer.name}"
         )
+        // Android 7 / 1GB RAM Guard: release ExoPlayer and destroy any prior WebView + yield 250ms BEFORE loading new WebView
+        playNativeVideoUrl = null
+        hardDestroyWebView("Release prior WebView before failover WebView attempt")
+        delay(PlaybackFailoverSession.RAM_RECLAIM_DELAY_MS)
+        if (!isActive || isHomeActive || "$episodeSubKey#$episodeRecoveryGeneration" != expectedEpisodeKey) return@launch
+
         activeServerName = fallbackWebServer.name
         AppDiagnosticsLogger.activeServerName = fallbackWebServer.name
         activeEmbedRefererUrl = deferredWebViewEmbedUrl
@@ -3445,24 +3563,176 @@ fun MainScreen(
         return@launch
       }
 
-      // Stage 3: All untried eligible servers exhausted — show existing error and leave manual selection available
+      // Stage 3: Strictly sequential Cross-Portal Failover (TopCinema -> Akwam -> WatchSeries, Page 1 only)
+      val searchQueryForPortalFailover = SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix(
+        standardizedMediaInfo.cleanTitle.ifBlank {
+          seriesStructure.seriesTitle.ifBlank { pageTitle.ifBlank { lastSearchQuery } }
+        }
+      ).ifBlank { lastSearchQuery.ifBlank { pageTitle } }.trim()
+      val isSeriesFailover = seriesStructure.isSeries ||
+        standardizedMediaInfo.isSeries ||
+        seriesStructure.currentEpisodeNumber > 0 ||
+        (standardizedMediaInfo.episodeNumber ?: 0) > 0
+      val targetSeasonFailover = (standardizedMediaInfo.seasonNumber ?: seriesStructure.selectedSeasonNumber).coerceAtLeast(1)
+      val targetEpisodeFailover = (standardizedMediaInfo.episodeNumber ?: seriesStructure.currentEpisodeNumber).coerceAtLeast(0)
+      val mediaTypeFailover = if (isSeriesFailover) "tv" else "movie"
+
+      if (searchQueryForPortalFailover.isNotBlank()) {
+        var nextPortal = PlaybackFailoverSession.nextUntriedPortal(session)
+        while (nextPortal != null && isActive && !isHomeActive && "$episodeSubKey#$episodeRecoveryGeneration" == expectedEpisodeKey) {
+          val fromPortal = session.currentPortal
+          // Android 7 / 1GB RAM Guard: release ExoPlayer & destroy WebView + yield 250ms before switching portal
+          playNativeVideoUrl = null
+          hardDestroyWebView("Cross-portal failover cleanup before ${nextPortal.id}")
+          delay(PlaybackFailoverSession.RAM_RECLAIM_DELAY_MS)
+          if (!isActive || isHomeActive || "$episodeSubKey#$episodeRecoveryGeneration" != expectedEpisodeKey) return@launch
+
+          session = session.advanceToPortal(nextPortal, capturedPosMs)
+          failoverSession = session
+          AppDiagnosticsLogger.log(
+            "ExoPlayerRecovery",
+            "[FAILOVER_PORTAL] attempt=${session.attemptNumber} from=${fromPortal.id} to=${nextPortal.id} query='$searchQueryForPortalFailover' pos=${capturedPosMs}ms"
+          )
+          SafeToast.show(context, "جاري تجربة مصدر بديل: ${nextPortal.displayNameArabic}...")
+
+          val pageOneResults = runCatching {
+            searchService.searchSinglePortalPageOneForFailover(
+              portal = nextPortal!!,
+              query = searchQueryForPortalFailover,
+              mediaType = mediaTypeFailover
+            )
+          }.getOrDefault(emptyList())
+            .filterNot { SearchAndSubtitlesService.isSyntheticFallbackResult(it) }
+
+          val bestPortalHit = pageOneResults.firstOrNull { item ->
+            val itemUrl = item.url.lowercase()
+            if (isSeriesFailover) {
+              !itemUrl.contains("/movie/") && !itemUrl.contains("/film/")
+            } else {
+              !itemUrl.contains("/series/")
+            }
+          } ?: pageOneResults.firstOrNull()
+
+          if (bestPortalHit != null && bestPortalHit.url.startsWith("http", ignoreCase = true)) {
+            val scrapedPortal = runCatching {
+              withTimeoutOrNull(18_000L) {
+                searchService.scrapeSeasonsAndEpisodes(
+                  pageUrl = bestPortalHit.url,
+                  portal = nextPortal!!,
+                  titleHint = searchQueryForPortalFailover,
+                  selectedSeasonNumber = if (isSeriesFailover) targetSeasonFailover else 1,
+                  selectedEpisodeNumber = if (isSeriesFailover) targetEpisodeFailover else 0
+                )
+              }
+            }.getOrNull()
+
+            if (!isActive || isHomeActive || "$episodeSubKey#$episodeRecoveryGeneration" != expectedEpisodeKey) return@launch
+
+            if (scrapedPortal != null) {
+              val portalServersOrdered = (
+                scrapedPortal.watchServers.filter { isDirectPreferredServer(it) } +
+                  scrapedPortal.watchServers.filterNot { isDirectPreferredServer(it) }
+                ).take(PlaybackFailoverSession.MAX_WEBVIEW_ATTEMPTS_PER_PORTAL)
+
+              var portalDirectUrl = scrapedPortal.directStreamUrl.trim()
+              var portalDirectReferer = scrapedPortal.directStreamReferer.trim()
+              var portalDirectOrigin = scrapedPortal.directStreamOrigin.trim()
+              var portalQualities = scrapedPortal.detectedQualities
+              var portalChosenSrv = scrapedPortal.watchServers.firstOrNull {
+                it.embedUrl == portalDirectUrl || it.embedUrl == scrapedPortal.bestCleanPlayerUrl
+              } ?: scrapedPortal.watchServers.firstOrNull()
+
+              if (portalDirectUrl.isBlank() || isSameFailedRendition(portalDirectUrl)) {
+                portalDirectUrl = ""
+                for (srv in portalServersOrdered) {
+                  if (!isActive || isHomeActive) return@launch
+                  val srvUrlNorm = srv.embedUrl.trim().lowercase()
+                  if (srvUrlNorm.isBlank() || session.triedServerUrls.contains(srvUrlNorm)) continue
+                  session = session.withNextAttempt(serverUrl = srvUrlNorm, serverName = srv.name, posMs = capturedPosMs)
+                  failoverSession = session
+                  AppDiagnosticsLogger.log(
+                    "ExoPlayerRecovery",
+                    "[FAILOVER_SERVER] attempt=${session.attemptNumber} portal=${nextPortal.id} server=${srv.name} pos=${capturedPosMs}ms"
+                  )
+                  val refForPortal = if (nextPortal == StreamingPortal.AKWAM) {
+                    "${StreamingPortal.effectiveBaseUrl(StreamingPortal.AKWAM)}/"
+                  } else {
+                    bestPortalHit.url
+                  }
+                  val res = runCatching {
+                    searchService.extractDirectStreamFromServer(srv.embedUrl, refForPortal)
+                  }.getOrNull()
+                  val candidate = res?.primaryStreamUrl.orEmpty().trim()
+                  if (candidate.startsWith("http", ignoreCase = true) && !isSameFailedRendition(candidate)) {
+                    portalDirectUrl = selectPreferredDirectStreamUrl(candidate, res?.detectedQualities.orEmpty(), nextPortal)
+                    portalDirectReferer = res?.refererUrl?.ifBlank { srv.embedUrl }.orEmpty()
+                    portalDirectOrigin = res?.originUrl.orEmpty()
+                    portalQualities = res?.detectedQualities.orEmpty()
+                    portalChosenSrv = srv
+                    break
+                  }
+                }
+              }
+
+              if (portalDirectUrl.startsWith("http", ignoreCase = true) && !isSameFailedRendition(portalDirectUrl)) {
+                val nextAttemptId = ++recoveryAttemptCounter
+                activeRecoveryAttemptId = nextAttemptId
+                activePortal = nextPortal
+                repository.setActivePortal(nextPortal)
+                seriesStructure = scrapedPortal
+                activeWatchPageUrl = bestPortalHit.url
+                currentUrl = bestPortalHit.url
+                activeServerName = portalChosenSrv?.name ?: nextPortal.displayNameArabic
+                AppDiagnosticsLogger.activeServerName = activeServerName
+                activeEmbedRefererUrl = portalDirectReferer.ifBlank { bestPortalHit.url }
+                detectedVideoQualities = emptyList()
+                if (portalQualities.isNotEmpty()) mergeDetectedQualities(portalQualities)
+                detectedVideoUrl = portalDirectUrl
+                detectedVideoHeaders = buildSourceBoundHeaders(
+                  refererUrl = activeEmbedRefererUrl,
+                  userAgent = desktopChromeUa,
+                  explicitOrigin = portalDirectOrigin
+                )
+                recoveryCapturedSeekPosMs = capturedPosMs
+                recoveryResumePosMs = capturedPosMs
+                pendingWebResumeSeekMs = capturedPosMs
+                webViewStatusBannerMessage = null
+                preferNativePlayer = true
+                hardDestroyWebView("Cross-portal failover resolved direct stream on ${nextPortal.id}")
+                playNativeVideoUrl = portalDirectUrl
+                AppDiagnosticsLogger.log(
+                  "ExoPlayerRecovery",
+                  "[FAILOVER_SERVER] attempt=${session.attemptNumber} portal=${nextPortal.id} server=$activeServerName host=${extractRecoveryHostForLog(portalDirectUrl)} pos=${capturedPosMs}ms"
+                )
+                return@launch
+              }
+            }
+          }
+
+          nextPortal = PlaybackFailoverSession.nextUntriedPortal(session)
+        }
+      }
+
+      // Stage 4: All untried servers and portals exhausted
+      failoverSession = session.copy(isExhausted = true)
       activeRecoveryAttemptId = 0L
       playNativeVideoUrl = null
       detectedVideoUrl = null
       preferNativePlayer = false
       recoveryResumePosMs = 0L
       recoveryCapturedSeekPosMs = 0L
-      hardDestroyWebView("All servers exhausted after $reasonLabel")
-      val exhaustedMessage = "تعذر تشغيل جميع السيرفرات المتاحة ($reasonLabel) — اختر سيرفراً آخر يدوياً"
+      hardDestroyWebView("All servers & portals exhausted after $reasonLabel")
+      val exhaustedMessage = "تعذر تشغيل جميع السيرفرات والمصادر المتاحة ($reasonLabel) — اختر مصدراً أو سيرفراً يدوياً"
       webViewStatusBannerMessage = exhaustedMessage
-      AppDiagnosticsLogger.activePlayerMode = "تعذر التشغيل (جميع السيرفرات)"
+      AppDiagnosticsLogger.activePlayerMode = "تعذر التشغيل (جميع السيرفرات والمصادر)"
       AppDiagnosticsLogger.log(
         "ExoPlayerRecovery",
-        "[ExoPlayerRecovery] attempt=$fromAttemptId reason=$reason stage=exhausted server=#$currentSrvIdx($currentServerLabel) host=${extractRecoveryHostForLog(failedUrl)} pos=${capturedPosMs}ms",
+        "[FAILOVER_EXHAUSTED] attempt=${session.attemptNumber} reason=$reason triedPortals=${(session.triedPortals + session.currentPortal).joinToString(",") { it.id }} host=${extractRecoveryHostForLog(failedUrl)} pos=${capturedPosMs}ms",
         isError = true
       )
       SafeToast.show(context, exhaustedMessage, isLong = true)
-      isWatchSidePanelOpen = true
+      gearMenuInitialCategory = PlayerGearCategory.SERVER_AND_PORTAL
+      showWebGearSettingsSheet = true
     }
   }
 
@@ -3580,6 +3850,8 @@ fun MainScreen(
 
     activeServerSelectionJob?.cancel()
     activeServerSelectionJob = null
+    activeScrapeJob?.cancel()
+    activeScrapeJob = null
     resetEpisodeRecoveryState(clearFailedSets = true)
     prePlayManifestProbeJob?.cancel()
     prePlayManifestProbeJob = null
@@ -3599,7 +3871,6 @@ fun MainScreen(
     webPlayableVideoDetected = false
     showEmbedNoVideoBar = false
     pendingWebResumeSeekMs = resumeSeekMs
-    showWebVolumePopover = false
     webViewStatusBannerMessage = null
     detectedVideoUrl = null
     detectedVideoHeaders = emptyMap()
@@ -3680,7 +3951,7 @@ fun MainScreen(
       )
     }
     isHomeActive = false
-    if (!isGeneralBrowser && isTvHardware && !isFullscreenVideo) {
+    if (!isGeneralBrowser && isTvPlaybackMode && !isFullscreenVideo) {
       toggleVideoFullscreen(true)
     }
 
@@ -3937,12 +4208,14 @@ fun MainScreen(
     )
   }
 
-  // Strictly keyed on (requestKey, nonce) so Compose recompositions NEVER re-trigger scraping or double-load portals!
+  // Strictly keyed on (requestKey, nonce) and stored in explicit activeScrapeJob so Back/switch cancels immediately!
   LaunchedEffect(activeEpisodeScrapeRequest?.requestKey, activeEpisodeScrapeRequest?.nonce) {
     val req = activeEpisodeScrapeRequest ?: return@LaunchedEffect
+    activeScrapeJob?.cancel()
+    activeScrapeJob = scope.launch {
     if (!inFlightScrapeKeyRef.compareAndSet(null, req.requestKey)) {
       if (inFlightScrapeKeyRef.get() == req.requestKey) {
-        return@LaunchedEffect
+        return@launch
       }
       inFlightScrapeKeyRef.set(req.requestKey)
     }
@@ -3950,6 +4223,7 @@ fun MainScreen(
     fun isRequestStillCurrent(): Boolean {
       val currentReq = activeEpisodeScrapeRequest
       return !isHomeActive &&
+        isActive &&
         currentReq != null &&
         currentReq.nonce == req.nonce &&
         currentReq.requestKey == req.requestKey
@@ -3984,7 +4258,7 @@ fun MainScreen(
       // Critical race guard: discard stale scrape results if user navigated elsewhere or started a newer request
       if (!isRequestStillCurrent()) {
         AppDiagnosticsLogger.log("Scraper", "Discarded stale scrape result (nonce=${req.nonce}) for ${req.targetUrl}")
-        return@LaunchedEffect
+        return@launch
       }
 
       // Auto-recover seamlessly if a saved Continue Watching link timed out or returned zero playable sources!
@@ -4008,12 +4282,28 @@ fun MainScreen(
           directWatchUrl = "",
           excludeUrl = req.targetUrl
         )
-        return@LaunchedEffect
+        return@launch
       }
 
       if (scraped == null) {
         AppDiagnosticsLogger.recordBreadcrumb(context, "SCRAPE_TIMEOUT", "${req.portal.id}: ${req.targetUrl}")
         isScrapingSeries = false
+        if (!NetworkReachabilityGuard.isInternetReachable(timeoutMs = 3_000)) {
+          handleOfflineDetected("scrape_timeout_${req.portal.id}") {
+            isOfflinePlaybackError = false
+            refreshSeriesSeasonsAndEpisodes(
+              targetUrl = req.targetUrl,
+              portal = req.portal,
+              titleHint = req.titleHint,
+              selectedSeasonNum = req.selectedSeasonNum,
+              selectedEpisodeNum = req.selectedEpisodeNum,
+              autoLoadBestEmbed = req.autoLoadBestEmbed,
+              force = true,
+              isMovieHint = req.isMovieHint
+            )
+          }
+          return@launch
+        }
         if (req.portal != StreamingPortal.AKWAM && req.preferredServerEmbedUrl.startsWith("http")) {
           activeServerName = req.preferredServerName.ifBlank { "سيرفر محفوظ" }
           AppDiagnosticsLogger.activeServerName = activeServerName
@@ -4032,7 +4322,7 @@ fun MainScreen(
             isLong = true
           )
         }
-        return@LaunchedEffect
+        return@launch
       }
 
       lastResolvedScrapeKeyRef.set(req.requestKey)
@@ -4530,6 +4820,10 @@ fun MainScreen(
       if (activeEpisodeScrapeRequest?.nonce == req.nonce) {
         isScrapingSeries = false
       }
+      if (activeScrapeJob === coroutineContext[Job]) {
+        activeScrapeJob = null
+      }
+    }
     }
   }
 
@@ -4882,23 +5176,29 @@ fun MainScreen(
         } else if (showSubtitlesDialog) {
           showSubtitlesDialog = false
           true
-        } else if (showWebVolumePopover) {
-          showWebVolumePopover = false
-          true
         } else if (showWebGearSettingsSheet) {
           showWebGearSettingsSheet = false
+          gearMenuInitialCategory = null
+          true
+        } else if (isWatchSidePanelOpen) {
+          isWatchSidePanelOpen = false
           true
         } else if (showQualityDialog) {
           showQualityDialog = false
           true
-        } else if (isFullscreenVideo) {
-          toggleVideoFullscreen(false)
-          true
         } else if (webChromeClientRef?.isCustomViewShowing() == true) {
           webChromeClientRef?.onHideCustomView()
           true
+        } else if (!isHomeActive && !isGeneralBrowserSession && playNativeVideoUrl == null && !isOfflinePlaybackError && !isWebPlayerControlsVisible) {
+          isWebPlayerControlsVisible = true
+          webControlsAutoHideNonce += 1
+          true
         } else if (!isHomeActive) {
-          isHomeActive = true
+          if (isGeneralBrowserSession) {
+            isHomeActive = true
+          } else {
+            resetPlayerStateOnExit(clearWebView = true)
+          }
           true
         } else if (selectedMainTab == AppMainTab.ASSER_TV && isMovieSearchScreenOpen) {
           isMovieSearchScreenOpen = false
@@ -4966,21 +5266,27 @@ fun MainScreen(
       showGuideDialog = false
     } else if (showSubtitlesDialog) {
       showSubtitlesDialog = false
-    } else if (showWebVolumePopover) {
-      showWebVolumePopover = false
     } else if (showWebGearSettingsSheet) {
       showWebGearSettingsSheet = false
+      gearMenuInitialCategory = null
+    } else if (isWatchSidePanelOpen) {
+      isWatchSidePanelOpen = false
     } else if (showQualityDialog) {
       showQualityDialog = false
-    } else if (isFullscreenVideo) {
-      toggleVideoFullscreen(false)
     } else if (webChromeClientRef?.isCustomViewShowing() == true) {
       webChromeClientRef?.onHideCustomView()
+    } else if (!isHomeActive && !isGeneralBrowserSession && playNativeVideoUrl == null && !isOfflinePlaybackError && !isWebPlayerControlsVisible) {
+      isWebPlayerControlsVisible = true
+      webControlsAutoHideNonce += 1
+    } else if (isFullscreenVideo && !isTvPlaybackMode) {
+      toggleVideoFullscreen(false)
     } else if (!isHomeActive) {
       if (isGeneralBrowserSession && webViewRef?.canGoBack() == true) {
         webViewRef?.goBack()
-      } else {
+      } else if (isGeneralBrowserSession) {
         isHomeActive = true
+      } else {
+        resetPlayerStateOnExit(clearWebView = true)
       }
     } else if (selectedMainTab == AppMainTab.ASSER_TV && isMovieSearchScreenOpen) {
       isMovieSearchScreenOpen = false
@@ -5065,6 +5371,177 @@ fun MainScreen(
     )
     AppDiagnosticsLogger.recordBreadcrumb(context, "PAGE_MODE", "$srvLabel: $reason")
     applyWebViewPageModeCss(webViewRef)
+  }
+
+  fun switchWatchServerFromPlayer(server: ScrapedWatchServer) {
+    val prevStreamUrl = playNativeVideoUrl ?: detectedVideoUrl.orEmpty()
+    val prevSrvName = activeServerName
+    if (prevStreamUrl.isNotBlank() && !server.name.equals(prevSrvName, ignoreCase = true)) {
+      SearchAndSubtitlesService.extractCanonicalMediaKey(prevStreamUrl)
+        .takeIf { it.isNotBlank() }
+        ?.let { blockedWatchPageDefaultMediaKeys.add(it) }
+    }
+    resetEpisodeRecoveryState(clearFailedSets = false)
+    pendingTopCinemaServerClick = null
+    userManuallyDismissedNativePlayer = false
+    preferNativePlayer = true
+    activeEmbedRefererUrl = server.embedUrl
+    activeServerName = server.name
+    val activeShowKeyForMemory = standardizedMediaInfo.cleanTitle.ifBlank {
+      seriesStructure.seriesTitle.ifBlank { lastSearchQuery }
+    }
+    if (activeShowKeyForMemory.isNotBlank()) {
+      repository.setShowPreferredServer(
+        showTitle = activeShowKeyForMemory,
+        serverName = server.name,
+        portalId = activePortal.id
+      )
+    }
+    val chosenIdx = seriesStructure.watchServers.indexOfFirst {
+      it.embedUrl == server.embedUrl && it.name == server.name
+    }
+    repository.updateHistoryPlaybackMemory(
+      watchUrl = activeWatchPageUrl.ifBlank { currentUrl },
+      portal = activePortal,
+      title = seriesStructure.seriesTitle.ifBlank { pageTitle.ifBlank { lastSearchQuery } },
+      seasonNumber = if (seriesStructure.isSeries) seriesStructure.selectedSeasonNumber else 0,
+      episodeNumber = if (seriesStructure.isSeries) seriesStructure.currentEpisodeNumber else 0,
+      isSeries = seriesStructure.isSeries,
+      serverName = server.name,
+      serverIndex = chosenIdx,
+      serverEmbedUrl = server.embedUrl
+    )
+    AppDiagnosticsLogger.activeServerName = server.name
+    AppDiagnosticsLogger.recordBreadcrumb(context, "SELECT_SERVER", server.name)
+    activeServerSelectionJob?.cancel()
+    activeServerSelectionJob = scope.launch {
+      val watchReferer = if (activePortal == StreamingPortal.AKWAM) {
+        "${StreamingPortal.effectiveBaseUrl(StreamingPortal.AKWAM)}/"
+      } else {
+        activeWatchPageUrl.ifBlank { activePortal.homeUrl }
+      }
+      val resolution = searchService.extractDirectStreamFromServer(
+        embedUrl = server.embedUrl,
+        refererUrl = watchReferer
+      )
+      if (resolution.primaryStreamUrl.isNotBlank() && (preferNativePlayer || activePortal == StreamingPortal.AKWAM)) {
+        var chosenUrl = if (activePortal == StreamingPortal.AKWAM && server.embedUrl.contains(".mp4", ignoreCase = true)) {
+          server.embedUrl
+        } else {
+          selectPreferredDirectStreamUrl(resolution.primaryStreamUrl, resolution.detectedQualities, activePortal)
+        }
+        activeEmbedRefererUrl = resolution.refererUrl.ifBlank {
+          if (activePortal == StreamingPortal.AKWAM) {
+            "${StreamingPortal.effectiveBaseUrl(StreamingPortal.AKWAM)}/"
+          } else {
+            server.embedUrl
+          }
+        }
+        var resolvedQuals = resolution.detectedQualities
+        if (chosenUrl.isNotBlank() && isLikelySingleVariantChildPlaylistUrl(chosenUrl)) {
+          val upgradedMaster = searchService.resolveMasterPlaylistUrl(
+            m3u8Url = chosenUrl,
+            refererUrl = activeEmbedRefererUrl,
+            userAgentOverride = desktopChromeUa,
+            blockedMediaKeys = failedMediaKeys.toSet()
+          )
+          if (upgradedMaster.isNotBlank() && upgradedMaster != chosenUrl && !isNativeStreamFailed(upgradedMaster)) {
+            chosenUrl = upgradedMaster
+            val masterQuals = searchService.parseHlsQualitiesFromManifest(upgradedMaster, activeEmbedRefererUrl, desktopChromeUa)
+            if (masterQuals.isNotEmpty()) resolvedQuals = masterQuals
+          }
+        }
+        detectedVideoUrl = chosenUrl
+        detectedVideoHeaders = buildSourceBoundHeaders(
+          refererUrl = activeEmbedRefererUrl,
+          userAgent = desktopChromeUa,
+          explicitOrigin = resolution.originUrl
+        )
+        if (resolvedQuals.isNotEmpty()) {
+          mergeDetectedQualities(resolvedQuals)
+        }
+        hardDestroyWebView("Selected server resolved direct stream")
+        playNativeVideoUrl = chosenUrl
+      } else if (activePortal == StreamingPortal.AKWAM) {
+        hardDestroyWebView("Akwam is direct-ExoPlayer only (no WebView)")
+        val akwamStatus = SearchAndSubtitlesService.lastAkwamStatusMessage ?: "المصدر غير متاح حاليا"
+        webViewStatusBannerMessage = akwamStatus
+        SafeToast.show(context, akwamStatus, isLong = true)
+      } else {
+        playNativeVideoUrl = null
+        delay(PlaybackFailoverSession.RAM_RECLAIM_DELAY_MS)
+        val resolvedEmbedTarget = resolution.refererUrl.takeIf {
+          it.startsWith("http", ignoreCase = true) && it.trimEnd('/') != watchReferer.trimEnd('/')
+        } ?: server.embedUrl.takeIf { it.startsWith("http", ignoreCase = true) }
+        if (resolvedEmbedTarget != null) {
+          pendingTopCinemaServerClick = null
+          loadServerIntoWebView(
+            targetWebView = webViewRef,
+            targetServerUrl = resolvedEmbedTarget,
+            isDirectEmbed = true,
+            portalRefererPageUrl = watchReferer,
+            forceReload = true
+          )
+        } else {
+          val srvNum = server.embedUrl.removePrefix("topcinema-ajax://").split("|").getOrNull(2).orEmpty()
+          pendingTopCinemaServerClick = if (srvNum.isNotBlank()) srvNum to server.name else null
+          loadServerIntoWebView(
+            targetWebView = webViewRef,
+            targetServerUrl = watchReferer,
+            isDirectEmbed = false,
+            portalRefererPageUrl = watchReferer,
+            forceReload = true
+          )
+        }
+      }
+    }
+    SafeToast.show(context, "جاري تشغيل: ${server.name}")
+  }
+
+  fun switchPortalFromPlayer(portal: StreamingPortal) {
+    cancelAllPlaybackJobsAndTearDownWebView("Manual portal switch from Unified Gear")
+    val cleanShow = SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix(
+      standardizedMediaInfo.cleanTitle.ifBlank { seriesStructure.seriesTitle.ifBlank { lastSearchQuery } }
+    ).ifBlank { lastSearchQuery }
+    val targetSeason = (standardizedMediaInfo.seasonNumber ?: seriesStructure.selectedSeasonNumber).coerceAtLeast(1)
+    val targetEpisode = (standardizedMediaInfo.episodeNumber ?: seriesStructure.currentEpisodeNumber).coerceAtLeast(0)
+    val existingRealHit = lastSearchPortalResults[portal]
+      .orEmpty()
+      .filterNot { SearchAndSubtitlesService.isSyntheticFallbackResult(it) }
+      .firstOrNull { cleanShow.isBlank() || it.title.contains(cleanShow, ignoreCase = true) }
+      ?: lastSearchPortalResults[portal]
+        .orEmpty()
+        .filterNot { SearchAndSubtitlesService.isSyntheticFallbackResult(it) }
+        .firstOrNull()
+    val targetUrl = existingRealHit?.url
+      ?: if (cleanShow.isNotBlank()) portal.buildSearchUrl(cleanShow) else portal.homeUrl
+    val navTitle = when {
+      cleanShow.isNotBlank() && targetEpisode > 0 -> buildCleanEpisodeNavTitle(targetSeason, targetEpisode, cleanShow)
+      cleanShow.isNotBlank() -> cleanShow
+      else -> portal.displayNameArabic
+    }
+    if (existingRealHit != null) {
+      repository.updateHistoryPlaybackMemory(
+        watchUrl = existingRealHit.url,
+        portal = portal,
+        title = cleanShow.ifBlank { existingRealHit.title },
+        seasonNumber = if (seriesStructure.isSeries || targetEpisode > 0) targetSeason else 0,
+        episodeNumber = targetEpisode,
+        isSeries = seriesStructure.isSeries || targetEpisode > 0,
+        serverName = "",
+        serverIndex = -1,
+        serverEmbedUrl = ""
+      )
+    }
+    navigateTo(
+      url = targetUrl,
+      portal = portal,
+      title = navTitle,
+      isGeneralBrowser = false,
+      autoScrapeAndLoadEmbed = cleanShow.isNotBlank() || existingRealHit != null,
+      selectedSeasonNum = targetSeason,
+      selectedEpisodeNum = targetEpisode
+    )
   }
 
   @Composable
@@ -5191,7 +5668,6 @@ fun MainScreen(
                     val dt = System.currentTimeMillis() - touchDownTime
                     if (isWebPageMode && wasControlsVisibleOnDown && dx < 28f && dy < 28f && dt < 350L) {
                       isWebPlayerControlsVisible = false
-                      showWebVolumePopover = false
                     }
                   }
                 }
@@ -5531,14 +6007,49 @@ fun MainScreen(
                 onServerLoadIssueCallback = { failedUrl, isHumanCheck, detail ->
                   post {
                     if (isHomeActive || isGeneralBrowserSession || playNativeVideoUrl != null) return@post
-                    preferNativePlayer = false
                     val detailMsg = detail.ifBlank {
                       if (isHumanCheck) "human_check" else "server_load_issue"
                     }
-                    enterWebPageMode(
-                      reason = "$detailMsg (${failedUrl.ifBlank { currentUrl }})",
-                      noVideoDetected = true
-                    )
+                    if (NetworkReachabilityGuard.isLikelyOfflineError(detailMsg)) {
+                      val retryUrlSnapshot = activeWatchPageUrl.ifBlank { currentUrl }
+                      val retryPortalSnapshot = activePortal
+                      val retryTitleSnapshot = seriesStructure.seriesTitle.ifBlank { pageTitle.ifBlank { lastSearchQuery } }
+                      val retrySeasonSnapshot = seriesStructure.selectedSeasonNumber.coerceAtLeast(1)
+                      val retryEpSnapshot = seriesStructure.currentEpisodeNumber
+                      activeFailoverJob?.cancel()
+                      activeFailoverJob = scope.launch {
+                        val reachable = NetworkReachabilityGuard.isInternetReachable(timeoutMs = 3_000)
+                        if (!reachable) {
+                          handleOfflineDetected("webview_$detailMsg") {
+                            isOfflinePlaybackError = false
+                            if (retryUrlSnapshot.startsWith("http", ignoreCase = true)) {
+                              refreshSeriesSeasonsAndEpisodes(
+                                targetUrl = retryUrlSnapshot,
+                                portal = retryPortalSnapshot,
+                                titleHint = retryTitleSnapshot,
+                                selectedSeasonNum = retrySeasonSnapshot,
+                                selectedEpisodeNum = retryEpSnapshot,
+                                autoLoadBestEmbed = true,
+                                force = true,
+                                isMovieHint = retryEpSnapshot <= 0
+                              )
+                            }
+                          }
+                        } else {
+                          preferNativePlayer = false
+                          enterWebPageMode(
+                            reason = "$detailMsg (${failedUrl.ifBlank { currentUrl }})",
+                            noVideoDetected = true
+                          )
+                        }
+                      }
+                    } else {
+                      preferNativePlayer = false
+                      enterWebPageMode(
+                        reason = "$detailMsg (${failedUrl.ifBlank { currentUrl }})",
+                        noVideoDetected = true
+                      )
+                    }
                   }
                 }
               )
@@ -5735,8 +6246,7 @@ fun MainScreen(
               prePlayQualitySheet != null ||
               showAdBlockDialog ||
               isWatchSidePanelOpen ||
-              showWebGearSettingsSheet ||
-              showWebVolumePopover
+              showWebGearSettingsSheet
             webViewRef?.let { wv ->
               wv.descendantFocusability = if (blockWebFocus) {
                 ViewGroup.FOCUS_BLOCK_DESCENDANTS
@@ -5794,7 +6304,8 @@ fun MainScreen(
           }
           val cssObjectFit = when (TvPreferencesRepository.normalizeVideoResizeMode(mode)) {
             TvPreferencesRepository.RESIZE_MODE_STRETCH -> "fill"
-            TvPreferencesRepository.RESIZE_MODE_FILL -> "cover"
+            TvPreferencesRepository.RESIZE_MODE_FILL,
+            TvPreferencesRepository.RESIZE_MODE_ZOOM -> "cover"
             else -> "contain"
           }
           val js = """
@@ -5834,28 +6345,29 @@ fun MainScreen(
           }
         }
 
-        // Auto-hide internal WebView player bar after 4s of inactivity (mouse click, touch, or remote key press)
+        // Auto-hide internal WebView player bar after 6s of inactivity (paused when paused, offline, or any menu/sheet is open)
         LaunchedEffect(
           isWebPlayerControlsVisible,
           webControlsAutoHideNonce,
           showWebGearSettingsSheet,
-          showWebVolumePopover,
           isWatchSidePanelOpen,
           showSubtitlesDialog,
           showDiagnosticsDialog,
+          isWebVideoPaused,
+          isOfflinePlaybackError,
           isGeneralBrowserSession
         ) {
           if (!isGeneralBrowserSession &&
               isWebPlayerControlsVisible &&
+              !isWebVideoPaused &&
+              !isOfflinePlaybackError &&
               !showWebGearSettingsSheet &&
-              !showWebVolumePopover &&
               !isWatchSidePanelOpen &&
               !showSubtitlesDialog &&
               !showDiagnosticsDialog
           ) {
-            kotlinx.coroutines.delay(4_000L)
+            kotlinx.coroutines.delay(6_000L)
             isWebPlayerControlsVisible = false
-            showWebVolumePopover = false
           }
         }
 
@@ -6188,177 +6700,9 @@ fun MainScreen(
         }
 
         val isSeriesContentForNext = !isGeneralBrowserSession &&
-          (seriesStructure.isSeries || seriesStructure.episodes.isNotEmpty() || standardizedMediaInfo.isSeries)
+          (seriesStructure.isSeries || seriesStructure.episodes.isNotEmpty() || seriesStructure.seasons.isNotEmpty() || standardizedMediaInfo.isSeries)
         val canShowNextEpisodeButton = isSeriesContentForNext && nextEpisodeItem != null
-        val volumePopoverPositionProvider = remember {
-          object : PopupPositionProvider {
-            override fun calculatePosition(
-              anchorBounds: IntRect,
-              windowSize: IntSize,
-              layoutDirection: LayoutDirection,
-              popupContentSize: IntSize
-            ): IntOffset {
-              val marginPx = 12
-              val x = (anchorBounds.left + (anchorBounds.width - popupContentSize.width) / 2)
-                .coerceIn(marginPx, (windowSize.width - popupContentSize.width - marginPx).coerceAtLeast(marginPx))
-              val spaceBelow = windowSize.height - anchorBounds.bottom - marginPx
-              val y = if (spaceBelow >= popupContentSize.height) {
-                anchorBounds.bottom + marginPx
-              } else {
-                (anchorBounds.top - popupContentSize.height - marginPx).coerceAtLeast(marginPx)
-              }
-              return IntOffset(x, y)
-            }
-          }
-        }
-
-        @Composable
-        fun WebVolumeIconWithPopover(
-          translucent: Boolean,
-          buttonTestTag: String,
-          modifier: Modifier = Modifier
-        ) {
-          val isMutedNow = audioBoostPercent == 0
-          Box(modifier = modifier) {
-            PlayerToolbarCapsuleButton(
-              icon = if (isMutedNow) AppIcons.VolumeMute else AppIcons.VolumeUp,
-              contentDescription = "التحكم في الصوت (${audioBoostPercent}%)",
-              onClick = {
-                webControlsAutoHideNonce += 1
-                showWebVolumePopover = !showWebVolumePopover
-              },
-              isActive = showWebVolumePopover || audioBoostPercent > 100,
-              iconTint = if (isMutedNow) AppColors.Danger else if (showWebVolumePopover || audioBoostPercent > 100) AppColors.Accent else AppColors.TextPrimary,
-              testTag = buttonTestTag
-            )
-
-            if (showWebVolumePopover) {
-              val webVolumeSliderFocusRequester = remember { FocusRequester() }
-              val webVolumeSliderInteraction = remember { MutableInteractionSource() }
-              val isWebVolumeSliderFocused by webVolumeSliderInteraction.collectIsFocusedAsState()
-              LaunchedEffect(showWebVolumePopover) {
-                delay(60L)
-                requestFocusSafely(webVolumeSliderFocusRequester)
-              }
-              Popup(
-                popupPositionProvider = volumePopoverPositionProvider,
-                onDismissRequest = { showWebVolumePopover = false },
-                properties = PopupProperties(focusable = true)
-              ) {
-                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
-                  Surface(
-                    color = AppColors.Surface,
-                    shape = AppRadius.CardShape,
-                    border = BorderStroke(1.dp, AppColors.Border),
-                    modifier = Modifier
-                      .width(224.dp)
-                      .testTag("webview_volume_popover")
-                  ) {
-                    Row(
-                      modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                      verticalAlignment = Alignment.CenterVertically,
-                      horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                      Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier
-                          .weight(1f)
-                          .heightIn(min = 40.dp)
-                          .clip(AppRadius.ButtonShape)
-                          .background(if (isWebVolumeSliderFocused) AppColors.SurfaceAlt else Color.Transparent)
-                          .then(
-                            if (isWebVolumeSliderFocused) {
-                              Modifier.border(2.dp, AppColors.AccentFocus, AppRadius.ButtonShape)
-                            } else {
-                              Modifier
-                            }
-                          )
-                          .onPreviewKeyEvent { keyEvent ->
-                            if (keyEvent.type == KeyEventType.KeyDown) {
-                              when (keyEvent.key) {
-                                Key.DirectionLeft -> {
-                                  webControlsAutoHideNonce += 1
-                                  val next = (audioBoostPercent - 5).coerceIn(0, 400)
-                                  repository.setAudioBoostPercent(next)
-                                  applyWebViewAudioBoost(next)
-                                  return@onPreviewKeyEvent true
-                                }
-                                Key.DirectionRight -> {
-                                  webControlsAutoHideNonce += 1
-                                  val next = (audioBoostPercent + 5).coerceIn(0, 400)
-                                  repository.setAudioBoostPercent(next)
-                                  applyWebViewAudioBoost(next)
-                                  return@onPreviewKeyEvent true
-                                }
-                                Key.Back -> {
-                                  showWebVolumePopover = false
-                                  return@onPreviewKeyEvent true
-                                }
-                                else -> Unit
-                              }
-                            }
-                            false
-                          }
-                          .focusRequester(webVolumeSliderFocusRequester)
-                          .focusable(interactionSource = webVolumeSliderInteraction)
-                      ) {
-                        Slider(
-                          value = audioBoostPercent.toFloat().coerceIn(0f, 400f),
-                          onValueChange = { raw ->
-                            webControlsAutoHideNonce += 1
-                            val stepped = ((raw / 5f).roundToInt() * 5).coerceIn(0, 400)
-                            repository.setAudioBoostPercent(stepped)
-                            applyWebViewAudioBoost(stepped)
-                          },
-                          valueRange = 0f..400f,
-                          colors = SliderDefaults.colors(
-                            thumbColor = if (isMutedNow) AppColors.Danger else AppColors.Accent,
-                            activeTrackColor = if (isMutedNow) AppColors.Danger else AppColors.Accent,
-                            inactiveTrackColor = AppColors.Border
-                          ),
-                          modifier = Modifier
-                            .fillMaxWidth()
-                            .focusProperties { canFocus = false }
-                            .testTag("slider_webview_volume_popover")
-                        )
-                      }
-
-                      Text(
-                        text = "${audioBoostPercent}%".toWesternDigits(),
-                        color = if (isMutedNow) AppColors.Danger else if (audioBoostPercent > 100) AppColors.Accent else AppColors.TextPrimary,
-                        fontSize = 12.5.sp,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        softWrap = false,
-                        modifier = Modifier.testTag("txt_webview_volume_popover_percent")
-                      )
-                    }
-                  }
-                }
-              }
-            }
-          }
-        }
-
-        @Composable
-        fun WebNextEpisodeIconButton(
-          translucent: Boolean,
-          buttonTestTag: String,
-          modifier: Modifier = Modifier
-        ) {
-          PlayerToolbarCapsuleButton(
-            icon = AppIcons.SkipNext,
-            contentDescription = "تخطي للحلقة التالية",
-            onClick = {
-              webControlsAutoHideNonce += 1
-              showWebVolumePopover = false
-              nextEpisodeItem?.let { playNextEpisodeAutomatically(it) }
-            },
-            iconTint = AppColors.Accent,
-            modifier = modifier,
-            testTag = buttonTestTag
-          )
-        }
+        var webPlaybackSpeed by remember(currentUrl) { mutableFloatStateOf(1.0f) }
 
         val isWatchPageModeNow = isWebPageMode && showEmbedNoVideoBar
         var isPageModeBarDismissed by remember(currentUrl, activeServerName) { mutableStateOf(false) }
@@ -6393,22 +6737,25 @@ fun MainScreen(
           !isFullscreenVideo &&
           !isPageModeBarDismissed &&
           !isPageModeBarAutoHidden
-        val renderedFloatingButtons = remember(canShowNextEpisodeButton, showPageModeActionBar) {
+        val showWebFloatingControls = isWebPlayerControlsVisible && !showWebGearSettingsSheet && !isWatchSidePanelOpen && !isOfflinePlaybackError
+        val renderedFloatingButtons = remember(isSeriesContentForNext, canShowNextEpisodeButton, showPageModeActionBar) {
           buildList {
+            add("back")
+            if (isSeriesContentForNext) add("episodes")
             if (canShowNextEpisodeButton) add("next_episode")
+            add("settings")
             if (showPageModeActionBar) {
               add("switch_server")
               add("exit_player")
             }
           }
         }
-        LaunchedEffect(currentUrl, canShowNextEpisodeButton, showPageModeActionBar) {
+        LaunchedEffect(currentUrl, isSeriesContentForNext, canShowNextEpisodeButton, showPageModeActionBar) {
           AppDiagnosticsLogger.log(
             "PlayerBar",
             "[PLAYER_BAR] webview_floating rendered buttons=${renderedFloatingButtons.joinToString(", ")}"
           )
         }
-        val showWebFloatingControls = isWebPlayerControlsVisible
         LaunchedEffect(isGeneralBrowserSession) {
           if (!isGeneralBrowserSession) {
             AppDiagnosticsLogger.log("PlayerBar", "[PLAYER_BAR] clock_pinned=true")
@@ -6418,6 +6765,7 @@ fun MainScreen(
           modifier = Modifier
             .align(Alignment.TopCenter)
             .fillMaxWidth()
+            .then(if (!isTvPlaybackMode && !isFullscreenVideo) Modifier.statusBarsPadding() else Modifier)
             .then(
               if (showWebFloatingControls) {
                 Modifier.background(AppColors.TopBarBg)
@@ -6440,6 +6788,14 @@ fun MainScreen(
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
               ) {
                 if (showWebFloatingControls) {
+                  // Back button (cancels jobs, destroys WebView, exits cleanly)
+                  PlayerToolbarCapsuleButton(
+                    icon = AppIcons.ArrowLeft,
+                    contentDescription = "رجوع",
+                    onClick = { resetPlayerStateOnExit(clearWebView = true) },
+                    testTag = "btn_webview_top_back"
+                  )
+
                   Box(
                     modifier = Modifier.weight(1f),
                     contentAlignment = Alignment.CenterStart
@@ -6487,115 +6843,41 @@ fun MainScreen(
                       .horizontalScroll(rememberScrollState())
                       .testTag("webview_top_end_controls")
                   ) {
-                    // Page Mode <-> Player Mode manual toggle button ("الصفحة" / "المشغل")
-                    PlayerToolbarCapsuleButton(
-                      icon = if (isWebPageMode) AppIcons.Play else AppIcons.Globe,
-                      label = if (isWebPageMode) "المشغل" else "الصفحة",
-                      contentDescription = if (isWebPageMode) "المشغل" else "الصفحة",
-                      isActive = isWebPageMode,
-                      onClick = {
-                        showWebVolumePopover = false
-                        webControlsAutoHideNonce += 1
-                        if (isWebPageMode) {
-                          isWebPageMode = false
-                          webViewPageModeRef.set(false)
-                          showEmbedNoVideoBar = false
-                          isWebPlayerControlsVisible = true
-                          val canUseNative = !detectedVideoUrl.isNullOrBlank() &&
-                            !isNativeStreamFailed(detectedVideoUrl)
-                          if (canUseNative) {
-                            preferNativePlayer = true
-                            hardDestroyWebView("Switched back to player mode with detected stream")
-                            playNativeVideoUrl = detectedVideoUrl
-                          } else if (webPlayableVideoDetected) {
-                            applyWebViewVideoIsolationCss(webViewRef, webResizeNormalized)
-                          }
-                        } else {
-                          preferNativePlayer = false
-                          enterWebPageMode(reason = "Manual toggle to Page Mode", noVideoDetected = false)
-                        }
-                      },
-                      testTag = "btn_webview_page_mode_toggle"
-                    )
-
-                    // Aspect Ratio toggle button (ملاءمة / ملء / تمديد)
-                    PlayerToolbarCapsuleButton(
-                      icon = AppIcons.AspectRatio,
-                      label = webResizeShortLabel,
-                      contentDescription = "أبعاد الصورة: $webResizeShortLabel",
-                      onClick = {
-                        isWebPlayerControlsVisible = true
-                        webControlsAutoHideNonce += 1
-                        val nextMode = when (webResizeNormalized) {
-                          TvPreferencesRepository.RESIZE_MODE_FIT -> TvPreferencesRepository.RESIZE_MODE_STRETCH
-                          TvPreferencesRepository.RESIZE_MODE_STRETCH -> TvPreferencesRepository.RESIZE_MODE_FILL
-                          else -> TvPreferencesRepository.RESIZE_MODE_FIT
-                        }
-                        repository.setVideoResizeMode(nextMode)
-                        applyResizeModeToWebViewVideo(nextMode)
-                      },
-                      testTag = "btn_webview_aspect_ratio"
-                    )
-
-                    // Fullscreen toggle button (locks/unlocks landscape rotation)
-                    PlayerToolbarCapsuleButton(
-                      icon = if (isFullscreenVideo) AppIcons.Minimize else AppIcons.Maximize,
-                      contentDescription = if (isFullscreenVideo) "إنهاء ملء الشاشة" else "ملء الشاشة",
-                      onClick = {
-                        isWebPlayerControlsVisible = true
-                        webControlsAutoHideNonce += 1
-                        toggleVideoFullscreen(!isFullscreenVideo)
-                      },
-                      testTag = "btn_webview_fullscreen"
-                    )
-
-                    // الحلقات button
-                    PlayerToolbarCapsuleButton(
-                      icon = AppIcons.ListEpisodes,
-                      label = "الحلقات",
-                      contentDescription = "الحلقات والمصادر",
-                      isActive = isWatchSidePanelOpen,
-                      onClick = { isWatchSidePanelOpen = true },
-                      testTag = "btn_open_watch_side_panel"
-                    )
-
-                    // Next Episode button in top bar next to Episodes, Volume, Settings Gear, and Clock
-                    if (canShowNextEpisodeButton) {
-                      WebNextEpisodeIconButton(
-                        translucent = true,
-                        buttonTestTag = "btn_webview_top_next_episode"
+                    // 1. الحلقات (Series ONLY — hidden for movies)
+                    if (isSeriesContentForNext) {
+                      PlayerToolbarCapsuleButton(
+                        icon = AppIcons.ListEpisodes,
+                        label = "الحلقات",
+                        contentDescription = "الحلقات",
+                        isActive = isWatchSidePanelOpen,
+                        onClick = { isWatchSidePanelOpen = true },
+                        testTag = "btn_open_watch_side_panel"
                       )
                     }
 
-                    // Compact Speaker + Anchored Floating Volume Popover in top bar
-                    WebVolumeIconWithPopover(
-                      translucent = true,
-                      buttonTestTag = "btn_webview_top_volume"
-                    )
+                    // 2. التالية (Shown ONLY when a next episode exists)
+                    if (canShowNextEpisodeButton) {
+                      PlayerToolbarCapsuleButton(
+                        icon = AppIcons.SkipNext,
+                        label = "التالية",
+                        contentDescription = "الحلقة التالية",
+                        iconTint = AppColors.Accent,
+                        onClick = {
+                          webControlsAutoHideNonce += 1
+                          nextEpisodeItem?.let { playNextEpisodeAutomatically(it) }
+                        },
+                        testTag = "btn_webview_top_next_episode"
+                      )
+                    }
 
-                    // Quick Subtitles CC button in top bar right next to Speaker/Volume button
-                    PlayerToolbarCapsuleButton(
-                      icon = AppIcons.Subtitles,
-                      label = "CC",
-                      contentDescription = "الترجمة (CC)",
-                      isActive = activeSubtitleItem != null,
-                      onClick = {
-                        webControlsAutoHideNonce += 1
-                        showWebVolumePopover = false
-                        showWebGearSettingsSheet = false
-                        showSubtitlesDialog = true
-                      },
-                      testTag = "btn_webview_top_subtitles"
-                    )
-
-                    // Settings Gear button in top bar
+                    // 3. EXACT SAME Unified Settings Gear icon opening the Unified Settings menu
                     PlayerToolbarCapsuleButton(
                       icon = AppIcons.Settings,
                       contentDescription = "إعدادات المشغل والسيرفرات",
                       isActive = showWebGearSettingsSheet,
                       onClick = {
                         webControlsAutoHideNonce += 1
-                        showWebVolumePopover = false
+                        gearMenuInitialCategory = null
                         showWebGearSettingsSheet = true
                       },
                       testTag = "btn_webview_top_settings_gear"
@@ -6667,103 +6949,125 @@ fun MainScreen(
             }
           }
 
-          // Unified Top Control Bar in WebView Mode (HIDDEN by default so the player stays clean; never at the bottom)
+          // Core Transport Control Bar ONLY in WebView Mode (Play/Pause, -10s, +10s, Seekbar, Elapsed/Total Time)
+          // Zero duplicate settings/subtitles/volume/next buttons!
           if (showWebFloatingControls && showAppBottomBarInWebView && isWebPlayerControlsVisible && !isWebPageMode) {
-          val isNarrowOrPortraitControls = isPortrait || configuration.screenWidthDp < 600
-          val renderedWebBarButtons = remember(canShowNextEpisodeButton) {
-            buildList {
-              add("page_mode_toggle")
-              add("play_pause")
-              add("rewind_10s")
-              add("forward_10s")
-              add("subtitles")
-              add("volume_icon")
-              if (canShowNextEpisodeButton) add("next_episode")
-              add("settings")
-            }
-          }
-          LaunchedEffect(currentUrl, canShowNextEpisodeButton) {
-            AppDiagnosticsLogger.log(
-              "PlayerBar",
-              "[PLAYER_BAR] webview_bar rendered buttons=${renderedWebBarButtons.joinToString(", ")}"
-            )
-          }
-          val safeDurationMs = webVideoDurationMs.coerceAtLeast(1_000L)
-          val sliderFraction = if (webVideoDurationMs > 0L) {
-            (webVideoCurrentTimeMs.toFloat() / safeDurationMs.toFloat()).coerceIn(0f, 1f)
-          } else 0f
-          val currentTimestampLabel = formatWebPlayerMs(webVideoCurrentTimeMs)
-          val durationTimestampLabel = if (webVideoDurationMs > 0L) formatWebPlayerMs(webVideoDurationMs) else "00:00"
+            val isNarrowOrPortraitControls = isPortrait || configuration.screenWidthDp < 600
+            val safeDurationMs = webVideoDurationMs.coerceAtLeast(1_000L)
+            val sliderFraction = if (webVideoDurationMs > 0L) {
+              (webVideoCurrentTimeMs.toFloat() / safeDurationMs.toFloat()).coerceIn(0f, 1f)
+            } else 0f
+            val currentTimestampLabel = formatWebPlayerMs(webVideoCurrentTimeMs)
+            val durationTimestampLabel = if (webVideoDurationMs > 0L) formatWebPlayerMs(webVideoDurationMs) else "00:00"
 
-          CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
-            Surface(
-              color = AppColors.Surface.copy(alpha = 0.92f),
-              shape = AppRadius.CardShape,
-              border = BorderStroke(1.dp, AppColors.Border),
-              modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 10.dp, vertical = 4.dp)
-                .testTag("webview_unified_bottom_control_bar")
-            ) {
-              if (isNarrowOrPortraitControls) {
-                Column(
-                  modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 10.dp, vertical = 6.dp),
-                  verticalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                  // Top Row (Full Width): Seekbar flanked by non-wrapping single-line timestamps
+            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+              Surface(
+                color = AppColors.Surface.copy(alpha = 0.92f),
+                shape = AppRadius.CardShape,
+                border = BorderStroke(1.dp, AppColors.Border),
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .padding(horizontal = 10.dp, vertical = 4.dp)
+                  .testTag("webview_unified_bottom_control_bar")
+              ) {
+                if (isNarrowOrPortraitControls) {
+                  Column(
+                    modifier = Modifier
+                      .fillMaxWidth()
+                      .padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                  ) {
+                    Row(
+                      modifier = Modifier.fillMaxWidth(),
+                      verticalAlignment = Alignment.CenterVertically,
+                      horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                      Text(
+                        text = currentTimestampLabel,
+                        color = AppColors.TextSecondary,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        softWrap = false
+                      )
+                      Slider(
+                        value = sliderFraction,
+                        onValueChange = { frac ->
+                          webControlsAutoHideNonce += 1
+                          if (webVideoDurationMs > 0L) {
+                            val targetMs = (frac * safeDurationMs).toLong().coerceIn(0L, safeDurationMs)
+                            webVideoCurrentTimeMs = targetMs
+                            val targetSec = targetMs / 1000.0
+                            evaluateOnWebViewVideo("v.currentTime = $targetSec;")
+                          }
+                        },
+                        colors = SliderDefaults.colors(
+                          thumbColor = AppColors.Accent,
+                          activeTrackColor = AppColors.Accent,
+                          inactiveTrackColor = AppColors.Border
+                        ),
+                        modifier = Modifier
+                          .weight(1f)
+                          .heightIn(min = 28.dp)
+                          .testTag("webview_player_seekbar")
+                      )
+                      Text(
+                        text = durationTimestampLabel,
+                        color = AppColors.TextSecondary,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        softWrap = false
+                      )
+                    }
+
+                    Row(
+                      modifier = Modifier.fillMaxWidth(),
+                      verticalAlignment = Alignment.CenterVertically,
+                      horizontalArrangement = Arrangement.SpaceEvenly
+                    ) {
+                      WebPlayerFocusSquareBtn(
+                        icon = if (isWebVideoPaused) Icons.Default.PlayArrow else Icons.Default.Pause,
+                        contentDescription = if (isWebVideoPaused) "تشغيل" else "إيقاف مؤقت",
+                        isPrimaryAccent = true,
+                        onClick = {
+                          webControlsAutoHideNonce += 1
+                          isWebVideoPaused = !isWebVideoPaused
+                          evaluateOnWebViewVideo("if (v.paused) { v.play(); } else { v.pause(); }")
+                        },
+                        testTag = "btn_webview_play_pause"
+                      )
+                      WebPlayerFocusSquareBtn(
+                        icon = Icons.Default.Replay10,
+                        contentDescription = "رجوع 10 ثواني",
+                        onClick = {
+                          webControlsAutoHideNonce += 1
+                          webVideoCurrentTimeMs = (webVideoCurrentTimeMs - 10_000L).coerceAtLeast(0L)
+                          evaluateOnWebViewVideo("v.currentTime = Math.max(0, (v.currentTime || 0) - 10);")
+                        },
+                        testTag = "btn_webview_rewind_10s"
+                      )
+                      WebPlayerFocusSquareBtn(
+                        icon = Icons.Default.Forward10,
+                        contentDescription = "تقديم 10 ثواني",
+                        onClick = {
+                          webControlsAutoHideNonce += 1
+                          val maxDur = if (webVideoDurationMs > 0L) webVideoDurationMs else Long.MAX_VALUE
+                          webVideoCurrentTimeMs = (webVideoCurrentTimeMs + 10_000L).coerceAtMost(maxDur)
+                          evaluateOnWebViewVideo("v.currentTime = Math.min(v.duration || 999999, (v.currentTime || 0) + 10);")
+                        },
+                        testTag = "btn_webview_forward_10s"
+                      )
+                    }
+                  }
+                } else {
                   Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                      .fillMaxWidth()
+                      .padding(horizontal = 10.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                   ) {
-                    Text(
-                      text = currentTimestampLabel,
-                      color = AppColors.TextSecondary,
-                      fontSize = 11.sp,
-                      fontWeight = FontWeight.SemiBold,
-                      maxLines = 1,
-                      softWrap = false
-                    )
-                    Slider(
-                      value = sliderFraction,
-                      onValueChange = { frac ->
-                        webControlsAutoHideNonce += 1
-                        if (webVideoDurationMs > 0L) {
-                          val targetMs = (frac * safeDurationMs).toLong().coerceIn(0L, safeDurationMs)
-                          webVideoCurrentTimeMs = targetMs
-                          val targetSec = targetMs / 1000.0
-                          evaluateOnWebViewVideo("v.currentTime = $targetSec;")
-                        }
-                      },
-                      colors = SliderDefaults.colors(
-                        thumbColor = AppColors.Accent,
-                        activeTrackColor = AppColors.Accent,
-                        inactiveTrackColor = AppColors.Border
-                      ),
-                      modifier = Modifier
-                        .weight(1f)
-                        .heightIn(min = 28.dp)
-                        .testTag("webview_player_seekbar")
-                    )
-                    Text(
-                      text = durationTimestampLabel,
-                      color = AppColors.TextSecondary,
-                      fontSize = 11.sp,
-                      fontWeight = FontWeight.SemiBold,
-                      maxLines = 1,
-                      softWrap = false
-                    )
-                  }
-
-                  // Bottom Row (Action Controls): Play/Pause, -10s, +10s, Subtitles, Speaker 🔉, Next Episode ⏭️, Settings Gear ⚙️
-                  Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceEvenly
-                  ) {
-                    // Play / Pause button
                     WebPlayerFocusSquareBtn(
                       icon = if (isWebVideoPaused) Icons.Default.PlayArrow else Icons.Default.Pause,
                       contentDescription = if (isWebVideoPaused) "تشغيل" else "إيقاف مؤقت",
@@ -6775,8 +7079,6 @@ fun MainScreen(
                       },
                       testTag = "btn_webview_play_pause"
                     )
-
-                    // -10s button
                     WebPlayerFocusSquareBtn(
                       icon = Icons.Default.Replay10,
                       contentDescription = "رجوع 10 ثواني",
@@ -6787,8 +7089,6 @@ fun MainScreen(
                       },
                       testTag = "btn_webview_rewind_10s"
                     )
-
-                    // +10s button
                     WebPlayerFocusSquareBtn(
                       icon = Icons.Default.Forward10,
                       contentDescription = "تقديم 10 ثواني",
@@ -6800,320 +7100,182 @@ fun MainScreen(
                       },
                       testTag = "btn_webview_forward_10s"
                     )
-
-                    // Subtitles CC button right next to Speaker/Volume button
-                    PlayerToolbarCapsuleButton(
-                      icon = AppIcons.Subtitles,
-                      label = "CC",
-                      contentDescription = "الترجمة (CC)",
-                      isActive = activeSubtitleItem != null,
-                      onClick = {
-                        webControlsAutoHideNonce += 1
-                        showWebVolumePopover = false
-                        showSubtitlesDialog = true
-                      },
-                      testTag = "btn_webview_bottom_subtitles"
-                    )
-
-                    // Compact Speaker 🔉 + Anchored Floating Volume Popover
-                    WebVolumeIconWithPopover(
-                      translucent = false,
-                      buttonTestTag = "btn_webview_bottom_volume"
-                    )
-
-                    // Fixed Next Episode button (hidden for movies or when no next episode exists)
-                    if (canShowNextEpisodeButton) {
-                      WebNextEpisodeIconButton(
-                        translucent = false,
-                        buttonTestTag = "btn_webview_bottom_next_episode"
-                      )
-                    }
-
-                    // Settings Gear (⚙️) button opening the unified settings sheet
-                    WebPlayerFocusSquareBtn(
-                      icon = Icons.Default.Settings,
-                      contentDescription = "إعدادات المشغل والسيرفرات",
-                      isAccentBorder = true,
-                      onClick = {
-                        webControlsAutoHideNonce += 1
-                        showWebVolumePopover = false
-                        showWebGearSettingsSheet = true
-                      },
-                      testTag = "btn_webview_bottom_settings_gear"
-                    )
-                  }
-                }
-              } else {
-                Row(
-                  modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 10.dp, vertical = 6.dp),
-                  verticalAlignment = Alignment.CenterVertically,
-                  horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                  // Play / Pause button
-                  WebPlayerFocusSquareBtn(
-                    icon = if (isWebVideoPaused) Icons.Default.PlayArrow else Icons.Default.Pause,
-                    contentDescription = if (isWebVideoPaused) "تشغيل" else "إيقاف مؤقت",
-                    isPrimaryAccent = true,
-                    onClick = {
-                      webControlsAutoHideNonce += 1
-                      isWebVideoPaused = !isWebVideoPaused
-                      evaluateOnWebViewVideo("if (v.paused) { v.play(); } else { v.pause(); }")
-                    },
-                    testTag = "btn_webview_play_pause"
-                  )
-
-                  // -10s button
-                  WebPlayerFocusSquareBtn(
-                    icon = Icons.Default.Replay10,
-                    contentDescription = "رجوع 10 ثواني",
-                    onClick = {
-                      webControlsAutoHideNonce += 1
-                      webVideoCurrentTimeMs = (webVideoCurrentTimeMs - 10_000L).coerceAtLeast(0L)
-                      evaluateOnWebViewVideo("v.currentTime = Math.max(0, (v.currentTime || 0) - 10);")
-                    },
-                    testTag = "btn_webview_rewind_10s"
-                  )
-
-                  // +10s button
-                  WebPlayerFocusSquareBtn(
-                    icon = Icons.Default.Forward10,
-                    contentDescription = "تقديم 10 ثواني",
-                    onClick = {
-                      webControlsAutoHideNonce += 1
-                      val maxDur = if (webVideoDurationMs > 0L) webVideoDurationMs else Long.MAX_VALUE
-                      webVideoCurrentTimeMs = (webVideoCurrentTimeMs + 10_000L).coerceAtMost(maxDur)
-                      evaluateOnWebViewVideo("v.currentTime = Math.min(v.duration || 999999, (v.currentTime || 0) + 10);")
-                    },
-                    testTag = "btn_webview_forward_10s"
-                  )
-
-                  // Live Seekbar flanked by single-line non-wrapping timestamps
-                  Row(
-                    modifier = Modifier.weight(1f),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                  ) {
-                    Text(
-                      text = currentTimestampLabel,
-                      color = AppColors.TextSecondary,
-                      fontSize = 11.sp,
-                      fontWeight = FontWeight.SemiBold,
-                      maxLines = 1,
-                      softWrap = false
-                    )
-                    Slider(
-                      value = sliderFraction,
-                      onValueChange = { frac ->
-                        webControlsAutoHideNonce += 1
-                        if (webVideoDurationMs > 0L) {
-                          val targetMs = (frac * safeDurationMs).toLong().coerceIn(0L, safeDurationMs)
-                          webVideoCurrentTimeMs = targetMs
-                          val targetSec = targetMs / 1000.0
-                          evaluateOnWebViewVideo("v.currentTime = $targetSec;")
-                        }
-                      },
-                      colors = SliderDefaults.colors(
-                        thumbColor = AppColors.Accent,
-                        activeTrackColor = AppColors.Accent,
-                        inactiveTrackColor = AppColors.Border
-                      ),
-                      modifier = Modifier
-                        .weight(1f)
-                        .heightIn(min = 28.dp)
-                        .testTag("webview_player_seekbar")
-                    )
-                    Text(
-                      text = durationTimestampLabel,
-                      color = AppColors.TextSecondary,
-                      fontSize = 11.sp,
-                      fontWeight = FontWeight.SemiBold,
-                      maxLines = 1,
-                      softWrap = false
-                    )
-                  }
-
-                  // Subtitles CC button right next to Speaker/Volume button
-                  PlayerToolbarCapsuleButton(
-                    icon = AppIcons.Subtitles,
-                    label = "CC",
-                    contentDescription = "الترجمة (CC)",
-                    isActive = activeSubtitleItem != null,
-                    onClick = {
-                      webControlsAutoHideNonce += 1
-                      showWebVolumePopover = false
-                      showSubtitlesDialog = true
-                    },
-                    testTag = "btn_webview_bottom_subtitles"
-                  )
-
-                  // Compact Speaker 🔉 + Anchored Floating Volume Popover
-                  WebVolumeIconWithPopover(
-                    translucent = false,
-                    buttonTestTag = "btn_webview_bottom_volume"
-                  )
-
-                  // Fixed Next Episode button (hidden for movies or when no next episode exists)
-                  if (canShowNextEpisodeButton) {
-                    WebNextEpisodeIconButton(
-                      translucent = false,
-                      buttonTestTag = "btn_webview_bottom_next_episode"
-                    )
-                  }
-
-                  // Settings Gear (⚙️) button opening the unified settings sheet
-                  WebPlayerFocusSquareBtn(
-                    icon = Icons.Default.Settings,
-                    contentDescription = "إعدادات المشغل والسيرفرات",
-                    isAccentBorder = true,
-                    onClick = {
-                      webControlsAutoHideNonce += 1
-                      showWebVolumePopover = false
-                      showWebGearSettingsSheet = true
-                    },
-                    testTag = "btn_webview_bottom_settings_gear"
-                  )
-                }
-              }
-            }
-          }
-        } else if (showPageModeActionBar) {
-          // Page Mode fallback action bar ("سيرفر تاني", "خروج") at the TOP when no playable <video> is detected;
-          // page_mode_toggle, volume_icon, next_episode, and settings stay in the auto-hiding top bar above it.
-          CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
-            Row(
-              modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 10.dp, vertical = 4.dp),
-              verticalAlignment = Alignment.CenterVertically,
-              horizontalArrangement = Arrangement.Start
-            ) {
-              Box(
-                modifier = Modifier
-                  .weight(1f, fill = false)
-                  .padding(end = 6.dp)
-              ) {
-                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
-                  Surface(
-                    color = AppColors.Surface.copy(alpha = 0.92f),
-                    shape = AppRadius.CardShape,
-                    border = BorderStroke(1.dp, AppColors.Border),
-                    modifier = Modifier.testTag("webview_page_mode_action_bar")
-                  ) {
                     Row(
-                      modifier = Modifier
-                        .horizontalScroll(rememberScrollState())
-                        .padding(horizontal = 6.dp, vertical = 5.dp),
+                      modifier = Modifier.weight(1f),
                       verticalAlignment = Alignment.CenterVertically,
-                      horizontalArrangement = Arrangement.spacedBy(6.dp)
+                      horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                      val switchSrvInteraction = remember { MutableInteractionSource() }
-                      val isSwitchSrvFocused by switchSrvInteraction.collectIsFocusedAsState()
-                      Surface(
-                        onClick = {
-                          showWebVolumePopover = false
-                          val nextSrv = SearchAndSubtitlesService.pickNextHealthyServer(
-                            servers = seriesStructure.watchServers,
-                            currentEmbedUrl = currentUrl.ifBlank { activeEmbedRefererUrl },
-                            triedUrlsInSession = failedServerEmbedUrls
-                          )
-                          if (nextSrv != null) {
-                            handleServerFailureAndAdvance(
-                              failedUrl = currentUrl.ifBlank { activeEmbedRefererUrl },
-                              isHumanCheck = false,
-                              detail = "Manual switch server from Page Mode"
-                            )
-                          } else {
-                            webViewStatusBannerMessage = "المصدر غير متاح حاليا"
-                            SafeToast.show(context, "لا توجد سيرفرات بديلة متاحة حالياً")
+                      Text(
+                        text = currentTimestampLabel,
+                        color = AppColors.TextSecondary,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        softWrap = false
+                      )
+                      Slider(
+                        value = sliderFraction,
+                        onValueChange = { frac ->
+                          webControlsAutoHideNonce += 1
+                          if (webVideoDurationMs > 0L) {
+                            val targetMs = (frac * safeDurationMs).toLong().coerceIn(0L, safeDurationMs)
+                            webVideoCurrentTimeMs = targetMs
+                            val targetSec = targetMs / 1000.0
+                            evaluateOnWebViewVideo("v.currentTime = $targetSec;")
                           }
                         },
-                        interactionSource = switchSrvInteraction,
-                        color = AppColors.Accent,
-                        shape = AppRadius.ButtonShape,
-                        border = if (isSwitchSrvFocused) BorderStroke(2.dp, Color.White) else null,
-                        modifier = Modifier
-                          .heightIn(min = 48.dp)
-                          .testTag("btn_page_mode_switch_server")
-                      ) {
-                        Box(
-                          modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                          contentAlignment = Alignment.Center
-                        ) {
-                          Text(
-                            text = "سيرفر تاني",
-                            color = Color.Black,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Bold,
-                            maxLines = 1,
-                            softWrap = false
-                          )
-                        }
-                      }
-
-                      val exitPageInteraction = remember { MutableInteractionSource() }
-                      val isExitPageFocused by exitPageInteraction.collectIsFocusedAsState()
-                      Surface(
-                        onClick = {
-                          showWebVolumePopover = false
-                          showWebGearSettingsSheet = false
-                          playNativeVideoUrl = null
-                          detectedVideoUrl = null
-                          hardDestroyWebView("Exit player from Page Mode")
-                          isHomeActive = true
-                        },
-                        interactionSource = exitPageInteraction,
-                        color = if (isExitPageFocused) AppColors.DangerSubtle else AppColors.SurfaceAlt,
-                        shape = AppRadius.ButtonShape,
-                        border = BorderStroke(
-                          width = if (isExitPageFocused) 2.dp else 1.dp,
-                          color = if (isExitPageFocused) AppColors.AccentFocus else AppColors.Danger.copy(alpha = 0.7f)
+                        colors = SliderDefaults.colors(
+                          thumbColor = AppColors.Accent,
+                          activeTrackColor = AppColors.Accent,
+                          inactiveTrackColor = AppColors.Border
                         ),
                         modifier = Modifier
-                          .heightIn(min = 48.dp)
-                          .testTag("btn_page_mode_exit_player")
-                      ) {
-                        Box(
-                          modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                          contentAlignment = Alignment.Center
-                        ) {
-                          Text(
-                            text = "خروج",
-                            color = AppColors.Danger,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Bold,
-                            maxLines = 1,
-                            softWrap = false
-                          )
-                        }
-                      }
-
-                      val closePillInteraction = remember { MutableInteractionSource() }
-                      val isClosePillFocused by closePillInteraction.collectIsFocusedAsState()
-                      Surface(
-                        onClick = {
-                          isPageModeBarDismissed = true
-                          isPageModeBarAutoHidden = true
-                        },
-                        interactionSource = closePillInteraction,
-                        color = if (isClosePillFocused) AppColors.AccentSubtle else AppColors.SurfaceAlt,
-                        shape = AppRadius.ButtonShape,
-                        border = BorderStroke(
-                          width = if (isClosePillFocused) 2.dp else 1.dp,
-                          color = if (isClosePillFocused) AppColors.AccentFocus else AppColors.Border
-                        ),
+                          .weight(1f)
+                          .heightIn(min = 28.dp)
+                          .testTag("webview_player_seekbar")
+                      )
+                      Text(
+                        text = durationTimestampLabel,
+                        color = AppColors.TextSecondary,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        softWrap = false
+                      )
+                    }
+                  }
+                }
+              }
+            }
+          } else if (showPageModeActionBar) {
+            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+              Row(
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .padding(horizontal = 10.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.Start
+              ) {
+                Box(
+                  modifier = Modifier
+                    .weight(1f, fill = false)
+                    .padding(end = 6.dp)
+                ) {
+                  CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+                    Surface(
+                      color = AppColors.Surface.copy(alpha = 0.92f),
+                      shape = AppRadius.CardShape,
+                      border = BorderStroke(1.dp, AppColors.Border),
+                      modifier = Modifier.testTag("webview_page_mode_action_bar")
+                    ) {
+                      Row(
                         modifier = Modifier
-                          .size(48.dp)
-                          .testTag("btn_page_mode_dismiss_pill")
+                          .horizontalScroll(rememberScrollState())
+                          .padding(horizontal = 6.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                       ) {
-                        Box(contentAlignment = Alignment.Center) {
-                          Icon(
-                            imageVector = AppIcons.Close,
-                            contentDescription = "إخفاء الشريط",
-                            tint = if (isClosePillFocused) AppColors.Accent else AppColors.TextSecondary,
-                            modifier = Modifier.size(18.dp)
-                          )
+                        val switchSrvInteraction = remember { MutableInteractionSource() }
+                        val isSwitchSrvFocused by switchSrvInteraction.collectIsFocusedAsState()
+                        Surface(
+                          onClick = {
+                            val nextSrv = SearchAndSubtitlesService.pickNextHealthyServer(
+                              servers = seriesStructure.watchServers,
+                              currentEmbedUrl = currentUrl.ifBlank { activeEmbedRefererUrl },
+                              triedUrlsInSession = failedServerEmbedUrls
+                            )
+                            if (nextSrv != null) {
+                              handleServerFailureAndAdvance(
+                                failedUrl = currentUrl.ifBlank { activeEmbedRefererUrl },
+                                isHumanCheck = false,
+                                detail = "Manual switch server from Page Mode"
+                              )
+                            } else {
+                              webViewStatusBannerMessage = "المصدر غير متاح حاليا"
+                              SafeToast.show(context, "لا توجد سيرفرات بديلة متاحة حالياً")
+                            }
+                          },
+                          interactionSource = switchSrvInteraction,
+                          color = AppColors.Accent,
+                          shape = AppRadius.ButtonShape,
+                          border = if (isSwitchSrvFocused) BorderStroke(2.dp, Color.White) else null,
+                          modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("btn_page_mode_switch_server")
+                        ) {
+                          Box(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                            contentAlignment = Alignment.Center
+                          ) {
+                            Text(
+                              text = "سيرفر تاني",
+                              color = Color.Black,
+                              fontSize = 12.sp,
+                              fontWeight = FontWeight.Bold,
+                              maxLines = 1,
+                              softWrap = false
+                            )
+                          }
+                        }
+
+                        val exitPageInteraction = remember { MutableInteractionSource() }
+                        val isExitPageFocused by exitPageInteraction.collectIsFocusedAsState()
+                        Surface(
+                          onClick = {
+                            resetPlayerStateOnExit(clearWebView = true)
+                          },
+                          interactionSource = exitPageInteraction,
+                          color = if (isExitPageFocused) AppColors.DangerSubtle else AppColors.SurfaceAlt,
+                          shape = AppRadius.ButtonShape,
+                          border = BorderStroke(
+                            width = if (isExitPageFocused) 2.dp else 1.dp,
+                            color = if (isExitPageFocused) AppColors.AccentFocus else AppColors.Danger.copy(alpha = 0.7f)
+                          ),
+                          modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("btn_page_mode_exit_player")
+                        ) {
+                          Box(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                            contentAlignment = Alignment.Center
+                          ) {
+                            Text(
+                              text = "خروج",
+                              color = AppColors.Danger,
+                              fontSize = 12.sp,
+                              fontWeight = FontWeight.Bold,
+                              maxLines = 1,
+                              softWrap = false
+                            )
+                          }
+                        }
+
+                        val closePillInteraction = remember { MutableInteractionSource() }
+                        val isClosePillFocused by closePillInteraction.collectIsFocusedAsState()
+                        Surface(
+                          onClick = {
+                            isPageModeBarDismissed = true
+                            isPageModeBarAutoHidden = true
+                          },
+                          interactionSource = closePillInteraction,
+                          color = if (isClosePillFocused) AppColors.AccentSubtle else AppColors.SurfaceAlt,
+                          shape = AppRadius.ButtonShape,
+                          border = BorderStroke(
+                            width = if (isClosePillFocused) 2.dp else 1.dp,
+                            color = if (isClosePillFocused) AppColors.AccentFocus else AppColors.Border
+                          ),
+                          modifier = Modifier
+                            .size(48.dp)
+                            .testTag("btn_page_mode_dismiss_pill")
+                        ) {
+                          Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                              imageVector = AppIcons.Close,
+                              contentDescription = "إخفاء الشريط",
+                              tint = if (isClosePillFocused) AppColors.Accent else AppColors.TextSecondary,
+                              modifier = Modifier.size(18.dp)
+                            )
+                          }
                         }
                       }
                     }
@@ -7122,7 +7284,6 @@ fun MainScreen(
               }
             }
           }
-        }
         }
 
         // Live synchronized Subtitle Cue Overlay when using Embedded WebView Player
@@ -7137,734 +7298,269 @@ fun MainScreen(
           )
         }
 
-        // Compact Side Drawer (Servers & Settings) in WebView Mode (320dp-360dp right-aligned drawer, 4 compact sections)
+        // EXACT SAME Unified Gear / Settings Menu in WebView fallback mode
         if (showWebGearSettingsSheet) {
-          val webGearCloseFocusRequester = remember { FocusRequester() }
-          TvOverlayFocusTrap(
-            initialFocusRequester = webGearCloseFocusRequester,
-            fallbackFocusRequester = webGearCloseFocusRequester,
-            modifier = Modifier
-              .fillMaxSize()
-              .background(Color.Black.copy(alpha = 0.72f))
-              .pointerInput(Unit) {
-                detectTapGestures(onTap = { showWebGearSettingsSheet = false })
-              },
-            contentAlignment = Alignment.CenterEnd
-          ) {
-            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
-              Surface(
-                color = AppColors.Surface,
-                shape = AppRadius.CardShape,
-                border = BorderStroke(1.dp, AppColors.Border),
-                modifier = Modifier
-                  .widthIn(min = 320.dp, max = 360.dp)
-                  .fillMaxHeight()
-                  .padding(vertical = 8.dp, horizontal = 8.dp)
-                  .pointerInput(Unit) {
-                    detectTapGestures(onTap = {})
+          val webQualityOptions = remember(detectedVideoQualities) {
+            val realHeightVariants = detectedVideoQualities
+              .filter {
+                it.height > 0 &&
+                  it.id != TvPreferencesRepository.QUALITY_AUTO &&
+                  it.id != TvPreferencesRepository.QUALITY_LOWEST &&
+                  !it.isAuto
+              }
+              .distinctBy { it.height }
+              .sortedByDescending { it.height }
+            val maxH = realHeightVariants.firstOrNull()?.height ?: 0
+            val minH = realHeightVariants.lastOrNull()?.height ?: 0
+            buildList {
+              add(
+                VideoQualityOption(
+                  id = TvPreferencesRepository.QUALITY_AUTO,
+                  label = if (maxH > 0) "تلقائي (أعلى ${maxH}p)" else "تلقائي",
+                  height = 0,
+                  streamUrl = "",
+                  isAuto = true
+                )
+              )
+              addAll(
+                realHeightVariants.map { variant ->
+                  val badge = when {
+                    variant.height >= 1080 -> "FHD"
+                    variant.height >= 720 -> "HD"
+                    else -> "SD"
                   }
-                  .testTag("webview_gear_settings_sheet")
-              ) {
-                Column(
-                  modifier = Modifier
-                    .fillMaxSize()
-                    .padding(horizontal = 14.dp, vertical = 12.dp)
-                ) {
-                  // Compact Drawer Header
-                  Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                  ) {
-                    Row(
-                      verticalAlignment = Alignment.CenterVertically,
-                      horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                      Icon(
-                        imageVector = AppIcons.Settings,
-                        contentDescription = null,
-                        tint = AppColors.Accent,
-                        modifier = Modifier.size(19.dp)
-                      )
-                      Column {
-                        Text(
-                          text = "إعدادات المشغل والسيرفرات",
-                          color = AppColors.TextPrimary,
-                          fontSize = 15.sp,
-                          fontWeight = FontWeight.Bold
-                        )
-                        Text(
-                          text = "السيرفر: $activeServerName",
-                          color = AppColors.TextSecondary,
-                          fontSize = 11.5.sp,
-                          fontWeight = FontWeight.Medium
-                        )
-                      }
-                    }
+                  variant.copy(label = "${variant.height}p • $badge")
+                }
+              )
+              add(
+                VideoQualityOption(
+                  id = TvPreferencesRepository.QUALITY_LOWEST,
+                  label = if (minH > 0) "توفير (${minH}p)" else "توفير الباقة",
+                  height = 0,
+                  streamUrl = "",
+                  isAuto = false
+                )
+              )
+            }
+          }
+          val webQualityBadge = remember(currentVideoQuality) {
+            when (TvPreferencesRepository.normalizeQualityId(currentVideoQuality)) {
+              TvPreferencesRepository.QUALITY_LOWEST -> "توفير"
+              TvPreferencesRepository.QUALITY_AUTO -> "Auto"
+              else -> "${currentVideoQuality.removeSuffix("p")}p"
+            }
+          }
+          val webFavTargetUrl = activeWatchPageUrl.ifBlank { currentUrl.ifBlank { activePortal.homeUrl } }
+          val isWebMediaBookmarked = bookmarks.any { it.url == webFavTargetUrl }
+          val webServerOpts = remember(seriesStructure.watchServers, activeServerName, currentUrl) {
+            seriesStructure.watchServers.map { srv ->
+              PlayerGearServerOption(
+                id = srv.id,
+                name = srv.name,
+                isSelected = srv.name == activeServerName || srv.embedUrl == currentUrl,
+                onSelect = { switchWatchServerFromPlayer(srv) }
+              )
+            }
+          }
 
-                    PlayerToolbarCapsuleButton(
-                      icon = AppIcons.Close,
-                      contentDescription = "إغلاق",
-                      onClick = { showWebGearSettingsSheet = false },
-                      modifier = Modifier.focusRequester(webGearCloseFocusRequester),
-                      testTag = "btn_close_webview_gear_sheet"
+          PlayerGearSettingsSheet(
+            activePortal = activePortal,
+            activeServerName = activeServerName,
+            availableServers = webServerOpts,
+            onSwitchPortal = { portal -> switchPortalFromPlayer(portal) },
+            selectedQualityId = currentVideoQuality,
+            qualityBadgeLabel = webQualityBadge,
+            availableQualities = webQualityOptions,
+            onSelectQuality = { qOpt ->
+              applyVideoQualityInPlayer(qOpt.id, qOpt.label, qOpt.streamUrl)
+            },
+            activeSubtitle = activeSubtitleItem,
+            subtitleStyle = subtitleStyle,
+            onUpdateSubtitleStyle = { newStyle -> repository.setSubtitleStyle(newStyle) },
+            onClearActiveSubtitle = {
+              manualSubtitleEpisodeKey = episodeSubKey
+              activeSubtitleItem = null
+              SafeToast.show(context, "تم إيقاف الترجمة")
+            },
+            onOpenSubtitlesSearch = { showSubtitlesDialog = true },
+            isClearSubtitleOnEpisodeChange = clearSubtitleOnEpisodeChange,
+            onToggleClearSubtitleOnEpisodeChange = { enabled ->
+              repository.setClearSubtitleOnEpisodeChangeEnabled(enabled)
+            },
+            activeResizeMode = webResizeNormalized,
+            onSelectResizeMode = { modeId ->
+              repository.setVideoResizeMode(modeId)
+              applyResizeModeToWebViewVideo(modeId)
+            },
+            isTvMode = isTvPlaybackMode,
+            isFullscreen = isFullscreenVideo,
+            onToggleFullscreen = if (!isTvPlaybackMode) {
+              { toggleVideoFullscreen(!isFullscreenVideo) }
+            } else {
+              null
+            },
+            audioBoostPercent = audioBoostPercent,
+            onAudioBoostChanged = { pct ->
+              repository.setAudioBoostPercent(pct)
+              applyWebViewAudioBoost(pct)
+            },
+            playbackSpeed = webPlaybackSpeed,
+            isPlaybackSpeedSupported = webPlayableVideoDetected && !isWebPageMode,
+            onSelectPlaybackSpeed = { sp ->
+              webPlaybackSpeed = sp
+              evaluateOnWebViewVideo("v.playbackRate = $sp;")
+            },
+            modeToggleLabel = if (isWebPageMode) "العودة للمشغل المعزول" else "عرض صفحة السيرفر كاملة",
+            modeToggleBadge = if (isWebPageMode) "المشغل" else "الصفحة",
+            onModeToggleClick = {
+              if (isWebPageMode) {
+                isWebPageMode = false
+                webViewPageModeRef.set(false)
+                showEmbedNoVideoBar = false
+                isWebPlayerControlsVisible = true
+                val canUseNative = !detectedVideoUrl.isNullOrBlank() &&
+                  !isNativeStreamFailed(detectedVideoUrl)
+                if (canUseNative) {
+                  preferNativePlayer = true
+                  hardDestroyWebView("Gear toggle switched to player mode")
+                  playNativeVideoUrl = detectedVideoUrl
+                } else if (webPlayableVideoDetected) {
+                  applyWebViewVideoIsolationCss(webViewRef, webResizeNormalized)
+                }
+              } else {
+                preferNativePlayer = false
+                enterWebPageMode(reason = "Gear sheet toggle to Page Mode", noVideoDetected = false)
+              }
+            },
+            isFavorite = isWebMediaBookmarked,
+            onToggleFavorite = {
+              if (webFavTargetUrl.isNotBlank()) {
+                val existing = repository.getBookmarks().firstOrNull { it.url == webFavTargetUrl }
+                if (existing != null) {
+                  repository.removeBookmark(existing.id)
+                  SafeToast.show(context, "تمت الإزالة من المفضلة")
+                } else {
+                  val favTitle = standardizedMediaInfo.cleanTitle
+                    .ifBlank { seriesStructure.seriesTitle }
+                    .ifBlank { pageTitle }
+                    .ifBlank { lastSearchQuery }
+                    .ifBlank { activePortal.displayNameArabic }
+                  val pinnedSrv = activeServerName.trim().ifBlank {
+                    seriesStructure.watchServers.firstOrNull {
+                      it.embedUrl == currentUrl || it.embedUrl == activeEmbedRefererUrl
+                    }?.name.orEmpty()
+                  }
+                  repository.addBookmark(
+                    title = favTitle,
+                    url = webFavTargetUrl,
+                    portal = activePortal,
+                    preferredServerName = pinnedSrv
+                  )
+                  if (pinnedSrv.isNotBlank()) {
+                    val favShowKey = SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix(favTitle).ifBlank { favTitle }
+                    repository.saveShowPlaybackOverride(
+                      showTitle = favShowKey,
+                      serverName = pinnedSrv,
+                      portalId = activePortal.id
                     )
                   }
+                  SafeToast.show(context, if (pinnedSrv.isNotBlank()) "تمت الإضافة إلى المفضلة (سيرفر: $pinnedSrv)" else "تمت الإضافة إلى المفضلة")
+                }
+              }
+            },
+            isAutoPlayNextEnabled = if (isSeriesContentForNext) autoPlayNextEpisode else null,
+            onToggleAutoPlayNext = if (isSeriesContentForNext) {
+              { enabled -> repository.setAutoPlayNextEpisodeEnabled(enabled) }
+            } else null,
+            onOpenDiagnostics = { showDiagnosticsDialog = true },
+            initialCategory = gearMenuInitialCategory,
+            onDismiss = {
+              showWebGearSettingsSheet = false
+              gearMenuInitialCategory = null
+            }
+          )
+        }
+      }
 
-                  Spacer(modifier = Modifier.height(8.dp))
-                  HorizontalDivider(color = AppColors.Border, thickness = 1.dp)
-                  Spacer(modifier = Modifier.height(10.dp))
-
-                  Column(
+      // Offline overlay when not inside NativeTvExoPlayer
+      if (isOfflinePlaybackError && !showPrimaryNativePlayer) {
+        val webRetryOfflineFocusRequester = remember { FocusRequester() }
+        TvOverlayFocusTrap(
+          initialFocusRequester = webRetryOfflineFocusRequester,
+          fallbackFocusRequester = webRetryOfflineFocusRequester,
+          modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black.copy(alpha = 0.88f)),
+          contentAlignment = Alignment.Center
+        ) {
+          CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+            Surface(
+              color = AppColors.Surface,
+              shape = AppRadius.CardShape,
+              border = BorderStroke(1.dp, AppColors.Danger),
+              modifier = Modifier
+                .fillMaxWidth(0.88f)
+                .widthIn(max = 440.dp)
+                .padding(16.dp)
+                .testTag("webview_offline_overlay")
+            ) {
+              Column(
+                modifier = Modifier.padding(22.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+              ) {
+                Icon(
+                  imageVector = AppIcons.AlertCircle,
+                  contentDescription = null,
+                  tint = AppColors.Danger,
+                  modifier = Modifier.size(34.dp)
+                )
+                Text(
+                  text = "انقطع الاتصال بالإنترنت — تأكد من الشبكة",
+                  color = AppColors.TextPrimary,
+                  fontSize = 16.sp,
+                  fontWeight = FontWeight.Bold,
+                  textAlign = TextAlign.Center
+                )
+                Row(
+                  modifier = Modifier.fillMaxWidth(),
+                  horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                  AppPrimaryButton(
+                    text = "إعادة المحاولة",
+                    icon = AppIcons.Refresh,
+                    onClick = {
+                      val retryAct = lastOfflineRetryAction
+                      isOfflinePlaybackError = false
+                      if (retryAct != null) {
+                        retryAct()
+                      } else {
+                        val targetUrl = activeWatchPageUrl.ifBlank { currentUrl }
+                        if (targetUrl.startsWith("http", ignoreCase = true)) {
+                          refreshSeriesSeasonsAndEpisodes(
+                            targetUrl = targetUrl,
+                            portal = activePortal,
+                            titleHint = seriesStructure.seriesTitle.ifBlank { pageTitle.ifBlank { lastSearchQuery } },
+                            selectedSeasonNum = seriesStructure.selectedSeasonNumber.coerceAtLeast(1),
+                            selectedEpisodeNum = seriesStructure.currentEpisodeNumber,
+                            autoLoadBestEmbed = true,
+                            force = true,
+                            isMovieHint = seriesStructure.currentEpisodeNumber <= 0
+                          )
+                        }
+                      }
+                    },
                     modifier = Modifier
                       .weight(1f)
-                      .verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
-                  ) {
-                    // 1. السيرفرات (Available servers + Page/Player mode chip)
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                      Text(
-                        text = "1. السيرفرات (${seriesStructure.watchServers.size})",
-                        color = AppColors.TextSecondary,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold
-                      )
-                      if (seriesStructure.watchServers.isNotEmpty()) {
-                        FlowRow(
-                          modifier = Modifier.fillMaxWidth(),
-                          horizontalArrangement = Arrangement.spacedBy(8.dp),
-                          verticalArrangement = Arrangement.spacedBy(8.dp),
-                          maxItemsInEachRow = 3
-                        ) {
-                          seriesStructure.watchServers.forEach { srv ->
-                            val isCurrentSrv = srv.name == activeServerName || srv.embedUrl == currentUrl
-                            val srvInteraction = remember { MutableInteractionSource() }
-                            val isSrvFocused by srvInteraction.collectIsFocusedAsState()
-                            Surface(
-                              onClick = {
-                                showWebGearSettingsSheet = false
-                                val prevStreamUrl = playNativeVideoUrl ?: detectedVideoUrl.orEmpty()
-                                val prevSrvName = activeServerName
-                                if (prevStreamUrl.isNotBlank() && !srv.name.equals(prevSrvName, ignoreCase = true)) {
-                                  SearchAndSubtitlesService.extractCanonicalMediaKey(prevStreamUrl)
-                                    .takeIf { it.isNotBlank() }
-                                    ?.let { blockedWatchPageDefaultMediaKeys.add(it) }
-                                }
-                                resetEpisodeRecoveryState(clearFailedSets = false)
-                                pendingTopCinemaServerClick = null
-                                userManuallyDismissedNativePlayer = false
-                                preferNativePlayer = true
-                                activeEmbedRefererUrl = srv.embedUrl
-                                activeServerName = srv.name
-                                val gearShowKey = SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix(
-                                  standardizedMediaInfo.cleanTitle.ifBlank { seriesStructure.seriesTitle.ifBlank { lastSearchQuery } }
-                                )
-                                if (gearShowKey.isNotBlank()) {
-                                  repository.setShowPreferredServer(
-                                    showTitle = gearShowKey,
-                                    serverName = srv.name,
-                                    portalId = activePortal.id
-                                  )
-                                }
-                                val chosenIdx = seriesStructure.watchServers.indexOfFirst {
-                                  it.embedUrl == srv.embedUrl && it.name == srv.name
-                                }
-                                repository.updateHistoryPlaybackMemory(
-                                  watchUrl = activeWatchPageUrl.ifBlank { currentUrl },
-                                  portal = activePortal,
-                                  title = seriesStructure.seriesTitle.ifBlank { pageTitle.ifBlank { lastSearchQuery } },
-                                  seasonNumber = if (seriesStructure.isSeries) seriesStructure.selectedSeasonNumber else 0,
-                                  episodeNumber = if (seriesStructure.isSeries) seriesStructure.currentEpisodeNumber else 0,
-                                  isSeries = seriesStructure.isSeries,
-                                  serverName = srv.name,
-                                  serverIndex = chosenIdx,
-                                  serverEmbedUrl = srv.embedUrl
-                                )
-                                AppDiagnosticsLogger.activeServerName = srv.name
-                                activeServerSelectionJob?.cancel()
-                                activeServerSelectionJob = scope.launch {
-                                  val watchReferer = activeWatchPageUrl.ifBlank { activePortal.homeUrl }
-                                  val resolution = searchService.extractDirectStreamFromServer(
-                                    embedUrl = srv.embedUrl,
-                                    refererUrl = watchReferer
-                                  )
-                                  if (resolution.primaryStreamUrl.isNotBlank() && preferNativePlayer) {
-                                    var chosenUrl = selectPreferredDirectStreamUrl(resolution.primaryStreamUrl, resolution.detectedQualities)
-                                    activeEmbedRefererUrl = resolution.refererUrl.ifBlank { srv.embedUrl }
-                                    var resolvedQuals = resolution.detectedQualities
-                                    if (chosenUrl.isNotBlank() && isLikelySingleVariantChildPlaylistUrl(chosenUrl)) {
-                                      val upgradedMaster = searchService.resolveMasterPlaylistUrl(
-                                        m3u8Url = chosenUrl,
-                                        refererUrl = activeEmbedRefererUrl,
-                                        userAgentOverride = desktopChromeUa,
-                                        blockedMediaKeys = failedMediaKeys.toSet()
-                                      )
-                                      if (upgradedMaster.isNotBlank() && upgradedMaster != chosenUrl && !isNativeStreamFailed(upgradedMaster)) {
-                                        chosenUrl = upgradedMaster
-                                        val masterQuals = searchService.parseHlsQualitiesFromManifest(upgradedMaster, activeEmbedRefererUrl, desktopChromeUa)
-                                        if (masterQuals.isNotEmpty()) resolvedQuals = masterQuals
-                                      }
-                                    }
-                                    detectedVideoUrl = chosenUrl
-                                    detectedVideoHeaders = buildSourceBoundHeaders(
-                                      refererUrl = activeEmbedRefererUrl,
-                                      userAgent = desktopChromeUa,
-                                      explicitOrigin = resolution.originUrl
-                                    )
-                                    if (resolvedQuals.isNotEmpty()) {
-                                      mergeDetectedQualities(resolvedQuals)
-                                    }
-                                    hardDestroyWebView("Gear server switch resolved direct stream")
-                                    playNativeVideoUrl = chosenUrl
-                                  } else {
-                                    val resolvedEmbedTarget = resolution.refererUrl.takeIf {
-                                      it.startsWith("http", ignoreCase = true) && it.trimEnd('/') != watchReferer.trimEnd('/')
-                                    } ?: srv.embedUrl.takeIf { it.startsWith("http", ignoreCase = true) }
-                                    if (resolvedEmbedTarget != null) {
-                                      pendingTopCinemaServerClick = null
-                                      loadServerIntoWebView(
-                                        targetWebView = webViewRef,
-                                        targetServerUrl = resolvedEmbedTarget,
-                                        isDirectEmbed = true,
-                                        portalRefererPageUrl = watchReferer,
-                                        forceReload = true
-                                      )
-                                    } else {
-                                      val srvNum = srv.embedUrl.removePrefix("topcinema-ajax://").split("|").getOrNull(2).orEmpty()
-                                      pendingTopCinemaServerClick = if (srvNum.isNotBlank()) srvNum to srv.name else null
-                                      loadServerIntoWebView(
-                                        targetWebView = webViewRef,
-                                        targetServerUrl = watchReferer,
-                                        isDirectEmbed = false,
-                                        portalRefererPageUrl = watchReferer,
-                                        forceReload = true
-                                      )
-                                    }
-                                  }
-                                }
-                                SafeToast.show(context, "جاري تشغيل: ${srv.name}")
-                              },
-                              interactionSource = srvInteraction,
-                              color = if (isCurrentSrv || isSrvFocused) AppColors.AccentSubtle else AppColors.SurfaceAlt,
-                              shape = AppRadius.ButtonShape,
-                              border = BorderStroke(
-                                width = if (isCurrentSrv || isSrvFocused) 2.dp else 1.dp,
-                                color = if (isCurrentSrv || isSrvFocused) AppColors.Accent else AppColors.Border
-                              ),
-                              modifier = Modifier
-                                .heightIn(min = 38.dp)
-                                .testTag("web_gear_srv_${srv.id}")
-                            ) {
-                              Box(
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
-                                contentAlignment = Alignment.Center
-                              ) {
-                                Text(
-                                  text = srv.name,
-                                  color = if (isCurrentSrv || isSrvFocused) AppColors.Accent else AppColors.TextPrimary,
-                                  fontSize = 12.sp,
-                                  fontWeight = FontWeight.Bold
-                                )
-                              }
-                            }
-                          }
-                        }
-                      }
-
-                      // Compact Page Mode / Player Mode switch chip
-                      val pageModeToggleInteraction = remember { MutableInteractionSource() }
-                      val isPageModeToggleFocused by pageModeToggleInteraction.collectIsFocusedAsState()
-                      Surface(
-                        onClick = {
-                          showWebGearSettingsSheet = false
-                          if (isWebPageMode) {
-                            isWebPageMode = false
-                            webViewPageModeRef.set(false)
-                            showEmbedNoVideoBar = false
-                            isWebPlayerControlsVisible = true
-                            val canUseNative = !detectedVideoUrl.isNullOrBlank() &&
-                              !isNativeStreamFailed(detectedVideoUrl)
-                            if (canUseNative) {
-                              preferNativePlayer = true
-                              hardDestroyWebView("Gear toggle switched to player mode")
-                              playNativeVideoUrl = detectedVideoUrl
-                            } else if (webPlayableVideoDetected) {
-                              applyWebViewVideoIsolationCss(webViewRef, webResizeNormalized)
-                            }
-                          } else {
-                            preferNativePlayer = false
-                            enterWebPageMode(reason = "Gear sheet toggle to Page Mode", noVideoDetected = false)
-                          }
-                        },
-                        interactionSource = pageModeToggleInteraction,
-                        color = if (isPageModeToggleFocused || isWebPageMode) AppColors.AccentSubtle else AppColors.SurfaceAlt,
-                        shape = AppRadius.ButtonShape,
-                        border = BorderStroke(
-                          width = if (isPageModeToggleFocused) 2.dp else 1.dp,
-                          color = if (isPageModeToggleFocused) AppColors.AccentFocus else if (isWebPageMode) AppColors.Accent else AppColors.Border
-                        ),
-                        modifier = Modifier
-                          .fillMaxWidth()
-                          .heightIn(min = 38.dp)
-                          .testTag("btn_gear_webview_page_mode_toggle")
-                      ) {
-                        Row(
-                          modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                          verticalAlignment = Alignment.CenterVertically,
-                          horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                          Text(
-                            text = if (isWebPageMode) "وضع العرض: الصفحة الكاملة" else "وضع العرض: المشغل المعزول",
-                            color = AppColors.TextPrimary,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold
-                          )
-                          Text(
-                            text = if (isWebPageMode) "المشغل" else "الصفحة",
-                            color = AppColors.Accent,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Bold
-                          )
-                        }
-                      }
-                    }
-
-                    HorizontalDivider(color = AppColors.Border, thickness = 1.dp)
-
-                    // 2. الجودة والترجمة (Vertical Quality AppListRows + Subtitles & Sync)
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                      Text(
-                        text = "2. الجودة والترجمة",
-                        color = AppColors.TextSecondary,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold
-                      )
-                      val realHeightVariants = detectedVideoQualities
-                        .filter {
-                          it.height > 0 &&
-                            it.id != TvPreferencesRepository.QUALITY_AUTO &&
-                            it.id != TvPreferencesRepository.QUALITY_LOWEST &&
-                            !it.isAuto
-                        }
-                        .distinctBy { it.height }
-                        .sortedByDescending { it.height }
-                      val maxH = realHeightVariants.firstOrNull()?.height ?: 0
-                      val minH = realHeightVariants.lastOrNull()?.height ?: 0
-                      val orderedGearQualities = buildList {
-                        add(
-                          VideoQualityOption(
-                            id = TvPreferencesRepository.QUALITY_AUTO,
-                            label = if (maxH > 0) "تلقائي (أعلى ${maxH}p)" else "تلقائي",
-                            height = 0,
-                            streamUrl = "",
-                            isAuto = true
-                          )
-                        )
-                        addAll(
-                          realHeightVariants.map { variant ->
-                            val badge = when {
-                              variant.height >= 1080 -> "Full HD"
-                              variant.height >= 720 -> "HD"
-                              else -> "SD"
-                            }
-                            variant.copy(label = "${variant.height}p • $badge")
-                          }
-                        )
-                        add(
-                          VideoQualityOption(
-                            id = TvPreferencesRepository.QUALITY_LOWEST,
-                            label = if (minH > 0) "توفير الباقة (${minH}p)" else "توفير الباقة (أقل جودة)",
-                            height = 0,
-                            streamUrl = "",
-                            isAuto = false
-                          )
-                        )
-                      }
-                      val normalizedCurrentQ = TvPreferencesRepository.normalizeQualityId(currentVideoQuality)
-                      Column(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                      ) {
-                        orderedGearQualities.forEachIndexed { idx, qOpt ->
-                          val isSelected = normalizedCurrentQ == qOpt.id ||
-                            (qOpt.height > 0 && normalizedCurrentQ == qOpt.height.toString())
-                          AppListRow(
-                            icon = AppIcons.Sliders,
-                            title = qOpt.label,
-                            isActive = isSelected,
-                            badgeText = if (isSelected) "مفعّل" else null,
-                            showDivider = idx < orderedGearQualities.lastIndex,
-                            onClick = {
-                              applyVideoQualityInPlayer(qOpt.id, qOpt.label, qOpt.streamUrl)
-                              showWebGearSettingsSheet = false
-                            },
-                            testTag = "web_gear_quality_${qOpt.id}"
-                          )
-                        }
-                      }
-                      if (realHeightVariants.size <= 1 && detectedVideoQualities.isNotEmpty()) {
-                        Text(
-                          text = "هذا السيرفر يبث بجودة واحدة فقط — جرب سيرفر آخر للجودات المتعددة",
-                          color = AppColors.TextSecondary,
-                          fontSize = 11.5.sp,
-                          modifier = Modifier
-                            .padding(horizontal = 4.dp, vertical = 2.dp)
-                            .testTag("web_gear_quality_single_variant_hint")
-                        )
-                      }
-
-                      Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                      ) {
-                        val subSheetInteraction = remember { MutableInteractionSource() }
-                        val isSubSheetFocused by subSheetInteraction.collectIsFocusedAsState()
-                        Surface(
-                          onClick = {
-                            showWebGearSettingsSheet = false
-                            showSubtitlesDialog = true
-                          },
-                          interactionSource = subSheetInteraction,
-                          color = if (isSubSheetFocused) AppColors.AccentSubtle else AppColors.SurfaceAlt,
-                          shape = AppRadius.ButtonShape,
-                          border = BorderStroke(
-                            width = if (isSubSheetFocused) 2.dp else 1.dp,
-                            color = if (isSubSheetFocused) AppColors.AccentFocus else AppColors.Border
-                          ),
-                          modifier = Modifier
-                            .weight(1f)
-                            .heightIn(min = 38.dp)
-                        ) {
-                          Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.Center
-                          ) {
-                            Icon(
-                              imageVector = AppIcons.Subtitles,
-                              contentDescription = null,
-                              tint = AppColors.Accent,
-                              modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(
-                              text = "الترجمة والتزامن",
-                              color = AppColors.TextPrimary,
-                              fontSize = 12.sp,
-                              fontWeight = FontWeight.Bold
-                            )
-                          }
-                        }
-
-                        val clearSubInteraction = remember { MutableInteractionSource() }
-                        val isClearSubFocused by clearSubInteraction.collectIsFocusedAsState()
-                        Surface(
-                          onClick = {
-                            val nextVal = !clearSubtitleOnEpisodeChange
-                            repository.setClearSubtitleOnEpisodeChangeEnabled(nextVal)
-                          },
-                          interactionSource = clearSubInteraction,
-                          color = if (isClearSubFocused || clearSubtitleOnEpisodeChange) AppColors.AccentSubtle else AppColors.SurfaceAlt,
-                          shape = AppRadius.ButtonShape,
-                          border = BorderStroke(
-                            width = if (isClearSubFocused) 2.dp else 1.dp,
-                            color = if (isClearSubFocused) AppColors.AccentFocus else if (clearSubtitleOnEpisodeChange) AppColors.Accent else AppColors.Border
-                          ),
-                          modifier = Modifier
-                            .heightIn(min = 38.dp)
-                            .testTag("btn_toggle_clear_subtitle_on_episode_change")
-                        ) {
-                          Box(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                            contentAlignment = Alignment.Center
-                          ) {
-                            Text(
-                              text = if (clearSubtitleOnEpisodeChange) "مسح بالحلقة: مفعّل" else "مسح بالحلقة: متوقف",
-                              color = if (clearSubtitleOnEpisodeChange) AppColors.Accent else AppColors.TextSecondary,
-                              fontSize = 11.5.sp,
-                              fontWeight = FontWeight.SemiBold
-                            )
-                          }
-                        }
-                      }
-                    }
-
-                    HorizontalDivider(color = AppColors.Border, thickness = 1.dp)
-
-                    // 3. الصوت والأبعاد (Audio boost 100%-400% + Aspect Ratio)
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                      Text(
-                        text = "3. الصوت والأبعاد (${audioBoostPercent}% • $webResizeShortLabel)",
-                        color = AppColors.TextSecondary,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold
-                      )
-                      FlowRow(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                        maxItemsInEachRow = 4
-                      ) {
-                        listOf(100, 150, 250, 400).forEach { preset ->
-                          val isBoostSelected = audioBoostPercent == preset
-                          val webBoostInteraction = remember { MutableInteractionSource() }
-                          val isWebBoostFocused by webBoostInteraction.collectIsFocusedAsState()
-                          Surface(
-                            onClick = {
-                              repository.setAudioBoostPercent(preset)
-                              applyWebViewAudioBoost(preset)
-                            },
-                            interactionSource = webBoostInteraction,
-                            color = if (isWebBoostFocused || isBoostSelected) AppColors.AccentSubtle else AppColors.SurfaceAlt,
-                            shape = AppRadius.ButtonShape,
-                            border = BorderStroke(
-                              width = if (isWebBoostFocused || isBoostSelected) 2.dp else 1.dp,
-                              color = if (isWebBoostFocused) AppColors.AccentFocus else if (isBoostSelected) AppColors.Accent else AppColors.Border
-                            ),
-                            modifier = Modifier
-                              .heightIn(min = 36.dp)
-                              .testTag("web_gear_audio_preset_$preset")
-                          ) {
-                            Box(
-                              modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                              contentAlignment = Alignment.Center
-                            ) {
-                              Text(
-                                text = "${preset}%",
-                                color = if (isWebBoostFocused || isBoostSelected) AppColors.Accent else AppColors.TextPrimary,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Bold
-                              )
-                            }
-                          }
-                        }
-                      }
-
-                      Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                      ) {
-                        listOf(
-                          TvPreferencesRepository.RESIZE_MODE_FIT to "ملاءمة",
-                          TvPreferencesRepository.RESIZE_MODE_FILL to "ملء",
-                          TvPreferencesRepository.RESIZE_MODE_STRETCH to "تمديد"
-                        ).forEach { (modeId, modeLabel) ->
-                          val isModeSelected = webResizeNormalized == modeId
-                          val webModeInteraction = remember { MutableInteractionSource() }
-                          val isWebModeFocused by webModeInteraction.collectIsFocusedAsState()
-                          Surface(
-                            onClick = {
-                              repository.setVideoResizeMode(modeId)
-                              applyResizeModeToWebViewVideo(modeId)
-                            },
-                            interactionSource = webModeInteraction,
-                            color = if (isWebModeFocused || isModeSelected) AppColors.AccentSubtle else AppColors.SurfaceAlt,
-                            shape = AppRadius.ButtonShape,
-                            border = BorderStroke(
-                              width = if (isWebModeFocused || isModeSelected) 2.dp else 1.dp,
-                              color = if (isWebModeFocused) AppColors.AccentFocus else if (isModeSelected) AppColors.Accent else AppColors.Border
-                            ),
-                            modifier = Modifier
-                              .weight(1f)
-                              .heightIn(min = 36.dp)
-                          ) {
-                            Box(
-                              modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
-                              contentAlignment = Alignment.Center
-                            ) {
-                              Text(
-                                text = modeLabel,
-                                color = if (isWebModeFocused || isModeSelected) AppColors.Accent else AppColors.TextPrimary,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Bold
-                              )
-                            }
-                          }
-                        }
-                      }
-                    }
-
-                    HorizontalDivider(color = AppColors.Border, thickness = 1.dp)
-
-                    // 4. إجراءات سريعة (Favorite, Episodes list, Show/Hide top bar)
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                      Text(
-                        text = "4. إجراءات سريعة",
-                        color = AppColors.TextSecondary,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold
-                      )
-
-                      val webFavTargetUrl = activeWatchPageUrl.ifBlank { currentUrl.ifBlank { activePortal.homeUrl } }
-                      val webFavPinnedServer = activeServerName.trim().ifBlank {
-                        seriesStructure.watchServers.firstOrNull {
-                          it.embedUrl == currentUrl || it.embedUrl == activeEmbedRefererUrl
-                        }?.name.orEmpty()
-                      }
-                      val isWebMediaBookmarked = bookmarks.any { it.url == webFavTargetUrl }
-
-                      Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                      ) {
-                        val webFavInteraction = remember { MutableInteractionSource() }
-                        val isWebFavFocused by webFavInteraction.collectIsFocusedAsState()
-                        Surface(
-                          onClick = {
-                            if (webFavTargetUrl.isNotBlank()) {
-                              val existing = repository.getBookmarks().firstOrNull { it.url == webFavTargetUrl }
-                              if (existing != null) {
-                                repository.removeBookmark(existing.id)
-                                SafeToast.show(context, "تمت الإزالة من المفضلة")
-                              } else {
-                                val favTitle = standardizedMediaInfo.cleanTitle
-                                  .ifBlank { seriesStructure.seriesTitle }
-                                  .ifBlank { pageTitle }
-                                  .ifBlank { lastSearchQuery }
-                                  .ifBlank { activePortal.displayNameArabic }
-                                repository.addBookmark(
-                                  title = favTitle,
-                                  url = webFavTargetUrl,
-                                  portal = activePortal,
-                                  preferredServerName = webFavPinnedServer
-                                )
-                                if (webFavPinnedServer.isNotBlank()) {
-                                  val favShowKey = SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix(favTitle).ifBlank { favTitle }
-                                  repository.saveShowPlaybackOverride(
-                                    showTitle = favShowKey,
-                                    serverName = webFavPinnedServer,
-                                    portalId = activePortal.id
-                                  )
-                                }
-                                val favMsg = if (webFavPinnedServer.isNotBlank()) {
-                                  "تمت الإضافة إلى المفضلة (سيرفر: $webFavPinnedServer)"
-                                } else {
-                                  "تمت الإضافة إلى المفضلة"
-                                }
-                                SafeToast.show(context, favMsg)
-                              }
-                            }
-                          },
-                          interactionSource = webFavInteraction,
-                          color = if (isWebFavFocused || isWebMediaBookmarked) AppColors.AccentSubtle else AppColors.SurfaceAlt,
-                          shape = AppRadius.ButtonShape,
-                          border = BorderStroke(
-                            width = if (isWebFavFocused) 2.dp else 1.dp,
-                            color = if (isWebFavFocused) AppColors.AccentFocus else if (isWebMediaBookmarked) AppColors.Accent else AppColors.Border
-                          ),
-                          modifier = Modifier
-                            .weight(1f)
-                            .heightIn(min = 38.dp)
-                            .testTag("btn_webview_gear_favorite")
-                        ) {
-                          Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.Center
-                          ) {
-                            Icon(
-                              imageVector = AppIcons.Bookmark,
-                              contentDescription = if (isWebMediaBookmarked) "إزالة من المفضلة" else "إضافة إلى المفضلة",
-                              tint = if (isWebFavFocused || isWebMediaBookmarked) AppColors.Accent else AppColors.TextSecondary,
-                              modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(
-                              text = if (isWebMediaBookmarked) "في المفضلة" else "إضافة للمفضلة",
-                              color = if (isWebFavFocused || isWebMediaBookmarked) AppColors.Accent else AppColors.TextPrimary,
-                              fontSize = 12.sp,
-                              fontWeight = FontWeight.Bold,
-                              maxLines = 1
-                            )
-                          }
-                        }
-
-                        val webEpSheetInteraction = remember { MutableInteractionSource() }
-                        val isWebEpSheetFocused by webEpSheetInteraction.collectIsFocusedAsState()
-                        Surface(
-                          onClick = {
-                            showWebGearSettingsSheet = false
-                            isWatchSidePanelOpen = true
-                          },
-                          interactionSource = webEpSheetInteraction,
-                          color = if (isWebEpSheetFocused) AppColors.AccentSubtle else AppColors.SurfaceAlt,
-                          shape = AppRadius.ButtonShape,
-                          border = BorderStroke(
-                            width = if (isWebEpSheetFocused) 2.dp else 1.dp,
-                            color = if (isWebEpSheetFocused) AppColors.AccentFocus else AppColors.Border
-                          ),
-                          modifier = Modifier
-                            .weight(1f)
-                            .heightIn(min = 38.dp)
-                        ) {
-                          Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.Center
-                          ) {
-                            Icon(
-                              imageVector = AppIcons.ListEpisodes,
-                              contentDescription = null,
-                              tint = AppColors.Accent,
-                              modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(
-                              text = "الحلقات والمواسم",
-                              color = if (isWebEpSheetFocused) AppColors.Accent else AppColors.TextPrimary,
-                              fontSize = 12.sp,
-                              fontWeight = FontWeight.Bold,
-                              maxLines = 1
-                            )
-                          }
-                        }
-                      }
-
-                      // Toggle to show/hide top control bar in WebView mode
-                      val webBarToggleInteraction = remember { MutableInteractionSource() }
-                      val isWebBarToggleFocused by webBarToggleInteraction.collectIsFocusedAsState()
-                      Surface(
-                        onClick = {
-                          val nextShow = !showAppBottomBarInWebView
-                          showAppBottomBarInWebView = nextShow
-                          isWebPlayerControlsVisible = nextShow
-                          if (nextShow) {
-                            webControlsAutoHideNonce += 1
-                          }
-                        },
-                        interactionSource = webBarToggleInteraction,
-                        color = if (isWebBarToggleFocused || showAppBottomBarInWebView) AppColors.AccentSubtle else AppColors.SurfaceAlt,
-                        shape = AppRadius.ButtonShape,
-                        border = BorderStroke(
-                          width = if (isWebBarToggleFocused) 2.dp else 1.dp,
-                          color = if (isWebBarToggleFocused) AppColors.AccentFocus else if (showAppBottomBarInWebView) AppColors.Accent else AppColors.Border
-                        ),
-                        modifier = Modifier
-                          .fillMaxWidth()
-                          .heightIn(min = 38.dp)
-                          .testTag("btn_toggle_webview_app_bottom_bar")
-                      ) {
-                        Row(
-                          modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                          verticalAlignment = Alignment.CenterVertically,
-                          horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                          Text(
-                            text = "شريط التحكم العلوي",
-                            color = AppColors.TextPrimary,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold
-                          )
-                          Text(
-                            text = if (showAppBottomBarInWebView) "ظاهر (إخفاء)" else "مخفي (إظهار)",
-                            color = AppColors.Accent,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Bold
-                          )
-                        }
-                      }
-                    }
-                  }
+                      .focusRequester(webRetryOfflineFocusRequester),
+                    testTag = "btn_webview_offline_retry"
+                  )
+                  AppOutlineButton(
+                    text = "رجوع",
+                    onClick = { resetPlayerStateOnExit(clearWebView = true) },
+                    modifier = Modifier.weight(1f),
+                    testTag = "btn_webview_offline_back"
+                  )
                 }
               }
             }
@@ -8190,7 +7886,53 @@ fun MainScreen(
           },
           externalPause = showSubtitlesDialog,
           isExternalOverlayOpen = isWatchSidePanelOpen || showDiagnosticsDialog || showSubtitlesDialog,
-          onOpenEpisodesSheet = { isWatchSidePanelOpen = true },
+          isSeriesContent = !isMoviePlaybackNow && (seriesStructure.isSeries || seriesStructure.episodes.isNotEmpty() || seriesStructure.seasons.isNotEmpty() || activeEpNumResolved > 0),
+          onOpenEpisodesSheet = if (!isMoviePlaybackNow && (seriesStructure.isSeries || seriesStructure.episodes.isNotEmpty() || seriesStructure.seasons.isNotEmpty())) {
+            { isWatchSidePanelOpen = true }
+          } else {
+            null
+          },
+          activePortal = activePortal,
+          onSwitchPortal = { portal -> switchPortalFromPlayer(portal) },
+          availableServers = seriesStructure.watchServers.map { srv ->
+            PlayerGearServerOption(
+              id = srv.id,
+              name = srv.name,
+              isSelected = srv.name == activeServerName || srv.embedUrl == activeEmbedRefererUrl,
+              onSelect = { switchWatchServerFromPlayer(srv) }
+            )
+          },
+          isTvMode = isTvPlaybackMode,
+          externalGearRequestNonce = nativeGearOpenNonce,
+          externalGearInitialCategory = gearMenuInitialCategory,
+          onClearActiveSubtitle = {
+            manualSubtitleEpisodeKey = episodeSubKey
+            activeSubtitleItem = null
+            SafeToast.show(context, "تم إيقاف الترجمة")
+          },
+          allowWebFallbackSwitch = activePortal != StreamingPortal.AKWAM,
+          isOfflineErrorVisible = isOfflinePlaybackError,
+          onRetryOfflinePlayback = {
+            val retryAct = lastOfflineRetryAction
+            isOfflinePlaybackError = false
+            if (retryAct != null) {
+              retryAct()
+            } else {
+              val targetUrl = activeWatchPageUrl.ifBlank { currentUrl }
+              if (targetUrl.startsWith("http", ignoreCase = true)) {
+                refreshSeriesSeasonsAndEpisodes(
+                  targetUrl = targetUrl,
+                  portal = activePortal,
+                  titleHint = seriesStructure.seriesTitle.ifBlank { pageTitle.ifBlank { lastSearchQuery } },
+                  selectedSeasonNum = seriesStructure.selectedSeasonNumber.coerceAtLeast(1),
+                  selectedEpisodeNum = seriesStructure.currentEpisodeNumber,
+                  autoLoadBestEmbed = true,
+                  force = true,
+                  isMovieHint = isMoviePlaybackNow
+                )
+              }
+            }
+          },
           isFavorite = bookmarks.any {
             val favUrl = activeWatchPageUrl.ifBlank { currentUrl.ifBlank { activePortal.homeUrl } }
             it.url == favUrl
@@ -8257,25 +7999,8 @@ fun MainScreen(
             )
           },
           onDismiss = {
-            if (isTvHardware || activePortal == StreamingPortal.AKWAM) {
-              // Strictly clean reset on exit: release ExoPlayer, clear zombie diagnostics/state, return to Home
-              resetPlayerStateOnExit(clearWebView = true)
-            } else if (isFullscreenVideo) {
-              toggleVideoFullscreen(false)
-            } else {
-              userManuallyDismissedNativePlayer = true
-              preferNativePlayer = false
-              playNativeVideoUrl = null
-              val fallbackServerUrl = activeEmbedRefererUrl.ifBlank { currentUrl }
-              loadServerIntoWebView(
-                targetWebView = webViewRef,
-                targetServerUrl = fallbackServerUrl,
-                isDirectEmbed = isCurrentUrlDirectEmbed,
-                portalRefererPageUrl = activeWatchPageUrl.ifBlank { activePortal.homeUrl },
-                resetNativePlayer = false,
-                forceReload = true
-              )
-            }
+            // Strictly clean exit on Back: cancel active scrape/failover jobs, release ExoPlayer + WebView, return to Home
+            resetPlayerStateOnExit(clearWebView = true)
           },
           recoveryResumePositionMs = recoveryResumePosMs,
           recoveryAttemptId = activeRecoveryAttemptId,
@@ -8287,7 +8012,12 @@ fun MainScreen(
           },
           onRecoveryPlaybackConfirmed = { confirmedAttemptId ->
             if (confirmedAttemptId == activeRecoveryAttemptId) {
+              AppDiagnosticsLogger.log(
+                "ExoPlayerRecovery",
+                "[FAILOVER_SUCCESS] attempt=${failoverSession?.attemptNumber ?: confirmedAttemptId} portal=${activePortal.id} server=$activeServerName pos=${recoveryResumePosMs}ms"
+              )
               recoveryResumePosMs = 0L
+              failoverSession = null
             }
           },
           onFallbackToWebPlayer = {
@@ -8397,7 +8127,7 @@ fun MainScreen(
   // to free GPU/Compose/Coil native memory on 160MB RAM Xiaomi boxes (MiTV-AESP0).
   val isFullScreenPlayerActive = activeCastSession != null ||
     activeSportsPlayback != null ||
-    (isTvHardware && isFullscreenVideo && playNativeVideoUrl != null && !isHomeActive)
+    (isTvPlaybackMode && isFullscreenVideo && !isHomeActive && !isGeneralBrowserSession)
 
   CompositionLocalProvider(LocalDensity provides boostedDensity) {
   Box(modifier = Modifier.fillMaxSize()) {
@@ -8408,9 +8138,8 @@ fun MainScreen(
       .focusProperties { canFocus = !isCastOverlayBlockingFocus },
     containerColor = CinemaDarkBackground,
     topBar = {
-      if (!isHomeActive && isBarVisible && !isFullscreenVideo) {
-        if (isGeneralBrowserSession) {
-          TvTopBar(
+      if (!isHomeActive && isBarVisible && !isFullscreenVideo && isGeneralBrowserSession) {
+        TvTopBar(
             activePortal = activePortal,
             currentUrl = currentUrl,
             isGeneralBrowserMode = true,
@@ -8473,145 +8202,6 @@ fun MainScreen(
             repository = repository,
             modifier = if (displayMode == AppDisplayMode.MOBILE) Modifier.statusBarsPadding() else Modifier
           )
-        } else {
-          // Matte Dark Watch Top Bar (#E60F1115 + 1dp #2A313E border + 36dp capsule buttons)
-          CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
-            Surface(
-              color = AppColors.TopBarBg,
-              modifier = Modifier
-                .fillMaxWidth()
-                .then(if (displayMode == AppDisplayMode.MOBILE) Modifier.statusBarsPadding() else Modifier)
-            ) {
-              Column(modifier = Modifier.fillMaxWidth()) {
-                Row(
-                  modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 6.dp),
-                  horizontalArrangement = Arrangement.SpaceBetween,
-                  verticalAlignment = Alignment.CenterVertically
-                ) {
-                  PlayerToolbarCapsuleButton(
-                    icon = AppIcons.ArrowRight,
-                    contentDescription = "رجوع",
-                    onClick = { isHomeActive = true },
-                    testTag = "btn_back_to_asser_tv_search"
-                  )
-
-                  Spacer(modifier = Modifier.width(8.dp))
-
-                  val selectedServerName = activeServerName.trim().ifBlank {
-                    seriesStructure.watchServers.firstOrNull {
-                      it.embedUrl == currentUrl || it.embedUrl == activeEmbedRefererUrl
-                    }?.name ?: "تلقائي"
-                  }
-                  val extractedDirectHost = remember(playNativeVideoUrl) {
-                    val streamUrl = playNativeVideoUrl.orEmpty().trim()
-                    if (streamUrl.isNotBlank()) {
-                      try {
-                        java.net.URI(streamUrl).host?.removePrefix("www.")?.takeIf { it.isNotBlank() }
-                      } catch (_: Exception) {
-                        null
-                      }
-                    } else {
-                      null
-                    }
-                  }
-                  val activeSourceServerSubtitle = buildString {
-                    append("${activePortal.displayNameArabic} • $selectedServerName")
-                    if (!extractedDirectHost.isNullOrBlank()) {
-                      append(" • $extractedDirectHost")
-                    }
-                  }.toWesternDigits()
-
-                  Column(
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(1.dp)
-                  ) {
-                    Text(
-                      text = activeSourceServerSubtitle,
-                      color = AppColors.TextSecondary,
-                      fontSize = 12.sp,
-                      fontWeight = FontWeight.SemiBold,
-                      maxLines = 1,
-                      overflow = TextOverflow.Ellipsis,
-                      modifier = Modifier.testTag("top_bar_active_source_server_subtitle")
-                    )
-                  }
-
-                  Spacer(modifier = Modifier.width(8.dp))
-
-                  val watchFavTargetUrl = activeWatchPageUrl.ifBlank { currentUrl.ifBlank { activePortal.homeUrl } }
-                  val isWatchBookmarked = bookmarks.any { it.url == watchFavTargetUrl }
-                  Row(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                  ) {
-                    PlayerToolbarCapsuleButton(
-                      icon = AppIcons.Bookmark,
-                      contentDescription = if (isWatchBookmarked) "إزالة من المفضلة" else "إضافة إلى المفضلة",
-                      isActive = isWatchBookmarked,
-                      onClick = {
-                        if (watchFavTargetUrl.isNotBlank()) {
-                          val existing = repository.getBookmarks().firstOrNull { it.url == watchFavTargetUrl }
-                          if (existing != null) {
-                            repository.removeBookmark(existing.id)
-                            SafeToast.show(context, "تمت الإزالة من المفضلة")
-                          } else {
-                            val favTitle = standardizedMediaInfo.cleanTitle
-                              .ifBlank { seriesStructure.seriesTitle }
-                              .ifBlank { pageTitle }
-                              .ifBlank { lastSearchQuery }
-                              .ifBlank { activePortal.displayNameArabic }
-                            val pinnedServer = activeServerName.trim().ifBlank {
-                              seriesStructure.watchServers.firstOrNull {
-                                it.embedUrl == currentUrl || it.embedUrl == activeEmbedRefererUrl
-                              }?.name.orEmpty()
-                            }
-                            repository.addBookmark(
-                              title = favTitle,
-                              url = watchFavTargetUrl,
-                              portal = activePortal,
-                              preferredServerName = pinnedServer
-                            )
-                            if (pinnedServer.isNotBlank()) {
-                              val favShowKey = SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix(favTitle).ifBlank { favTitle }
-                              repository.saveShowPlaybackOverride(
-                                showTitle = favShowKey,
-                                serverName = pinnedServer,
-                                portalId = activePortal.id
-                              )
-                            }
-                            val favMsg = if (pinnedServer.isNotBlank()) {
-                              "تمت الإضافة إلى المفضلة (سيرفر: $pinnedServer)"
-                            } else {
-                              "تمت الإضافة إلى المفضلة"
-                            }
-                            SafeToast.show(context, favMsg)
-                          }
-                        }
-                      },
-                      testTag = "btn_top_watch_favorite"
-                    )
-                    PlayerToolbarCapsuleButton(
-                      icon = AppIcons.ListEpisodes,
-                      contentDescription = "الحلقات والمصادر",
-                      isActive = isWatchSidePanelOpen,
-                      onClick = { isWatchSidePanelOpen = !isWatchSidePanelOpen },
-                      testTag = "btn_top_toggle_side_panel"
-                    )
-                    PlayerToolbarCapsuleButton(
-                      icon = if (isFullscreenVideo) AppIcons.Minimize else AppIcons.Maximize,
-                      contentDescription = if (isFullscreenVideo) "تصغير شاشة الفيديو" else "ملء شاشة الفيديو",
-                      onClick = { toggleVideoFullscreen(!isFullscreenVideo) },
-                      testTag = "btn_top_video_fullscreen"
-                    )
-                  }
-                }
-                androidx.compose.material3.HorizontalDivider(color = AppColors.Border, thickness = 1.dp)
-              }
-            }
-          }
-        }
       }
     }
   ) { innerPadding ->
@@ -9154,211 +8744,9 @@ fun MainScreen(
             activePortal = activePortal,
             currentUrl = currentUrl,
             activeWatchPageUrl = activeWatchPageUrl,
-            activeServerName = activeServerName,
             searchQuery = lastSearchQuery,
-            portalResultsMap = lastSearchPortalResults,
             seriesStructure = seriesStructure,
             isScrapingSeries = isScrapingSeries,
-            currentQuality = currentVideoQuality,
-            detectedQualities = detectedVideoQualities,
-            isNativePlayerActive = isNativeActiveNow,
-            hasDetectedDirectStream = hasDetectedDirectStream,
-            onSwitchToNativePlayer = { switchOrRetryNativePlayer() },
-            onToggleVideoFullscreen = { toggleVideoFullscreen(!isFullscreenVideo) },
-            onOpenDiagnostics = { showDiagnosticsDialog = true },
-            onOpenUpdate = { showUpdateDialog = true },
-            onSelectWatchServer = { server ->
-              val prevStreamUrl = playNativeVideoUrl ?: detectedVideoUrl.orEmpty()
-              val prevSrvName = activeServerName
-              if (prevStreamUrl.isNotBlank() && !server.name.equals(prevSrvName, ignoreCase = true)) {
-                SearchAndSubtitlesService.extractCanonicalMediaKey(prevStreamUrl)
-                  .takeIf { it.isNotBlank() }
-                  ?.let { blockedWatchPageDefaultMediaKeys.add(it) }
-              }
-              resetEpisodeRecoveryState(clearFailedSets = false)
-              pendingTopCinemaServerClick = null
-              userManuallyDismissedNativePlayer = false
-              preferNativePlayer = true
-              activeEmbedRefererUrl = server.embedUrl
-              activeServerName = server.name
-              if (activeShowKeyForMemory.isNotBlank()) {
-                repository.setShowPreferredServer(
-                  showTitle = activeShowKeyForMemory,
-                  serverName = server.name,
-                  portalId = activePortal.id
-                )
-              }
-              val chosenIdx = seriesStructure.watchServers.indexOfFirst {
-                it.embedUrl == server.embedUrl && it.name == server.name
-              }
-              repository.updateHistoryPlaybackMemory(
-                watchUrl = activeWatchPageUrl.ifBlank { currentUrl },
-                portal = activePortal,
-                title = seriesStructure.seriesTitle.ifBlank { pageTitle.ifBlank { lastSearchQuery } },
-                seasonNumber = if (seriesStructure.isSeries) seriesStructure.selectedSeasonNumber else 0,
-                episodeNumber = if (seriesStructure.isSeries) seriesStructure.currentEpisodeNumber else 0,
-                isSeries = seriesStructure.isSeries,
-                serverName = server.name,
-                serverIndex = chosenIdx,
-                serverEmbedUrl = server.embedUrl
-              )
-              AppDiagnosticsLogger.activeServerName = server.name
-              AppDiagnosticsLogger.recordBreadcrumb(context, "SELECT_SERVER", server.name)
-              activeServerSelectionJob?.cancel()
-              activeServerSelectionJob = scope.launch {
-                val watchReferer = if (activePortal == StreamingPortal.AKWAM) {
-                  "${StreamingPortal.effectiveBaseUrl(StreamingPortal.AKWAM)}/"
-                } else {
-                  activeWatchPageUrl.ifBlank { activePortal.homeUrl }
-                }
-                val resolution = searchService.extractDirectStreamFromServer(
-                  embedUrl = server.embedUrl,
-                  refererUrl = watchReferer
-                )
-                if (resolution.primaryStreamUrl.isNotBlank() && (preferNativePlayer || activePortal == StreamingPortal.AKWAM)) {
-                  var chosenUrl = if (activePortal == StreamingPortal.AKWAM && server.embedUrl.contains(".mp4", ignoreCase = true)) {
-                    server.embedUrl
-                  } else {
-                    selectPreferredDirectStreamUrl(resolution.primaryStreamUrl, resolution.detectedQualities, activePortal)
-                  }
-                  activeEmbedRefererUrl = resolution.refererUrl.ifBlank {
-                    if (activePortal == StreamingPortal.AKWAM) {
-                      "${StreamingPortal.effectiveBaseUrl(StreamingPortal.AKWAM)}/"
-                    } else {
-                      server.embedUrl
-                    }
-                  }
-                  var resolvedQuals = resolution.detectedQualities
-                  if (chosenUrl.isNotBlank() && isLikelySingleVariantChildPlaylistUrl(chosenUrl)) {
-                    val upgradedMaster = searchService.resolveMasterPlaylistUrl(
-                      m3u8Url = chosenUrl,
-                      refererUrl = activeEmbedRefererUrl,
-                      userAgentOverride = desktopChromeUa,
-                      blockedMediaKeys = failedMediaKeys.toSet()
-                    )
-                    if (upgradedMaster.isNotBlank() && upgradedMaster != chosenUrl && !isNativeStreamFailed(upgradedMaster)) {
-                      chosenUrl = upgradedMaster
-                      val masterQuals = searchService.parseHlsQualitiesFromManifest(upgradedMaster, activeEmbedRefererUrl, desktopChromeUa)
-                      if (masterQuals.isNotEmpty()) resolvedQuals = masterQuals
-                    }
-                  }
-                  detectedVideoUrl = chosenUrl
-                  detectedVideoHeaders = buildSourceBoundHeaders(
-                    refererUrl = activeEmbedRefererUrl,
-                    userAgent = desktopChromeUa,
-                    explicitOrigin = resolution.originUrl
-                  )
-                  if (resolvedQuals.isNotEmpty()) {
-                    mergeDetectedQualities(resolvedQuals)
-                  }
-                  hardDestroyWebView("Selected server resolved direct stream")
-                  playNativeVideoUrl = chosenUrl
-                } else if (activePortal == StreamingPortal.AKWAM) {
-                  hardDestroyWebView("Akwam is direct-ExoPlayer only (no WebView)")
-                  val akwamStatus = SearchAndSubtitlesService.lastAkwamStatusMessage ?: "المصدر غير متاح حاليا"
-                  webViewStatusBannerMessage = akwamStatus
-                  SafeToast.show(context, akwamStatus, isLong = true)
-                } else {
-                  val resolvedEmbedTarget = resolution.refererUrl.takeIf {
-                    it.startsWith("http", ignoreCase = true) && it.trimEnd('/') != watchReferer.trimEnd('/')
-                  } ?: server.embedUrl.takeIf { it.startsWith("http", ignoreCase = true) }
-                  if (resolvedEmbedTarget != null) {
-                    pendingTopCinemaServerClick = null
-                    loadServerIntoWebView(
-                      targetWebView = webViewRef,
-                      targetServerUrl = resolvedEmbedTarget,
-                      isDirectEmbed = true,
-                      portalRefererPageUrl = watchReferer,
-                      forceReload = true
-                    )
-                  } else {
-                    val srvNum = server.embedUrl.removePrefix("topcinema-ajax://").split("|").getOrNull(2).orEmpty()
-                    pendingTopCinemaServerClick = if (srvNum.isNotBlank()) srvNum to server.name else null
-                    loadServerIntoWebView(
-                      targetWebView = webViewRef,
-                      targetServerUrl = watchReferer,
-                      isDirectEmbed = false,
-                      portalRefererPageUrl = watchReferer,
-                      forceReload = true
-                    )
-                  }
-                }
-              }
-              SafeToast.show(context, "جاري تشغيل: ${server.name}")
-            },
-            onSelectSearchResult = { item, portal ->
-              val targetSeason = (standardizedMediaInfo.seasonNumber ?: seriesStructure.selectedSeasonNumber).coerceAtLeast(1)
-              val targetEpisode = (standardizedMediaInfo.episodeNumber ?: seriesStructure.currentEpisodeNumber).coerceAtLeast(0)
-              val navTitle = if (targetEpisode > 0) {
-                buildCleanEpisodeNavTitle(targetSeason, targetEpisode, item.title)
-              } else {
-                item.title
-              }
-              repository.updateHistoryPlaybackMemory(
-                watchUrl = item.url,
-                portal = portal,
-                title = seriesStructure.seriesTitle.ifBlank { item.title },
-                seasonNumber = if (seriesStructure.isSeries || targetEpisode > 0) targetSeason else 0,
-                episodeNumber = targetEpisode,
-                isSeries = seriesStructure.isSeries || targetEpisode > 0,
-                serverName = "",
-                serverIndex = -1,
-                serverEmbedUrl = ""
-              )
-              navigateTo(
-                url = item.url,
-                portal = portal,
-                title = navTitle,
-                isGeneralBrowser = false,
-                autoScrapeAndLoadEmbed = true,
-                selectedSeasonNum = targetSeason,
-                selectedEpisodeNum = targetEpisode
-              )
-            },
-            onSwitchPortalDirect = { portal ->
-              val cleanShow = SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix(
-                standardizedMediaInfo.cleanTitle.ifBlank { seriesStructure.seriesTitle.ifBlank { lastSearchQuery } }
-              ).ifBlank { lastSearchQuery }
-              val targetSeason = (standardizedMediaInfo.seasonNumber ?: seriesStructure.selectedSeasonNumber).coerceAtLeast(1)
-              val targetEpisode = (standardizedMediaInfo.episodeNumber ?: seriesStructure.currentEpisodeNumber).coerceAtLeast(0)
-              val existingRealHit = lastSearchPortalResults[portal]
-                .orEmpty()
-                .filterNot { SearchAndSubtitlesService.isSyntheticFallbackResult(it) }
-                .firstOrNull { cleanShow.isBlank() || it.title.contains(cleanShow, ignoreCase = true) }
-                ?: lastSearchPortalResults[portal]
-                  .orEmpty()
-                  .filterNot { SearchAndSubtitlesService.isSyntheticFallbackResult(it) }
-                  .firstOrNull()
-              val targetUrl = existingRealHit?.url
-                ?: if (cleanShow.isNotBlank()) portal.buildSearchUrl(cleanShow) else portal.homeUrl
-              val navTitle = when {
-                cleanShow.isNotBlank() && targetEpisode > 0 -> buildCleanEpisodeNavTitle(targetSeason, targetEpisode, cleanShow)
-                cleanShow.isNotBlank() -> cleanShow
-                else -> portal.displayNameArabic
-              }
-              if (existingRealHit != null) {
-                repository.updateHistoryPlaybackMemory(
-                  watchUrl = existingRealHit.url,
-                  portal = portal,
-                  title = cleanShow.ifBlank { existingRealHit.title },
-                  seasonNumber = if (seriesStructure.isSeries || targetEpisode > 0) targetSeason else 0,
-                  episodeNumber = targetEpisode,
-                  isSeries = seriesStructure.isSeries || targetEpisode > 0,
-                  serverName = "",
-                  serverIndex = -1,
-                  serverEmbedUrl = ""
-                )
-              }
-              navigateTo(
-                url = targetUrl,
-                portal = portal,
-                title = navTitle,
-                isGeneralBrowser = false,
-                autoScrapeAndLoadEmbed = cleanShow.isNotBlank() || existingRealHit != null,
-                selectedSeasonNum = targetSeason,
-                selectedEpisodeNum = targetEpisode
-              )
-            },
             onSelectSeason = { season ->
               val pureShow = SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix(
                 standardizedMediaInfo.cleanTitle.ifBlank { seriesStructure.seriesTitle.ifBlank { lastSearchQuery } }
@@ -9398,17 +8786,15 @@ fun MainScreen(
                 force = true
               )
             },
-            onSelectQuality = { option ->
-              if (activeShowKeyForMemory.isNotBlank()) {
-                repository.saveShowPlaybackOverride(
-                  showTitle = activeShowKeyForMemory,
-                  qualityId = option.id,
-                  portalId = activePortal.id
-                )
+            onOpenGearSettings = {
+              isWatchSidePanelOpen = false
+              gearMenuInitialCategory = PlayerGearCategory.SERVER_AND_PORTAL
+              if (playNativeVideoUrl != null) {
+                nativeGearOpenNonce += 1
+              } else {
+                showWebGearSettingsSheet = true
               }
-              applyVideoQualityInPlayer(option.id, option.label, option.streamUrl)
             },
-            onOpenSubtitles = { showSubtitlesDialog = true },
             onClosePanel = { isWatchSidePanelOpen = false },
             watchedEpisodes = watchedEpisodes,
             seriesTitleForWatched = activeShowKeyForMemory,
@@ -9436,22 +8822,111 @@ fun MainScreen(
                 )
               }
             },
-            isCompactMobileSheet = true,
             modifier = Modifier.fillMaxSize()
           )
         }
       }
     }
   }
-  } else if (activeCastSession == null && activeSportsPlayback == null && playNativeVideoUrl != null) {
-    // Render native player directly without HomeDashboardScreen / Scaffold mounted behind it
-    // to free GPU/Compose/Coil native memory on 160MB RAM Xiaomi boxes (MiTV-AESP0).
+  } else if (activeCastSession == null && activeSportsPlayback == null && !isHomeActive && !isGeneralBrowserSession) {
+    // Render player directly without HomeDashboardScreen / Scaffold mounted behind it
+    // to free GPU/Compose/Coil native memory on 160MB RAM Xiaomi & Android 7 1GB RAM boxes.
+    val activeShowKeyForTvSheet = standardizedMediaInfo.cleanTitle.ifBlank {
+      seriesStructure.seriesTitle.ifBlank { lastSearchQuery }
+    }
     Box(
       modifier = Modifier
         .fillMaxSize()
         .background(Color.Black)
     ) {
       movablePlayerBox()
+
+      if (isWatchSidePanelOpen) {
+        WatchSidePanel(
+          activePortal = activePortal,
+          currentUrl = currentUrl,
+          activeWatchPageUrl = activeWatchPageUrl,
+          searchQuery = lastSearchQuery,
+          seriesStructure = seriesStructure,
+          isScrapingSeries = isScrapingSeries,
+          onSelectSeason = { season ->
+            val pureShow = SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix(
+              standardizedMediaInfo.cleanTitle.ifBlank { seriesStructure.seriesTitle.ifBlank { lastSearchQuery } }
+            )
+            navigateTo(
+              url = season.url,
+              portal = activePortal,
+              title = if (pureShow.isNotBlank()) "$pureShow - ${season.title}" else season.title,
+              isGeneralBrowser = false,
+              autoScrapeAndLoadEmbed = true,
+              selectedSeasonNum = season.seasonNumber,
+              selectedEpisodeNum = 1
+            )
+          },
+          onSelectEpisode = { episode ->
+            isWatchSidePanelOpen = false
+            navigateTo(
+              url = episode.url,
+              portal = activePortal,
+              title = buildCleanEpisodeNavTitle(episode.seasonNumber, episode.episodeNumber, episode.title),
+              isGeneralBrowser = false,
+              autoScrapeAndLoadEmbed = true,
+              selectedSeasonNum = episode.seasonNumber,
+              selectedEpisodeNum = episode.episodeNumber,
+              preserveSubtitle = !clearSubtitleOnEpisodeChange
+            )
+          },
+          onRescrapePage = {
+            userManuallyDismissedNativePlayer = false
+            preferNativePlayer = true
+            refreshSeriesSeasonsAndEpisodes(
+              targetUrl = activeWatchPageUrl.ifBlank { currentUrl },
+              portal = activePortal,
+              titleHint = lastSearchQuery.ifBlank { pageTitle },
+              selectedSeasonNum = seriesStructure.selectedSeasonNumber,
+              autoLoadBestEmbed = true,
+              force = true
+            )
+          },
+          onOpenGearSettings = {
+            isWatchSidePanelOpen = false
+            gearMenuInitialCategory = PlayerGearCategory.SERVER_AND_PORTAL
+            if (playNativeVideoUrl != null) {
+              nativeGearOpenNonce += 1
+            } else {
+              showWebGearSettingsSheet = true
+            }
+          },
+          onClosePanel = { isWatchSidePanelOpen = false },
+          watchedEpisodes = watchedEpisodes,
+          seriesTitleForWatched = activeShowKeyForTvSheet,
+          isCurrentEpisodeWatched = run {
+            val showT = activeShowKeyForTvSheet
+            val sN = (standardizedMediaInfo.seasonNumber ?: seriesStructure.selectedSeasonNumber).coerceAtLeast(1)
+            val eN = (standardizedMediaInfo.episodeNumber ?: seriesStructure.currentEpisodeNumber).coerceAtLeast(0)
+            val k = if (eN > 0) TvPreferencesRepository.buildEpisodeWatchedKey(showT, sN, eN) else ""
+            k.isNotBlank() && watchedEpisodes.contains(k)
+          },
+          onToggleCurrentEpisodeWatched = {
+            val showT = activeShowKeyForTvSheet
+            val sN = (standardizedMediaInfo.seasonNumber ?: seriesStructure.selectedSeasonNumber).coerceAtLeast(1)
+            val eN = (standardizedMediaInfo.episodeNumber ?: seriesStructure.currentEpisodeNumber).coerceAtLeast(0)
+            if (showT.isNotBlank() && eN > 0) {
+              val already = repository.isEpisodeWatched(showT, sN, eN)
+              syncPlayerEpisodeWithTrakt(
+                showTitle = showT,
+                seasonNumber = sN,
+                episodeNumber = eN,
+                markWatched = !already,
+                useScrobbleStop = false,
+                showToast = true,
+                extraAliases = listOf(seriesStructure.seriesTitle, standardizedMediaInfo.cleanTitle, lastSearchQuery, pageTitle)
+              )
+            }
+          },
+          modifier = Modifier.fillMaxSize()
+        )
+      }
     }
   }
 
@@ -9681,10 +9156,26 @@ fun MainScreen(
         },
         externalPause = showSubtitlesDialog,
         isExternalOverlayOpen = showCastEpisodesSheet || showDiagnosticsDialog || showSubtitlesDialog,
+        isSeriesContent = castSession.isSeriesSession && castSession.episodes.isNotEmpty(),
         onOpenSubtitles = { showSubtitlesDialog = true },
-        onOpenEpisodesSheet = if (castSession.episodes.isNotEmpty() || castSession.alternativeServers.isNotEmpty()) {
+        onOpenEpisodesSheet = if (castSession.isSeriesSession && castSession.episodes.isNotEmpty()) {
           { showCastEpisodesSheet = true }
         } else null,
+        activePortal = castPortal,
+        availableServers = castSession.alternativeServers.mapIndexed { idx, srv ->
+          PlayerGearServerOption(
+            id = "cast_srv_$idx",
+            name = srv.name,
+            isSelected = idx == castSession.activeServerIndex || srv.name == castSession.activeServerName,
+            onSelect = { switchCastSessionServer(srv, idx) }
+          )
+        },
+        isTvMode = isTvPlaybackMode,
+        onClearActiveSubtitle = {
+          activeSubtitleItem = null
+          SafeToast.show(context, "تم إيقاف الترجمة")
+        },
+        allowWebFallbackSwitch = false,
         recoveryResumePositionMs = castSession.recoveryResumePositionMs,
         recoveryAttemptId = castSession.recoveryAttemptId,
         recoveryEpisodeKey = castSession.recoveryEpisodeKey,
@@ -10290,6 +9781,32 @@ fun MainScreen(
           onSelectResizeMode = { mode ->
             repository.setVideoResizeMode(mode)
           },
+          isTvMode = isTvPlaybackMode,
+          isSeriesContent = false,
+          availableServers = sportsPlayback.allStreams.map { opt ->
+            PlayerGearServerOption(
+              id = opt.id,
+              name = "${opt.sourceName} • ${opt.serverName}",
+              isSelected = opt.id == sportsPlayback.streamOption.id,
+              onSelect = {
+                scope.launch {
+                  try {
+                    val res = sportsViewModel.resolvePlayableStream(opt)
+                    if (res.playbackUrl.isNotBlank()) {
+                      activeSportsPlayback = sportsPlayback.copy(
+                        streamOption = opt,
+                        playbackUrl = res.playbackUrl,
+                        refererUrl = res.refererUrl,
+                        isDirectMedia = res.isDirectMedia,
+                        headers = res.headers
+                      )
+                    }
+                  } catch (_: Throwable) {}
+                }
+              }
+            )
+          },
+          allowWebFallbackSwitch = true,
           isFullscreen = isFullscreenVideo,
           onToggleFullscreen = { toggleVideoFullscreen(!isFullscreenVideo) },
           onOpenDiagnostics = { showDiagnosticsDialog = true },
@@ -10402,6 +9919,32 @@ fun MainScreen(
           embedUrl = sportsPlayback.playbackUrl,
           refererUrl = sportsPlayback.refererUrl,
           repository = repository,
+          isTvMode = isTvPlaybackMode,
+          isSeriesContent = false,
+          availableServers = sportsPlayback.allStreams.map { opt ->
+            PlayerGearServerOption(
+              id = opt.id,
+              name = "${opt.sourceName} • ${opt.serverName}",
+              isSelected = opt.id == sportsPlayback.streamOption.id,
+              onSelect = {
+                scope.launch {
+                  try {
+                    val res = sportsViewModel.resolvePlayableStream(opt)
+                    if (res.playbackUrl.isNotBlank()) {
+                      activeSportsPlayback = sportsPlayback.copy(
+                        streamOption = opt,
+                        playbackUrl = res.playbackUrl,
+                        refererUrl = res.refererUrl,
+                        isDirectMedia = res.isDirectMedia,
+                        headers = res.headers
+                      )
+                    }
+                  } catch (_: Throwable) {}
+                }
+              }
+            )
+          },
+          allowWebFallbackSwitch = true,
           isFullscreen = isFullscreenVideo,
           onToggleFullscreen = { toggleVideoFullscreen(!isFullscreenVideo) },
           onDirectStreamSniffed = { directUrl, hdrs ->

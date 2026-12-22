@@ -880,6 +880,33 @@ class SearchAndSubtitlesService {
   }
 
   /**
+   * Low-RAM sequential failover search: strictly searches Page 1 only without parallel season-boost
+   * fan-out so 1GB RAM Android 7 TV boxes never spike memory during cross-portal failover.
+   */
+  suspend fun searchSinglePortalPageOneForFailover(
+    portal: StreamingPortal,
+    query: String,
+    mediaType: String? = null
+  ): List<SearchResultItem> = withContext(Dispatchers.IO) {
+    val cleanQuery = query.trim()
+    if (cleanQuery.isBlank()) return@withContext emptyList()
+    val normalizedMediaType = mediaType?.trim()?.lowercase()?.ifBlank { null }
+    ensureActive()
+    when (portal) {
+      StreamingPortal.TOP_CINEMA -> {
+        try { searchTopCinemaPage(cleanQuery, normalizedMediaType, page = 1).items } catch (_: Exception) { emptyList() }
+      }
+      StreamingPortal.AKWAM -> {
+        try { searchAkwamSinglePage(cleanQuery, normalizedMediaType, page = 1) { !isActive }.items } catch (_: Exception) { emptyList() }
+      }
+      StreamingPortal.WATCH_SERIES -> {
+        try { searchWatchSeries(cleanQuery, normalizedMediaType) } catch (_: Exception) { emptyList() }
+      }
+      StreamingPortal.LAROZA, StreamingPortal.PORTAL_5 -> emptyList()
+    }
+  }
+
+  /**
    * Loads the next pagination page for TopCinema or Akwam in the "عرض الكل" (Show All) view.
    * Leaves WatchSeries / BingeAPI completely untouched.
    */
