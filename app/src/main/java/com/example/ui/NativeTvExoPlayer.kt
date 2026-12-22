@@ -176,17 +176,6 @@ import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
-private inline fun <reified T : Throwable> findThrowableCause(root: Throwable?): T? {
-  var cur = root
-  var depth = 0
-  while (cur != null && depth < 6) {
-    if (cur is T) return cur
-    cur = cur.cause
-    depth++
-  }
-  return null
-}
-
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
 import com.example.ui.theme.AppColors
@@ -203,6 +192,17 @@ import com.example.ui.theme.CinemaSurfaceVariant
 import com.example.ui.theme.ClipboxWhite
 import com.example.ui.theme.LocalLightweightMode
 import com.example.ui.theme.toWesternDigits
+
+private inline fun <reified T : Throwable> findThrowableCause(root: Throwable?): T? {
+  var cur = root
+  var depth = 0
+  while (cur != null && depth < 6) {
+    if (cur is T) return cur
+    cur = cur.cause
+    depth++
+  }
+  return null
+}
 
 /**
  * Lightweight native container around Media3 PlayerView that observes touch activity
