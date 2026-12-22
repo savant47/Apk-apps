@@ -130,6 +130,7 @@ fun PlayerGearSettingsSheet(
   activeServerName: String,
   availablePortals: List<StreamingPortal> = listOf(
     StreamingPortal.TOP_CINEMA,
+    StreamingPortal.ARAB_SEED,
     StreamingPortal.AKWAM,
     StreamingPortal.WATCH_SERIES
   ),

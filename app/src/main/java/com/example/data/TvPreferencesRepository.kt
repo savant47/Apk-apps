@@ -2667,7 +2667,7 @@ class TvPreferencesRepository(context: Context) {
     private const val KEY_CONTROL_MODE = "control_mode"
     private const val KEY_ACTIVE_PORTAL = "active_portal"
     private const val KEY_REMOTE_PORTALS_JSON = "remote_worker_portals_json_v1"
-    private const val BUILTIN_REMOTE_PORTAL_COUNT = 3
+    private const val BUILTIN_REMOTE_PORTAL_COUNT = 4
     private const val KEY_AD_BLOCK = "ad_block_enabled"
     private const val KEY_ADGUARD_DNS = "adguard_dns_enabled"
     private const val KEY_STRICT_POPUP_BLOCKER = "strict_popup_blocker_enabled"

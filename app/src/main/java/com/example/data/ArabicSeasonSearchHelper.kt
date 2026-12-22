@@ -8,11 +8,54 @@ data class SearchPageResult(
   val hasNextPage: Boolean
 )
 
+data class NormalizedSearchQuery(
+  val cleanQuery: String,
+  val detectedSeasonHint: Int
+)
+
 /**
- * Pure helper for Arabic season-targeted search queries and ranking on TopCinema & Akwam.
+ * Pure helper for Arabic season-targeted search queries and ranking on TopCinema, ArabSeed & Akwam.
  * Leaves English search input untouched so WatchSeries / BingeAPI continue working identically.
  */
 object ArabicSeasonSearchHelper {
+
+  /**
+   * Strips Arabic and English season hints (e.g. "الموسم الاول", "الموسم 2", "S1", "Season 2")
+   * from the raw query before hitting portal search endpoints, returning both the clean base query
+   * and the detected season number so matching seasons can be boosted to Rank #1.
+   */
+  fun normalizeSearchQueryWithSeasonHint(rawQuery: String): NormalizedSearchQuery {
+    val trimmed = rawQuery.replace(Regex("\\s+"), " ").trim()
+    if (trimmed.isBlank()) return NormalizedSearchQuery("", 0)
+
+    val normalized = normalizeArabicForMatch(trimmed)
+    val detected = detectSeasonNumbers(normalized).firstOrNull() ?: 0
+
+    var stripped = trimmed
+      // English: "Season 2", "S02", "S2"
+      .replace(Regex("\\b(?:season|part)\\s*0*\\d{1,2}\\b", RegexOption.IGNORE_CASE), " ")
+      .replace(Regex("\\bS0*\\d{1,2}\\b", RegexOption.IGNORE_CASE), " ")
+      // Arabic numeric: "الموسم 2", "موسم 2", "الجزء 2", "جزء 2"
+      .replace(Regex("(?:الموسم|موسم|الجزء|جزء)\\s*0*\\d{1,2}(?!\\d)"), " ")
+
+    // Arabic ordinals: "الموسم الاول", "الموسم الثاني", "الجزء الثالث", ...
+    for ((_, patternPart) in ARABIC_ORDINAL_REGEX_PART) {
+      stripped = stripped.replace(
+        Regex("(?:الموسم|موسم|الجزء|جزء)\\s*$patternPart(?:\\s|$)"),
+        " "
+      )
+    }
+
+    val clean = stripped
+      .replace(Regex("\\s+"), " ")
+      .trim(' ', '-', ':', '|', '•')
+      .ifBlank { trimmed }
+
+    return NormalizedSearchQuery(
+      cleanQuery = clean,
+      detectedSeasonHint = detected
+    )
+  }
 
   val ARABIC_SEASON_ORDINALS: Map<Int, String> = mapOf(
     1 to "الأول",

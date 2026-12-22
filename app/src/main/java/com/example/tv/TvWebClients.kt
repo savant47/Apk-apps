@@ -183,9 +183,19 @@ class TvWebViewClient(
   private val onRenderProcessGoneCallback: (() -> Unit)? = null,
   private val onAdBlockedCallback: ((String) -> Unit)? = null,
   private val onVideoDetectedCallback: ((String, Map<String, String>) -> Unit)? = null,
+  private val onSubtitleDetectedCallback: ((com.example.data.ExtractedSubtitleTrack) -> Unit)? = null,
   private val onServerLoadIssueCallback: ((url: String, isHumanCheck: Boolean, detail: String) -> Unit)? = null,
-  private val isGeneralBrowserMode: () -> Boolean = { false }
+  private val isGeneralBrowserMode: () -> Boolean = { false },
+  private val isTurboCaptureMode: () -> Boolean = { !isGeneralBrowserMode() }
 ) : WebViewClient() {
+
+  private val blockedRequestsCounter = java.util.concurrent.atomic.AtomicInteger(0)
+
+  fun resetCaptureMetrics() {
+    blockedRequestsCounter.set(0)
+  }
+
+  fun getAndResetBlockedCount(): Int = blockedRequestsCounter.getAndSet(0)
 
   // Known malicious ad / popunder / redirect / heavy tracker domains (including WatchSeries & embed popups)
   private val adHostKeywords = listOf(
@@ -213,8 +223,10 @@ class TvWebViewClient(
     ".css", ".woff", ".woff2", ".ttf", ".otf", ".eot"
   )
 
-  private fun emptyBlockedResponse(): WebResourceResponse =
-    WebResourceResponse("text/plain", "UTF-8", ByteArrayInputStream(ByteArray(0)))
+  private fun emptyBlockedResponse(): WebResourceResponse {
+    blockedRequestsCounter.incrementAndGet()
+    return TurboStrippedWebViewHelper.empty200Response()
+  }
 
   @Volatile
   private var isCurrentlyOnLoginPage: Boolean = false
@@ -223,57 +235,12 @@ class TvWebViewClient(
   private var lastPageUrlForReferer: String = ""
 
   /**
-   * In Extractor WebView mode (not General Browser mode), block images, stylesheets,
-   * fonts, and analytics so only lightweight HTML/JS player scripts run (~80% less RAM/CPU).
+   * In Turbo Stripped Capture Mode (not General Browser or Page mode), block images, stylesheets,
+   * fonts, and ad/tracker scripts so only core player HTML/JS & stream/API XHRs run (~80% less RAM/CPU).
    */
   private fun shouldBlockHeavyExtractorAsset(urlLower: String, host: String): Boolean {
-    if (isGeneralBrowserMode() || isCurrentlyOnLoginPage) return false
-
-    // 1. Never block media streams, subtitles, or verification challenges
-    if (urlLower.contains(".m3u8") ||
-      urlLower.contains(".mp4") ||
-      urlLower.contains(".mpd") ||
-      urlLower.contains(".ts") ||
-      urlLower.contains(".m4s") ||
-      urlLower.contains(".vtt") ||
-      urlLower.contains(".srt") ||
-      urlLower.contains("videoplayback") ||
-      urlLower.contains("/m3u8") ||
-      urlLower.contains("recaptcha") ||
-      urlLower.contains("hcaptcha") ||
-      urlLower.contains("turnstile") ||
-      urlLower.contains("/cdn-cgi/") ||
-      host.contains("cloudflare") ||
-      host.contains("challenges.cloudflare.com")
-    ) {
-      return false
-    }
-
-    // 2. Always block known ad/analytics/font CDN hosts in extractor mode first
-    if (host.contains("fonts.googleapis.com") || host.contains("fonts.gstatic.com")) {
-      return true
-    }
-    for (ad in adHostKeywords) {
-      if (host.contains(ad) || urlLower.contains(ad)) {
-        return true
-      }
-    }
-
-    // 3. On WatchSeries and Flixer, allow CSS stylesheets (.css) so the player UI is never unstyled/collapsed,
-    // while still blocking heavy raster images/fonts in extractor mode to prevent WebView renderer OOM crashes
-    val pathOnly = urlLower.substringBefore('?').substringBefore('#')
-    val isStyledSpaPortal = host.contains("watchseries") ||
-      host.contains("flixer")
-    if (isStyledSpaPortal && pathOnly.endsWith(".css")) {
-      return false
-    }
-
-    for (ext in heavyAssetExtensions) {
-      if (pathOnly.endsWith(ext)) {
-        return true
-      }
-    }
-    return false
+    if (isGeneralBrowserMode() || isCurrentlyOnLoginPage || !isTurboCaptureMode()) return false
+    return TurboStrippedWebViewHelper.shouldBlockInTurboCaptureMode(urlLower, host, adHostKeywords)
   }
 
   override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
@@ -419,6 +386,9 @@ class TvWebViewClient(
     val clean = host.lowercase()
     return clean.contains("watchseries") ||
       clean.contains("topcinema") ||
+      clean.contains("arabseed") ||
+      clean.startsWith("asd.") ||
+      clean.contains(".asd.") ||
       clean.contains("fmovie") ||
       clean.contains("spacepowerfan") ||
       clean.contains("flixer") ||
@@ -638,6 +608,13 @@ class TvWebViewClient(
     if (isCloudflareNativeBypass(urlLower, host)) {
       return null
     }
+    TurboStrippedWebViewHelper.extractSubtitleTrackIfApplicable(url)?.let { subTrack ->
+      if (view != null) {
+        view.post { onSubtitleDetectedCallback?.invoke(subTrack) }
+      } else {
+        onSubtitleDetectedCallback?.invoke(subTrack)
+      }
+    }
     val pathOnly = urlLower.substringBefore('?').substringBefore('#')
     val isWrapperHtmlPage = pathOnly.contains("/video-embed-page") || pathOnly.endsWith(".html") || pathOnly.endsWith(".php")
     if (!isWrapperHtmlPage && (pathOnly.endsWith(".m3u8") || pathOnly.endsWith(".mp4") || urlLower.contains("videoplayback") || pathOnly.contains("/m3u8")) && !pathOnly.endsWith(".ts")) {
@@ -681,6 +658,13 @@ class TvWebViewClient(
     val urlLower = urlStr.lowercase()
     if (isCloudflareNativeBypass(urlLower, host)) {
       return null
+    }
+    TurboStrippedWebViewHelper.extractSubtitleTrackIfApplicable(urlStr)?.let { subTrack ->
+      if (view != null) {
+        view.post { onSubtitleDetectedCallback?.invoke(subTrack) }
+      } else {
+        onSubtitleDetectedCallback?.invoke(subTrack)
+      }
     }
     val pathOnly = urlLower.substringBefore('?').substringBefore('#')
     val isWrapperHtmlPage = pathOnly.contains("/video-embed-page") || pathOnly.endsWith(".html") || pathOnly.endsWith(".php")

@@ -345,9 +345,11 @@ fun NativeTvExoPlayer(
   activePortal: StreamingPortal = StreamingPortal.TOP_CINEMA,
   availablePortals: List<StreamingPortal> = listOf(
     StreamingPortal.TOP_CINEMA,
+    StreamingPortal.ARAB_SEED,
     StreamingPortal.AKWAM,
     StreamingPortal.WATCH_SERIES
   ),
+  extractedSubtitles: List<com.example.data.ExtractedSubtitleTrack> = emptyList(),
   onSwitchPortal: ((StreamingPortal) -> Unit)? = null,
   availableServers: List<PlayerGearServerOption> = emptyList(),
   isTvMode: Boolean = false,
@@ -418,6 +420,8 @@ fun NativeTvExoPlayer(
   }
 
   var retryAttempt by remember(videoUrl, recoveryAttemptId) { mutableIntStateOf(0) }
+  var headerProfileOverrideClean by remember(videoUrl) { mutableStateOf<Boolean?>(null) }
+  var hasAttemptedHeaderFlipForUrl by remember(videoUrl) { mutableStateOf(false) }
   var hasReachedReadyOnce by remember(videoUrl) { mutableStateOf(false) }
   // NEVER reset castSameTrackRetryCount / lastCdnErrorPosMs / failedTrackHeightsAtSamePos on STATE_READY!
   // Only reset after playback genuinely advances continuously >= 5000ms past lastCdnErrorPosMs while playing.
@@ -1606,6 +1610,15 @@ fun NativeTvExoPlayer(
           playerPlaybackState = playbackState
         }
         if (playbackState == Player.STATE_READY) {
+          val curHeaderCleanOverride = headerProfileOverrideClean
+          if (curHeaderCleanOverride != null) {
+            com.example.data.HostHeaderProfileCache.recordLearnedProfile(
+              urlOrHost = latestVideoUrl,
+              useClean = curHeaderCleanOverride,
+              context = context
+            )
+            headerProfileOverrideClean = null
+          }
           hasReachedReadyOnce = true
           hasReachedReadyForUrl = true
           if (readyStartPosMsForUrl <= 0L) {
@@ -1830,6 +1843,24 @@ fun NativeTvExoPlayer(
         val isTransientCastMidStreamError = latestIsCastPlaybackMode &&
           (hasReachedReadyOnce || failurePosMs > 0L) &&
           (httpStatusCode in setOf(502, 503, 504) || error.errorCode == PlaybackException.ERROR_CODE_TIMEOUT || isIoUnspecified)
+
+        // One-shot HostHeaderProfileCache auto-flip on HTTP 403 or 502 BEFORE escalating to failover
+        if (httpStatusCode in setOf(403, 502) && !hasAttemptedHeaderFlipForUrl) {
+          hasAttemptedHeaderFlipForUrl = true
+          val currentClean = headerProfileOverrideClean
+            ?: com.example.data.HostHeaderProfileCache.shouldUseCleanHeaders(curUrl)
+          val flippedClean = !currentClean
+          headerProfileOverrideClean = flippedClean
+          activeRecoverySeekMs = failurePosMs
+          hasAppliedRecoverySeek = false
+          lastKnownGoodPositionMs = failurePosMs
+          AppDiagnosticsLogger.log(
+            "HostProfile",
+            "[HOST_PROFILE_FLIP] host=${extractHostForRecoveryLog(curUrl)} http=$httpStatusCode newMode=${if (flippedClean) "CLEAN_NO_HEADERS" else "WITH_REFERER"} pos=${failurePosMs}ms"
+          )
+          retryAttempt += 1
+          return
+        }
 
         AppDiagnosticsLogger.log(
           "ExoPlayerError",
@@ -2438,9 +2469,11 @@ fun NativeTvExoPlayer(
 
   // Note: activeSubtitle is intentionally NOT a key here so selecting/changing subtitles
   // or changing subtitle colors/sizes NEVER reloads or re-buffers the video stream!
-  LaunchedEffect(videoUrl, refererUrl, capturedHeaders, userAgent, retryAttempt, recoveryAttemptId) {
+  LaunchedEffect(videoUrl, refererUrl, capturedHeaders, userAgent, retryAttempt, recoveryAttemptId, headerProfileOverrideClean) {
     if (videoUrl.isNotBlank()) {
       AppDiagnosticsLogger.extractedStreamUrl = videoUrl
+      val useCleanHeaders = headerProfileOverrideClean
+        ?: com.example.data.HostHeaderProfileCache.shouldUseCleanHeaders(videoUrl)
       val videoHostOrigin = try {
         val vUri = Uri.parse(videoUrl)
         "${vUri.scheme}://${vUri.host}"
@@ -2463,23 +2496,27 @@ fun NativeTvExoPlayer(
         "$videoHostOrigin/"
       }
 
-      // Always preserve the exact original Referer and Origin across all retries of the same URL.
-      // Never swap Referer to the CDN host and never drop Origin to none.
-      val effectiveReferer = capturedReferer.ifBlank { capturedRefererOrigin }
-      AppDiagnosticsLogger.streamReferer = effectiveReferer
+      // Always preserve the exact original Referer and Origin across all retries of the same URL,
+      // unless HostHeaderProfileCache specifies CLEAN_NO_HEADERS for this CDN host.
+      val effectiveReferer = if (useCleanHeaders) "" else capturedReferer.ifBlank { capturedRefererOrigin }
+      AppDiagnosticsLogger.streamReferer = if (useCleanHeaders) "CLEAN_NO_HEADERS" else effectiveReferer
 
-      val effectiveOrigin = (capturedHeaders["Origin"]
-        ?: capturedHeaders["origin"]
-        ?: try {
-          val rUri = Uri.parse(effectiveReferer)
-          if (!rUri.scheme.isNullOrBlank() && !rUri.host.isNullOrBlank()) {
-            "${rUri.scheme}://${rUri.host}"
-          } else {
+      val effectiveOrigin = if (useCleanHeaders) {
+        ""
+      } else {
+        (capturedHeaders["Origin"]
+          ?: capturedHeaders["origin"]
+          ?: try {
+            val rUri = Uri.parse(effectiveReferer)
+            if (!rUri.scheme.isNullOrBlank() && !rUri.host.isNullOrBlank()) {
+              "${rUri.scheme}://${rUri.host}"
+            } else {
+              ""
+            }
+          } catch (_: Exception) {
             ""
-          }
-        } catch (_: Exception) {
-          ""
-        }).trim()
+          }).trim()
+      }
 
       val standardDesktopUa =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
@@ -2487,7 +2524,7 @@ fun NativeTvExoPlayer(
         ?: capturedHeaders["user-agent"]
         ?: userAgent.ifBlank { standardDesktopUa }
 
-      val cookieManager = if (com.example.AppRuntimeMemoryGuard.hasWebViewBeenCreated) {
+      val cookieManager = if (!useCleanHeaders && com.example.AppRuntimeMemoryGuard.hasWebViewBeenCreated) {
         try {
           CookieManager.getInstance()
         } catch (_: Throwable) {
@@ -2496,17 +2533,17 @@ fun NativeTvExoPlayer(
       } else {
         null
       }
-      val videoCookie = try {
+      val videoCookie = if (useCleanHeaders) "" else try {
         cookieManager?.getCookie(videoUrl) ?: ""
       } catch (_: Throwable) {
         ""
       }
-      val refererCookie = try {
+      val refererCookie = if (useCleanHeaders) "" else try {
         cookieManager?.getCookie(effectiveReferer) ?: ""
       } catch (_: Throwable) {
         ""
       }
-      val existingCookie = capturedHeaders.entries
+      val existingCookie = if (useCleanHeaders) "" else capturedHeaders.entries
         .firstOrNull { it.key.equals("cookie", ignoreCase = true) }?.value.orEmpty()
       val combinedCookie = listOf(videoCookie, refererCookie, existingCookie)
         .filter { it.isNotBlank() }
@@ -2514,23 +2551,27 @@ fun NativeTvExoPlayer(
         .joinToString("; ")
 
       val headersMap = mutableMapOf<String, String>()
-      for ((k, v) in capturedHeaders) {
-        val kl = k.lowercase()
-        if (kl != "host" && kl != "connection" && kl != "range" && kl != "accept-encoding" && v.isNotBlank()) {
-          headersMap[k] = v
+      if (!useCleanHeaders) {
+        for ((k, v) in capturedHeaders) {
+          val kl = k.lowercase()
+          if (kl != "host" && kl != "connection" && kl != "range" && kl != "accept-encoding" && v.isNotBlank()) {
+            headersMap[k] = v
+          }
+        }
+        if (effectiveReferer.isNotBlank()) {
+          headersMap["Referer"] = effectiveReferer
         }
       }
-      headersMap["Referer"] = effectiveReferer
       headersMap["Accept"] = "*/*"
       headersMap["Accept-Language"] = "ar,en-US;q=0.9,en;q=0.8"
       // Force clean socket termination on TopCinema / CDN streams to prevent OkHttp "unexpected end of stream" EOF freezes
       headersMap["Connection"] = "close"
 
-      if (effectiveOrigin.isNotBlank()) {
+      if (!useCleanHeaders && effectiveOrigin.isNotBlank()) {
         headersMap["Origin"] = effectiveOrigin
       }
 
-      if (combinedCookie.isNotBlank()) {
+      if (!useCleanHeaders && combinedCookie.isNotBlank()) {
         headersMap["Cookie"] = combinedCookie
       }
 
@@ -2570,6 +2611,25 @@ fun NativeTvExoPlayer(
       try {
         val lowerUrl = videoUrl.lowercase()
         val mediaItemBuilder = MediaItem.Builder().setUri(videoUrl)
+        if (extractedSubtitles.isNotEmpty()) {
+          val subConfigs = extractedSubtitles.mapNotNull { sub ->
+            val subUri = try { Uri.parse(sub.url) } catch (_: Throwable) { null } ?: return@mapNotNull null
+            val mimeType = if (sub.url.lowercase().substringBefore('?').endsWith(".srt")) {
+              MimeTypes.APPLICATION_SUBRIP
+            } else {
+              MimeTypes.TEXT_VTT
+            }
+            MediaItem.SubtitleConfiguration.Builder(subUri)
+              .setMimeType(mimeType)
+              .setLanguage(sub.languageCode.ifBlank { "en" })
+              .setLabel(sub.label.ifBlank { "Subtitle" })
+              .setSelectionFlags(if (sub.languageCode == "ar") C.SELECTION_FLAG_DEFAULT else 0)
+              .build()
+          }
+          if (subConfigs.isNotEmpty()) {
+            mediaItemBuilder.setSubtitleConfigurations(subConfigs)
+          }
+        }
         when {
           lowerUrl.contains(".mpd") || lowerUrl.contains("/dash/") -> {
             mediaItemBuilder.setMimeType(MimeTypes.APPLICATION_MPD)

@@ -62,13 +62,17 @@ class SearchAndSubtitlesService {
 
   private val httpClient: OkHttpClient by lazy { buildSslTolerantHttpClient() }
 
-  // Fast 8s hard-timeout client for HTML watch-page scraping & single-server stream extraction
+  private val arabSeedScraper: ArabSeedScraper by lazy {
+    ArabSeedScraper(baseClient = httpClient, desktopUserAgent = desktopUserAgent)
+  }
+
+  // Fast pooled 6s connect / 8s read client for HTML watch-page scraping & single-server stream extraction
   private val fastScraperClient: OkHttpClient by lazy {
     httpClient.newBuilder()
-      .connectTimeout(5, TimeUnit.SECONDS)
+      .connectTimeout(6, TimeUnit.SECONDS)
       .readTimeout(8, TimeUnit.SECONDS)
-      .writeTimeout(5, TimeUnit.SECONDS)
-      .callTimeout(8, TimeUnit.SECONDS)
+      .writeTimeout(6, TimeUnit.SECONDS)
+      .callTimeout(9, TimeUnit.SECONDS)
       .build()
   }
 
@@ -105,7 +109,9 @@ class SearchAndSubtitlesService {
       remoteConfigClient.newCall(req).execute().use { resp ->
         if (resp.isSuccessful) {
           val body = resp.body?.string().orEmpty().trim()
-          if (body.isNotBlank()) {
+          if (!PayloadGuard.isErrorOrBlockedHtmlPage(resp.code, body) &&
+            PayloadGuard.isValidJsonPayload(body)
+          ) {
             val json = JSONObject(body)
             val isOk = !json.has("ok") || json.optBoolean("ok", false)
             val portalsObj = json.opt("portals") as? JSONObject
@@ -792,83 +798,91 @@ class SearchAndSubtitlesService {
     targetSeason: Int = 0,
     targetEpisode: Int = 0
   ): List<SearchResultItem> = withContext(Dispatchers.IO) {
-    val cleanQuery = query.trim()
-    if (cleanQuery.isBlank()) return@withContext emptyList()
+    val rawClean = query.trim()
+    if (rawClean.isBlank()) return@withContext emptyList()
+    val normalizedSeasonHint = ArabicSeasonSearchHelper.normalizeSearchQueryWithSeasonHint(rawClean)
+    val cleanQuery = normalizedSeasonHint.cleanQuery.ifBlank { rawClean }
+    val effectiveSeason = if (targetSeason > 0) targetSeason else normalizedSeasonHint.detectedSeasonHint
     val normalizedMediaType = mediaType?.trim()?.lowercase()?.ifBlank { null }
     ensureActive()
-    when (portal) {
+
+    InMemoryScrapeCache.getSearchPageOne(portal, cleanQuery, normalizedMediaType, effectiveSeason)?.let { cached ->
+      return@withContext cached
+    }
+
+    val fetched: List<SearchResultItem> = when (portal) {
       StreamingPortal.TOP_CINEMA -> {
         try {
-          if (targetSeason > 0 && !normalizedMediaType.equals("movie", ignoreCase = true)) {
-            val rawBaseNorm = cleanQuery.lowercase().replace(whitespaceRegex, " ").trim()
-            val targetedQueries = ArabicSeasonSearchHelper.buildTargetedSeasonQueries(cleanQuery, targetSeason)
-              .filter { it.lowercase().replace(whitespaceRegex, " ").trim() != rawBaseNorm }
-              .distinctBy { it.lowercase().replace(whitespaceRegex, " ").trim() }
-            coroutineScope {
-              val primaryDef = async(Dispatchers.IO) { searchTopCinema(cleanQuery, normalizedMediaType) }
-              val targetedDefs = targetedQueries.map { tq ->
-                async(Dispatchers.IO) {
-                  try { searchTopCinema(tq, normalizedMediaType) } catch (_: Exception) { emptyList() }
-                }
-              }
-              val primaryItems = primaryDef.await()
-              val targetedItems = targetedDefs.flatMap { it.await() }
-              val merged = ArabicSeasonSearchHelper.mergeRankAndDedupe(
-                primaryItems = primaryItems,
-                targetedItems = targetedItems,
-                targetSeason = targetSeason,
-                targetEpisode = targetEpisode
-              )
-              AppDiagnosticsLogger.log(
-                "Search",
-                "[TOP_CINEMA_SEASON_BOOST] query='$cleanQuery' S${targetSeason}E${targetEpisode} targeted=${targetedQueries.size} primary=${primaryItems.size} extra=${targetedItems.size} merged=${merged.size} top='${merged.firstOrNull()?.title ?: "none"}'"
-              )
-              merged
+          // Fast Page 1 first; lazily fetch Page 2 only if Page 1 yields < 4 relevant matches (hard cap: 2 pages)
+          var page1Items = searchTopCinemaPage(cleanQuery, normalizedMediaType, page = 1).items
+          if (page1Items.size < 4) {
+            val page2Items = try {
+              searchTopCinemaPage(cleanQuery, normalizedMediaType, page = 2).items
+            } catch (_: Exception) { emptyList() }
+            if (page2Items.isNotEmpty()) {
+              page1Items = (page1Items + page2Items).distinctBy { ArabicSeasonSearchHelper.canonicalUrlKey(it.url) }
             }
+          }
+          if (effectiveSeason > 0 && !normalizedMediaType.equals("movie", ignoreCase = true)) {
+            val matchingCount = page1Items.count {
+              ArabicSeasonSearchHelper.computeSeasonEpisodeBoost(it.title, it.url, effectiveSeason, targetEpisode) > 0
+            }
+            val targetedItems = if (matchingCount < 4) {
+              val tq = ArabicSeasonSearchHelper.buildTargetedSeasonQueries(cleanQuery, effectiveSeason).firstOrNull()
+              if (!tq.isNullOrBlank() && !tq.equals(cleanQuery, ignoreCase = true)) {
+                try { searchTopCinema(tq, normalizedMediaType) } catch (_: Exception) { emptyList() }
+              } else emptyList()
+            } else emptyList()
+            ArabicSeasonSearchHelper.mergeRankAndDedupe(
+              primaryItems = page1Items,
+              targetedItems = targetedItems,
+              targetSeason = effectiveSeason,
+              targetEpisode = targetEpisode
+            )
           } else {
-            searchTopCinema(cleanQuery, normalizedMediaType)
+            page1Items
+          }
+        } catch (_: Exception) { emptyList() }
+      }
+      StreamingPortal.ARAB_SEED -> {
+        try {
+          val page1Items = arabSeedScraper.searchPageOne(cleanQuery, normalizedMediaType)
+          if (effectiveSeason > 0 && !normalizedMediaType.equals("movie", ignoreCase = true)) {
+            ArabicSeasonSearchHelper.mergeRankAndDedupe(
+              primaryItems = page1Items,
+              targetedItems = emptyList(),
+              targetSeason = effectiveSeason,
+              targetEpisode = targetEpisode
+            )
+          } else {
+            page1Items
           }
         } catch (_: Exception) { emptyList() }
       }
       StreamingPortal.AKWAM -> {
         try {
-          if (targetSeason > 0 && !normalizedMediaType.equals("movie", ignoreCase = true)) {
-            val baseAkwamQuery = stripEpisodeAndSeasonSuffix(cleanQuery).ifBlank { cleanQuery }.trim()
-            val seenQueryUrls = LinkedHashSet<String>()
-            val baseUrlKey = "${akwamBaseUrl()}/search?q=${URLEncoder.encode(baseAkwamQuery, "UTF-8").lowercase()}"
-            seenQueryUrls.add(baseUrlKey)
-            val targetedQueries = ArabicSeasonSearchHelper.buildTargetedSeasonQueries(baseAkwamQuery, targetSeason)
-              .filter { tq ->
-                val urlKey = "${akwamBaseUrl()}/search?q=${URLEncoder.encode(tq.trim(), "UTF-8").lowercase()}"
-                seenQueryUrls.add(urlKey)
-              }
-            coroutineScope {
-              val primaryDef = async(Dispatchers.IO) {
-                searchAkwam(baseAkwamQuery, normalizedMediaType, preserveSeasonKeywords = false) { !isActive }
-              }
-              val targetedDefs = targetedQueries.map { tq ->
-                async(Dispatchers.IO) {
-                  try {
-                    searchAkwam(tq, normalizedMediaType, preserveSeasonKeywords = true) { !isActive }
-                  } catch (_: Exception) { emptyList() }
-                }
-              }
-              val primaryItems = primaryDef.await()
-              val targetedItems = targetedDefs.flatMap { it.await() }
-              val merged = ArabicSeasonSearchHelper.mergeRankAndDedupe(
-                primaryItems = primaryItems,
-                targetedItems = targetedItems,
-                targetSeason = targetSeason,
-                targetEpisode = targetEpisode
-              )
-              AppDiagnosticsLogger.log(
-                "Search",
-                "[AKWAM_SEASON_BOOST] query='$cleanQuery' S${targetSeason}E${targetEpisode} targeted=${targetedQueries.size} primary=${primaryItems.size} extra=${targetedItems.size} merged=${merged.size} top='${merged.firstOrNull()?.title ?: "none"}'"
-              )
-              merged
+          val baseAkwamQuery = stripEpisodeAndSeasonSuffix(cleanQuery).ifBlank { cleanQuery }.trim()
+          val page1Items = searchAkwam(baseAkwamQuery, normalizedMediaType, preserveSeasonKeywords = false) { !isActive }
+          if (effectiveSeason > 0 && !normalizedMediaType.equals("movie", ignoreCase = true)) {
+            val matchingCount = page1Items.count {
+              ArabicSeasonSearchHelper.computeSeasonEpisodeBoost(it.title, it.url, effectiveSeason, targetEpisode) > 0
             }
+            val targetedItems = if (matchingCount < 4) {
+              val tq = ArabicSeasonSearchHelper.buildTargetedSeasonQueries(baseAkwamQuery, effectiveSeason).firstOrNull()
+              if (!tq.isNullOrBlank()) {
+                try {
+                  searchAkwam(tq, normalizedMediaType, preserveSeasonKeywords = true) { !isActive }
+                } catch (_: Exception) { emptyList() }
+              } else emptyList()
+            } else emptyList()
+            ArabicSeasonSearchHelper.mergeRankAndDedupe(
+              primaryItems = page1Items,
+              targetedItems = targetedItems,
+              targetSeason = effectiveSeason,
+              targetEpisode = targetEpisode
+            )
           } else {
-            searchAkwam(cleanQuery, normalizedMediaType) { !isActive }
+            page1Items
           }
         } catch (_: Exception) { emptyList() }
       }
@@ -877,6 +891,11 @@ class SearchAndSubtitlesService {
       }
       StreamingPortal.LAROZA, StreamingPortal.PORTAL_5 -> emptyList()
     }
+
+    if (fetched.isNotEmpty()) {
+      InMemoryScrapeCache.putSearchPageOne(portal, cleanQuery, normalizedMediaType, effectiveSeason, fetched)
+    }
+    fetched
   }
 
   /**
@@ -888,13 +907,18 @@ class SearchAndSubtitlesService {
     query: String,
     mediaType: String? = null
   ): List<SearchResultItem> = withContext(Dispatchers.IO) {
-    val cleanQuery = query.trim()
-    if (cleanQuery.isBlank()) return@withContext emptyList()
+    val rawClean = query.trim()
+    if (rawClean.isBlank()) return@withContext emptyList()
+    val cleanQuery = ArabicSeasonSearchHelper.normalizeSearchQueryWithSeasonHint(rawClean).cleanQuery.ifBlank { rawClean }
     val normalizedMediaType = mediaType?.trim()?.lowercase()?.ifBlank { null }
     ensureActive()
-    when (portal) {
+    InMemoryScrapeCache.getSearchPageOne(portal, cleanQuery, normalizedMediaType, 0)?.let { return@withContext it }
+    val items = when (portal) {
       StreamingPortal.TOP_CINEMA -> {
         try { searchTopCinemaPage(cleanQuery, normalizedMediaType, page = 1).items } catch (_: Exception) { emptyList() }
+      }
+      StreamingPortal.ARAB_SEED -> {
+        try { arabSeedScraper.searchPageOne(cleanQuery, normalizedMediaType) } catch (_: Exception) { emptyList() }
       }
       StreamingPortal.AKWAM -> {
         try { searchAkwamSinglePage(cleanQuery, normalizedMediaType, page = 1) { !isActive }.items } catch (_: Exception) { emptyList() }
@@ -904,6 +928,10 @@ class SearchAndSubtitlesService {
       }
       StreamingPortal.LAROZA, StreamingPortal.PORTAL_5 -> emptyList()
     }
+    if (items.isNotEmpty()) {
+      InMemoryScrapeCache.putSearchPageOne(portal, cleanQuery, normalizedMediaType, 0, items)
+    }
+    items
   }
 
   /**
@@ -1036,16 +1064,19 @@ class SearchAndSubtitlesService {
     preferArabicPortals: Boolean = false,
     onPortalCompleted: suspend (StreamingPortal, List<SearchResultItem>) -> Unit
   ): Map<StreamingPortal, List<SearchResultItem>> = coroutineScope {
-    val cleanQuery = query.trim()
-    if (cleanQuery.isBlank()) {
+    val rawQuery = query.trim()
+    if (rawQuery.isBlank()) {
       return@coroutineScope emptyMap()
     }
+    val seasonNormalized = ArabicSeasonSearchHelper.normalizeSearchQueryWithSeasonHint(rawQuery)
+    val cleanQuery = seasonNormalized.cleanQuery.ifBlank { rawQuery }
+    val effectiveTargetSeason = if (targetSeason > 0) targetSeason else seasonNormalized.detectedSeasonHint
     val normalizedMediaType = mediaType?.trim()?.lowercase()?.ifBlank { null }
     val activePortals = resolveSearchPortals(normalizedMediaType, preferArabicPortals = preferArabicPortals)
-    if (preferArabicPortals || targetTmdbId > 0 || targetYear.isNotBlank()) {
+    if (preferArabicPortals || targetTmdbId > 0 || targetYear.isNotBlank() || seasonNormalized.detectedSeasonHint > 0) {
       AppDiagnosticsLogger.log(
         "Search",
-        "[ARABIC_PORTAL_ROUTE] query='$cleanQuery' mediaType=${normalizedMediaType ?: "all"} year=${targetYear.ifBlank { "-" }} tmdbId=$targetTmdbId portals=${activePortals.joinToString(",") { it.id }}"
+        "[ARABIC_PORTAL_ROUTE] raw='$rawQuery' normalized='$cleanQuery' seasonHint=$effectiveTargetSeason mediaType=${normalizedMediaType ?: "all"} year=${targetYear.ifBlank { "-" }} tmdbId=$targetTmdbId portals=${activePortals.joinToString(",") { it.id }}"
       )
     }
     val resultStore = java.util.concurrent.ConcurrentHashMap<StreamingPortal, List<SearchResultItem>>()
@@ -1056,7 +1087,7 @@ class SearchAndSubtitlesService {
           portal = portal,
           query = cleanQuery,
           mediaType = normalizedMediaType,
-          targetSeason = targetSeason,
+          targetSeason = effectiveTargetSeason,
           targetEpisode = targetEpisode
         )
         val items = if (targetYear.isNotBlank()) {
@@ -1801,15 +1832,15 @@ class SearchAndSubtitlesService {
     }
     var sortedResults = rankCombinedResults(results)
 
-    // Pass 2: Only for a section whose page 1 had no strong match (score >= 6000), fetch page 2, add results, and re-rank once
+    // Pass 2: Lazily fetch Page 2 ONLY if Page 1 yielded < 4 relevant matches (hard cap: 2 pages on 1GB RAM)
     var addedPage2Items = false
     for (section in sections) {
       if (shouldStop() || Thread.currentThread().isInterrupted) break
       val page1Items = page1BySection[section].orEmpty()
-      val hasStrongMatchInSection = page1Items.any {
+      val relevantCount = page1Items.count {
         computeAkwamTitleRelevanceScore(it.title, cleanQuery) >= 6_000
       }
-      if (!hasStrongMatchInSection && page1Items.isNotEmpty()) {
+      if (relevantCount < 4 && page1Items.isNotEmpty()) {
         val page2Url = "$base/search?q=$encoded&section=$section&page=2"
         val (_, page2Items) = fetchAndParseAkwamPage(page2Url)
         if (page2Items.isNotEmpty()) {
@@ -2765,19 +2796,43 @@ class SearchAndSubtitlesService {
     val scrapeStartMs = System.currentTimeMillis()
     var normalizedWatchUrl = StreamingPortal.sanitizePortalWatchUrl(pageUrl.trim(), portal)
     val cleanSeriesTitleHint = stripEpisodeAndSeasonSuffix(titleHint).ifBlank { titleHint.trim() }
+
+    if (preferredServerName.isBlank() && preferredServerEmbedUrl.isBlank()) {
+      InMemoryScrapeCache.getSeries(portal, normalizedWatchUrl, selectedSeasonNumber, selectedEpisodeNumber)?.let { cached ->
+        AppDiagnosticsLogger.log("ScrapeCache", "[LRU_CACHE_HIT] portal=${portal.id} url=${maskUrl(normalizedWatchUrl)}")
+        return@withContext cached
+      }
+    }
+
     val seasons = mutableListOf<ScrapedSeasonItem>()
     val episodes = mutableListOf<ScrapedEpisodeItem>()
     val watchServers = mutableListOf<ScrapedWatchServer>()
     val seenEmbedUrls = mutableSetOf<String>()
 
+    // ArabSeed is handled by its lightweight WordPress/AJAX scraper + NativeEmbedExtractor
+    if (portal == StreamingPortal.ARAB_SEED || StreamingPortal.belongsToPortalDomain(normalizedWatchUrl, StreamingPortal.ARAB_SEED)) {
+      val arabSeedResult = arabSeedScraper.scrapeSeriesAndWatch(
+        pageUrl = normalizedWatchUrl,
+        titleHint = titleHint,
+        selectedSeasonNumber = selectedSeasonNumber,
+        selectedEpisodeNumber = selectedEpisodeNumber,
+        preferredServerName = preferredServerName,
+        preferredServerEmbedUrl = preferredServerEmbedUrl
+      )
+      InMemoryScrapeCache.putSeries(portal, normalizedWatchUrl, selectedSeasonNumber, selectedEpisodeNumber, arabSeedResult)
+      return@withContext arabSeedResult
+    }
+
     // Akwam is a strictly direct-link ExoPlayer provider (plain OkHttp + Jsoup, NO WebView)
     if (portal == StreamingPortal.AKWAM || StreamingPortal.belongsToPortalDomain(normalizedWatchUrl, StreamingPortal.AKWAM)) {
-      return@withContext scrapeAkwamSeriesAndWatch(
+      val akwamResult = scrapeAkwamSeriesAndWatch(
         pageUrl = normalizedWatchUrl,
         titleHint = titleHint,
         selectedSeasonNumber = selectedSeasonNumber,
         selectedEpisodeNumber = selectedEpisodeNumber
       )
+      InMemoryScrapeCache.putSeries(portal, normalizedWatchUrl, selectedSeasonNumber, selectedEpisodeNumber, akwamResult)
+      return@withContext akwamResult
     }
 
     // Safety guard: if an embed iframe URL was passed directly (e.g. from legacy history),
@@ -3500,8 +3555,13 @@ class SearchAndSubtitlesService {
       seasons.add(ScrapedSeasonItem(seasonNumber = effectiveSeasonNumber, title = "$fallbackSeasonPrefix $effectiveSeasonNumber", url = normalizedWatchUrl))
     }
 
+    // Smart Server Ordering: prefer direct MP4/M3U8 & native-extractable servers before WebView-only embeds
+    val sortedServers = orderServersPreferNative(watchServers)
+    watchServers.clear()
+    watchServers.addAll(sortedServers)
+
     val allDirectCandidates = watchServers.filter {
-      it.isDirectEmbed && !it.embedUrl.startsWith("topcinema-ajax://")
+      it.isDirectEmbed && !it.embedUrl.startsWith("topcinema-ajax://") && !it.embedUrl.startsWith("arabseed-ajax://")
     }
     // Filter out servers currently in the 10-minute circuit breaker cooldown
     val healthyDirectCandidates = allDirectCandidates.filterNot {
@@ -3514,6 +3574,7 @@ class SearchAndSubtitlesService {
     var extractedStreamReferer = normalizedWatchUrl
     var extractedStreamOrigin = ""
     var detectedQualities = emptyList<VideoQualityOption>()
+    var extractedSubtitles = emptyList<ExtractedSubtitleTrack>()
 
     val scrapeElapsedMs = System.currentTimeMillis() - scrapeStartMs
     AppDiagnosticsLogger.log(
@@ -3597,6 +3658,7 @@ class SearchAndSubtitlesService {
           extractedStreamReferer = resolution.refererUrl.ifBlank { targetEmbedUrl }
           extractedStreamOrigin = resolution.originUrl
           detectedQualities = resolution.detectedQualities
+          extractedSubtitles = resolution.extractedSubtitles
           val extractElapsedMs = System.currentTimeMillis() - extractStartMs
           AppDiagnosticsLogger.log(
             "StreamExtractor",
@@ -3653,7 +3715,7 @@ class SearchAndSubtitlesService {
       null
     }
 
-    ScrapedSeriesStructure(
+    val resultStructure = ScrapedSeriesStructure(
       isSeries = resolvedIsSeries && (hasSeriesStructure || effectiveEpisodeNumber > 0),
       seriesTitle = cleanSeriesTitleHint.ifBlank { stripEpisodeAndSeasonSuffix(activeDocTitle) },
       currentSeason = finalSeasonNumber,
@@ -3667,8 +3729,26 @@ class SearchAndSubtitlesService {
       directStreamUrl = extractedDirectStream,
       directStreamReferer = extractedStreamReferer,
       directStreamOrigin = extractedStreamOrigin,
-      detectedQualities = detectedQualities
+      detectedQualities = detectedQualities,
+      extractedSubtitles = extractedSubtitles
     )
+    InMemoryScrapeCache.putSeries(portal, normalizedWatchUrl, selectedSeasonNumber, selectedEpisodeNumber, resultStructure)
+    resultStructure
+  }
+
+  private fun orderServersPreferNative(servers: List<ScrapedWatchServer>): List<ScrapedWatchServer> {
+    if (servers.size <= 1) return servers
+    return servers.sortedWith(compareByDescending<ScrapedWatchServer> { srv ->
+      val u = srv.embedUrl.lowercase()
+      val pathOnly = u.substringBefore('?').substringBefore('#')
+      when {
+        pathOnly.endsWith(".mp4") || pathOnly.endsWith(".m3u8") -> 300
+        NativeEmbedExtractor.isLikelyNativeExtractableHost(u) -> 200
+        u.startsWith("topcinema-ajax://") || u.startsWith("arabseed-ajax://") -> 150
+        srv.isDirectEmbed && !NativeEmbedExtractor.isDynamicSpaEmbedUrl(u) -> 100
+        else -> 0
+      }
+    })
   }
 
   private fun isArabicPortalSearchUrl(url: String): Boolean {
@@ -4108,9 +4188,14 @@ class SearchAndSubtitlesService {
     refererUrl: String,
     userAgentOverride: String = desktopUserAgent
   ): DirectStreamResolution = withContext(Dispatchers.IO) {
-    // Support lazy TopCinema AJAX servers resolved on-demand only when selected
+    // Support lazy TopCinema / ArabSeed AJAX servers resolved on-demand only when selected
     var resolvedEmbedUrl = embedUrl
-    if (embedUrl.startsWith("topcinema-ajax://")) {
+    if (embedUrl.startsWith("arabseed-ajax://")) {
+      resolvedEmbedUrl = arabSeedScraper.resolveArabSeedAjaxEmbed(embedUrl, refererUrl)
+      if (resolvedEmbedUrl.isBlank()) {
+        return@withContext DirectStreamResolution(primaryStreamUrl = "", refererUrl = "")
+      }
+    } else if (embedUrl.startsWith("topcinema-ajax://")) {
       val parts = embedUrl.removePrefix("topcinema-ajax://").split("|")
       if (parts.size >= 3) {
         resolvedEmbedUrl = resolveTopCinemaAjaxEmbed(
@@ -4207,6 +4292,45 @@ class SearchAndSubtitlesService {
     return try {
       val origin = extractOrigin(refererUrl, "https://topcinemaa.one")
       val cookieHeader = safeGetWebViewCookie(embedUrl)
+
+      // 1. Try shared WebView-free NativeEmbedExtractor (6s strict timeout + JsUnpacker + Host extractors)
+      val nativeExtracted = NativeEmbedExtractor.extract(
+        embedUrl = embedUrl,
+        refererUrl = refererUrl.ifBlank { "$origin/" },
+        baseClient = fastScraperClient,
+        userAgent = userAgentOverride,
+        cookieHeader = cookieHeader
+      )
+      if (nativeExtracted != null && nativeExtracted.url.isNotBlank()) {
+        val isHls = nativeExtracted.url.lowercase().substringBefore('?').substringBefore('#').endsWith(".m3u8")
+        val hlsQuals = if (isHls) {
+          fetchHlsMasterQualities(nativeExtracted.url, nativeExtracted.referer, userAgentOverride)
+        } else emptyList()
+        val combinedQuals = buildQualityListWithAuto(
+          if (hlsQuals.isNotEmpty()) hlsQuals else nativeExtracted.qualities
+        )
+        if (nativeExtracted.subtitles.isNotEmpty()) {
+          cachedEmbedSubtitles = nativeExtracted.subtitles.map { sub ->
+            SubtitleItem(
+              id = "embed_sub_${sub.url.hashCode()}",
+              releaseName = "ملف ترجمة مدمج من السيرفر (${sub.label})",
+              languageCode = sub.languageCode,
+              languageName = getLanguageDisplayName(sub.languageCode),
+              format = if (sub.url.lowercase().contains(".srt")) "srt" else "vtt",
+              downloadUrl = sub.url,
+              source = "مدمج بالسيرفر",
+              rating = 5.0f
+            )
+          }
+        }
+        return DirectStreamResolution(
+          primaryStreamUrl = nativeExtracted.url,
+          refererUrl = nativeExtracted.referer.ifBlank { embedUrl },
+          originUrl = nativeExtracted.origin,
+          detectedQualities = combinedQuals,
+          extractedSubtitles = nativeExtracted.subtitles
+        )
+      }
 
       val reqBuilder = Request.Builder()
         .url(embedUrl)
@@ -6408,22 +6532,26 @@ class SearchAndSubtitlesService {
       if (preferArabicPortals) {
         return listOf(
           StreamingPortal.TOP_CINEMA,
+          StreamingPortal.ARAB_SEED,
           StreamingPortal.AKWAM
         )
       }
       return when (mediaType?.trim()?.lowercase()) {
         "movie" -> listOf(
           StreamingPortal.TOP_CINEMA,
+          StreamingPortal.ARAB_SEED,
           StreamingPortal.AKWAM,
           StreamingPortal.WATCH_SERIES
         )
         "tv", "series" -> listOf(
           StreamingPortal.TOP_CINEMA,
+          StreamingPortal.ARAB_SEED,
           StreamingPortal.AKWAM,
           StreamingPortal.WATCH_SERIES
         )
         else -> listOf(
           StreamingPortal.TOP_CINEMA,
+          StreamingPortal.ARAB_SEED,
           StreamingPortal.AKWAM,
           StreamingPortal.WATCH_SERIES
         )
@@ -6461,8 +6589,10 @@ class SearchAndSubtitlesService {
 
     fun buildSslTolerantHttpClient(): OkHttpClient {
       val builder = OkHttpClient.Builder()
-        .connectTimeout(12, TimeUnit.SECONDS)
-        .readTimeout(15, TimeUnit.SECONDS)
+        .connectionPool(okhttp3.ConnectionPool(8, 2, TimeUnit.MINUTES))
+        .connectTimeout(6, TimeUnit.SECONDS)
+        .readTimeout(8, TimeUnit.SECONDS)
+        .writeTimeout(6, TimeUnit.SECONDS)
         .followRedirects(true)
         .followSslRedirects(true)
         .connectionSpecs(

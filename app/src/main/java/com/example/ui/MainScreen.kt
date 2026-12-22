@@ -1194,6 +1194,9 @@ fun MainScreen(
   var rendererCrashCount by remember { mutableIntStateOf(0) }
   var detectedVideoUrl by remember { mutableStateOf<String?>(null) }
   var detectedVideoHeaders by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
+  var capturedEmbedSubtitles by remember { mutableStateOf<List<com.example.data.ExtractedSubtitleTrack>>(emptyList()) }
+  var turboCaptureStartMs by remember { mutableLongStateOf(0L) }
+  var activeTvWebViewClientRef by remember { mutableStateOf<TvWebViewClient?>(null) }
   var playNativeVideoUrl by remember { mutableStateOf<String?>(null) }
   var preferNativePlayer by remember { mutableStateOf(true) }
   var userManuallyDismissedNativePlayer by remember { mutableStateOf(false) }
@@ -2149,6 +2152,7 @@ fun MainScreen(
     playNativeVideoUrl = null
     detectedVideoUrl = null
     detectedVideoHeaders = emptyMap()
+    capturedEmbedSubtitles = emptyList()
     detectedVideoQualities = emptyList()
     activeWatchPageUrl = ""
     activeEmbedRefererUrl = ""
@@ -2782,9 +2786,25 @@ fun MainScreen(
       isWebPageMode = false
       webViewPageModeRef.set(false)
       showEmbedNoVideoBar = false
+      val blockedCount = activeTvWebViewClientRef?.getAndResetBlockedCount() ?: 0
+      val captureElapsedMs = if (turboCaptureStartMs > 0L) {
+        (android.os.SystemClock.elapsedRealtime() - turboCaptureStartMs).coerceAtLeast(0L)
+      } else 0L
+      val capturedHost = com.example.data.HostHeaderProfileCache.extractHost(resolvedUrl).ifBlank { "unknown" }
+      AppDiagnosticsLogger.log(
+        "TurboWebView",
+        "[TURBO_WEBVIEW_CAPTURED] host=$capturedHost blockedRequests=$blockedCount timeMs=$captureElapsedMs source=$sourceTag"
+      )
       AppDiagnosticsLogger.recordBreadcrumb(context, "STREAM_CAPTURED", "$sourceTag -> ExoPlayer")
+      val captureGen = episodeRecoveryGeneration
+      // Synchronously destroy WebView and yield 200ms BEFORE initializing ExoPlayer (1GB RAM critical)
       hardDestroyWebView("Direct stream captured via $sourceTag")
-      playNativeVideoUrl = resolvedUrl
+      scope.launch {
+        kotlinx.coroutines.delay(200L)
+        if (!isHomeActive && episodeRecoveryGeneration == captureGen && detectedVideoUrl == resolvedUrl) {
+          playNativeVideoUrl = resolvedUrl
+        }
+      }
     }
   }
 
@@ -2810,6 +2830,12 @@ fun MainScreen(
       wv.resumeTimers()
     } catch (_: Throwable) {}
 
+    val isTurboCapture = !isGeneralBrowser && !webViewPageModeRef.get()
+    if (isTurboCapture) {
+      turboCaptureStartMs = android.os.SystemClock.elapsedRealtime()
+      activeTvWebViewClientRef?.resetCaptureMetrics()
+    }
+    com.example.tv.TurboStrippedWebViewHelper.applyTurboCaptureSettings(wv, isTurboCapture)
     wv.settings.userAgentString = resolveWebViewUserAgent(cleanTargetUrl, displayMode, isGeneralBrowser)
 
     if (isGeneralBrowser) {
@@ -3874,6 +3900,7 @@ fun MainScreen(
     webViewStatusBannerMessage = null
     detectedVideoUrl = null
     detectedVideoHeaders = emptyMap()
+    capturedEmbedSubtitles = emptyList()
     detectedVideoQualities = emptyList()
     playNativeVideoUrl = null
     AppDiagnosticsLogger.extractedStreamUrl = ""
@@ -4605,6 +4632,9 @@ fun MainScreen(
         AppDiagnosticsLogger.activeServerName = activeServerName
         activeEmbedRefererUrl = streamReferer
         detectedVideoUrl = chosenDirectUrl
+        if (scraped.extractedSubtitles.isNotEmpty()) {
+          capturedEmbedSubtitles = scraped.extractedSubtitles
+        }
         detectedVideoHeaders = buildSourceBoundHeaders(
           refererUrl = streamReferer,
           userAgent = desktopChromeUa,
@@ -4720,6 +4750,9 @@ fun MainScreen(
                 }
               }
               detectedVideoUrl = chosenDirect
+              if (resolution.extractedSubtitles.isNotEmpty()) {
+                capturedEmbedSubtitles = resolution.extractedSubtitles
+              }
               detectedVideoHeaders = buildSourceBoundHeaders(
                 refererUrl = activeEmbedRefererUrl,
                 userAgent = desktopChromeUa,
@@ -5365,6 +5398,9 @@ fun MainScreen(
     isWebPageMode = true
     webViewPageModeRef.set(true)
     isWebPlayerControlsVisible = true
+    webViewRef?.let {
+      com.example.tv.TurboStrippedWebViewHelper.applyTurboCaptureSettings(it, isTurboCaptureMode = false)
+    }
     AppDiagnosticsLogger.log(
       "PageMode",
       "[PAGE_MODE] server=$srvLabel url=$currentUrl reason=$reason"
@@ -5452,6 +5488,9 @@ fun MainScreen(
           }
         }
         detectedVideoUrl = chosenUrl
+        if (resolution.extractedSubtitles.isNotEmpty()) {
+          capturedEmbedSubtitles = resolution.extractedSubtitles
+        }
         detectedVideoHeaders = buildSourceBoundHeaders(
           refererUrl = activeEmbedRefererUrl,
           userAgent = desktopChromeUa,
@@ -5729,6 +5768,13 @@ fun MainScreen(
 
                 userAgentString = resolveWebViewUserAgent(currentUrl, displayMode, isGeneralBrowserSession)
               }
+              com.example.tv.TurboStrippedWebViewHelper.applyTurboCaptureSettings(
+                this,
+                isTurboCaptureMode = !webViewGeneralBrowserRef.get() && !webViewPageModeRef.get()
+              )
+              if (!webViewGeneralBrowserRef.get() && !webViewPageModeRef.get()) {
+                turboCaptureStartMs = android.os.SystemClock.elapsedRealtime()
+              }
 
               addJavascriptInterface(
                 TvPlayerBridge(
@@ -5842,6 +5888,7 @@ fun MainScreen(
                 isAdBlockEnabled = { repository.isAdBlockEnabled() },
                 isStrictIframeSandboxEnabled = { repository.isStrictIframeSandboxEnabled() },
                 isGeneralBrowserMode = { webViewGeneralBrowserRef.get() },
+                isTurboCaptureMode = { !webViewGeneralBrowserRef.get() && !webViewPageModeRef.get() },
                 onPageFinishedCallback = { url ->
                   val isEmbed = StreamingPortal.isEmbedIframeUrl(url)
                   if (isGeneralBrowserSession) {
@@ -6004,6 +6051,13 @@ fun MainScreen(
                     )
                   }
                 },
+                onSubtitleDetectedCallback = { subTrack ->
+                  post {
+                    if (capturedEmbedSubtitles.none { it.url.equals(subTrack.url, ignoreCase = true) }) {
+                      capturedEmbedSubtitles = capturedEmbedSubtitles + subTrack
+                    }
+                  }
+                },
                 onServerLoadIssueCallback = { failedUrl, isHumanCheck, detail ->
                   post {
                     if (isHomeActive || isGeneralBrowserSession || playNativeVideoUrl != null) return@post
@@ -6053,6 +6107,7 @@ fun MainScreen(
                   }
                 }
               )
+              activeTvWebViewClientRef = baseTvWebClient
 
               webViewClient = object : android.webkit.WebViewClient() {
                 private fun isAdAssetOrHost(host: String, urlLower: String): Boolean {
@@ -6093,25 +6148,9 @@ fun MainScreen(
                     pathOnly.endsWith(".eot")
                   if (!isUiAsset) return false
                   if (webViewPageModeRef.get() || webViewGeneralBrowserRef.get()) return true
-                  val activeLower = webViewActiveUrlRef.get().lowercase()
-                  val combined = "$host $activeLower"
-                  return combined.contains("bingeapi") ||
-                    combined.contains("watchseries") ||
-                    combined.contains("vidfast") ||
-                    combined.contains("vidlink") ||
-                    combined.contains("flixer") ||
-                    combined.contains("2embed") ||
-                    combined.contains("multiembed") ||
-                    combined.contains("superembed") ||
-                    combined.contains("autoembed") ||
-                    combined.contains("videasy") ||
-                    combined.contains("vidsrc") ||
-                    combined.contains("vidrock") ||
-                    combined.contains("smashystream") ||
-                    combined.contains("mapple") ||
-                    combined.contains("cloudflare") ||
-                    combined.contains("challenges.cloudflare.com") ||
-                    combined.contains("gstatic")
+                  return host.contains("cloudflare") ||
+                    host.contains("challenges.cloudflare.com") ||
+                    host.contains("gstatic")
                 }
 
                 private fun isCloudflareNativeBypass(uri: Uri?): Boolean {
@@ -7422,10 +7461,21 @@ fun MainScreen(
                   !isNativeStreamFailed(detectedVideoUrl)
                 if (canUseNative) {
                   preferNativePlayer = true
+                  val targetNativeUrl = detectedVideoUrl
                   hardDestroyWebView("Gear toggle switched to player mode")
-                  playNativeVideoUrl = detectedVideoUrl
-                } else if (webPlayableVideoDetected) {
-                  applyWebViewVideoIsolationCss(webViewRef, webResizeNormalized)
+                  scope.launch {
+                    kotlinx.coroutines.delay(200L)
+                    if (!isHomeActive && targetNativeUrl != null) {
+                      playNativeVideoUrl = targetNativeUrl
+                    }
+                  }
+                } else {
+                  webViewRef?.let {
+                    com.example.tv.TurboStrippedWebViewHelper.applyTurboCaptureSettings(it, isTurboCaptureMode = !isGeneralBrowserSession)
+                  }
+                  if (webPlayableVideoDetected) {
+                    applyWebViewVideoIsolationCss(webViewRef, webResizeNormalized)
+                  }
                 }
               } else {
                 preferNativePlayer = false
@@ -7674,6 +7724,7 @@ fun MainScreen(
           title = standardizedMediaInfo.displayTitle,
           refererUrl = activeEmbedRefererUrl.ifBlank { currentUrl.ifBlank { activeWatchPageUrl } },
           capturedHeaders = detectedVideoHeaders,
+          extractedSubtitles = capturedEmbedSubtitles,
           userAgent = desktopChromeUa,
           selectedQuality = currentVideoQuality,
           selectedResizeMode = currentVideoResizeMode,

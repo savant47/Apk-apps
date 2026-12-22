@@ -40,7 +40,8 @@ data class DirectStreamResolution(
   val primaryStreamUrl: String = "",
   val refererUrl: String = "",
   val originUrl: String = "",
-  val detectedQualities: List<VideoQualityOption> = emptyList()
+  val detectedQualities: List<VideoQualityOption> = emptyList(),
+  val extractedSubtitles: List<com.example.data.ExtractedSubtitleTrack> = emptyList()
 )
 
 data class ScrapedWatchServer(
@@ -79,7 +80,8 @@ data class ScrapedSeriesStructure(
   val directStreamUrl: String = "",
   val directStreamReferer: String = "",
   val directStreamOrigin: String = "",
-  val detectedQualities: List<VideoQualityOption> = emptyList()
+  val detectedQualities: List<VideoQualityOption> = emptyList(),
+  val extractedSubtitles: List<com.example.data.ExtractedSubtitleTrack> = emptyList()
 )
 
 enum class SubtitleSourceFilter(val titleArabic: String, val id: String) {

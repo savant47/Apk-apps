@@ -3,6 +3,7 @@ package com.example.model
 import java.net.URLEncoder
 
 const val AKWAM_BASE_URL = "https://akwam.ss"
+const val ARABSEED_BASE_URL = "https://asd.homes"
 
 enum class StreamingPortal(
   val id: String,
@@ -21,6 +22,15 @@ enum class StreamingPortal(
     homeUrl = "https://topcineema.co/home1/?",
     searchBaseUrl = "https://topcineema.co/search/?query=",
     description = "أفلام، مسلسلات، عروض، وأنيمي بجودة عالية وسيرفرات سريعة"
+  ),
+  ARAB_SEED(
+    id = "arabseed",
+    displayNameArabic = "عرب سيد",
+    displayNameEnglish = "ArabSeed",
+    homeUrl = ARABSEED_BASE_URL,
+    searchBaseUrl = "$ARABSEED_BASE_URL/find/?find=",
+    description = "أفلام ومسلسلات عربية ومصرية وأجنبية بجودة عالية وسيرفرات سريعة",
+    isEnabled = true
   ),
   AKWAM(
     id = "akwam",
@@ -75,6 +85,10 @@ enum class StreamingPortal(
         val base = homeUrl.substringBefore("/home")
         "$base/search/?query=$encoded&type=all"
       }
+      ARAB_SEED -> {
+        val base = homeUrl.trimEnd('/').ifBlank { ARABSEED_BASE_URL }
+        "$base/find/?find=$encoded"
+      }
       AKWAM -> {
         val base = homeUrl.trimEnd('/').ifBlank { AKWAM_BASE_URL }
         "$base/search?q=$encoded"
@@ -102,6 +116,7 @@ enum class StreamingPortal(
     fun effectiveBaseUrl(portal: StreamingPortal): String {
       val fallback = when (portal) {
         TOP_CINEMA -> "https://topcineema.co"
+        ARAB_SEED -> ARABSEED_BASE_URL
         AKWAM -> AKWAM_BASE_URL
         WATCH_SERIES -> "https://watchseries.bar"
         LAROZA -> "https://llaroza.boats"
@@ -125,6 +140,7 @@ enum class StreamingPortal(
     fun fromIdOrNull(id: String): StreamingPortal? {
       return when (id.trim().lowercase()) {
         "topcinema", "top_cinema", "top-cinema" -> TOP_CINEMA
+        "arabseed", "arab_seed", "arab-seed", "asd" -> ARAB_SEED
         "watchseries", "fmovies", "flixer", "spacepowerfan" -> WATCH_SERIES
         "laroza" -> LAROZA
         "akwam", "akwam.ss", "ak.sv" -> AKWAM
@@ -160,6 +176,10 @@ enum class StreamingPortal(
         TOP_CINEMA -> {
           portal.homeUrl = if (hasCustomPath) normalized else "$origin/home1/?"
           portal.searchBaseUrl = cleanSearchOverride.ifBlank { "$origin/search/?query=" }
+        }
+        ARAB_SEED -> {
+          portal.homeUrl = if (hasCustomPath) normalized else origin
+          portal.searchBaseUrl = cleanSearchOverride.ifBlank { "$origin/find/?find=" }
         }
         AKWAM -> {
           portal.homeUrl = origin
@@ -199,6 +219,8 @@ enum class StreamingPortal(
       }
       return if (lower.contains("watchseries") || lower.contains("fmovie") || lower.contains("spacepowerfan") || lower.contains("flixer")) {
         WATCH_SERIES
+      } else if (lower.contains("arabseed") || urlHost.startsWith("asd.") || urlHost.contains(".asd.")) {
+        ARAB_SEED
       } else if (lower.contains("laroza") || lower.contains("llaroza") || lower.contains("roza")) {
         LAROZA
       } else if (lower.contains("akwam") || lower.contains("ak.sv")) {
@@ -283,6 +305,7 @@ enum class StreamingPortal(
       }
       return when (portal) {
         TOP_CINEMA -> host.contains("topcinema") || host.contains("topcineema")
+        ARAB_SEED -> host.contains("arabseed") || host.startsWith("asd.") || host.contains(".asd.")
         AKWAM -> host.contains("akwam") || host.contains("ak.sv")
         WATCH_SERIES -> host.contains("watchseries")
         LAROZA -> host.contains("laroza") || host.contains("llaroza") || host.contains("larooza")
