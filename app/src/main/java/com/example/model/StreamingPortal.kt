@@ -3,7 +3,7 @@ package com.example.model
 import java.net.URLEncoder
 
 const val AKWAM_BASE_URL = "https://akwam.ss"
-const val ARABSEED_BASE_URL = "https://asd.homes"
+const val ARABSEED_BASE_URL = "https://myseed.sbs"
 
 enum class StreamingPortal(
   val id: String,
@@ -28,7 +28,7 @@ enum class StreamingPortal(
     displayNameArabic = "عرب سيد",
     displayNameEnglish = "ArabSeed",
     homeUrl = ARABSEED_BASE_URL,
-    searchBaseUrl = "$ARABSEED_BASE_URL/find/?find=",
+    searchBaseUrl = "$ARABSEED_BASE_URL/find/?word=",
     description = "أفلام ومسلسلات عربية ومصرية وأجنبية بجودة عالية وسيرفرات سريعة",
     isEnabled = true
   ),
@@ -87,7 +87,7 @@ enum class StreamingPortal(
       }
       ARAB_SEED -> {
         val base = homeUrl.trimEnd('/').ifBlank { ARABSEED_BASE_URL }
-        "$base/find/?find=$encoded"
+        "$base/find/?word=$encoded"
       }
       AKWAM -> {
         val base = homeUrl.trimEnd('/').ifBlank { AKWAM_BASE_URL }
@@ -140,7 +140,7 @@ enum class StreamingPortal(
     fun fromIdOrNull(id: String): StreamingPortal? {
       return when (id.trim().lowercase()) {
         "topcinema", "top_cinema", "top-cinema" -> TOP_CINEMA
-        "arabseed", "arab_seed", "arab-seed", "asd" -> ARAB_SEED
+        "arabseed", "arab_seed", "arab-seed", "asd", "myseed" -> ARAB_SEED
         "watchseries", "fmovies", "flixer", "spacepowerfan" -> WATCH_SERIES
         "laroza" -> LAROZA
         "akwam", "akwam.ss", "ak.sv" -> AKWAM
@@ -178,8 +178,9 @@ enum class StreamingPortal(
           portal.searchBaseUrl = cleanSearchOverride.ifBlank { "$origin/search/?query=" }
         }
         ARAB_SEED -> {
-          portal.homeUrl = if (hasCustomPath) normalized else origin
-          portal.searchBaseUrl = cleanSearchOverride.ifBlank { "$origin/find/?find=" }
+          val effectiveOrigin = if (host.contains("asd.homes")) ARABSEED_BASE_URL else origin
+          portal.homeUrl = if (hasCustomPath && !host.contains("asd.homes")) normalized else effectiveOrigin
+          portal.searchBaseUrl = cleanSearchOverride.ifBlank { "$effectiveOrigin/find/?word=" }
         }
         AKWAM -> {
           portal.homeUrl = origin
@@ -219,7 +220,7 @@ enum class StreamingPortal(
       }
       return if (lower.contains("watchseries") || lower.contains("fmovie") || lower.contains("spacepowerfan") || lower.contains("flixer")) {
         WATCH_SERIES
-      } else if (lower.contains("arabseed") || urlHost.startsWith("asd.") || urlHost.contains(".asd.")) {
+      } else if (lower.contains("arabseed") || lower.contains("myseed") || urlHost.startsWith("asd.") || urlHost.contains(".asd.")) {
         ARAB_SEED
       } else if (lower.contains("laroza") || lower.contains("llaroza") || lower.contains("roza")) {
         LAROZA
@@ -305,7 +306,7 @@ enum class StreamingPortal(
       }
       return when (portal) {
         TOP_CINEMA -> host.contains("topcinema") || host.contains("topcineema")
-        ARAB_SEED -> host.contains("arabseed") || host.startsWith("asd.") || host.contains(".asd.")
+        ARAB_SEED -> host.contains("arabseed") || host.contains("myseed") || host.startsWith("asd.") || host.contains(".asd.")
         AKWAM -> host.contains("akwam") || host.contains("ak.sv")
         WATCH_SERIES -> host.contains("watchseries")
         LAROZA -> host.contains("laroza") || host.contains("llaroza") || host.contains("larooza")

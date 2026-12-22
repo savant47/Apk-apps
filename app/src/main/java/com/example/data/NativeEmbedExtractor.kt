@@ -35,8 +35,8 @@ object NativeEmbedExtractor {
   private val NATIVE_SUPPORTED_HOST_KEYWORDS = listOf(
     "okprimeone.", "okstream.", "vidtube.", "streamruby.", "savefiles.",
     "updown.", "mxcontent.", "firestream.", "vood78.", "cloudatacdn.",
-    "acek-cdn.", "cdnz.quest", "byseraguci.", "byse.", "reviewrate.",
-    "seeeed.", "vidhls.", "vidbm.", "uqload.", "streamwish.",
+    "acek-cdn.", "cdnz.quest", "byseraguci.", "byse.", "bysezejataos.", "vidara.",
+    "reviewrate.", "seeeed.", "myseed.", "vidhls.", "vidbm.", "uqload.", "streamwish.",
     "embedwish.", "filemoon.", "filelions.", "dood.", "d000d.",
     "ds2play.", "mixdrop.", "mp4upload.", "voe.", "vidmoly.",
     "vidshare.", "lulustream.", "luluvdo."

@@ -864,17 +864,23 @@ class SearchAndSubtitlesService {
           val baseAkwamQuery = stripEpisodeAndSeasonSuffix(cleanQuery).ifBlank { cleanQuery }.trim()
           val page1Items = searchAkwam(baseAkwamQuery, normalizedMediaType, preserveSeasonKeywords = false) { !isActive }
           if (effectiveSeason > 0 && !normalizedMediaType.equals("movie", ignoreCase = true)) {
-            val matchingCount = page1Items.count {
+            val hasExactSeasonMatch = page1Items.any {
               ArabicSeasonSearchHelper.computeSeasonEpisodeBoost(it.title, it.url, effectiveSeason, targetEpisode) > 0
             }
-            val targetedItems = if (matchingCount < 4) {
+            val targetedItems = if (!hasExactSeasonMatch) {
               val tq = ArabicSeasonSearchHelper.buildTargetedSeasonQueries(baseAkwamQuery, effectiveSeason).firstOrNull()
               if (!tq.isNullOrBlank()) {
                 try {
                   searchAkwam(tq, normalizedMediaType, preserveSeasonKeywords = true) { !isActive }
                 } catch (_: Exception) { emptyList() }
               } else emptyList()
-            } else emptyList()
+            } else {
+              AppDiagnosticsLogger.log(
+                "Akwam",
+                "[AKWAM_SEASON_SKIP] query='$baseAkwamQuery' S$effectiveSeason already present in Page-1 results"
+              )
+              emptyList()
+            }
             ArabicSeasonSearchHelper.mergeRankAndDedupe(
               primaryItems = page1Items,
               targetedItems = targetedItems,
@@ -6439,11 +6445,15 @@ class SearchAndSubtitlesService {
           )
           .replace(Regex("[()\\[\\]]"), " ")
 
-        // Prefer clean English/Latin show title when available (e.g., "Silo", "The Gentlemen", "Lost")
-        val latinMatch = Regex("[A-Za-z][A-Za-z0-9'&.:\\- ]{1,60}")
+        // Prefer clean English/Latin show title when available (e.g., "Silo", "7 dogs", "The Gentlemen")
+        val latinMatch = Regex("[A-Za-z0-9][A-Za-z0-9'&.:\\- ]{1,60}")
           .findAll(withoutTags)
           .map { it.value.trim(' ', '-', ':', '|', '•', '.') }
-          .firstOrNull { it.length >= 2 && !TvPreferencesRepository.isGenericPortalOrAppTitle(it) }
+          .firstOrNull {
+            it.length >= 2 &&
+              it.any { ch -> ch in 'A'..'Z' || ch in 'a'..'z' } &&
+              !TvPreferencesRepository.isGenericPortalOrAppTitle(it)
+          }
 
         if (!latinMatch.isNullOrBlank()) {
           return latinMatch.replace(Regex("\\s+"), " ").trim()

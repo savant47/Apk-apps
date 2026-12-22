@@ -1224,11 +1224,33 @@ fun MainScreen(
   var pendingWebResumeSeekMs by remember { mutableLongStateOf(0L) }
   val webViewPageModeRef = remember { AtomicBoolean(false) }
   val webViewGeneralBrowserRef = remember { AtomicBoolean(false) }
+  val webViewVisiblePlaybackRef = remember { AtomicBoolean(false) }
   val webViewActiveUrlRef = remember { AtomicReference("") }
   val webViewHasPlayableVideoRef = remember { AtomicBoolean(false) }
+  fun isVisiblePlaybackEmbedUrl(url: String): Boolean {
+    val l = url.trim().lowercase()
+    if (l.isBlank()) return false
+    return l.contains("bingeapi.") ||
+      l.contains("watchseries") ||
+      l.contains("vidfast.") ||
+      l.contains("vidlink.") ||
+      l.contains("flixer.") ||
+      l.contains("autoembed.") ||
+      l.contains("2embed.") ||
+      l.contains("multiembed.") ||
+      l.contains("superembed.") ||
+      l.contains("videasy.") ||
+      l.contains("vidsrc.") ||
+      l.contains("vidrock.") ||
+      l.contains("smashystream.") ||
+      l.contains("mapple.")
+  }
   SideEffect {
     webViewPageModeRef.set(isWebPageMode)
     webViewGeneralBrowserRef.set(isGeneralBrowserSession)
+    webViewVisiblePlaybackRef.set(
+      isWebPageMode || !preferNativePlayer || isVisiblePlaybackEmbedUrl(currentUrl) || webPlayableVideoDetected
+    )
     webViewActiveUrlRef.set(currentUrl)
     webViewHasPlayableVideoRef.set(webPlayableVideoDetected)
   }
@@ -1387,51 +1409,90 @@ fun MainScreen(
       }
       val resolvedSub = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
         try {
-          val results = searchService.searchAllSubtitles(
-            query = subQuery,
+          val effectiveQuery = if (!info.isSeries && info.year.isNotBlank()) {
+            "$subQuery ${info.year}"
+          } else {
+            subQuery
+          }
+          var results = searchService.searchAllSubtitles(
+            query = effectiveQuery,
             languageCode = "ar",
             sourceFilter = com.example.model.SubtitleSourceFilter.ALL,
-            explicitSeason = info.seasonNumber,
-            explicitEpisode = info.episodeNumber
+            explicitSeason = if (info.isSeries) info.seasonNumber else null,
+            explicitEpisode = if (info.isSeries) info.episodeNumber else null
           )
+          if (results.isEmpty() && effectiveQuery != subQuery) {
+            results = searchService.searchAllSubtitles(
+              query = subQuery,
+              languageCode = "ar",
+              sourceFilter = com.example.model.SubtitleSourceFilter.ALL,
+              explicitSeason = if (info.isSeries) info.seasonNumber else null,
+              explicitEpisode = if (info.isSeries) info.episodeNumber else null
+            )
+          }
           val normCleanTitle = info.cleanTitle.lowercase()
             .replace(Regex("[^a-z0-9\\u0621-\\u064A]+"), " ")
             .trim()
-          val titleTokens = normCleanTitle.split(Regex("\\s+")).filter { it.length >= 2 }
+          val titleTokens = normCleanTitle.split(Regex("\\s+")).filter { it.isNotBlank() }
           val seTagRegex = Regex("\\bS0*([0-9]{1,2})\\s*E0*([0-9]{1,3})\\b", RegexOption.IGNORE_CASE)
           val xTagRegex = Regex("\\b0*([0-9]{1,2})x0*([0-9]{1,3})\\b", RegexOption.IGNORE_CASE)
           val epOnlyRegex = Regex("\\bE0*([0-9]{1,3})\\b", RegexOption.IGNORE_CASE)
+          val movieSeriesMarkerRegex = Regex("\\b(?:season|episode)\\s*0*[0-9]{1,3}\\b", RegexOption.IGNORE_CASE)
 
-          val firstSub = results.firstOrNull { sub ->
+          val matchingCandidates = results.filter { sub ->
             val hasValidPayload = sub.downloadUrl.startsWith("http", ignoreCase = true) || sub.rawVttDataUri.isNotBlank()
-            if (!hasValidPayload) return@firstOrNull false
-            if (sub.source.contains("مدمج", ignoreCase = true)) return@firstOrNull true
+            if (!hasValidPayload) return@filter false
+            if (sub.source.contains("مدمج", ignoreCase = true)) return@filter true
 
             val normRelease = sub.releaseName.lowercase()
               .replace(Regex("[^a-z0-9\\u0621-\\u064A]+"), " ")
               .trim()
-            val matchesTitle = titleTokens.isNotEmpty() && titleTokens.all { token -> normRelease.contains(token) }
-            if (!matchesTitle) return@firstOrNull false
+            val matchesTitle = titleTokens.isNotEmpty() && titleTokens.all { token ->
+              if (token.length == 1 && token[0].isDigit()) {
+                Regex("(^|\\s)$token(\\s|$)").containsMatchIn(normRelease)
+              } else {
+                normRelease.contains(token)
+              }
+            }
+            if (!matchesTitle) return@filter false
+
+            val sePairs = (seTagRegex.findAll(sub.releaseName) + xTagRegex.findAll(sub.releaseName)).mapNotNull { m ->
+              val s = m.groupValues[1].toIntOrNull()
+              val e = m.groupValues[2].toIntOrNull()
+              if (s != null && e != null) s to e else null
+            }.toList()
+            val epOnlyMatches = epOnlyRegex.findAll(sub.releaseName).mapNotNull { it.groupValues[1].toIntOrNull() }.toList()
 
             if (info.isSeries && info.episodeNumber != null && info.episodeNumber > 0) {
               val targetS = (info.seasonNumber ?: 1).coerceAtLeast(1)
               val targetE = info.episodeNumber
-              val sePairs = (seTagRegex.findAll(sub.releaseName) + xTagRegex.findAll(sub.releaseName)).mapNotNull { m ->
-                val s = m.groupValues[1].toIntOrNull()
-                val e = m.groupValues[2].toIntOrNull()
-                if (s != null && e != null) s to e else null
-              }.toList()
-              val epOnlyMatches = epOnlyRegex.findAll(sub.releaseName).mapNotNull { it.groupValues[1].toIntOrNull() }.toList()
               when {
                 sePairs.isNotEmpty() -> sePairs.any { (s, e) -> s == targetS && e == targetE }
                 epOnlyMatches.isNotEmpty() -> epOnlyMatches.contains(targetE)
-                else -> true // No conflicting episode tag present
+                else -> true
               }
             } else {
-              true
+              // Movie guard: reject TV episode subtitles (e.g. S04E01, 1x02, Season 1, Episode 3)
+              sePairs.isEmpty() &&
+                epOnlyMatches.isEmpty() &&
+                !movieSeriesMarkerRegex.containsMatchIn(sub.releaseName)
             }
-          } ?: return@withContext null
-          searchService.resolveAndParseSubtitleItem(context, firstSub)
+          }.take(5)
+
+          var validParsed: SubtitleItem? = null
+          for (candidate in matchingCandidates) {
+            val parsed = searchService.resolveAndParseSubtitleItem(context, candidate)
+            if (parsed.parsedCues.isNotEmpty()) {
+              validParsed = parsed
+              break
+            } else {
+              AppDiagnosticsLogger.log(
+                "AutoSubWS",
+                "[AUTO_SUB_WS] skipped_zero_cues='${candidate.releaseName}'"
+              )
+            }
+          }
+          validParsed
         } catch (_: Throwable) {
           null
         }
@@ -1441,7 +1502,7 @@ fun MainScreen(
       val currentCheckEp = (standardizedMediaInfo.episodeNumber ?: seriesStructure.currentEpisodeNumber).coerceAtLeast(0)
       val currentCheckKey = "${activePortal.id}|$currentCheckUrl|S${currentCheckSeason}E$currentCheckEp"
       if (resolvedSub != null &&
-        (resolvedSub.parsedCues.isNotEmpty() || resolvedSub.localFileUri.isNotBlank()) &&
+        resolvedSub.parsedCues.isNotEmpty() &&
         currentCheckKey == episodeSubKey &&
         episodeSubKey != manualSubtitleEpisodeKey
       ) {
@@ -2830,7 +2891,12 @@ fun MainScreen(
       wv.resumeTimers()
     } catch (_: Throwable) {}
 
-    val isTurboCapture = !isGeneralBrowser && !webViewPageModeRef.get()
+    val isVisiblePlayback = webViewPageModeRef.get() ||
+      !preferNativePlayer ||
+      isVisiblePlaybackEmbedUrl(cleanTargetUrl) ||
+      webPlayableVideoDetected
+    webViewVisiblePlaybackRef.set(isVisiblePlayback)
+    val isTurboCapture = !isGeneralBrowser && !isVisiblePlayback
     if (isTurboCapture) {
       turboCaptureStartMs = android.os.SystemClock.elapsedRealtime()
       activeTvWebViewClientRef?.resetCaptureMetrics()
@@ -5768,11 +5834,15 @@ fun MainScreen(
 
                 userAgentString = resolveWebViewUserAgent(currentUrl, displayMode, isGeneralBrowserSession)
               }
+              val isInitialTurboCapture = !webViewGeneralBrowserRef.get() &&
+                !webViewPageModeRef.get() &&
+                !webViewVisiblePlaybackRef.get() &&
+                !isVisiblePlaybackEmbedUrl(currentUrl)
               com.example.tv.TurboStrippedWebViewHelper.applyTurboCaptureSettings(
                 this,
-                isTurboCaptureMode = !webViewGeneralBrowserRef.get() && !webViewPageModeRef.get()
+                isTurboCaptureMode = isInitialTurboCapture
               )
-              if (!webViewGeneralBrowserRef.get() && !webViewPageModeRef.get()) {
+              if (isInitialTurboCapture) {
                 turboCaptureStartMs = android.os.SystemClock.elapsedRealtime()
               }
 
@@ -5888,7 +5958,11 @@ fun MainScreen(
                 isAdBlockEnabled = { repository.isAdBlockEnabled() },
                 isStrictIframeSandboxEnabled = { repository.isStrictIframeSandboxEnabled() },
                 isGeneralBrowserMode = { webViewGeneralBrowserRef.get() },
-                isTurboCaptureMode = { !webViewGeneralBrowserRef.get() && !webViewPageModeRef.get() },
+                isTurboCaptureMode = {
+                  !webViewGeneralBrowserRef.get() &&
+                    !webViewPageModeRef.get() &&
+                    !webViewVisiblePlaybackRef.get()
+                },
                 onPageFinishedCallback = { url ->
                   val isEmbed = StreamingPortal.isEmbedIframeUrl(url)
                   if (isGeneralBrowserSession) {
@@ -6147,7 +6221,12 @@ fun MainScreen(
                     pathOnly.endsWith(".avif") ||
                     pathOnly.endsWith(".eot")
                   if (!isUiAsset) return false
-                  if (webViewPageModeRef.get() || webViewGeneralBrowserRef.get()) return true
+                  if (webViewPageModeRef.get() ||
+                    webViewGeneralBrowserRef.get() ||
+                    webViewVisiblePlaybackRef.get()
+                  ) {
+                    return true
+                  }
                   return host.contains("cloudflare") ||
                     host.contains("challenges.cloudflare.com") ||
                     host.contains("gstatic")
@@ -6777,11 +6856,12 @@ fun MainScreen(
           !isPageModeBarDismissed &&
           !isPageModeBarAutoHidden
         val showWebFloatingControls = isWebPlayerControlsVisible && !showWebGearSettingsSheet && !isWatchSidePanelOpen && !isOfflinePlaybackError
-        val renderedFloatingButtons = remember(isSeriesContentForNext, canShowNextEpisodeButton, showPageModeActionBar) {
+        val renderedFloatingButtons = remember(isSeriesContentForNext, canShowNextEpisodeButton, showPageModeActionBar, isTvPlaybackMode) {
           buildList {
             add("back")
             if (isSeriesContentForNext) add("episodes")
             if (canShowNextEpisodeButton) add("next_episode")
+            if (!isTvPlaybackMode) add("fullscreen")
             add("settings")
             if (showPageModeActionBar) {
               add("switch_server")
@@ -6909,7 +6989,21 @@ fun MainScreen(
                       )
                     }
 
-                    // 3. EXACT SAME Unified Settings Gear icon opening the Unified Settings menu
+                    // 3. Fullscreen / Rotate (Smartphones & Tablets ONLY — hidden on Android TV)
+                    if (!isTvPlaybackMode) {
+                      PlayerToolbarCapsuleButton(
+                        icon = if (isFullscreenVideo) Icons.Default.FullscreenExit else Icons.Default.Fullscreen,
+                        contentDescription = if (isFullscreenVideo) "إنهاء ملء الشاشة" else "ملء الشاشة",
+                        isActive = isFullscreenVideo,
+                        onClick = {
+                          webControlsAutoHideNonce += 1
+                          toggleVideoFullscreen(!isFullscreenVideo)
+                        },
+                        testTag = "btn_webview_top_fullscreen"
+                      )
+                    }
+
+                    // 4. EXACT SAME Unified Settings Gear icon opening the Unified Settings menu
                     PlayerToolbarCapsuleButton(
                       icon = AppIcons.Settings,
                       contentDescription = "إعدادات المشغل والسيرفرات",
