@@ -2805,8 +2805,8 @@ class SearchAndSubtitlesService {
     val watchServers = mutableListOf<ScrapedWatchServer>()
     val seenEmbedUrls = mutableSetOf<String>()
 
-    // Cloud-first details (seasons/episodes/servers) without heavy Jsoup HTML parsing on 1GB RAM boxes
-    if (CloudScraperClient.isEnabled &&
+    // Cloud details intentionally bypassed: keep fast cloud search, use local scraper for reliable direct streams
+    if (false if (CloudScraperClient.isEnabled &&if (CloudScraperClient.isEnabled && CloudScraperClient.isEnabled if (CloudScraperClient.isEnabled &&if (CloudScraperClient.isEnabled &&
       !StreamingPortal.isEmbedIframeUrl(normalizedWatchUrl) &&
       (portal == StreamingPortal.TOP_CINEMA || portal == StreamingPortal.AKWAM || portal == StreamingPortal.PORTAL_5)
     ) {
@@ -4180,9 +4180,8 @@ class SearchAndSubtitlesService {
       }
     }
 
-    // Cloud-first extraction: play direct streams (e.g. Akwam MP4 ranked 720p/480p for low_ram)
-    // straight in ExoPlayer with zero WebView; if format == "embed", pass resolved embed URL onward.
-    if (CloudScraperClient.isEnabled && resolvedEmbedUrl.startsWith("http", ignoreCase = true)) {
+    // Cloud extract intentionally bypassed: local scraper resolves direct streams without WebView stalls
+    if (false if (CloudScraperClient.isEnabled &&if (CloudScraperClient.isEnabled && CloudScraperClient.isEnabled if (CloudScraperClient.isEnabled &&if (CloudScraperClient.isEnabled && resolvedEmbedUrl.startsWith("http", ignoreCase = true)) {
       val inferredPortal = when {
         resolvedEmbedUrl.contains("akwam", ignoreCase = true) ||
           resolvedEmbedUrl.contains("ak.sv", ignoreCase = true) ||
