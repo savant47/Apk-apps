@@ -117,6 +117,9 @@ class TvPreferencesRepository(context: Context) {
   )
   val lightweightModeFlow: StateFlow<Boolean> = _lightweightModeFlow.asStateFlow()
 
+  private val _cloudWorkerEnabledFlow = MutableStateFlow(true)
+  val cloudWorkerEnabledFlow: StateFlow<Boolean> = _cloudWorkerEnabledFlow.asStateFlow()
+
   private val _showBrowserTabFlow = MutableStateFlow(true)
   val showBrowserTabFlow: StateFlow<Boolean> = _showBrowserTabFlow.asStateFlow()
 
@@ -192,6 +195,9 @@ class TvPreferencesRepository(context: Context) {
     _audioBoostPercentFlow.value = prefs.getInt(KEY_AUDIO_BOOST_PERCENT, 100).coerceIn(0, 400)
     val defaultLightweight = android.os.Build.VERSION.SDK_INT <= android.os.Build.VERSION_CODES.N_MR1
     _lightweightModeFlow.value = prefs.getBoolean(KEY_LIGHTWEIGHT_MODE, defaultLightweight)
+    val cloudWorkerEnabled = prefs.getBoolean(KEY_CLOUD_WORKER_ENABLED, true)
+    _cloudWorkerEnabledFlow.value = cloudWorkerEnabled
+    CloudScraperClient.isEnabled = cloudWorkerEnabled
     _showBrowserTabFlow.value = prefs.getBoolean(KEY_SHOW_BROWSER_TAB, true)
     _showTraktTabFlow.value = prefs.getBoolean(KEY_SHOW_TRAKT_TAB, true)
     _showMatchesTabFlow.value = prefs.getBoolean(KEY_SHOW_MATCHES_TAB, true)
@@ -1150,6 +1156,14 @@ class TvPreferencesRepository(context: Context) {
   fun setLightweightModeEnabled(enabled: Boolean) {
     _lightweightModeFlow.value = enabled
     prefs.edit().putBoolean(KEY_LIGHTWEIGHT_MODE, enabled).apply()
+  }
+
+  fun isCloudWorkerEnabled(): Boolean = _cloudWorkerEnabledFlow.value
+
+  fun setCloudWorkerEnabled(enabled: Boolean) {
+    _cloudWorkerEnabledFlow.value = enabled
+    CloudScraperClient.isEnabled = enabled
+    prefs.edit().putBoolean(KEY_CLOUD_WORKER_ENABLED, enabled).apply()
   }
 
   // Per-show remembered server & quality override (from Player "متقدم" section)
@@ -2701,6 +2715,7 @@ class TvPreferencesRepository(context: Context) {
     private const val KEY_CLEAR_SUBTITLE_ON_EPISODE_CHANGE = "clear_subtitle_on_episode_change_v1"
     private const val KEY_VIDEO_RESIZE_MODE = "video_resize_mode_v1"
     private const val KEY_LIGHTWEIGHT_MODE = "lightweight_mode_v1"
+    private const val KEY_CLOUD_WORKER_ENABLED = "cloud_worker_enabled"
     private const val KEY_SHOW_BROWSER_TAB = "show_browser_tab_v1"
     private const val KEY_SHOW_TRAKT_TAB = "show_trakt_tab_v1"
     private const val KEY_SHOW_MATCHES_TAB = "show_matches_tab_v1"

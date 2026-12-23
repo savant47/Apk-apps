@@ -108,6 +108,9 @@ class SearchAndSubtitlesService {
           if (body.isNotBlank()) {
             val json = JSONObject(body)
             val isOk = !json.has("ok") || json.optBoolean("ok", false)
+            json.optString("apiBase").trim().takeIf { it.isNotBlank() }?.let { apiBase ->
+              CloudScraperClient.updateApiBaseFromRemoteConfig(apiBase)
+            }
             val portalsObj = json.opt("portals") as? JSONObject
             if (isOk && portalsObj != null && portalsObj.length() > 0) {
               val version = json.optString("version", "").trim()
@@ -1050,15 +1053,47 @@ class SearchAndSubtitlesService {
     }
     val resultStore = java.util.concurrent.ConcurrentHashMap<StreamingPortal, List<SearchResultItem>>()
 
+    // Cloud-first search for Arabic portals (topcinema, akwam, arabseed) in parallel with WatchSeries;
+    // falls back seamlessly per portal to local scraper on timeout/failure/empty.
+    val cloudEligible = activePortals.filter {
+      it == StreamingPortal.TOP_CINEMA || it == StreamingPortal.AKWAM || it == StreamingPortal.PORTAL_5
+    }
+    val cloudResultsDef = if (CloudScraperClient.isEnabled && cloudEligible.isNotEmpty()) {
+      async(Dispatchers.IO) {
+        CloudScraperClient.search(
+          query = cleanQuery,
+          portals = listOf("topcinema", "akwam", "arabseed")
+        )
+      }
+    } else {
+      null
+    }
+
     val jobs = activePortals.map { portal ->
       launch(Dispatchers.IO) {
-        val rawItems = searchSinglePortal(
-          portal = portal,
-          query = cleanQuery,
-          mediaType = normalizedMediaType,
-          targetSeason = targetSeason,
-          targetEpisode = targetEpisode
-        )
+        val rawItems = if (portal in cloudEligible && cloudResultsDef != null) {
+          val cloudMap = cloudResultsDef.await()
+          val cloudItems = cloudMap?.get(portal).orEmpty()
+          if (cloudItems.isNotEmpty()) {
+            cloudItems
+          } else {
+            searchSinglePortal(
+              portal = portal,
+              query = cleanQuery,
+              mediaType = normalizedMediaType,
+              targetSeason = targetSeason,
+              targetEpisode = targetEpisode
+            )
+          }
+        } else {
+          searchSinglePortal(
+            portal = portal,
+            query = cleanQuery,
+            mediaType = normalizedMediaType,
+            targetSeason = targetSeason,
+            targetEpisode = targetEpisode
+          )
+        }
         val items = if (targetYear.isNotBlank()) {
           EgyptianCatalogCache.boostResultsByYear(rawItems, targetYear)
         } else {
@@ -2770,6 +2805,23 @@ class SearchAndSubtitlesService {
     val watchServers = mutableListOf<ScrapedWatchServer>()
     val seenEmbedUrls = mutableSetOf<String>()
 
+    // Cloud-first details (seasons/episodes/servers) without heavy Jsoup HTML parsing on 1GB RAM boxes
+    if (CloudScraperClient.isEnabled &&
+      !StreamingPortal.isEmbedIframeUrl(normalizedWatchUrl) &&
+      (portal == StreamingPortal.TOP_CINEMA || portal == StreamingPortal.AKWAM || portal == StreamingPortal.PORTAL_5)
+    ) {
+      val cloudDetails = CloudScraperClient.details(
+        portal = portal,
+        pageUrl = normalizedWatchUrl,
+        titleHint = cleanSeriesTitleHint,
+        selectedSeasonNumber = selectedSeasonNumber,
+        selectedEpisodeNumber = selectedEpisodeNumber
+      )
+      if (cloudDetails != null && (cloudDetails.watchServers.isNotEmpty() || cloudDetails.episodes.isNotEmpty() || cloudDetails.directStreamUrl.isNotBlank())) {
+        return@withContext cloudDetails
+      }
+    }
+
     // Akwam is a strictly direct-link ExoPlayer provider (plain OkHttp + Jsoup, NO WebView)
     if (portal == StreamingPortal.AKWAM || StreamingPortal.belongsToPortalDomain(normalizedWatchUrl, StreamingPortal.AKWAM)) {
       return@withContext scrapeAkwamSeriesAndWatch(
@@ -4125,6 +4177,32 @@ class SearchAndSubtitlesService {
         }
       } else {
         return@withContext DirectStreamResolution(primaryStreamUrl = "", refererUrl = "")
+      }
+    }
+
+    // Cloud-first extraction: play direct streams (e.g. Akwam MP4 ranked 720p/480p for low_ram)
+    // straight in ExoPlayer with zero WebView; if format == "embed", pass resolved embed URL onward.
+    if (CloudScraperClient.isEnabled && resolvedEmbedUrl.startsWith("http", ignoreCase = true)) {
+      val inferredPortal = when {
+        resolvedEmbedUrl.contains("akwam", ignoreCase = true) ||
+          resolvedEmbedUrl.contains("ak.sv", ignoreCase = true) ||
+          refererUrl.contains("akwam", ignoreCase = true) ||
+          StreamingPortal.belongsToPortalDomain(resolvedEmbedUrl, StreamingPortal.AKWAM) -> StreamingPortal.AKWAM
+        refererUrl.contains("watchseries", ignoreCase = true) ||
+          StreamingPortal.belongsToPortalDomain(refererUrl, StreamingPortal.WATCH_SERIES) -> StreamingPortal.WATCH_SERIES
+        refererUrl.contains("arabseed", ignoreCase = true) -> StreamingPortal.PORTAL_5
+        else -> StreamingPortal.TOP_CINEMA
+      }
+      val cloudExtract = CloudScraperClient.extract(
+        portal = inferredPortal,
+        targetUrl = resolvedEmbedUrl
+      )
+      if (cloudExtract != null) {
+        if (cloudExtract.isDirect && cloudExtract.primaryUrl.isNotBlank()) {
+          return@withContext cloudExtract.toDirectStreamResolution()
+        } else if (cloudExtract.format == "embed" && cloudExtract.embedUrl.isNotBlank()) {
+          resolvedEmbedUrl = cloudExtract.embedUrl
+        }
       }
     }
 

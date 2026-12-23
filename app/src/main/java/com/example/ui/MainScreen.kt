@@ -2787,6 +2787,22 @@ fun MainScreen(
       }
     }
 
+    val activeEmbedUrlLower = activeEmbedRefererUrl.ifBlank { currentUrl }.lowercase()
+    val isProtectedDirectEmbed = (
+      isCurrentUrlDirectEmbed && (
+        activePortal == StreamingPortal.WATCH_SERIES ||
+        com.example.tv.TurboStrippedWebViewHelper.isVisiblePlaybackEmbedUrl(activeEmbedUrlLower)
+      )
+    ) || com.example.tv.TurboStrippedWebViewHelper.isVisiblePlaybackEmbedUrl(activeEmbedUrlLower)
+
+    if (isProtectedDirectEmbed && !isGeneralBrowserSession) {
+      AppDiagnosticsLogger.log(
+        "TurboWebView",
+        "[DIRECT_EMBED_KEEP_WEBVIEW] skipped $sourceTag hijack to ExoPlayer for $activeEmbedUrlLower"
+      )
+      return
+    }
+
     if (!isGeneralBrowserSession && preferNativePlayer && !userManuallyDismissedNativePlayer) {
       val modeTag = if (webViewVisiblePlaybackRef.get()) "visible" else "hidden"
       val blockedCount = activeTvWebViewClientRef?.getAndResetBlockedCount() ?: 0
@@ -3258,6 +3274,65 @@ fun MainScreen(
       else -> reason
     }
 
+    // Bug #1 Safety Net: If a WebView-captured stream fails in ExoPlayer with HTTP 403 at pos < 5000ms
+    // on WatchSeries / direct embed server, fall back to visible Turbo Stripped WebView instead of
+    // failing over to another portal.
+    val embedFallbackCandidate = activeEmbedRefererUrl.ifBlank { currentServer?.embedUrl.orEmpty() }
+    val isEmbedOrWatchSeries = activePortal == StreamingPortal.WATCH_SERIES ||
+      isCurrentUrlDirectEmbed ||
+      com.example.tv.TurboStrippedWebViewHelper.isVisiblePlaybackEmbedUrl(embedFallbackCandidate)
+    if (httpStatusCode == 403 &&
+      capturedPosMs < 5_000L &&
+      isEmbedOrWatchSeries &&
+      activePortal != StreamingPortal.AKWAM &&
+      embedFallbackCandidate.startsWith("http", ignoreCase = true)
+    ) {
+      AppDiagnosticsLogger.log(
+        "ExoPlayerRecovery",
+        "[HTTP_403_EMBED_FALLBACK] portal=${activePortal.id} pos=${capturedPosMs}ms -> visible Turbo Stripped WebView ($embedFallbackCandidate)"
+      )
+      AppDiagnosticsLogger.recordBreadcrumb(context, "HTTP_403_WEBVIEW_FALLBACK", embedFallbackCandidate)
+      preferNativePlayer = false
+      isWebPageMode = false
+      webViewPageModeRef.set(false)
+      webViewVisiblePlaybackRef.set(true)
+      playNativeVideoUrl = null
+      detectedVideoUrl = null
+      webViewStatusBannerMessage = null
+      loadServerIntoWebView(
+        targetWebView = webViewRef,
+        targetServerUrl = embedFallbackCandidate,
+        isDirectEmbed = true,
+        portalRefererPageUrl = refererPage,
+        resetNativePlayer = true,
+        forceReload = true
+      )
+      return
+    }
+
+    fun extractHostFamilyKey(urlOrName: String): String? {
+      val s = urlOrName.trim().lowercase()
+      if (s.isBlank()) return null
+      return when {
+        s.contains("vidtube") || s.contains("videotube") || s.contains("cdn-video.xyz") -> "vidtube"
+        s.contains("vidfast") -> "vidfast"
+        s.contains("bingeapi") -> "bingeapi"
+        s.contains("okstream") -> "okstream"
+        s.contains("updown") -> "updown"
+        s.contains("dood") || s.contains("d000d") || s.contains("d0o0d") -> "doodstream"
+        s.contains("streamwish") || s.contains("swdyu") -> "streamwish"
+        s.contains("vidhide") || s.contains("dhtpre") -> "vidhide"
+        s.contains("voe.") || s.contains("voe ") || s == "voe" -> "voe"
+        s.contains("filemoon") -> "filemoon"
+        s.startsWith("http") -> {
+          val host = runCatching { java.net.URI(s).host?.lowercase().orEmpty() }.getOrDefault("")
+          val parts = host.split('.').filter { it.isNotBlank() }
+          if (parts.size >= 2) parts.takeLast(2).joinToString(".") else host.ifBlank { null }
+        }
+        else -> null
+      }
+    }
+
     fun isDirectPreferredServer(srv: ScrapedWatchServer): Boolean {
       val u = srv.embedUrl.lowercase()
       return u.startsWith("topcinema-ajax://") ||
@@ -3445,6 +3520,13 @@ fun MainScreen(
         reason = "$reason at pos=${capturedPosMs}ms"
       )
 
+      val failed502Families = mutableSetOf<String>()
+      if (httpStatusCode == 502 || httpStatusCode == 503 || httpStatusCode == 504) {
+        listOf(failedUrl, activeEmbedRefererUrl, currentServer?.embedUrl.orEmpty(), currentServerLabel)
+          .mapNotNull { extractHostFamilyKey(it) }
+          .forEach { failed502Families.add(it) }
+      }
+
       val normRefererPage = refererPage.trim().trimEnd('/').lowercase()
       val untriedServers = seriesStructure.watchServers.withIndex().filter { (idx, srv) ->
         val normUrl = srv.embedUrl.trim().lowercase()
@@ -3457,8 +3539,32 @@ fun MainScreen(
           !failedServerEmbedUrls.contains(normUrl) &&
           !(normUrl.isBlank() && normName.isNotBlank() && failedServerNames.contains(normName))
       }.map { it.value }
-      val orderedCandidates = untriedServers.filter { isDirectPreferredServer(it) } +
-        untriedServers.filterNot { isDirectPreferredServer(it) }
+
+      val distinctHostServers = if (failed502Families.isNotEmpty()) {
+        untriedServers.filter { srv ->
+          val urlFam = extractHostFamilyKey(srv.embedUrl)
+          val nameFam = extractHostFamilyKey(srv.name)
+          (urlFam == null || !failed502Families.contains(urlFam)) &&
+            (nameFam == null || !failed502Families.contains(nameFam))
+        }
+      } else {
+        untriedServers
+      }
+      val sameFamilyServers = if (failed502Families.isNotEmpty()) {
+        untriedServers.filterNot { it in distinctHostServers }
+      } else {
+        emptyList()
+      }
+      if (sameFamilyServers.isNotEmpty()) {
+        AppDiagnosticsLogger.log(
+          "ExoPlayerRecovery",
+          "[FAILOVER_DISTINCT_HOST] deprioritized ${sameFamilyServers.size} server(s) matching failed HTTP $httpStatusCode family=$failed502Families"
+        )
+      }
+      val orderedCandidates = distinctHostServers.filter { isDirectPreferredServer(it) } +
+        distinctHostServers.filterNot { isDirectPreferredServer(it) } +
+        sameFamilyServers.filter { isDirectPreferredServer(it) } +
+        sameFamilyServers.filterNot { isDirectPreferredServer(it) }
 
       if (orderedCandidates.isNotEmpty()) {
         SafeToast.show(context, "السيرفر الحالي متوقف، جارٍ التحويل لسيرفر بديل...")
@@ -6567,7 +6673,11 @@ fun MainScreen(
                           )
                         } catch (_: Throwable) {}
                       }
-                      if (curSec > 1.0 && hasPlayable && !isHomeActive && !isWebPageMode && playNativeVideoUrl == null && preferNativePlayer && !userManuallyDismissedNativePlayer) {
+                      val activeEmbedUrlLower = activeEmbedRefererUrl.ifBlank { currentUrl }.lowercase()
+                      val isProtectedEmbedForPostStart = webViewVisiblePlaybackRef.get() ||
+                        com.example.tv.TurboStrippedWebViewHelper.isVisiblePlaybackEmbedUrl(activeEmbedUrlLower) ||
+                        (isCurrentUrlDirectEmbed && activePortal == StreamingPortal.WATCH_SERIES)
+                      if (curSec > 1.0 && hasPlayable && !isHomeActive && !isWebPageMode && playNativeVideoUrl == null && preferNativePlayer && !userManuallyDismissedNativePlayer && !isProtectedEmbedForPostStart) {
                         val pick = capturedNativeStreamUrls.lastOrNull { it.contains(".m3u8", true) && !isNativeStreamFailed(it) }
                         if (pick != null) {
                           pendingWebResumeSeekMs = posMs

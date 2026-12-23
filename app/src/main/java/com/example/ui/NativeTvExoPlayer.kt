@@ -592,17 +592,23 @@ fun NativeTvExoPlayer(
 
   // Targeted LoadErrorHandlingPolicy (Media3 1.5.1, API 24+ safe):
   // - 403 / 404 / 410: immediate fast-fail (C.TIME_UNSET, 0 retries)
-  // - 502 / 503 / 504: at most 1 fast retry (1500ms), then C.TIME_UNSET on errorCount >= 2
+  // - 502 / 503 / 504 / 429: up to 4 retries with short backoff (800ms, 1500ms, 2500ms, 3500ms)
   // - SocketTimeoutException / transient Wi-Fi blips: preserve 2-3 retries
   val resilientLoadErrorPolicy = remember {
-    object : DefaultLoadErrorHandlingPolicy(3) {
+    object : DefaultLoadErrorHandlingPolicy(4) {
       override fun getRetryDelayMsFor(loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo): Long {
         val ex = loadErrorInfo.exception
         val httpEx = findThrowableCause<HttpDataSource.InvalidResponseCodeException>(ex)
         if (httpEx != null) {
           when (httpEx.responseCode) {
             403, 404, 410 -> return C.TIME_UNSET
-            502, 503, 504 -> return if (loadErrorInfo.errorCount <= 1) 1500L else C.TIME_UNSET
+            502, 503, 504, 429 -> return when (loadErrorInfo.errorCount) {
+              1 -> 800L
+              2 -> 1500L
+              3 -> 2500L
+              4 -> 3500L
+              else -> C.TIME_UNSET
+            }
           }
         }
         val isSocketTimeout = findThrowableCause<SocketTimeoutException>(ex) != null

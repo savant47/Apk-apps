@@ -92,6 +92,7 @@ fun UnifiedSettingsDialog(
   val blockedAdsCount by repository.blockedAdsCountFlow.collectAsState()
   val traktKeysVersion by repository.traktKeysVersionFlow.collectAsState()
   val isLightweightMode by repository.lightweightModeFlow.collectAsState()
+  val isCloudWorkerEnabled by repository.cloudWorkerEnabledFlow.collectAsState()
   val sportsSources by repository.sportsSourcesFlow.collectAsState()
   val showBrowserTab by repository.showBrowserTabFlow.collectAsState()
   val showTraktTab by repository.showTraktTabFlow.collectAsState()
@@ -379,8 +380,18 @@ fun UnifiedSettingsDialog(
                   onCheckedChange = { enabled ->
                     repository.setLightweightModeEnabled(enabled)
                   },
-                  showDivider = false,
                   testTag = "settings_row_lightweight_mode"
+                )
+                AppListRow(
+                  icon = AppIcons.Globe,
+                  title = "السكرابنج السحابي (Cloud Worker)",
+                  subtitle = "تسريع البحث وجلب الروابط المباشرة عبر السحابة مع بديل محلي تلقائي",
+                  checked = isCloudWorkerEnabled,
+                  onCheckedChange = { enabled ->
+                    repository.setCloudWorkerEnabled(enabled)
+                  },
+                  showDivider = false,
+                  testTag = "settings_row_cloud_worker"
                 )
               }
             }
