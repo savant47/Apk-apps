@@ -3008,7 +3008,9 @@ fun MainScreen(
 
     currentUrl = cleanTargetUrl
     activeEmbedRefererUrl = cleanTargetUrl
-    isCurrentUrlDirectEmbed = isDirectEmbed
+    val effectiveDirectEmbed = isDirectEmbed &&
+      com.example.data.ServerFailoverSelector.isProtectedDirectEmbed(activePortal.id, cleanTargetUrl)
+    isCurrentUrlDirectEmbed = effectiveDirectEmbed
     isWebPageMode = false
     webPlayableVideoDetected = false
     showEmbedNoVideoBar = false
@@ -4788,7 +4790,7 @@ fun MainScreen(
           ?: scraped.watchServers.firstOrNull { it.embedUrl == scraped.bestCleanPlayerUrl }
         val chosenServerUrl = bestServer?.embedUrl?.takeIf { it.isNotBlank() } ?: scraped.bestCleanPlayerUrl
         val chosenServerIdx = if (bestServer != null) scraped.watchServers.indexOf(bestServer) else -1
-        val isDirect = bestServer?.isDirectEmbed ?: (chosenServerUrl != resolvedPortalWatchUrl)
+        val isDirect = com.example.data.ServerFailoverSelector.isProtectedDirectEmbed(req.portal.id, chosenServerUrl)
         val resolvedName = bestServer?.name ?: "تلقائي"
         logServerScopeOnce(rememberedServer?.name.orEmpty())
         activeServerName = resolvedName
@@ -4820,9 +4822,18 @@ fun MainScreen(
               isDirectEmbed = isDirect
             )
           ) {
+            userManuallyDismissedNativePlayer = false
+            preferNativePlayer = true
+            val extractStartMs = android.os.SystemClock.elapsedRealtime()
+            val watchReferer = resolvedPortalWatchUrl.ifBlank { req.portal.homeUrl }
             val resolution = searchService.extractDirectStreamFromServer(
               embedUrl = chosenServerUrl,
-              refererUrl = resolvedPortalWatchUrl
+              refererUrl = watchReferer
+            )
+            val extractElapsedMs = (android.os.SystemClock.elapsedRealtime() - extractStartMs).coerceAtLeast(0L)
+            AppDiagnosticsLogger.log(
+              "InitExtract",
+              "[INIT_EXTRACT] server=$resolvedName url=$chosenServerUrl direct=${resolution.primaryStreamUrl.isNotBlank()} ms=$extractElapsedMs"
             )
             if (!isRequestStillCurrent()) return@launch
             if (resolution.primaryStreamUrl.isNotBlank() && preferNativePlayer) {
@@ -4880,7 +4891,7 @@ fun MainScreen(
                 loadServerIntoWebView(
                   targetWebView = webViewRef,
                   targetServerUrl = resolvedEmbedTarget,
-                  isDirectEmbed = true,
+                  isDirectEmbed = com.example.data.ServerFailoverSelector.isProtectedDirectEmbed(req.portal.id, resolvedEmbedTarget),
                   portalRefererPageUrl = resolvedPortalWatchUrl,
                   resetNativePlayer = true
                 )
@@ -5580,7 +5591,7 @@ fun MainScreen(
           loadServerIntoWebView(
             targetWebView = webViewRef,
             targetServerUrl = resolvedEmbedTarget,
-            isDirectEmbed = true,
+            isDirectEmbed = com.example.data.ServerFailoverSelector.isProtectedDirectEmbed(activePortal.id, resolvedEmbedTarget),
             portalRefererPageUrl = watchReferer,
             forceReload = true
           )

@@ -146,6 +146,39 @@ object ServerFailoverSelector {
     return VISIBLE_PLAYBACK_TOKENS.any { l.contains(it) }
   }
 
+  private val NON_PROTECTED_EMBED_HOSTS = listOf(
+    "vidtube",
+    "videotube",
+    "okstream",
+    "updown",
+    "dood",
+    "d000d",
+    "d0o0d",
+    "byse",
+    "streamwish",
+    "swdyu",
+    "vidhide",
+    "dhtpre",
+    "filemoon",
+    "voe."
+  )
+
+  /**
+   * Returns true ONLY for true protected visible-playback direct embed hosts
+   * (e.g. WatchSeries portal, bingeapi.st, vidfast.pro).
+   * TopCinema / Akwam / ArabSeed embed servers (down.vidtube.one, okstream, updown,
+   * doodstream, byse, etc.) MUST ALWAYS return false so WebView stream capture and
+   * EMBED_NO_VIDEO auto-failover remain active.
+   */
+  fun isProtectedDirectEmbed(portalId: String, activeEmbedUrl: String): Boolean {
+    val l = activeEmbedUrl.trim().lowercase(Locale.US)
+    if (l.isNotBlank() && NON_PROTECTED_EMBED_HOSTS.any { l.contains(it) }) {
+      return false
+    }
+    if (isVisiblePlaybackEmbedUrl(l)) return true
+    return portalId.trim().equals("watchseries", ignoreCase = true)
+  }
+
   /**
    * Determines whether WebView stream hijacking (WebView-PostStart / WebView-Interceptor)
    * must be disabled so playback stays safely inside Turbo Stripped WebView.
@@ -158,7 +191,7 @@ object ServerFailoverSelector {
   ): Boolean {
     if (isVisiblePlayback) return true
     if (isVisiblePlaybackEmbedUrl(activeEmbedUrl)) return true
-    return isDirectEmbed && portalId.trim().equals("watchseries", ignoreCase = true)
+    return isDirectEmbed && isProtectedDirectEmbed(portalId, activeEmbedUrl)
   }
 
   /**

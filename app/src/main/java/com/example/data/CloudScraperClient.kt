@@ -392,7 +392,9 @@ object CloudScraperClient {
         if (embedUrl.isBlank() && directUrl.isBlank()) continue
         val name = o.optString("name", "سيرفر ${i + 1}").trim()
         val qLabel = o.optString("qualityLabel", o.optString("quality", "Auto HD")).trim()
-        val isDirect = o.optBoolean("isDirectEmbed", o.optBoolean("isDirect", true))
+        val targetForDirectFlag = embedUrl.ifBlank { directUrl }
+        val rawIsDirect = o.optBoolean("isDirectEmbed", o.optBoolean("isDirect", false))
+        val isDirect = rawIsDirect && ServerFailoverSelector.isProtectedDirectEmbed(portal.id, targetForDirectFlag)
         watchServers.add(
           ScrapedWatchServer(
             id = o.optString("id", "cloud_srv_${i + 1}"),
