@@ -156,6 +156,7 @@ jobs:
               --tests "com.example.LoadErrorPolicyTest" \
               --tests "com.example.EmbedHijackGuardTest" \
               --tests "com.example.CloudScraperClientTest" \
+              --tests "com.example.SubtitleDecoderTest" \
               -PversionCode=${{ steps.version.outputs.code }} \
               -PversionName=${{ steps.version.outputs.name }} \
               --no-build-cache --no-configuration-cache \

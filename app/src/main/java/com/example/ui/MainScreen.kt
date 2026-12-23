@@ -1408,16 +1408,16 @@ fun MainScreen(
           val xTagRegex = Regex("\\b0*([0-9]{1,2})x0*([0-9]{1,3})\\b", RegexOption.IGNORE_CASE)
           val epOnlyRegex = Regex("\\bE0*([0-9]{1,3})\\b", RegexOption.IGNORE_CASE)
 
-          val firstSub = results.firstOrNull { sub ->
+          val candidates = results.filter { sub ->
             val hasValidPayload = sub.downloadUrl.startsWith("http", ignoreCase = true) || sub.rawVttDataUri.isNotBlank()
-            if (!hasValidPayload) return@firstOrNull false
-            if (sub.source.contains("مدمج", ignoreCase = true)) return@firstOrNull true
+            if (!hasValidPayload) return@filter false
+            if (sub.source.contains("مدمج", ignoreCase = true)) return@filter true
 
             val normRelease = sub.releaseName.lowercase()
               .replace(Regex("[^a-z0-9\\u0621-\\u064A]+"), " ")
               .trim()
             val matchesTitle = titleTokens.isNotEmpty() && titleTokens.all { token -> normRelease.contains(token) }
-            if (!matchesTitle) return@firstOrNull false
+            if (!matchesTitle) return@filter false
 
             if (info.isSeries && info.episodeNumber != null && info.episodeNumber > 0) {
               val targetS = (info.seasonNumber ?: 1).coerceAtLeast(1)
@@ -1436,8 +1436,16 @@ fun MainScreen(
             } else {
               true
             }
-          } ?: return@withContext null
-          searchService.resolveAndParseSubtitleItem(context, firstSub)
+          }
+          var validSub: com.example.model.SubtitleItem? = null
+          for (candidate in candidates.take(8)) {
+            val parsed = searchService.resolveAndParseSubtitleItem(context, candidate)
+            if (parsed.parsedCues.isNotEmpty()) {
+              validSub = parsed
+              break
+            }
+          }
+          validSub
         } catch (_: Throwable) {
           null
         }
@@ -1447,7 +1455,7 @@ fun MainScreen(
       val currentCheckEp = (standardizedMediaInfo.episodeNumber ?: seriesStructure.currentEpisodeNumber).coerceAtLeast(0)
       val currentCheckKey = "${activePortal.id}|$currentCheckUrl|S${currentCheckSeason}E$currentCheckEp"
       if (resolvedSub != null &&
-        (resolvedSub.parsedCues.isNotEmpty() || resolvedSub.localFileUri.isNotBlank()) &&
+        resolvedSub.parsedCues.isNotEmpty() &&
         currentCheckKey == episodeSubKey &&
         episodeSubKey != manualSubtitleEpisodeKey
       ) {
@@ -1456,7 +1464,7 @@ fun MainScreen(
           "AutoSubWS",
           "[AUTO_SUB_WS] loaded='${resolvedSub.releaseName}' cues=${resolvedSub.parsedCues.size} query='${info.subtitleQuery}'"
         )
-      } else if (resolvedSub == null || (resolvedSub.parsedCues.isEmpty() && resolvedSub.localFileUri.isBlank())) {
+      } else if (resolvedSub == null || resolvedSub.parsedCues.isEmpty()) {
         AppDiagnosticsLogger.log(
           "AutoSubWS",
           "[AUTO_SUB_WS] none query='${info.subtitleQuery}'"

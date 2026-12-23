@@ -45,6 +45,37 @@ class CloudScraperClientTest {
   }
 
   @Test
+  fun parseSearchResponse_parsesLiveWorkerResultsObjectShape() {
+    val json = """
+      {
+        "ok": true,
+        "query": "Signal",
+        "cached": false,
+        "results": {
+          "topcinema": [
+            {
+              "title": "مسلسل اشارة Signal الموسم الثاني الحلقة 7 مترجمة",
+              "url": "https://topcineema.guru/signal-s02e07/",
+              "poster": "https://topcineema.guru/poster.jpg",
+              "portal": "topcinema",
+              "type": "tv",
+              "year": "",
+              "rating": "8.4"
+            }
+          ]
+        }
+      }
+    """.trimIndent()
+    val parsed = CloudScraperClient.parseSearchResponse(json)
+    assertEquals(1, parsed[StreamingPortal.TOP_CINEMA]?.size)
+    val first = parsed[StreamingPortal.TOP_CINEMA]!!.first()
+    assertEquals("https://topcineema.guru/signal-s02e07/", first.url)
+    assertEquals("https://topcineema.guru/poster.jpg", first.posterUrl)
+    assertEquals("tv", first.type)
+    assertEquals("8.4", first.rating)
+  }
+
+  @Test
   fun parseDetailsResponse_parsesSeasonsEpisodesAndServers() {
     val json = """
       {

@@ -5676,6 +5676,8 @@ class SearchAndSubtitlesService {
     val startMs = System.currentTimeMillis()
     try {
       var rawSubText = ""
+      var downloadedByteCount = 0
+      var downloadedContentType = ""
 
       if (item.downloadUrl.startsWith("http")) {
         val reqBuilder = Request.Builder()
@@ -5688,23 +5690,24 @@ class SearchAndSubtitlesService {
 
         val downloadedText = withTimeoutOrNull(9_000L) {
           fastScraperClient.newCall(reqBuilder.build()).execute().use { resp ->
-            if (!resp.isSuccessful) return@use ""
-            val rawBytes = resp.body?.bytes() ?: ByteArray(0)
-            if (rawBytes.isEmpty()) return@use ""
-            when {
-              isZipCompressed(rawBytes) || item.downloadUrl.substringBefore('?').lowercase().endsWith(".zip") -> {
-                extractBestSubtitleFromZip(rawBytes, item.releaseName, item.languageCode)
-              }
-              isGzipCompressed(rawBytes) || item.downloadUrl.substringBefore('?').lowercase().endsWith(".gz") -> {
-                val decompressedBytes = try {
-                  GZIPInputStream(ByteArrayInputStream(rawBytes)).use { it.readBytes() }
-                } catch (_: Exception) {
-                  rawBytes
-                }
-                decodeSubtitleBytesWithArabicSupport(decompressedBytes)
-              }
-              else -> decodeSubtitleBytesWithArabicSupport(rawBytes)
+            downloadedContentType = resp.header("Content-Type").orEmpty()
+            if (!resp.isSuccessful) {
+              AppDiagnosticsLogger.log(
+                "Subtitles",
+                "[Subtitles] HTTP ${resp.code} for '${item.releaseName}' contentType=$downloadedContentType url=${item.downloadUrl}",
+                isError = true
+              )
+              return@use ""
             }
+            val rawBytes = resp.body?.bytes() ?: ByteArray(0)
+            downloadedByteCount = rawBytes.size
+            if (rawBytes.isEmpty()) return@use ""
+            SubtitleDecoder.decodeRawSubtitleBytes(
+              rawBytes = rawBytes,
+              downloadUrl = item.downloadUrl,
+              releaseHint = item.releaseName,
+              languageCode = item.languageCode
+            )
           }
         } ?: ""
         rawSubText = downloadedText
@@ -5712,13 +5715,32 @@ class SearchAndSubtitlesService {
 
       if (rawSubText.isBlank() && item.rawVttDataUri.startsWith("data:text/vtt;charset=utf-8;base64,")) {
         val b64 = item.rawVttDataUri.substringAfter("base64,")
-        rawSubText = String(Base64.decode(b64, Base64.DEFAULT), Charsets.UTF_8)
+        val bytes = Base64.decode(b64, Base64.DEFAULT)
+        downloadedByteCount = bytes.size
+        rawSubText = SubtitleDecoder.decodeBytesWithArabicSupport(bytes)
       }
 
-      val parsedCues = parseSubtitleCues(rawSubText)
-      val vttContent = convertRawToCleanWebVtt(rawSubText)
-      val dataUri = convertSrtToVttDataUri(vttContent)
+      if (SubtitleDecoder.isHtmlOrChallengePage(rawSubText)) {
+        AppDiagnosticsLogger.log(
+          "Subtitles",
+          SubtitleDecoder.buildRejectionDiagnostic(downloadedByteCount, downloadedContentType, rawSubText),
+          isError = true
+        )
+        return@withContext item.copy(rawVttDataUri = "", localFileUri = "", parsedCues = emptyList())
+      }
 
+      val vttContent = SubtitleDecoder.convertRawToCleanWebVtt(rawSubText)
+      val parsedCues = SubtitleDecoder.parseSubtitleCues(vttContent)
+      if (parsedCues.isEmpty()) {
+        AppDiagnosticsLogger.log(
+          "Subtitles",
+          SubtitleDecoder.buildRejectionDiagnostic(downloadedByteCount, downloadedContentType, rawSubText),
+          isError = true
+        )
+        return@withContext item.copy(rawVttDataUri = "", localFileUri = "", parsedCues = emptyList())
+      }
+
+      val dataUri = convertSrtToVttDataUri(vttContent)
       val cacheFile = File(context.cacheDir, "asser_sub_${kotlin.math.abs(item.id.hashCode())}.vtt")
       cacheFile.writeText(vttContent, Charsets.UTF_8)
       val localUri = Uri.fromFile(cacheFile).toString()
@@ -5740,183 +5762,16 @@ class SearchAndSubtitlesService {
         "Failed to download/parse subtitle ${item.downloadUrl}: ${e.message}",
         isError = true
       )
-      item
+      item.copy(rawVttDataUri = "", localFileUri = "", parsedCues = emptyList())
     }
   }
-
-  private fun isGzipCompressed(bytes: ByteArray): Boolean {
-    return bytes.size >= 2 && bytes[0] == 0x1f.toByte() && bytes[1] == 0x8b.toByte()
-  }
-
-  private fun isZipCompressed(bytes: ByteArray): Boolean {
-    return bytes.size >= 4 &&
-      bytes[0] == 'P'.code.toByte() &&
-      bytes[1] == 'K'.code.toByte()
-  }
-
-  private fun extractBestSubtitleFromZip(
-    zipBytes: ByteArray,
-    releaseHint: String,
-    languageCode: String
-  ): String {
-    var bestText = ""
-    var bestScore = Int.MIN_VALUE
-    val releaseTokens = releaseHint.lowercase()
-      .split(Regex("[^a-z0-9]+"))
-      .filter { it.length >= 2 }
-      .toSet()
-
-    try {
-      ZipInputStream(ByteArrayInputStream(zipBytes)).use { zis ->
-        var totalRead = 0L
-        var entry = zis.nextEntry
-        while (entry != null && totalRead < 5L * 1024L * 1024L) {
-          val entryName = entry.name.orEmpty().lowercase()
-          if (!entry.isDirectory &&
-            (entryName.endsWith(".srt") || entryName.endsWith(".vtt") || entryName.endsWith(".ass") || entryName.endsWith(".ssa"))
-          ) {
-            val contentBytes = zis.readBytes()
-            totalRead += contentBytes.size
-            val decoded = decodeSubtitleBytesWithArabicSupport(contentBytes)
-            if (decoded.contains("-->") || decoded.contains("Dialogue:", ignoreCase = true)) {
-              var score = (decoded.length / 200).coerceAtMost(500)
-              if (entryName.endsWith(".srt")) score += 200
-              if (entryName.endsWith(".vtt")) score += 180
-              if (languageCode == "ar" && (entryName.contains("ara") || entryName.contains("arabic"))) score += 150
-              for (tok in releaseTokens) {
-                if (entryName.contains(tok)) score += 60
-              }
-              if (score > bestScore) {
-                bestScore = score
-                bestText = decoded
-              }
-            }
-          }
-          zis.closeEntry()
-          entry = zis.nextEntry
-        }
-      }
-    } catch (_: Exception) {}
-    return bestText
-  }
-
-  private fun decodeSubtitleBytesWithArabicSupport(bytes: ByteArray): String {
-    // Strip UTF-8 BOM if present
-    val cleanBytes = if (bytes.size >= 3 &&
-        bytes[0] == 0xEF.toByte() &&
-        bytes[1] == 0xBB.toByte() &&
-        bytes[2] == 0xBF.toByte()
-    ) {
-      bytes.copyOfRange(3, bytes.size)
-    } else {
-      bytes
-    }
-
-    val utf8Text = String(cleanBytes, Charsets.UTF_8)
-    // If UTF-8 decoding produced replacement characters (), it's Windows-1256 (Arabic ANSI)
-    return if (utf8Text.contains('\uFFFD')) {
-      try {
-        String(cleanBytes, Charset.forName("windows-1256"))
-      } catch (_: Exception) {
-        utf8Text
-      }
-    } else {
-      utf8Text
-    }
-  }
-
-  private val cueBlockSplitRegex = Regex("\n\\s*\n")
-  private val cueTimeRegex = Regex(
-    "((?:\\d{1,2}:)?\\d{2}:\\d{2}[,.]\\d{3})\\s*-->\\s*((?:\\d{1,2}:)?\\d{2}:\\d{2}[,.]\\d{3})"
-  )
-  private val assStyleTagRegex = Regex("\\{\\\\[^}]*\\}")
-  private val htmlTagRegex = Regex("<[^>]*>")
 
   fun parseSubtitleCues(rawSubtitleText: String): List<ParsedSubtitleCue> {
-    if (rawSubtitleText.isBlank()) return emptyList()
-    val cues = ArrayList<ParsedSubtitleCue>(256)
-    val clean = rawSubtitleText
-      .replace("\uFEFF", "")
-      .replace("\r\n", "\n")
-      .replace("\r", "\n")
-      .trim()
-
-    val blocks = clean.split(cueBlockSplitRegex)
-
-    for (block in blocks) {
-      val lines = block.lines().map { it.trim() }.filter { it.isNotEmpty() }
-      if (lines.isEmpty()) continue
-      val timeLineIndex = lines.indexOfFirst { it.contains("-->") && cueTimeRegex.containsMatchIn(it) }
-      if (timeLineIndex == -1) continue
-
-      val match = cueTimeRegex.find(lines[timeLineIndex]) ?: continue
-      val startMs = parseTimestampToMs(match.groupValues[1])
-      val endMs = parseTimestampToMs(match.groupValues[2])
-      if (endMs <= startMs) continue
-
-      val textLines = lines.subList(timeLineIndex + 1, lines.size)
-        .map { line ->
-          line
-            .replace(assStyleTagRegex, "") // Strip ASS/SSA style tags like {\an8}
-            .replace(htmlTagRegex, "")     // Strip HTML tags like <i>, <font>
-            .trim()
-        }
-        .filter { it.isNotEmpty() }
-
-      if (textLines.isNotEmpty()) {
-        cues.add(
-          ParsedSubtitleCue(
-            startMs = startMs,
-            endMs = endMs,
-            text = cleanHtmlEntities(textLines.joinToString("\n"))
-          )
-        )
-      }
-    }
-    cues.sortBy { it.startMs }
-    return cues
-  }
-
-  private fun parseTimestampToMs(ts: String): Long {
-    return try {
-      val normalized = ts.trim().replace(',', '.')
-      val parts = normalized.split(":")
-      val hours: Long
-      val minutes: Long
-      val secMillis: String
-      if (parts.size == 3) {
-        hours = parts[0].toLongOrNull() ?: 0L
-        minutes = parts[1].toLongOrNull() ?: 0L
-        secMillis = parts[2]
-      } else {
-        hours = 0L
-        minutes = parts[0].toLongOrNull() ?: 0L
-        secMillis = parts.getOrElse(1) { "0.0" }
-      }
-      val secParts = secMillis.split(".")
-      val seconds = secParts[0].toLongOrNull() ?: 0L
-      val millis = secParts.getOrElse(1) { "0" }.padEnd(3, '0').take(3).toLongOrNull() ?: 0L
-      ((hours * 3600L) + (minutes * 60L) + seconds) * 1000L + millis
-    } catch (_: Exception) {
-      0L
-    }
+    return SubtitleDecoder.parseSubtitleCues(rawSubtitleText)
   }
 
   private fun convertRawToCleanWebVtt(rawSubtitleText: String): String {
-    val clean = rawSubtitleText
-      .replace("\uFEFF", "")
-      .replace("\r\n", "\n")
-      .replace("\r", "\n")
-      .trim()
-    return if (clean.startsWith("WEBVTT", ignoreCase = true)) {
-      clean
-    } else {
-      val convertedTimestamps = clean.replace(
-        Regex("([0-9]{1,2}:[0-9]{2}:[0-9]{2}),([0-9]{3})"),
-        "$1.$2"
-      )
-      "WEBVTT\n\n$convertedTimestamps"
-    }
+    return SubtitleDecoder.convertRawToCleanWebVtt(rawSubtitleText)
   }
 
   fun convertSrtToVttDataUri(rawSubtitleText: String): String {

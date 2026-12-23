@@ -329,7 +329,7 @@ object CloudScraperClient {
     }
 
     val root = JSONObject(trimmed)
-    val portalsObj = root.optJSONObject("portals")
+    val portalsObj = root.optJSONObject("portals") ?: root.optJSONObject("results")
     if (portalsObj != null) {
       val keys = portalsObj.keys()
       while (keys.hasNext()) {
