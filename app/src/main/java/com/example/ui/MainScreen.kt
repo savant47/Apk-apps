@@ -4826,10 +4826,20 @@ fun MainScreen(
             preferNativePlayer = true
             val extractStartMs = android.os.SystemClock.elapsedRealtime()
             val watchReferer = resolvedPortalWatchUrl.ifBlank { req.portal.homeUrl }
-            val resolution = searchService.extractDirectStreamFromServer(
+            val cleanOriginReferer = runCatching {
+              val u = java.net.URI(watchReferer)
+              if (!u.scheme.isNullOrBlank() && !u.host.isNullOrBlank()) "${u.scheme}://${u.host}/" else req.portal.homeUrl
+            }.getOrDefault(req.portal.homeUrl)
+            var resolution = searchService.extractDirectStreamFromServer(
               embedUrl = chosenServerUrl,
-              refererUrl = watchReferer
+              refererUrl = cleanOriginReferer
             )
+            if (resolution.primaryStreamUrl.isBlank()) {
+              resolution = searchService.extractDirectStreamFromServer(
+                embedUrl = chosenServerUrl,
+                refererUrl = chosenServerUrl
+              )
+            }
             val extractElapsedMs = (android.os.SystemClock.elapsedRealtime() - extractStartMs).coerceAtLeast(0L)
             AppDiagnosticsLogger.log(
               "InitExtract",
