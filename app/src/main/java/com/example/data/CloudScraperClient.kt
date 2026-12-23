@@ -496,9 +496,11 @@ object CloudScraperClient {
           }
         } else if (format == "embed" && firstEmbed.isBlank()) {
           firstEmbed = sUrl
+          chosenFormat = format
           readHeaders(s.optJSONObject("headers"))
         } else if (chosenStreamUrl.isBlank() && firstEmbed.isBlank()) {
           firstEmbed = sUrl
+          if (chosenFormat.isBlank()) chosenFormat = format
         }
       }
       chosenEmbedUrl = firstEmbed
