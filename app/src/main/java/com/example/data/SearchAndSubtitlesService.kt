@@ -2806,7 +2806,7 @@ class SearchAndSubtitlesService {
     val seenEmbedUrls = mutableSetOf<String>()
 
     // Cloud details intentionally bypassed: keep fast cloud search, use local scraper for reliable direct streams
-    if (false if (CloudScraperClient.isEnabled &&if (CloudScraperClient.isEnabled && CloudScraperClient.isEnabled if (CloudScraperClient.isEnabled &&if (CloudScraperClient.isEnabled &&
+    if (false && CloudScraperClient.isEnabled &&
       !StreamingPortal.isEmbedIframeUrl(normalizedWatchUrl) &&
       (portal == StreamingPortal.TOP_CINEMA || portal == StreamingPortal.AKWAM || portal == StreamingPortal.PORTAL_5)
     ) {
@@ -4181,7 +4181,7 @@ class SearchAndSubtitlesService {
     }
 
     // Cloud extract intentionally bypassed: local scraper resolves direct streams without WebView stalls
-    if (false if (CloudScraperClient.isEnabled &&if (CloudScraperClient.isEnabled && CloudScraperClient.isEnabled if (CloudScraperClient.isEnabled &&if (CloudScraperClient.isEnabled && resolvedEmbedUrl.startsWith("http", ignoreCase = true)) {
+    if (false && CloudScraperClient.isEnabled && resolvedEmbedUrl.startsWith("http", ignoreCase = true)) {
       val inferredPortal = when {
         resolvedEmbedUrl.contains("akwam", ignoreCase = true) ||
           resolvedEmbedUrl.contains("ak.sv", ignoreCase = true) ||
