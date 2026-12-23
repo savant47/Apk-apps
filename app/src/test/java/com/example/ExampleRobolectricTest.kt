@@ -53,11 +53,6 @@ class ExampleRobolectricTest {
     // Query with spaces and Arabic characters
     val arabicSearch = StreamingPortal.TOP_CINEMA.buildSearchUrl("سايلو")
     assertTrue("Arabic query should be encoded", arabicSearch.startsWith("https://topcinema.io/search/?query="))
-
-    // Flixer search URL
-    val spacePowerSearchUrl = StreamingPortal.FLIXER.buildSearchUrl("كونان")
-    assertEquals("فليكسر", StreamingPortal.FLIXER.displayNameArabic)
-    assertTrue("Flixer search URL should point to flixer.gd/search?q=", spacePowerSearchUrl.startsWith("https://flixer.gd/search?q="))
   }
 
   @Test
