@@ -6074,76 +6074,50 @@ class SearchAndSubtitlesService {
       return if (leaf.length >= 8) leaf else ("/" + segments.joinToString("/"))
     }
 
-    fun extractServerCircuitKey(embedUrl: String, serverName: String = ""): String {
-      val trimmed = embedUrl.trim()
-      if (trimmed.startsWith("http", ignoreCase = true)) {
-        try {
-          val host = java.net.URI(trimmed).host?.lowercase()?.removePrefix("www.").orEmpty()
-          if (host.isNotBlank()) return host
-        } catch (_: Exception) {}
-      }
-      return serverName.trim().lowercase().substringBefore('(').trim().ifBlank { trimmed.lowercase() }
-    }
+    private val circuitBreaker = ServerCircuitBreaker()
+
+    fun extractServerCircuitKey(embedUrl: String, serverName: String = ""): String =
+      circuitBreaker.extractKey(embedUrl, serverName)
 
     /**
-     * Records a server failure in the circuit breaker.
-     * If a server fails twice in a row, it is skipped for 10 minutes.
+     * Records a server failure in the resilient circuit breaker:
+     * - Transient errors (HTTP 502/503/504/429, timeouts, stalls): 4 failures -> 90s cooldown.
+     * - Permanent errors (HTTP 404/410/403): 2 failures -> 3min cooldown.
      * Returns true if the circuit breaker is now tripped (open) for this server.
      */
-    fun recordServerFailure(embedUrl: String, serverName: String = "", reason: String = ""): Boolean {
-      val key = extractServerCircuitKey(embedUrl, serverName)
-      if (key.isBlank()) return false
-      val now = System.currentTimeMillis()
-      var tripped = false
-      serverCircuitMap.compute(key) { _, existing ->
-        val baseCount = if (existing != null && existing.openUntilMs > 0L && now >= existing.openUntilMs) {
-          0
-        } else {
-          existing?.consecutiveFailures ?: 0
-        }
-        val nextCount = baseCount + 1
-        if (nextCount >= CIRCUIT_BREAKER_FAILURE_THRESHOLD) {
-          tripped = true
-          ServerCircuitState(
-            consecutiveFailures = nextCount,
-            openUntilMs = now + CIRCUIT_BREAKER_COOLDOWN_MS
-          )
-        } else {
-          ServerCircuitState(
-            consecutiveFailures = nextCount,
-            openUntilMs = existing?.openUntilMs ?: 0L
-          )
-        }
-      }
-      if (tripped) {
+    fun recordServerFailure(
+      embedUrl: String,
+      serverName: String = "",
+      reason: String = "",
+      httpStatusCode: Int = 0
+    ): Boolean {
+      val outcome = circuitBreaker.recordFailure(
+        embedUrl = embedUrl,
+        serverName = serverName,
+        reason = reason,
+        httpStatusCode = httpStatusCode
+      )
+      if (outcome.tripped) {
+        val cooldownSec = outcome.cooldownMs / 1000L
+        val kind = if (outcome.isTransient) "transient" else "permanent"
         AppDiagnosticsLogger.log(
           "CircuitBreaker",
-          "Server [$key] failed twice in a row ($reason) — skipping for 10 minutes",
+          "Server [${outcome.key}] tripped ($kind, count=${outcome.consecutiveFailures}, reason=$reason) — skipping for ${cooldownSec}s",
           isError = true
         )
       }
-      return tripped
+      return outcome.tripped
     }
 
     fun recordServerSuccess(embedUrl: String, serverName: String = "") {
-      val key = extractServerCircuitKey(embedUrl, serverName)
-      if (key.isBlank()) return
-      serverCircuitMap.remove(key)
+      circuitBreaker.recordSuccess(embedUrl, serverName)
     }
 
-    fun isServerCircuitOpen(embedUrl: String, serverName: String = ""): Boolean {
-      val key = extractServerCircuitKey(embedUrl, serverName)
-      if (key.isBlank()) return false
-      val state = serverCircuitMap[key] ?: return false
-      if (state.openUntilMs <= 0L) return false
-      val now = System.currentTimeMillis()
-      return if (now < state.openUntilMs) {
-        true
-      } else {
-        serverCircuitMap.remove(key)
-        false
-      }
-    }
+    fun isServerCircuitOpen(embedUrl: String, serverName: String = ""): Boolean =
+      circuitBreaker.isOpen(embedUrl, serverName)
+
+    fun ensurePlayableServerAvailable(servers: List<ScrapedWatchServer>): ScrapedWatchServer? =
+      circuitBreaker.ensurePlayableServerAvailable(servers)
 
     fun pickNextHealthyServer(
       servers: List<ScrapedWatchServer>,
@@ -6174,11 +6148,7 @@ class SearchAndSubtitlesService {
           }
         }
       }
-      return servers.firstOrNull {
-        it.embedUrl != currentEmbedUrl &&
-          it.embedUrl !in triedUrlsInSession &&
-          !it.embedUrl.startsWith("topcinema-ajax://")
-      }
+      return ensurePlayableServerAvailable(servers)
     }
 
     private val trustAllManager = object : X509TrustManager {

@@ -91,19 +91,28 @@ object CloudScraperClient {
     }
   }
 
+  internal fun resolveDeviceProfileFromMetrics(
+    sdkInt: Int,
+    isLowRamDevice: Boolean,
+    totalMemMB: Long
+  ): String {
+    if (sdkInt <= 25 || isLowRamDevice || (totalMemMB in 1..1536)) return "low_ram"
+    return "high"
+  }
+
   fun resolveDeviceProfile(context: Context? = AppRuntimeMemoryGuard.appContext): String {
     if (Build.VERSION.SDK_INT <= 25) return "low_ram"
     val am = context?.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
-    if (am?.isLowRamDevice == true) return "low_ram"
+    val isLowRam = am?.isLowRamDevice == true
+    var totalMemMB = 0L
     if (am != null) {
       try {
         val mi = ActivityManager.MemoryInfo()
         am.getMemoryInfo(mi)
-        val totalMemMB = mi.totalMem / (1024L * 1024L)
-        if (totalMemMB in 1..1536) return "low_ram"
+        totalMemMB = mi.totalMem / (1024L * 1024L)
       } catch (_: Throwable) {}
     }
-    return "high"
+    return resolveDeviceProfileFromMetrics(Build.VERSION.SDK_INT, isLowRam, totalMemMB)
   }
 
   fun portalToWorkerId(portal: StreamingPortal): String = when (portal) {
@@ -280,7 +289,7 @@ object CloudScraperClient {
     }
   }
 
-  private fun parseSearchResponse(rawJson: String): Map<StreamingPortal, List<SearchResultItem>> {
+  internal fun parseSearchResponse(rawJson: String): Map<StreamingPortal, List<SearchResultItem>> {
     val grouped = linkedMapOf<StreamingPortal, MutableList<SearchResultItem>>()
     fun addItem(obj: JSONObject, fallbackPortal: StreamingPortal? = null) {
       val url = obj.optString("url").ifBlank { obj.optString("link") }.trim()
@@ -341,7 +350,7 @@ object CloudScraperClient {
     return grouped
   }
 
-  private fun parseDetailsResponse(
+  internal fun parseDetailsResponse(
     body: String,
     portal: StreamingPortal,
     titleHint: String,
@@ -420,7 +429,7 @@ object CloudScraperClient {
     )
   }
 
-  private fun parseExtractResponse(body: String, deviceProfile: String): CloudExtractResult? {
+  internal fun parseExtractResponse(body: String, deviceProfile: String): CloudExtractResult? {
     val root = JSONObject(body)
     val data = root.optJSONObject("data") ?: root
     val streamsArr = data.optJSONArray("streams") ?: root.optJSONArray("streams")

@@ -600,16 +600,12 @@ fun NativeTvExoPlayer(
         val ex = loadErrorInfo.exception
         val httpEx = findThrowableCause<HttpDataSource.InvalidResponseCodeException>(ex)
         if (httpEx != null) {
-          when (httpEx.responseCode) {
-            403, 404, 410 -> return C.TIME_UNSET
-            502, 503, 504, 429 -> return when (loadErrorInfo.errorCount) {
-              1 -> 800L
-              2 -> 1500L
-              3 -> 2500L
-              4 -> 3500L
-              else -> C.TIME_UNSET
-            }
-          }
+          val policyDelay = com.example.data.ServerFailoverSelector.getRetryDelayMsForHttpStatus(
+            statusCode = httpEx.responseCode,
+            errorCount = loadErrorInfo.errorCount
+          )
+          if (policyDelay == -1L) return C.TIME_UNSET
+          if (policyDelay >= 0L) return policyDelay
         }
         val isSocketTimeout = findThrowableCause<SocketTimeoutException>(ex) != null
         val msg = (ex.message ?: ex.cause?.message ?: "").lowercase()
@@ -2158,6 +2154,8 @@ fun NativeTvExoPlayer(
               "ExoPlayerRecovery",
               "[ExoPlayerRecovery] attempt=$recoveryAttemptId reason=playback_advanced server=#$latestActiveServerIndex($latestActiveServerName) host=${extractHostForRecoveryLog(videoUrl)} pos=${curPos}ms delta=${advancedMs}ms"
             )
+            // Reset server CircuitBreaker failure count whenever playback advances smoothly
+            com.example.data.SearchAndSubtitlesService.recordServerSuccess(videoUrl, latestActiveServerName)
             if (recoveryAttemptId > 0L) {
               latestOnRecoveryPlaybackConfirmed?.invoke(recoveryAttemptId)
             }

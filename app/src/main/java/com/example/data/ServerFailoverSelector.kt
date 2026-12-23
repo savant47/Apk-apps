@@ -1,0 +1,163 @@
+package com.example.data
+
+import com.example.model.ScrapedWatchServer
+import java.net.URI
+import java.util.Locale
+
+/**
+ * Pure-Kotlin helper for distinct-host failover selection, transient HTTP retry backoff,
+ * and direct-embed WebView hijack protection. Kept free of Android framework dependencies
+ * so it is fast and directly testable via JVM unit tests.
+ */
+object ServerFailoverSelector {
+
+  private val TRANSIENT_HTTP_CODES = setOf(502, 503, 504, 429)
+  private val PERMANENT_HTTP_CODES = setOf(403, 404, 410)
+
+  private val VISIBLE_PLAYBACK_TOKENS = listOf(
+    "bingeapi.",
+    "watchseries",
+    "vidfast.",
+    "vidlink.",
+    "flixer.",
+    "autoembed.",
+    "2embed.",
+    "multiembed.",
+    "superembed.",
+    "videasy.",
+    "vidsrc.",
+    "vidrock.",
+    "smashystream.",
+    "mapple."
+  )
+
+  fun isTransientHttpCode(statusCode: Int): Boolean = statusCode in TRANSIENT_HTTP_CODES
+
+  fun isPermanentHttpCode(statusCode: Int): Boolean = statusCode in PERMANENT_HTTP_CODES
+
+  fun isTransientError(reason: String, httpStatusCode: Int = 0): Boolean {
+    if (isTransientHttpCode(httpStatusCode)) return true
+    val l = reason.trim().lowercase(Locale.US)
+    if (l.isBlank()) return false
+    return l.contains("502") ||
+      l.contains("503") ||
+      l.contains("504") ||
+      l.contains("429") ||
+      l.contains("timeout") ||
+      l.contains("sockettimeout") ||
+      l.contains("eof") ||
+      l.contains("reset") ||
+      l.contains("stall")
+  }
+
+  fun isPermanentError(reason: String, httpStatusCode: Int = 0): Boolean {
+    if (isPermanentHttpCode(httpStatusCode)) return true
+    val l = reason.trim().lowercase(Locale.US)
+    if (l.isBlank()) return false
+    return l.contains("404") || l.contains("410") || l.contains("403")
+  }
+
+  /**
+   * Returns retry backoff delay (ms) for transient HTTP errors (502, 503, 504, 429)
+   * allowing up to 4 retries: 800ms, 1500ms, 2500ms, 3500ms.
+   * Returns -1L when retries are exhausted (caller maps -1L to C.TIME_UNSET).
+   */
+  fun getRetryDelayMsForHttpStatus(statusCode: Int, errorCount: Int): Long {
+    if (isPermanentHttpCode(statusCode)) return -1L
+    if (isTransientHttpCode(statusCode)) {
+      return when (errorCount) {
+        1 -> 800L
+        2 -> 1500L
+        3 -> 2500L
+        4 -> 3500L
+        else -> -1L
+      }
+    }
+    return Long.MIN_VALUE // Signal: use default policy
+  }
+
+  /**
+   * Groups equivalent hostnames / mirror names into a shared family key so failover
+   * always jumps to a genuinely different host family first.
+   */
+  fun extractHostFamilyKey(urlOrName: String): String? {
+    val s = urlOrName.trim().lowercase(Locale.US)
+    if (s.isBlank()) return null
+    return when {
+      s.contains("vidtube") || s.contains("videotube") || s.contains("cdn-video.xyz") -> "vidtube"
+      s.contains("vidfast") -> "vidfast"
+      s.contains("bingeapi") -> "bingeapi"
+      s.contains("okstream") -> "okstream"
+      s.contains("updown") -> "updown"
+      s.contains("dood") || s.contains("d000d") || s.contains("d0o0d") -> "doodstream"
+      s.contains("streamwish") || s.contains("swdyu") -> "streamwish"
+      s.contains("vidhide") || s.contains("dhtpre") -> "vidhide"
+      s.contains("voe.") || s.contains("voe ") || s == "voe" -> "voe"
+      s.contains("filemoon") -> "filemoon"
+      s.contains("akwam") || s.contains("ak.sv") -> "akwam"
+      s.startsWith("http") -> {
+        val host = runCatching { URI(s).host?.lowercase(Locale.US)?.removePrefix("www.").orEmpty() }.getOrDefault("")
+        val parts = host.split('.').filter { it.isNotBlank() }
+        if (parts.size >= 2) parts.takeLast(2).joinToString(".") else host.ifBlank { null }
+      }
+      else -> null
+    }
+  }
+
+  /**
+   * Orders untried failover candidates so servers from distinct host families always come
+   * before duplicates/mirrors sharing any failed host family.
+   */
+  fun orderCandidatesForFailover(
+    candidates: List<ScrapedWatchServer>,
+    failedFamilies: Set<String>,
+    isDirectPreferred: (ScrapedWatchServer) -> Boolean = { it.isDirectEmbed }
+  ): Pair<List<ScrapedWatchServer>, List<ScrapedWatchServer>> {
+    if (candidates.isEmpty()) return emptyList<ScrapedWatchServer>() to emptyList()
+    val distinctHostServers = if (failedFamilies.isNotEmpty()) {
+      candidates.filter { srv ->
+        val urlFam = extractHostFamilyKey(srv.embedUrl)
+        val nameFam = extractHostFamilyKey(srv.name)
+        (urlFam == null || !failedFamilies.contains(urlFam)) &&
+          (nameFam == null || !failedFamilies.contains(nameFam))
+      }
+    } else {
+      candidates
+    }
+    val sameFamilyServers = if (failedFamilies.isNotEmpty()) {
+      candidates.filterNot { it in distinctHostServers }
+    } else {
+      emptyList()
+    }
+    val ordered = distinctHostServers.filter(isDirectPreferred) +
+      distinctHostServers.filterNot(isDirectPreferred) +
+      sameFamilyServers.filter(isDirectPreferred) +
+      sameFamilyServers.filterNot(isDirectPreferred)
+    return ordered to sameFamilyServers
+  }
+
+  /**
+   * Returns true if a URL is a known visible-playback direct embed provider
+   * (e.g., bingeapi.st, vidfast.pro, WatchSeries embeds).
+   */
+  fun isVisiblePlaybackEmbedUrl(url: String): Boolean {
+    val l = url.trim().lowercase(Locale.US)
+    if (l.isBlank()) return false
+    return VISIBLE_PLAYBACK_TOKENS.any { l.contains(it) }
+  }
+
+  /**
+   * Determines whether WebView stream hijacking (WebView-PostStart / WebView-Interceptor)
+   * must be disabled so playback stays safely inside Turbo Stripped WebView.
+   */
+  fun shouldBlockWebViewStreamHijack(
+    isDirectEmbed: Boolean,
+    portalId: String,
+    activeEmbedUrl: String,
+    isVisiblePlayback: Boolean = false
+  ): Boolean {
+    if (isVisiblePlayback) return true
+    if (isVisiblePlaybackEmbedUrl(activeEmbedUrl)) return true
+    return isDirectEmbed && portalId.trim().equals("watchseries", ignoreCase = true)
+  }
+}

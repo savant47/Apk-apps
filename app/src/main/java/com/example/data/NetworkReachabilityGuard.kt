@@ -60,11 +60,12 @@ object NetworkReachabilityGuard {
       }
     }
 
-    // 2. Fallback lightweight HTTP HEAD/GET probe against connectivitycheck.gstatic.com/generate_204
+    // 2. Fallback lightweight HTTP GET Range probe (never HEAD, which CDNs often reject with 405/403)
     try {
       val req = Request.Builder()
         .url("https://connectivitycheck.gstatic.com/generate_204")
-        .head()
+        .get()
+        .header("Range", "bytes=0-1024")
         .build()
       probeClient.newCall(req).execute().use { resp ->
         if (resp.code in 200..499) {

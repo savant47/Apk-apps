@@ -1,0 +1,44 @@
+package com.example
+
+import com.example.data.ServerFailoverSelector
+import com.example.model.ScrapedWatchServer
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class ServerFailoverTest {
+
+  @Test
+  fun hostFamilyGrouping_groupsVidTubeMirrorsTogether() {
+    assertEquals("vidtube", ServerFailoverSelector.extractHostFamilyKey("https://down.vidtube.one/embed-123.html"))
+    assertEquals("vidtube", ServerFailoverSelector.extractHostFamilyKey("https://vidtube.one/e/456"))
+    assertEquals("vidtube", ServerFailoverSelector.extractHostFamilyKey("https://serv-stream-cdn60.cdn-video.xyz/hls/master.m3u8"))
+    assertEquals("vidtube", ServerFailoverSelector.extractHostFamilyKey("VideoTube HD"))
+    assertEquals("vidtube", ServerFailoverSelector.extractHostFamilyKey("VidTube 1080p"))
+    assertEquals("okstream", ServerFailoverSelector.extractHostFamilyKey("https://okstream.cc/e/123"))
+    assertEquals("doodstream", ServerFailoverSelector.extractHostFamilyKey("https://d000d.com/e/abc"))
+  }
+
+  @Test
+  fun failoverOrder_skipsDuplicateVidTubeAndPicksDistinctHostFirst() {
+    val failedFamilies = setOfNotNull(
+      ServerFailoverSelector.extractHostFamilyKey("https://down.vidtube.one/embed-1.html")
+    )
+    val candidates = listOf(
+      ScrapedWatchServer("1", "VideoTube Mirror", "https://vidtube.one/embed-2.html", isDirectEmbed = true),
+      ScrapedWatchServer("2", "VidTube CDN", "https://serv-stream-cdn60.cdn-video.xyz/hls/1.m3u8", isDirectEmbed = true),
+      ScrapedWatchServer("3", "OkStream", "https://okstream.cc/e/99", isDirectEmbed = true),
+      ScrapedWatchServer("4", "UpDown", "https://updown.cam/e/88", isDirectEmbed = true)
+    )
+
+    val (ordered, deprioritized) = ServerFailoverSelector.orderCandidatesForFailover(
+      candidates = candidates,
+      failedFamilies = failedFamilies
+    )
+
+    assertEquals("Two VidTube duplicates must be deprioritized", 2, deprioritized.size)
+    assertEquals("OkStream", ordered[0].name)
+    assertEquals("UpDown", ordered[1].name)
+    assertTrue(ordered.takeLast(2).all { ServerFailoverSelector.extractHostFamilyKey(it.embedUrl) == "vidtube" })
+  }
+}

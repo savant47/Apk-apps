@@ -144,6 +144,18 @@ jobs:
           echo "Verified Signing Keystore Source: ${SIGNING_SOURCE}"
           echo "Verified Certificate SHA-256: ${SHA256_FP:-UNKNOWN}"
 
+      - name: Run Automated JVM Unit Tests
+        env:
+          APP_VERSION_CODE: ${{ steps.version.outputs.code }}
+          APP_VERSION_NAME: ${{ steps.version.outputs.name }}
+        run: >
+          gradle testDebugUnitTest
+          -PversionCode=${{ steps.version.outputs.code }}
+          -PversionName=${{ steps.version.outputs.name }}
+          --no-build-cache
+          -Dkotlin.daemon.jvm.options="-Xmx2g"
+          -Dorg.gradle.jvmargs="-Xmx4g"
+
       - name: Build Signed APK
         env:
           APP_VERSION_CODE: ${{ steps.version.outputs.code }}
