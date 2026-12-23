@@ -3,6 +3,8 @@ package com.example
 import com.example.data.ServerFailoverSelector
 import com.example.model.ScrapedWatchServer
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -40,5 +42,89 @@ class ServerFailoverTest {
     assertEquals("OkStream", ordered[0].name)
     assertEquals("UpDown", ordered[1].name)
     assertTrue(ordered.takeLast(2).all { ServerFailoverSelector.extractHostFamilyKey(it.embedUrl) == "vidtube" })
+  }
+
+  @Test
+  fun initialCloudDetailsServer_triggersDirectExtractionBeforeWebView() {
+    // Cloud /api/details returned direct=false with VideoTube as first server
+    assertTrue(
+      ServerFailoverSelector.shouldAttemptDirectExtractionOnInitialLoad(
+        serverUrl = "https://down.vidtube.one/embed-d3mb6x3ikijm.html",
+        portalId = "topcinema",
+        hasDirectStreamAlready = false,
+        preferredServerDiffersFromDirect = false,
+        isDirectEmbed = true
+      )
+    )
+    // Lazy topcinema-ajax:// must also trigger direct extraction
+    assertTrue(
+      ServerFailoverSelector.shouldAttemptDirectExtractionOnInitialLoad(
+        serverUrl = "topcinema-ajax://https://topcinema.cam|12345|1|vidtube",
+        portalId = "topcinema",
+        hasDirectStreamAlready = false,
+        preferredServerDiffersFromDirect = false,
+        isDirectEmbed = true
+      )
+    )
+    // Protected visible-playback embeds must skip direct extraction and stay in WebView
+    assertFalse(
+      ServerFailoverSelector.shouldAttemptDirectExtractionOnInitialLoad(
+        serverUrl = "https://bingeapi.st/embed/movie/550",
+        portalId = "watchseries",
+        hasDirectStreamAlready = false,
+        preferredServerDiffersFromDirect = false,
+        isDirectEmbed = true
+      )
+    )
+    // If direct stream is already resolved for the same server, skip redundant extraction
+    assertFalse(
+      ServerFailoverSelector.shouldAttemptDirectExtractionOnInitialLoad(
+        serverUrl = "https://down.vidtube.one/embed-d3mb6x3ikijm.html",
+        portalId = "topcinema",
+        hasDirectStreamAlready = true,
+        preferredServerDiffersFromDirect = false,
+        isDirectEmbed = true
+      )
+    )
+    // If preferred server differs from initial direct stream, re-extract for preferred server
+    assertTrue(
+      ServerFailoverSelector.shouldAttemptDirectExtractionOnInitialLoad(
+        serverUrl = "https://okstream.cc/e/99",
+        portalId = "topcinema",
+        hasDirectStreamAlready = true,
+        preferredServerDiffersFromDirect = true,
+        isDirectEmbed = true
+      )
+    )
+  }
+
+  @Test
+  fun embedNoVideoFailover_advancesToDistinctHostAndSkipsProtectedEmbeds() {
+    val servers = listOf(
+      ScrapedWatchServer("1", "VideoTube", "https://down.vidtube.one/embed-1.html", isDirectEmbed = true),
+      ScrapedWatchServer("2", "VideoTube HD", "https://vidtube.one/embed-2.html", isDirectEmbed = true),
+      ScrapedWatchServer("3", "OkStream", "https://okstream.cc/e/99", isDirectEmbed = true)
+    )
+    val next = ServerFailoverSelector.selectNextServerOnEmbedNoVideo(
+      currentServerUrl = "https://down.vidtube.one/embed-1.html",
+      currentServerName = "VideoTube",
+      isCurrentDirectEmbed = true,
+      portalId = "topcinema",
+      allServers = servers,
+      failedServerUrls = setOf("https://down.vidtube.one/embed-1.html"),
+      failedServerNames = setOf("videotube")
+    )
+    assertEquals("OkStream", next?.name)
+
+    val protectedNext = ServerFailoverSelector.selectNextServerOnEmbedNoVideo(
+      currentServerUrl = "https://bingeapi.st/embed/movie/550",
+      currentServerName = "BingeAPI",
+      isCurrentDirectEmbed = true,
+      portalId = "watchseries",
+      allServers = servers,
+      failedServerUrls = emptySet(),
+      failedServerNames = emptySet()
+    )
+    assertNull(protectedNext)
   }
 }

@@ -160,4 +160,84 @@ object ServerFailoverSelector {
     if (isVisiblePlaybackEmbedUrl(activeEmbedUrl)) return true
     return isDirectEmbed && portalId.trim().equals("watchseries", ignoreCase = true)
   }
+
+  /**
+   * Determines whether initial episode/movie load should run the unified direct-stream
+   * extraction pipeline (Cloud /api/extract -> local host extractors) before falling back
+   * to WebView. Mirrors manual SELECT_SERVER behavior for non-protected embed servers.
+   */
+  fun shouldAttemptDirectExtractionOnInitialLoad(
+    serverUrl: String,
+    portalId: String,
+    hasDirectStreamAlready: Boolean,
+    preferredServerDiffersFromDirect: Boolean,
+    isDirectEmbed: Boolean = false
+  ): Boolean {
+    val trimmed = serverUrl.trim()
+    if (trimmed.isBlank()) return false
+    if (hasDirectStreamAlready && !preferredServerDiffersFromDirect) return false
+    if (portalId.trim().equals("akwam", ignoreCase = true)) return false
+    if (trimmed.startsWith("topcinema-ajax://", ignoreCase = true)) return true
+    if (!trimmed.startsWith("http://", ignoreCase = true) && !trimmed.startsWith("https://", ignoreCase = true)) {
+      return false
+    }
+    if (shouldBlockWebViewStreamHijack(
+        isDirectEmbed = isDirectEmbed,
+        portalId = portalId,
+        activeEmbedUrl = trimmed
+      )
+    ) {
+      return false
+    }
+    return true
+  }
+
+  /**
+   * Selects the next distinct-host server to auto-failover to when WebView hits EMBED_NO_VIDEO.
+   * Returns null for protected directEmbed providers (e.g. WatchSeries/BingeAPI/VidFast) or
+   * when no untried servers remain, allowing fallback to interactive PAGE_MODE.
+   */
+  fun selectNextServerOnEmbedNoVideo(
+    currentServerUrl: String,
+    currentServerName: String,
+    isCurrentDirectEmbed: Boolean,
+    portalId: String,
+    allServers: List<ScrapedWatchServer>,
+    failedServerUrls: Set<String>,
+    failedServerNames: Set<String>,
+    isDirectPreferred: (ScrapedWatchServer) -> Boolean = { it.isDirectEmbed }
+  ): ScrapedWatchServer? {
+    if (allServers.isEmpty()) return null
+    if (portalId.trim().equals("akwam", ignoreCase = true)) return null
+    if (shouldBlockWebViewStreamHijack(
+        isDirectEmbed = isCurrentDirectEmbed,
+        portalId = portalId,
+        activeEmbedUrl = currentServerUrl
+      )
+    ) {
+      return null
+    }
+    val normCurrentUrl = currentServerUrl.trim().lowercase(Locale.US)
+    val normCurrentName = currentServerName.trim().lowercase(Locale.US)
+    val failedFamilies = mutableSetOf<String>()
+    extractHostFamilyKey(currentServerUrl)?.let { failedFamilies.add(it) }
+    extractHostFamilyKey(currentServerName)?.let { failedFamilies.add(it) }
+
+    val untried = allServers.filter { srv ->
+      val normUrl = srv.embedUrl.trim().lowercase(Locale.US)
+      val normName = srv.name.trim().lowercase(Locale.US)
+      normUrl.isNotBlank() &&
+        normUrl != normCurrentUrl &&
+        !failedServerUrls.contains(normUrl) &&
+        !(normUrl.isBlank() && normName.isNotBlank() && failedServerNames.contains(normName)) &&
+        !(normCurrentUrl.isBlank() && normCurrentName.isNotBlank() && normName == normCurrentName)
+    }
+    if (untried.isEmpty()) return null
+    val (ordered, _) = orderCandidatesForFailover(
+      candidates = untried,
+      failedFamilies = failedFamilies,
+      isDirectPreferred = isDirectPreferred
+    )
+    return ordered.firstOrNull()
+  }
 }

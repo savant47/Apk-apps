@@ -4804,11 +4804,19 @@ fun MainScreen(
               .takeIf { it.isNotBlank() }
               ?.let { blockedWatchPageDefaultMediaKeys.add(it) }
           }
-          if (chosenServerUrl.startsWith("topcinema-ajax://")) {
+          if (com.example.data.ServerFailoverSelector.shouldAttemptDirectExtractionOnInitialLoad(
+              serverUrl = chosenServerUrl,
+              portalId = req.portal.id,
+              hasDirectStreamAlready = scraped.directStreamUrl.isNotBlank(),
+              preferredServerDiffersFromDirect = preferredServerDiffersFromDirect,
+              isDirectEmbed = isDirect
+            )
+          ) {
             val resolution = searchService.extractDirectStreamFromServer(
               embedUrl = chosenServerUrl,
               refererUrl = resolvedPortalWatchUrl
             )
+            if (!isRequestStillCurrent()) return@launch
             if (resolution.primaryStreamUrl.isNotBlank() && preferNativePlayer) {
               var chosenDirect = selectPreferredDirectStreamUrl(resolution.primaryStreamUrl, resolution.detectedQualities, req.portal)
               activeEmbedRefererUrl = resolution.refererUrl.ifBlank { chosenServerUrl }
@@ -4820,6 +4828,7 @@ fun MainScreen(
                   userAgentOverride = desktopChromeUa,
                   blockedMediaKeys = failedMediaKeys.toSet()
                 )
+                if (!isRequestStillCurrent()) return@launch
                 if (upgradedMaster.isNotBlank() && upgradedMaster != chosenDirect && !isNativeStreamFailed(upgradedMaster)) {
                   chosenDirect = upgradedMaster
                   val masterQuals = searchService.parseHlsQualitiesFromManifest(upgradedMaster, activeEmbedRefererUrl, desktopChromeUa)
@@ -4850,13 +4859,13 @@ fun MainScreen(
                   initialSelectedQualityId = savedShowQualityId ?: currentVideoQuality
                 )
               } else {
-                hardDestroyWebView("Saved TopCinema server resolved direct stream")
+                hardDestroyWebView("Initial server resolved direct stream")
                 playNativeVideoUrl = chosenDirect
               }
             } else {
               val resolvedEmbedTarget = resolution.refererUrl.takeIf {
                 it.startsWith("http", ignoreCase = true) && it.trimEnd('/') != resolvedPortalWatchUrl.trimEnd('/')
-              }
+              } ?: chosenServerUrl.takeIf { it.startsWith("http", ignoreCase = true) }
               if (resolvedEmbedTarget != null) {
                 pendingTopCinemaServerClick = null
                 webViewStatusBannerMessage = null
@@ -5458,32 +5467,6 @@ fun MainScreen(
     } catch (_: Throwable) {}
   }
 
-  fun enterWebPageMode(reason: String, noVideoDetected: Boolean) {
-    val srvLabel = activeServerName.ifBlank { activePortal.displayNameArabic }
-    if (noVideoDetected) {
-      AppDiagnosticsLogger.log(
-        "EmbedFallback",
-        "[EMBED_NO_VIDEO] server=$srvLabel url=$currentUrl reason=$reason",
-        isError = true
-      )
-      AppDiagnosticsLogger.recordBreadcrumb(context, "EMBED_NO_VIDEO", "$srvLabel: $reason")
-      showEmbedNoVideoBar = true
-    }
-    isWebPageMode = true
-    webViewPageModeRef.set(true)
-    webViewVisiblePlaybackRef.set(true)
-    webViewRef?.let {
-      com.example.tv.TurboStrippedWebViewHelper.applyModeSettings(it, isHiddenCaptureMode = false)
-    }
-    isWebPlayerControlsVisible = true
-    AppDiagnosticsLogger.log(
-      "PageMode",
-      "[PAGE_MODE] server=$srvLabel url=$currentUrl reason=$reason"
-    )
-    AppDiagnosticsLogger.recordBreadcrumb(context, "PAGE_MODE", "$srvLabel: $reason")
-    applyWebViewPageModeCss(webViewRef)
-  }
-
   fun switchWatchServerFromPlayer(server: ScrapedWatchServer) {
     val prevStreamUrl = playNativeVideoUrl ?: detectedVideoUrl.orEmpty()
     val prevSrvName = activeServerName
@@ -5607,6 +5590,63 @@ fun MainScreen(
       }
     }
     SafeToast.show(context, "جاري تشغيل: ${server.name}")
+  }
+
+  fun enterWebPageMode(reason: String, noVideoDetected: Boolean) {
+    val srvLabel = activeServerName.ifBlank { activePortal.displayNameArabic }
+    if (noVideoDetected) {
+      AppDiagnosticsLogger.log(
+        "EmbedFallback",
+        "[EMBED_NO_VIDEO] server=$srvLabel url=$currentUrl reason=$reason",
+        isError = true
+      )
+      AppDiagnosticsLogger.recordBreadcrumb(context, "EMBED_NO_VIDEO", "$srvLabel: $reason")
+      if (!isHomeActive && !isGeneralBrowserSession && playNativeVideoUrl == null) {
+        val normCurrentUrl = currentUrl.trim().lowercase()
+        val normCurrentName = activeServerName.trim().lowercase()
+        if (normCurrentUrl.isNotBlank()) failedServerEmbedUrls.add(normCurrentUrl)
+        activeEmbedRefererUrl.trim().lowercase().takeIf { it.isNotBlank() }?.let { failedServerEmbedUrls.add(it) }
+        if (normCurrentName.isNotBlank()) failedServerNames.add(normCurrentName)
+        SearchAndSubtitlesService.recordServerFailure(
+          embedUrl = currentUrl.ifBlank { activeEmbedRefererUrl },
+          serverName = srvLabel,
+          reason = "EMBED_NO_VIDEO: $reason"
+        )
+        val nextServer = com.example.data.ServerFailoverSelector.selectNextServerOnEmbedNoVideo(
+          currentServerUrl = currentUrl,
+          currentServerName = srvLabel,
+          isCurrentDirectEmbed = isCurrentUrlDirectEmbed,
+          portalId = activePortal.id,
+          allServers = seriesStructure.watchServers,
+          failedServerUrls = failedServerEmbedUrls,
+          failedServerNames = failedServerNames
+        )
+        if (nextServer != null) {
+          AppDiagnosticsLogger.log(
+            "EmbedFallback",
+            "[EMBED_NO_VIDEO_FAILOVER] from=$srvLabel to=${nextServer.name} url=${nextServer.embedUrl} reason=$reason"
+          )
+          AppDiagnosticsLogger.recordBreadcrumb(context, "EMBED_NO_VIDEO_FAILOVER", "$srvLabel -> ${nextServer.name}")
+          showEmbedNoVideoBar = false
+          switchWatchServerFromPlayer(nextServer)
+          return
+        }
+      }
+      showEmbedNoVideoBar = true
+    }
+    isWebPageMode = true
+    webViewPageModeRef.set(true)
+    webViewVisiblePlaybackRef.set(true)
+    webViewRef?.let {
+      com.example.tv.TurboStrippedWebViewHelper.applyModeSettings(it, isHiddenCaptureMode = false)
+    }
+    isWebPlayerControlsVisible = true
+    AppDiagnosticsLogger.log(
+      "PageMode",
+      "[PAGE_MODE] server=$srvLabel url=$currentUrl reason=$reason"
+    )
+    AppDiagnosticsLogger.recordBreadcrumb(context, "PAGE_MODE", "$srvLabel: $reason")
+    applyWebViewPageModeCss(webViewRef)
   }
 
   fun switchPortalFromPlayer(portal: StreamingPortal) {
