@@ -3089,7 +3089,7 @@ class TvPreferencesRepository(context: Context) {
           } else 0L
           result.add(
             HistoryEntry(
-              id = "trakt_pb_${tItem.playbackId}_${traktBaseKey.hashCode()}",
+              id = "trakt_pb_${tItem.playbackId}_${traktBaseKey.hashCode()}_${result.size}",
               title = tItem.title,
               url = virtualUrl,
               portal = defaultPortal,
