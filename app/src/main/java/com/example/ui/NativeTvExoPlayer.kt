@@ -150,7 +150,9 @@ import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.hls.DefaultHlsExtractorFactory
 import androidx.media3.exoplayer.hls.HlsMediaSource
+import androidx.media3.extractor.ts.DefaultTsPayloadReaderFactory
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
@@ -485,6 +487,7 @@ fun NativeTvExoPlayer(
   var stallWatchdogJob by remember { mutableStateOf<Job?>(null) }
   val sampleQueueRetriedHosts = remember(recoveryEpisodeKey) { mutableSetOf<String>() }
   var forceUnconstrainedSampleQueueRetry by remember(videoUrl, recoveryAttemptId) { mutableStateOf(false) }
+  var useChunklessHlsPreparation by remember(videoUrl, recoveryEpisodeKey) { mutableStateOf(true) }
   var wasPlayingBeforeExternalPause by remember { mutableStateOf(false) }
   val latestExternalPause by rememberUpdatedState(externalPause)
 
@@ -554,6 +557,7 @@ fun NativeTvExoPlayer(
   }
   var pendingResumeSeekMs by remember(contentKey) { mutableLongStateOf(0L) }
   var lastProgressSaveWallMs by remember(contentKey) { mutableLongStateOf(0L) }
+  var lastProgressSavePosMs by remember(contentKey) { mutableLongStateOf(-1L) }
   var lastScrobbleCheckpointWallMs by remember(contentKey) { mutableLongStateOf(0L) }
   var lastScrobbleCheckpointPct by remember(contentKey) { mutableFloatStateOf(-1f) }
   val resumeButtonFocusRequester = remember { FocusRequester() }
@@ -898,7 +902,10 @@ fun NativeTvExoPlayer(
     )
   }
 
-  fun persistPlaybackProgressNow(sendTraktPauseScrobble: Boolean = false) {
+  fun persistPlaybackProgressNow(
+    sendTraktPauseScrobble: Boolean = false,
+    forceImmediate: Boolean = false
+  ) {
     if (isPlayerReleased || showResumePrompt) return
     try {
       val pos = maxOf(lastKnownGoodPositionMs, player.currentPosition.coerceAtLeast(0L))
@@ -909,7 +916,14 @@ fun NativeTvExoPlayer(
         AppDiagnosticsLogger.log("AutoWatched", "تم تسجيل المشاهدة عند تخطي 85% قبل الحفظ ($title)")
       }
       if (pos > 15_000L || (dur > 0L && pos >= (dur * 0.85).toLong())) {
-        latestOnSavePlaybackProgress(pos, dur)
+        val nowWall = System.currentTimeMillis()
+        val elapsedOk = (nowWall - lastProgressSaveWallMs) >= 15_000L
+        val deltaOk = lastProgressSavePosMs < 0L || abs(pos - lastProgressSavePosMs) > 10_000L
+        if (forceImmediate || elapsedOk || deltaOk) {
+          lastProgressSaveWallMs = nowWall
+          lastProgressSavePosMs = pos
+          latestOnSavePlaybackProgress(pos, dur)
+        }
         val suppressScrobble = !latestIsCastPlaybackMode && com.example.cast.CastPlaybackBridge.isPhoneScrobbleSuppressedFlow.value
         if (!suppressScrobble &&
             sendTraktPauseScrobble &&
@@ -1052,10 +1066,13 @@ fun NativeTvExoPlayer(
           pendingRetryBackoffMs = 0L
         }
 
-        // Persist cross-source playback progress every 20 seconds during playback
+        // Persist cross-source playback progress (throttled: once per 15s or >10s jump)
         val nowWall = System.currentTimeMillis()
-        if (!showResumePrompt && player.isPlaying && pos > 15_000L && (nowWall - lastProgressSaveWallMs >= 20_000L)) {
+        if (!showResumePrompt && player.isPlaying && pos > 15_000L &&
+          ((nowWall - lastProgressSaveWallMs >= 15_000L) || lastProgressSavePosMs < 0L || abs(pos - lastProgressSavePosMs) > 10_000L)
+        ) {
           lastProgressSaveWallMs = nowWall
+          lastProgressSavePosMs = pos
           latestOnSavePlaybackProgress(pos, dur)
         }
 
@@ -1800,15 +1817,15 @@ fun NativeTvExoPlayer(
               latestOnScrobbleEvent("start", pct)
             }
           } else if (!player.playWhenReady) {
-            persistPlaybackProgressNow()
+            persistPlaybackProgressNow(sendTraktPauseScrobble = false, forceImmediate = true)
             if (!suppressScrobble && !hasAutoMarkedWatched && pct < 85f && (lastScrobbleActionState != "pause" || (nowMs - lastScrobbleSentAtMsState) >= 5_000L)) {
               lastScrobbleActionState = "pause"
               lastScrobbleSentAtMsState = nowMs
               latestOnScrobbleEvent("pause", pct)
             }
           }
-        } else if (!isPlaying && !showResumePrompt) {
-          persistPlaybackProgressNow()
+        } else if (!isPlaying && !showResumePrompt && !player.playWhenReady) {
+          persistPlaybackProgressNow(sendTraktPauseScrobble = false, forceImmediate = false)
         }
       }
 
@@ -1882,6 +1899,7 @@ fun NativeTvExoPlayer(
         if (ExoPlayerStabilityHelper.isSampleQueueMappingError(error)) {
           val errHost = ExoPlayerStabilityHelper.extractNormalizedHost(curUrl)
           if (errHost.isNotBlank() && sampleQueueRetriedHosts.add(errHost)) {
+            useChunklessHlsPreparation = false
             forceUnconstrainedSampleQueueRetry = true
             activeRecoverySeekMs = failurePosMs
             hasAppliedRecoverySeek = false
@@ -2626,16 +2644,20 @@ fun NativeTvExoPlayer(
       httpDataSourceFactory.setUserAgent(effectiveUa)
       httpDataSourceFactory.setDefaultRequestProperties(headersMap)
 
-      // Resume from captured failure position during recovery, or last known playback position ONLY on retry.
-      // On initial load of a new episode (retryAttempt == 0 && activeRecoverySeekMs <= 0L), NEVER inherit
-      // player.currentPosition from the previous episode (prevents E07 -> E08 resume=2164581ms cascade!).
+      // Pass startPositionMs directly to setMediaSource/setMediaItem so ExoPlayer never downloads
+      // segment 0 twice before seeking on STATE_READY.
       val resumePositionMs = when {
         activeRecoverySeekMs > 0L -> activeRecoverySeekMs
+        pendingResumeSeekMs > 0L -> pendingResumeSeekMs
         retryAttempt > 0 -> maxOf(
           lastKnownGoodPositionMs,
           try { player.currentPosition.coerceAtLeast(0L) } catch (_: Exception) { 0L }
         )
         else -> 0L
+      }
+      if (resumePositionMs > 0L) {
+        if (activeRecoverySeekMs > 0L) hasAppliedRecoverySeek = true
+        pendingResumeSeekMs = 0L
       }
 
       AppDiagnosticsLogger.log(
@@ -2673,7 +2695,13 @@ fun NativeTvExoPlayer(
         }
         if (lowerUrl.contains(".m3u8")) {
           val hlsMediaSource = HlsMediaSource.Factory(httpDataSourceFactory)
-            .setAllowChunklessPreparation(false)
+            .setAllowChunklessPreparation(useChunklessHlsPreparation)
+            .setExtractorFactory(
+              DefaultHlsExtractorFactory(
+                DefaultTsPayloadReaderFactory.FLAG_ALLOW_NON_IDR_KEYFRAMES,
+                true
+              )
+            )
             .setLoadErrorHandlingPolicy(resilientLoadErrorPolicy)
             .createMediaSource(mediaItem)
           player.setMediaSource(hlsMediaSource, resumePositionMs)

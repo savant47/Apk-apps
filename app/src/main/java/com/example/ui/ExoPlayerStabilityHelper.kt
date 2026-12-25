@@ -54,10 +54,10 @@ object ExoPlayerStabilityHelper {
     val profile = inspectDeviceMemory(context)
     return if (profile.isConstrainedDevice) {
       DefaultLoadControl.Builder()
-        .setTargetBufferBytes(12 * 1024 * 1024)
-        .setBufferDurationsMs(10_000, 20_000, 1_500, 3_000)
-        .setBackBuffer(0, false)
+        .setBufferDurationsMs(15_000, 25_000, 2_500, 5_000)
+        .setTargetBufferBytes(16 * 1024 * 1024)
         .setPrioritizeTimeOverSizeThresholds(false)
+        .setBackBuffer(0, false)
         .build()
     } else {
       DefaultLoadControl.Builder()

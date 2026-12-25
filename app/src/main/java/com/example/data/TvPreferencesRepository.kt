@@ -572,10 +572,9 @@ class TvPreferencesRepository(context: Context) {
   fun setPreferredQuality(qualityId: String) {
     val normalized = normalizeQualityId(qualityId)
     _preferredQualityFlow.value = normalized
-    // Use commit() so quality preference survives sudden 1GB RAM Android TV process kills
     prefs.edit()
       .putString(KEY_PREFERRED_VIDEO_QUALITY, normalized)
-      .commit()
+      .apply()
     AppDiagnosticsLogger.log("Prefs", "Saved preferred video quality: $normalized")
   }
 
@@ -604,7 +603,6 @@ class TvPreferencesRepository(context: Context) {
       bottomOffsetDp = style.bottomOffsetDp.coerceIn(8, 140)
     )
     _subtitleStyleFlow.value = clampedStyle
-    // Use commit() so subtitle styling is flushed immediately and persists across app restarts/SIGKILL
     prefs.edit()
       .putLong(KEY_SUB_TEXT_COLOR, clampedStyle.textColorArgb)
       .putLong(KEY_SUB_BG_COLOR, clampedStyle.backgroundColorArgb)
@@ -612,7 +610,7 @@ class TvPreferencesRepository(context: Context) {
       .putInt(KEY_SUB_BOTTOM_OFFSET, clampedStyle.bottomOffsetDp)
       .putString(KEY_SUB_EDGE_STYLE, clampedStyle.edgeStyle.id)
       .putLong(KEY_SUB_SYNC_OFFSET, clampedStyle.syncOffsetMs)
-      .commit()
+      .apply()
   }
 
   fun isAutoPlayNextEpisodeEnabled(): Boolean = _autoPlayNextEpisodeFlow.value
@@ -626,7 +624,7 @@ class TvPreferencesRepository(context: Context) {
 
   fun setClearSubtitleOnEpisodeChangeEnabled(enabled: Boolean) {
     _clearSubtitleOnEpisodeChangeFlow.value = enabled
-    prefs.edit().putBoolean(KEY_CLEAR_SUBTITLE_ON_EPISODE_CHANGE, enabled).commit()
+    prefs.edit().putBoolean(KEY_CLEAR_SUBTITLE_ON_EPISODE_CHANGE, enabled).apply()
     AppDiagnosticsLogger.log("Prefs", "Saved clearSubtitleOnEpisodeChange=$enabled")
   }
 
@@ -642,7 +640,7 @@ class TvPreferencesRepository(context: Context) {
     _videoResizeModeFlow.value = normalized
     prefs.edit()
       .putString(KEY_VIDEO_RESIZE_MODE, normalized)
-      .commit()
+      .apply()
     AppDiagnosticsLogger.log("Prefs", "Saved preferred video resize mode: $normalized")
   }
 
@@ -695,12 +693,22 @@ class TvPreferencesRepository(context: Context) {
     }
   }
 
+  @Volatile
+  private var lastProgressPersistWallMs: Long = 0L
+
+  @Volatile
+  private var lastProgressPersistPosMs: Long = -1L
+
+  @Volatile
+  private var lastProgressPersistKey: String = ""
+
   @Synchronized
   fun savePlaybackProgress(
     contentKey: String,
     displayTitle: String,
     positionMs: Long,
-    durationMs: Long
+    durationMs: Long,
+    forceImmediate: Boolean = false
   ) {
     if (contentKey.isBlank()) return
     val map = loadAllPlaybackProgressLocked()
@@ -711,18 +719,33 @@ class TvPreferencesRepository(context: Context) {
         persistPlaybackProgressLocked(map)
       }
       updateHistoryProgressForContentKeyLocked(contentKey, 0L, durationMs)
+      lastProgressPersistWallMs = System.currentTimeMillis()
+      lastProgressPersistPosMs = positionMs
+      lastProgressPersistKey = contentKey
       return
     }
 
     // Only persist meaningful resume positions (> 15 seconds)
     if (positionMs <= 15_000L) return
 
+    val nowWall = System.currentTimeMillis()
+    val sameKey = contentKey == lastProgressPersistKey
+    val elapsedOk = (nowWall - lastProgressPersistWallMs) >= 15_000L
+    val deltaOk = lastProgressPersistPosMs < 0L || kotlin.math.abs(positionMs - lastProgressPersistPosMs) > 10_000L
+    if (!forceImmediate && sameKey && !elapsedOk && !deltaOk) {
+      return
+    }
+
+    lastProgressPersistWallMs = nowWall
+    lastProgressPersistPosMs = positionMs
+    lastProgressPersistKey = contentKey
+
     map[contentKey] = PlaybackProgressRecord(
       contentKey = contentKey,
       displayTitle = displayTitle,
       positionMs = positionMs,
       durationMs = durationMs.coerceAtLeast(0L),
-      updatedAtMs = System.currentTimeMillis()
+      updatedAtMs = nowWall
     )
     persistPlaybackProgressLocked(map)
     updateHistoryProgressForContentKeyLocked(contentKey, positionMs, durationMs.coerceAtLeast(0L))
