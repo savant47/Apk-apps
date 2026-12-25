@@ -46,6 +46,21 @@ data class PlaybackFailoverSession(
     return if (normHost.isNotBlank()) copy(failedHosts = failedHosts + normHost) else this
   }
 
+  /**
+   * Returns true if the normalized host extracted from [urlOrHost] is already recorded in [failedHosts].
+   * Ensures failover never retries another server (e.g. VidTube vs VideoTube) that resolves to the same host.
+   */
+  fun isHostFailed(urlOrHost: String): Boolean {
+    val norm = urlOrHost.trim().lowercase().removePrefix("www.")
+    if (norm.isBlank() || failedHosts.isEmpty()) return false
+    val host = if (norm.contains("://")) {
+      runCatching { java.net.URI(norm).host?.lowercase()?.removePrefix("www.").orEmpty() }.getOrDefault("")
+    } else {
+      norm.substringBefore('/').substringBefore(':')
+    }
+    return host.isNotBlank() && failedHosts.contains(host)
+  }
+
   fun advanceToPortal(nextPortal: StreamingPortal, posMs: Long = resumePositionMs): PlaybackFailoverSession {
     return copy(
       attemptNumber = attemptNumber + 1,

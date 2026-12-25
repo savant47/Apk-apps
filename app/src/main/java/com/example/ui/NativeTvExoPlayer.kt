@@ -98,6 +98,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -152,7 +153,6 @@ import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.hls.DefaultHlsExtractorFactory
 import androidx.media3.exoplayer.hls.HlsMediaSource
-import androidx.media3.extractor.ts.DefaultTsPayloadReaderFactory
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
@@ -172,6 +172,7 @@ import com.example.model.VideoQualityOption
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import okhttp3.ConnectionPool
 import okhttp3.Protocol
 import java.io.IOException
@@ -362,9 +363,11 @@ fun NativeTvExoPlayer(
   allowWebFallbackSwitch: Boolean = false,
   isOfflineErrorVisible: Boolean = false,
   onRetryOfflinePlayback: (() -> Unit)? = null,
+  userSelectedServerManually: Boolean = false,
   onFallbackToWebPlayer: () -> Unit = onDismiss
 ) {
   val context = LocalContext.current
+  val playerScope = rememberCoroutineScope()
   val isLightweightMode = LocalLightweightMode.current
   // Ensure permissive SSL socket factory is installed before ExoPlayer opens any HTTPS connection
   remember {
@@ -397,6 +400,7 @@ fun NativeTvExoPlayer(
   val latestOnCdnHttpRecoveryRequested by rememberUpdatedState(onCdnHttpRecoveryRequested)
   val latestOnRecoveryPlaybackConfirmed by rememberUpdatedState(onRecoveryPlaybackConfirmed)
   val latestIsCastPlaybackMode by rememberUpdatedState(isCastPlaybackMode)
+  val latestUserSelectedServerManually by rememberUpdatedState(userSelectedServerManually)
   val latestOnFallbackToWebPlayer by rememberUpdatedState(onFallbackToWebPlayer)
 
   var currentAudioBoostPercent by remember { mutableIntStateOf(CleanAudioBoostMath.clampBoostPercent(audioBoostPercent)) }
@@ -485,11 +489,38 @@ fun NativeTvExoPlayer(
   var isPlayerReleased by remember { mutableStateOf(false) }
   var serverGeneration by remember { mutableLongStateOf(0L) }
   var stallWatchdogJob by remember { mutableStateOf<Job?>(null) }
+  var firstFrameWatchdogJob by remember { mutableStateOf<Job?>(null) }
   val sampleQueueRetriedHosts = remember(recoveryEpisodeKey) { mutableSetOf<String>() }
   var forceUnconstrainedSampleQueueRetry by remember(videoUrl, recoveryAttemptId) { mutableStateOf(false) }
   var useChunklessHlsPreparation by remember(videoUrl, recoveryEpisodeKey) { mutableStateOf(true) }
+  var hasRenderedFirstFrameForCurrentUrl by remember(videoUrl, recoveryEpisodeKey) { mutableStateOf(false) }
+  var firstFrameLoggedForCurrentUrl by remember(videoUrl, recoveryEpisodeKey) { mutableStateOf(false) }
+  var prepareStartElapsedMs by remember(videoUrl, recoveryEpisodeKey) { mutableLongStateOf(0L) }
+  var isInSampleQueueRetryTransition by remember(videoUrl, recoveryEpisodeKey) { mutableStateOf(false) }
+  var showStallRetryUi by remember(videoUrl, recoveryEpisodeKey) { mutableStateOf(false) }
   var wasPlayingBeforeExternalPause by remember { mutableStateOf(false) }
   val latestExternalPause by rememberUpdatedState(externalPause)
+
+  fun cancelFirstFrameWatchdog(bumpGeneration: Boolean = false) {
+    firstFrameWatchdogJob?.cancel()
+    firstFrameWatchdogJob = null
+    if (bumpGeneration) {
+      serverGeneration += 1L
+    }
+  }
+
+  // Per-episode reset so failed hosts/sampleQueue flags never accumulate across titles or episodes
+  LaunchedEffect(recoveryEpisodeKey) {
+    sampleQueueRetriedHosts.clear()
+    useChunklessHlsPreparation = true
+    forceUnconstrainedSampleQueueRetry = false
+    hasRenderedFirstFrameForCurrentUrl = false
+    firstFrameLoggedForCurrentUrl = false
+    prepareStartElapsedMs = 0L
+    isInSampleQueueRetryTransition = false
+    showStallRetryUi = false
+    cancelFirstFrameWatchdog(bumpGeneration = true)
+  }
 
   fun currentRecoveryAttemptKey(): String =
     if (latestRecoveryAttemptId > 0L) {
@@ -510,6 +541,7 @@ fun NativeTvExoPlayer(
     if (!escalatedRecoveryAttemptKeys.add(expectedAttemptKey)) return
     stallWatchdogJob?.cancel()
     stallWatchdogJob = null
+    cancelFirstFrameWatchdog(bumpGeneration = false)
     serverGeneration += 1L
     recoveryForcedHeight = null
     val recoveryCb = latestOnCdnHttpRecoveryRequested
@@ -1296,8 +1328,8 @@ fun NativeTvExoPlayer(
           .minByOrNull { abs(it - targetHeight) }
 
         // 3) If none matches and this selection has not reloaded yet (one boolean flag, never loop):
-        // save currentPosition, setMediaItem(currentMediaItem, position), prepare(), re-apply once.
-        if (matchedWithinWindow == null && !hasReloadedForExplicitQuality && (tracksOverride == null || refreshedTracks.groups.isNotEmpty())) {
+        // ONLY allow reload after a frame has already been rendered for the current URL.
+        if (hasRenderedFirstFrameForCurrentUrl && matchedWithinWindow == null && !hasReloadedForExplicitQuality && (tracksOverride == null || refreshedTracks.groups.isNotEmpty())) {
           val currentItem = try { player.currentMediaItem } catch (_: Throwable) { null }
           if (currentItem != null) {
             hasReloadedForExplicitQuality = true
@@ -1306,6 +1338,7 @@ fun NativeTvExoPlayer(
               try { player.currentPosition.coerceAtLeast(0L) } catch (_: Throwable) { 0L }
             )
             lastTrackOverrideSignature = ""
+            cancelFirstFrameWatchdog(bumpGeneration = true)
             try {
               player.setMediaItem(currentItem, position)
               player.prepare()
@@ -1627,6 +1660,28 @@ fun NativeTvExoPlayer(
         }
       }
 
+      override fun onRenderedFirstFrame() {
+        cancelFirstFrameWatchdog(bumpGeneration = false)
+        hasRenderedFirstFrameForCurrentUrl = true
+        isInSampleQueueRetryTransition = false
+        showStallRetryUi = false
+        if (!firstFrameLoggedForCurrentUrl && prepareStartElapsedMs > 0L) {
+          firstFrameLoggedForCurrentUrl = true
+          val elapsedMs = (android.os.SystemClock.elapsedRealtime() - prepareStartElapsedMs).coerceAtLeast(0L)
+          val serverLabel = latestActiveServerName.ifBlank { "unknown" }
+          val hostLabel = extractHostForRecoveryLog(latestVideoUrl)
+          AppDiagnosticsLogger.log(
+            "ExoPlayerLatency",
+            "FIRST_FRAME_MS=$elapsedMs server=$serverLabel host=$hostLabel"
+          )
+          AppDiagnosticsLogger.recordBreadcrumb(
+            context,
+            "FIRST_FRAME_MS",
+            "$elapsedMs server=$serverLabel host=$hostLabel"
+          )
+        }
+      }
+
       override fun onPlaybackStateChanged(playbackState: Int) {
         val curUrl = latestVideoUrl
         val curTitle = latestTitle
@@ -1638,6 +1693,8 @@ fun NativeTvExoPlayer(
           playerPlaybackState = playbackState
         }
         if (playbackState == Player.STATE_READY) {
+          cancelFirstFrameWatchdog(bumpGeneration = false)
+          showStallRetryUi = false
           hasReachedReadyOnce = true
           hasReachedReadyForUrl = true
           if (readyStartPosMsForUrl <= 0L) {
@@ -1899,6 +1956,8 @@ fun NativeTvExoPlayer(
         if (ExoPlayerStabilityHelper.isSampleQueueMappingError(error)) {
           val errHost = ExoPlayerStabilityHelper.extractNormalizedHost(curUrl)
           if (errHost.isNotBlank() && sampleQueueRetriedHosts.add(errHost)) {
+            isInSampleQueueRetryTransition = true
+            cancelFirstFrameWatchdog(bumpGeneration = true)
             useChunklessHlsPreparation = false
             forceUnconstrainedSampleQueueRetry = true
             activeRecoverySeekMs = failurePosMs
@@ -2206,23 +2265,6 @@ fun NativeTvExoPlayer(
         if (state == Player.STATE_READY) {
           reachedReady = true
           readyFirstSeenElapsedMs = nowElapsed
-        } else if (nowElapsed - loadStartElapsedMs >= 15_000L) {
-          pendingAltTrackTargetHeight = 0
-          val curPos = try { player.currentPosition.coerceAtLeast(0L) } catch (_: Throwable) { 0L }
-          val seekPos = maxOf(curPos, lastKnownGoodPositionMs, activeRecoverySeekMs, currentPlaybackPosMs)
-          AppDiagnosticsLogger.log(
-            "ExoPlayerRecovery",
-            "[ExoPlayerRecovery] attempt=$recoveryAttemptId reason=stall_before_ready server=#$latestActiveServerIndex($latestActiveServerName) host=${extractHostForRecoveryLog(videoUrl)} pos=${seekPos}ms elapsed=${nowElapsed - loadStartElapsedMs}ms",
-            isError = true
-          )
-          escalateRecoveryOnce(
-            httpStatusCode = 0,
-            reason = "stall_before_ready",
-            failurePosMs = seekPos,
-            expectedAttemptKey = attemptKey,
-            expectedAttemptId = recoveryAttemptId
-          )
-          return@LaunchedEffect
         }
       } else {
         if (!playRequested) {
@@ -2373,6 +2415,7 @@ fun NativeTvExoPlayer(
     if (!isPlayerReleased) {
       stallWatchdogJob?.cancel()
       stallWatchdogJob = null
+      cancelFirstFrameWatchdog(bumpGeneration = false)
       serverGeneration += 1L
       showResumePrompt = false
       isPlayerReleased = true
@@ -2696,21 +2739,73 @@ fun NativeTvExoPlayer(
         if (lowerUrl.contains(".m3u8")) {
           val hlsMediaSource = HlsMediaSource.Factory(httpDataSourceFactory)
             .setAllowChunklessPreparation(useChunklessHlsPreparation)
-            .setExtractorFactory(
-              DefaultHlsExtractorFactory(
-                DefaultTsPayloadReaderFactory.FLAG_ALLOW_NON_IDR_KEYFRAMES,
-                true
-              )
-            )
+            .setExtractorFactory(DefaultHlsExtractorFactory())
             .setLoadErrorHandlingPolicy(resilientLoadErrorPolicy)
             .createMediaSource(mediaItem)
           player.setMediaSource(hlsMediaSource, resumePositionMs)
         } else {
           player.setMediaItem(mediaItem, resumePositionMs)
         }
+        cancelFirstFrameWatchdog(bumpGeneration = false)
+        hasRenderedFirstFrameForCurrentUrl = false
+        firstFrameLoggedForCurrentUrl = false
+        isInSampleQueueRetryTransition = false
+        showStallRetryUi = false
+        prepareStartElapsedMs = android.os.SystemClock.elapsedRealtime()
+        val watchdogGen = ++serverGeneration
+        val watchdogSessionKey = latestRecoveryEpisodeKey
+        val watchdogUrl = latestVideoUrl
         player.prepare()
         mediaItemPreparedForUrl = true
         player.playWhenReady = !showResumePrompt && !latestExternalPause
+        firstFrameWatchdogJob = playerScope.launch {
+          delay(7_000L)
+          if (isPlayerReleased ||
+            watchdogGen != serverGeneration ||
+            watchdogSessionKey != latestRecoveryEpisodeKey ||
+            watchdogUrl != latestVideoUrl ||
+            hasRenderedFirstFrameForCurrentUrl ||
+            isInSampleQueueRetryTransition ||
+            userPausedDuringRecovery ||
+            latestExternalPause ||
+            showResumePrompt
+          ) {
+            return@launch
+          }
+          val stateNow = try { player.playbackState } catch (_: Throwable) { Player.STATE_IDLE }
+          if (stateNow == Player.STATE_READY || stateNow == Player.STATE_ENDED) {
+            return@launch
+          }
+          val curPos = try { player.currentPosition.coerceAtLeast(0L) } catch (_: Throwable) { 0L }
+          val seekPos = maxOf(curPos, lastKnownGoodPositionMs, activeRecoverySeekMs, currentPlaybackPosMs)
+          if (latestUserSelectedServerManually) {
+            AppDiagnosticsLogger.log(
+              "ExoPlayerRecovery",
+              "[ExoPlayerRecovery] STALL_BEFORE_READY_NO_AUTOSWITCH after 7000ms attempt=$latestRecoveryAttemptId server=#$latestActiveServerIndex($latestActiveServerName) host=${extractHostForRecoveryLog(watchdogUrl)} pos=${seekPos}ms",
+              isError = true
+            )
+            showStallRetryUi = true
+            areControlsVisible = true
+            SafeToast.show(context, "السيرفر الذي اخترته لم يبدأ — يمكنك إعادة المحاولة أو اختيار سيرفر آخر", isLong = true)
+          } else {
+            AppDiagnosticsLogger.log(
+              "ExoPlayerRecovery",
+              "[ExoPlayerRecovery] STALL_BEFORE_READY_FAILOVER after 7000ms attempt=$latestRecoveryAttemptId server=#$latestActiveServerIndex($latestActiveServerName) host=${extractHostForRecoveryLog(watchdogUrl)} pos=${seekPos}ms",
+              isError = true
+            )
+            try { player.stop() } catch (_: Throwable) {}
+            if (latestOnCdnHttpRecoveryRequested != null) {
+              escalateRecoveryOnce(
+                httpStatusCode = 0,
+                reason = "stall_before_ready",
+                failurePosMs = seekPos
+              )
+            } else {
+              showStallRetryUi = true
+              areControlsVisible = true
+            }
+          }
+        }
       } catch (t: Throwable) {
         val errMsg = "${t.javaClass.simpleName}: ${t.message ?: "Unsupported stream format"}"
         AppDiagnosticsLogger.log(
@@ -2724,6 +2819,7 @@ fun NativeTvExoPlayer(
       // Stop, clear media, and release Surface immediately when transitioning or handing off to WebView (1GB RAM safety)
       stallWatchdogJob?.cancel()
       stallWatchdogJob = null
+      cancelFirstFrameWatchdog(bumpGeneration = false)
       serverGeneration += 1L
       try {
         player.playWhenReady = false
@@ -3414,6 +3510,55 @@ fun NativeTvExoPlayer(
           }
         }
       }
+    } else if (showStallRetryUi) {
+      Column(
+        modifier = Modifier
+          .fillMaxSize()
+          .padding(20.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center
+      ) {
+        Text(
+          text = if (latestUserSelectedServerManually) {
+            "السيرفر الذي اخترته لم يبدأ — يمكنك إعادة المحاولة أو اختيار سيرفر آخر"
+          } else {
+            "تعذر بدء التشغيل — يمكنك إعادة المحاولة أو اختيار سيرفر آخر"
+          },
+          color = Color.White,
+          fontSize = 15.sp,
+          fontWeight = FontWeight.Bold
+        )
+        Spacer(modifier = Modifier.height(14.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+          Button(
+            onClick = {
+              showStallRetryUi = false
+              retryAttempt += 1
+            },
+            colors = ButtonDefaults.buttonColors(
+              containerColor = CinemaPrimary,
+              contentColor = Color.White
+            )
+          ) {
+            Text("إعادة المحاولة")
+          }
+          if (availableServers.isNotEmpty()) {
+            Button(
+              onClick = {
+                activeGearInitialCategory = PlayerGearCategory.SERVER_AND_PORTAL
+                showGearSettingsMenu = true
+              },
+              colors = ButtonDefaults.buttonColors(
+                containerColor = CinemaSurface,
+                contentColor = Color.White
+              ),
+              border = BorderStroke(1.dp, CinemaBorder)
+            ) {
+              Text("اختيار سيرفر")
+            }
+          }
+        }
+      }
     } else if (!isOfflineErrorVisible) {
       // Primary Player Extraction State
       Column(
@@ -3704,6 +3849,7 @@ fun NativeTvExoPlayer(
         qualityBadgeLabel = activeQualityShortBadge,
         availableQualities = effectiveQualityList,
         onSelectQuality = { qOpt ->
+          cancelFirstFrameWatchdog(bumpGeneration = true)
           recoveryForcedHeight = null
           failedTrackHeights.clear()
           pendingAltTrackTargetHeight = 0

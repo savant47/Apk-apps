@@ -140,13 +140,14 @@ class SearchAndSubtitlesService {
     appliedRemote
   }
 
-  // Dedicated short-timeout (3s connect, 4s read/call) OkHttpClient for HLS master manifest probing;
-  // on timeout, ExoPlayer receives master.m3u8 immediately and parses variants directly.
+  // Dedicated short-timeout (1.2s connect, 1.5s read, 2s call, no retries) OkHttpClient for HLS master manifest probing;
+  // on failure/timeout, ExoPlayer receives master.m3u8 immediately and parses variants directly.
   private val hlsManifestProbeClient: OkHttpClient by lazy {
     httpClient.newBuilder()
-      .connectTimeout(3, TimeUnit.SECONDS)
-      .readTimeout(4, TimeUnit.SECONDS)
-      .callTimeout(4, TimeUnit.SECONDS)
+      .connectTimeout(1200, TimeUnit.MILLISECONDS)
+      .readTimeout(1500, TimeUnit.MILLISECONDS)
+      .callTimeout(2000, TimeUnit.MILLISECONDS)
+      .retryOnConnectionFailure(false)
       .build()
   }
 

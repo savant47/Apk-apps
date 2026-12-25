@@ -1,7 +1,9 @@
 package com.example.ui
 
 import android.app.ActivityManager
+import android.app.UiModeManager
 import android.content.Context
+import android.content.res.Configuration
 import android.os.Build
 import androidx.media3.exoplayer.DefaultLoadControl
 import java.net.URI
@@ -38,7 +40,9 @@ object ExoPlayerStabilityHelper {
     val heapConstrained = Runtime.getRuntime().maxMemory() <= 256L * 1024L * 1024L
     val isLegacyApi = Build.VERSION.SDK_INT <= Build.VERSION_CODES.N_MR1
     val isLowMem = totalMem in 1L..LOW_RAM_THRESHOLD_BYTES
-    val constrained = lowRamFlag || isLowMem || (isLegacyApi && (totalMem <= 0L || heapConstrained))
+    val uiMode = (context.getSystemService(Context.UI_MODE_SERVICE) as? UiModeManager)?.currentModeType
+    val isTv = uiMode == Configuration.UI_MODE_TYPE_TELEVISION
+    val constrained = isTv || lowRamFlag || isLowMem || (isLegacyApi && (totalMem <= 0L || heapConstrained))
     return DeviceMemoryProfile(
       totalRamBytes = totalMem,
       isLowRamDevice = lowRamFlag,
@@ -54,10 +58,10 @@ object ExoPlayerStabilityHelper {
     val profile = inspectDeviceMemory(context)
     return if (profile.isConstrainedDevice) {
       DefaultLoadControl.Builder()
-        .setBufferDurationsMs(15_000, 25_000, 2_500, 5_000)
+        .setBufferDurationsMs(10_000, 20_000, 1_500, 3_000)
         .setTargetBufferBytes(16 * 1024 * 1024)
+        .setBackBuffer(2_000, false)
         .setPrioritizeTimeOverSizeThresholds(false)
-        .setBackBuffer(0, false)
         .build()
     } else {
       DefaultLoadControl.Builder()

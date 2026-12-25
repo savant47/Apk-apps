@@ -1311,6 +1311,7 @@ fun MainScreen(
   var activeScrapeJob by remember { mutableStateOf<Job?>(null) }
   var activeFailoverJob by remember { mutableStateOf<Job?>(null) }
   var failoverSession by remember { mutableStateOf<PlaybackFailoverSession?>(null) }
+  var userSelectedServerManually by remember { mutableStateOf(false) }
   var isOfflinePlaybackError by remember { mutableStateOf(false) }
   var lastOfflineRetryAction by remember { mutableStateOf<(() -> Unit)?>(null) }
   var gearMenuInitialCategory by remember { mutableStateOf<PlayerGearCategory?>(null) }
@@ -1325,6 +1326,7 @@ fun MainScreen(
     handledRecoveryAttemptIds.clear()
     if (clearFailedSets) {
       failoverSession = null
+      userSelectedServerManually = false
       isOfflinePlaybackError = false
       lastOfflineRetryAction = null
       episodeRecoveryGeneration += 1L
@@ -3868,6 +3870,13 @@ fun MainScreen(
                   if (!isActive || isHomeActive) return@launch
                   val srvUrlNorm = srv.embedUrl.trim().lowercase()
                   if (srvUrlNorm.isBlank() || session.triedServerUrls.contains(srvUrlNorm)) continue
+                  if (session.isHostFailed(srv.embedUrl)) {
+                    AppDiagnosticsLogger.log(
+                      "ExoPlayerRecovery",
+                      "[FAILOVER_SKIP_HOST] portal=${nextPortal.id} skipping server=${srv.name} embedHost already in failedHosts"
+                    )
+                    continue
+                  }
                   session = session.withNextAttempt(serverUrl = srvUrlNorm, serverName = srv.name, posMs = capturedPosMs)
                   failoverSession = session
                   AppDiagnosticsLogger.log(
@@ -3884,6 +3893,13 @@ fun MainScreen(
                   }.getOrNull()
                   val candidate = res?.primaryStreamUrl.orEmpty().trim()
                   if (candidate.startsWith("http", ignoreCase = true) && !isSameFailedRendition(candidate)) {
+                    if (session.isHostFailed(candidate)) {
+                      AppDiagnosticsLogger.log(
+                        "ExoPlayerRecovery",
+                        "[FAILOVER_SKIP_HOST] portal=${nextPortal.id} skipping server=${srv.name} resolvedHost=${extractRecoveryHostForLog(candidate)} already in failedHosts"
+                      )
+                      continue
+                    }
                     portalDirectUrl = selectPreferredDirectStreamUrl(candidate, res?.detectedQualities.orEmpty(), nextPortal)
                     portalDirectReferer = res?.refererUrl?.ifBlank { srv.embedUrl }.orEmpty()
                     portalDirectOrigin = res?.originUrl.orEmpty()
@@ -5514,7 +5530,10 @@ fun MainScreen(
     } catch (_: Throwable) {}
   }
 
-  fun switchWatchServerFromPlayer(server: ScrapedWatchServer) {
+  fun switchWatchServerFromPlayer(server: ScrapedWatchServer, isUserManualSelection: Boolean = true) {
+    if (isUserManualSelection) {
+      userSelectedServerManually = true
+    }
     val prevStreamUrl = playNativeVideoUrl ?: detectedVideoUrl.orEmpty()
     val prevSrvName = activeServerName
     if (prevStreamUrl.isNotBlank() && !server.name.equals(prevSrvName, ignoreCase = true)) {
@@ -5649,34 +5668,45 @@ fun MainScreen(
       )
       AppDiagnosticsLogger.recordBreadcrumb(context, "EMBED_NO_VIDEO", "$srvLabel: $reason")
       if (!isHomeActive && !isGeneralBrowserSession && playNativeVideoUrl == null) {
-        val normCurrentUrl = currentUrl.trim().lowercase()
-        val normCurrentName = activeServerName.trim().lowercase()
-        if (normCurrentUrl.isNotBlank()) failedServerEmbedUrls.add(normCurrentUrl)
-        activeEmbedRefererUrl.trim().lowercase().takeIf { it.isNotBlank() }?.let { failedServerEmbedUrls.add(it) }
-        if (normCurrentName.isNotBlank()) failedServerNames.add(normCurrentName)
-        SearchAndSubtitlesService.recordServerFailure(
-          embedUrl = currentUrl.ifBlank { activeEmbedRefererUrl },
-          serverName = srvLabel,
-          reason = "EMBED_NO_VIDEO: $reason"
-        )
-        val nextServer = com.example.data.ServerFailoverSelector.selectNextServerOnEmbedNoVideo(
-          currentServerUrl = currentUrl,
-          currentServerName = srvLabel,
-          isCurrentDirectEmbed = isCurrentUrlDirectEmbed,
-          portalId = activePortal.id,
-          allServers = seriesStructure.watchServers,
-          failedServerUrls = failedServerEmbedUrls,
-          failedServerNames = failedServerNames
-        )
-        if (nextServer != null) {
+        if (userSelectedServerManually) {
           AppDiagnosticsLogger.log(
             "EmbedFallback",
-            "[EMBED_NO_VIDEO_FAILOVER] from=$srvLabel to=${nextServer.name} url=${nextServer.embedUrl} reason=$reason"
+            "[EMBED_NO_VIDEO_NO_AUTOSWITCH] server=$srvLabel url=$currentUrl reason=$reason",
+            isError = true
           )
-          AppDiagnosticsLogger.recordBreadcrumb(context, "EMBED_NO_VIDEO_FAILOVER", "$srvLabel -> ${nextServer.name}")
-          showEmbedNoVideoBar = false
-          switchWatchServerFromPlayer(nextServer)
-          return
+          AppDiagnosticsLogger.recordBreadcrumb(context, "EMBED_NO_VIDEO_NO_AUTOSWITCH", "$srvLabel: $reason")
+          SafeToast.show(context, "السيرفر الذي اخترته لم يبدأ — يمكنك إعادة المحاولة أو اختيار سيرفر آخر", isLong = true)
+          showEmbedNoVideoBar = true
+        } else {
+          val normCurrentUrl = currentUrl.trim().lowercase()
+          val normCurrentName = activeServerName.trim().lowercase()
+          if (normCurrentUrl.isNotBlank()) failedServerEmbedUrls.add(normCurrentUrl)
+          activeEmbedRefererUrl.trim().lowercase().takeIf { it.isNotBlank() }?.let { failedServerEmbedUrls.add(it) }
+          if (normCurrentName.isNotBlank()) failedServerNames.add(normCurrentName)
+          SearchAndSubtitlesService.recordServerFailure(
+            embedUrl = currentUrl.ifBlank { activeEmbedRefererUrl },
+            serverName = srvLabel,
+            reason = "EMBED_NO_VIDEO: $reason"
+          )
+          val nextServer = com.example.data.ServerFailoverSelector.selectNextServerOnEmbedNoVideo(
+            currentServerUrl = currentUrl,
+            currentServerName = srvLabel,
+            isCurrentDirectEmbed = isCurrentUrlDirectEmbed,
+            portalId = activePortal.id,
+            allServers = seriesStructure.watchServers,
+            failedServerUrls = failedServerEmbedUrls,
+            failedServerNames = failedServerNames
+          )
+          if (nextServer != null) {
+            AppDiagnosticsLogger.log(
+              "EmbedFallback",
+              "[EMBED_NO_VIDEO_FAILOVER] from=$srvLabel to=${nextServer.name} url=${nextServer.embedUrl} reason=$reason"
+            )
+            AppDiagnosticsLogger.recordBreadcrumb(context, "EMBED_NO_VIDEO_FAILOVER", "$srvLabel -> ${nextServer.name}")
+            showEmbedNoVideoBar = false
+            switchWatchServerFromPlayer(nextServer, isUserManualSelection = false)
+            return
+          }
         }
       }
       showEmbedNoVideoBar = true
@@ -7899,6 +7929,7 @@ fun MainScreen(
           capturedHeaders = detectedVideoHeaders,
           userAgent = desktopChromeUa,
           selectedQuality = currentVideoQuality,
+          userSelectedServerManually = userSelectedServerManually,
           selectedResizeMode = currentVideoResizeMode,
           onSelectResizeMode = { mode ->
             repository.setVideoResizeMode(mode)
