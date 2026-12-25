@@ -3368,6 +3368,10 @@ fun MainScreen(
         currentPortal = activePortal,
         resumePositionMs = maxOf(capturedPosMs, failoverSession?.resumePositionMs ?: 0L)
       )
+      listOf(failedUrl, activeEmbedRefererUrl, detectedVideoUrl.orEmpty())
+        .map { ExoPlayerStabilityHelper.extractNormalizedHost(it) }
+        .filter { it.isNotBlank() }
+        .forEach { session = session.withFailedHost(it) }
       failoverSession = session
 
       // Stage 1: Strictly ONE same-episode re-resolution via OkHttp (never restarts on host/token change)
@@ -3512,7 +3516,9 @@ fun MainScreen(
       )
 
       val failed502Families = mutableSetOf<String>()
-      if (httpStatusCode == 502 || httpStatusCode == 503 || httpStatusCode == 504) {
+      if (httpStatusCode == 502 || httpStatusCode == 503 || httpStatusCode == 504 ||
+        reason.contains("sample_queue_mapping") || reason.contains("stall")
+      ) {
         listOf(failedUrl, activeEmbedRefererUrl, currentServer?.embedUrl.orEmpty(), currentServerLabel)
           .mapNotNull { extractHostFamilyKey(it) }
           .forEach { failed502Families.add(it) }
@@ -3556,7 +3562,16 @@ fun MainScreen(
         if (!isActive || isHomeActive || "$episodeSubKey#$episodeRecoveryGeneration" != expectedEpisodeKey) return@launch
         val normNextUrl = nextServer.embedUrl.trim().lowercase()
         val normNextName = nextServer.name.trim().lowercase()
+        val nextEmbedHost = ExoPlayerStabilityHelper.extractNormalizedHost(nextServer.embedUrl)
         if (session.triedServerUrls.contains(normNextUrl)) continue
+        if (nextEmbedHost.isNotBlank() && session.failedHosts.contains(nextEmbedHost)) {
+          AppDiagnosticsLogger.log(
+            "ExoPlayerRecovery",
+            "[FAILOVER_SKIP_HOST] skipping server=${nextServer.name} because embedHost=$nextEmbedHost is in failedHosts"
+          )
+          failedServerEmbedUrls.add(normNextUrl)
+          continue
+        }
         val nextIdx = seriesStructure.watchServers.indexOfFirst {
           it.embedUrl == nextServer.embedUrl && it.name == nextServer.name
         }
@@ -3616,6 +3631,15 @@ fun MainScreen(
             }
           }
           if (!isActive || isHomeActive || "$episodeSubKey#$episodeRecoveryGeneration" != expectedEpisodeKey) return@launch
+          val chosenHost = ExoPlayerStabilityHelper.extractNormalizedHost(chosenUrl)
+          if (chosenHost.isNotBlank() && session.failedHosts.contains(chosenHost)) {
+            AppDiagnosticsLogger.log(
+              "ExoPlayerRecovery",
+              "[FAILOVER_SKIP_HOST] attempt=$fromAttemptId skipping server=#$nextIdx(${nextServer.name}) resolvedHost=$chosenHost already failed"
+            )
+            failedServerEmbedUrls.add(normNextUrl)
+            continue
+          }
           if (!isSameFailedRendition(chosenUrl)) {
             val nextAttemptId = ++recoveryAttemptCounter
             activeRecoveryAttemptId = nextAttemptId
@@ -5041,22 +5065,17 @@ fun MainScreen(
       ?: seriesStructure.currentEpisodeNumber.takeIf { it > 0 && seriesStructure.isSeries }
       ?: extractEpisodeNumberFromText(pageTitle)
 
-    // 1. Next episode in scraped episode list for current season (highest accuracy)
+    // 1. Next episode in scraped episode list by actual episodeNumber + 1 (order-independent)
     val sortedEpisodes = seriesStructure.episodes.sortedBy { it.episodeNumber }
-    val currentIndex = if (sortedEpisodes.isNotEmpty()) {
-      sortedEpisodes.indexOfFirst { ep ->
-        val normEp = normalizePortalUrlForCompare(ep.url)
-        (normEp.isNotBlank() && normEp == normalizedCurrent) ||
-          (currentEpNum != null && ep.episodeNumber == currentEpNum)
-      }
-    } else -1
-
     if (sortedEpisodes.isNotEmpty()) {
-      if (currentIndex in 0 until sortedEpisodes.lastIndex) {
-        return sortedEpisodes[currentIndex + 1]
-      }
-      if (currentEpNum != null) {
-        val nextByNumber = sortedEpisodes.firstOrNull { it.episodeNumber > currentEpNum }
+      val matchedCurrentEpNum = currentEpNum ?: sortedEpisodes.firstOrNull { ep ->
+        val normEp = normalizePortalUrlForCompare(ep.url)
+        normEp.isNotBlank() && normEp == normalizedCurrent
+      }?.episodeNumber
+      if (matchedCurrentEpNum != null && matchedCurrentEpNum > 0) {
+        val exactNext = sortedEpisodes.firstOrNull { it.episodeNumber == matchedCurrentEpNum + 1 }
+        if (exactNext != null) return exactNext
+        val nextByNumber = sortedEpisodes.firstOrNull { it.episodeNumber > matchedCurrentEpNum }
         if (nextByNumber != null) return nextByNumber
       }
     }
@@ -5077,8 +5096,7 @@ fun MainScreen(
       val nextSeason = seriesStructure.seasons.firstOrNull { it.seasonNumber == currentSeason + 1 }
       val maxEpInSeason = sortedEpisodes.maxOfOrNull { it.episodeNumber }
       val isAtEndOfCurrentSeason = maxEpInSeason == null ||
-        (currentEpNum != null && currentEpNum >= maxEpInSeason) ||
-        (sortedEpisodes.isNotEmpty() && currentIndex == sortedEpisodes.lastIndex)
+        (currentEpNum != null && currentEpNum >= maxEpInSeason)
       if (nextSeason != null && isAtEndOfCurrentSeason && nextSeason.url.isNotBlank()) {
         return ScrapedEpisodeItem(
           episodeNumber = 1,

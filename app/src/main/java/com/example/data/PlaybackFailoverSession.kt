@@ -14,6 +14,7 @@ data class PlaybackFailoverSession(
   val triedServerNames: Set<String> = emptySet(),
   val triedPortals: Set<StreamingPortal> = emptySet(),
   val failedRenditionKeys: Set<String> = emptySet(),
+  val failedHosts: Set<String> = emptySet(),
   val resumePositionMs: Long = 0L,
   val webViewAttemptsInCurrentPortal: Int = 0,
   val isExhausted: Boolean = false
@@ -38,6 +39,11 @@ data class PlaybackFailoverSession(
         webViewAttemptsInCurrentPortal
       }
     )
+  }
+
+  fun withFailedHost(host: String): PlaybackFailoverSession {
+    val normHost = host.trim().lowercase().removePrefix("www.")
+    return if (normHost.isNotBlank()) copy(failedHosts = failedHosts + normHost) else this
   }
 
   fun advanceToPortal(nextPortal: StreamingPortal, posMs: Long = resumePositionMs): PlaybackFailoverSession {

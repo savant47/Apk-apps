@@ -167,6 +167,8 @@ import com.example.model.SubtitleEdgeStyle
 import com.example.model.SubtitleItem
 import com.example.model.SubtitleStyleConfig
 import com.example.model.VideoQualityOption
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import okhttp3.ConnectionPool
 import okhttp3.Protocol
@@ -479,6 +481,10 @@ fun NativeTvExoPlayer(
   }
   var playerViewRef by remember { mutableStateOf<PlayerView?>(null) }
   var isPlayerReleased by remember { mutableStateOf(false) }
+  var serverGeneration by remember { mutableLongStateOf(0L) }
+  var stallWatchdogJob by remember { mutableStateOf<Job?>(null) }
+  val sampleQueueRetriedHosts = remember(recoveryEpisodeKey) { mutableSetOf<String>() }
+  var forceUnconstrainedSampleQueueRetry by remember(videoUrl, recoveryAttemptId) { mutableStateOf(false) }
   var wasPlayingBeforeExternalPause by remember { mutableStateOf(false) }
   val latestExternalPause by rememberUpdatedState(externalPause)
 
@@ -499,6 +505,9 @@ fun NativeTvExoPlayer(
     if (isPlayerReleased) return
     if (expectedAttemptKey != currentRecoveryAttemptKey()) return
     if (!escalatedRecoveryAttemptKeys.add(expectedAttemptKey)) return
+    stallWatchdogJob?.cancel()
+    stallWatchdogJob = null
+    serverGeneration += 1L
     recoveryForcedHeight = null
     val recoveryCb = latestOnCdnHttpRecoveryRequested
     if (recoveryCb != null) {
@@ -630,27 +639,11 @@ fun NativeTvExoPlayer(
     }
   }
 
-  // Native RAM-disciplined LoadControl:
-  // - TV / low-RAM boxes (e.g. 160MB MiTV-AESP0): explicitly cap native buffer memory at 16 MB
-  //   with minBufferMs=10s / maxBufferMs=20s so onLowMemory() never kills playback.
-  // - Higher-RAM devices: 20-45s cushion capped at 24 MB.
+  val isConstrainedDevice = remember(context) {
+    ExoPlayerStabilityHelper.inspectDeviceMemory(context).isConstrainedDevice
+  }
   val balancedLowRamLoadControl = remember(context) {
-    val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
-    val uiMode = (context.getSystemService(Context.UI_MODE_SERVICE) as? UiModeManager)?.currentModeType
-    val isTvOrLowRam = (uiMode == Configuration.UI_MODE_TYPE_TELEVISION) ||
-      (am?.isLowRamDevice == true) ||
-      (Runtime.getRuntime().maxMemory() <= 256L * 1024L * 1024L)
-    DefaultLoadControl.Builder()
-      .setBufferDurationsMs(
-        if (isTvOrLowRam) 10_000 else 20_000, // minBufferMs
-        if (isTvOrLowRam) 20_000 else 45_000, // maxBufferMs
-        1_500,                                // bufferForPlaybackMs (fast start)
-        3_000                                 // bufferForPlaybackAfterRebufferMs (anti-oscillation)
-      )
-      .setTargetBufferBytes(if (isTvOrLowRam) 16 * 1024 * 1024 else 24 * 1024 * 1024)
-      .setPrioritizeTimeOverSizeThresholds(false)
-      .setBackBuffer(if (isTvOrLowRam) 2_000 else 6_000, false)
-      .build()
+    ExoPlayerStabilityHelper.buildMemoryAwareLoadControl(context)
   }
 
   var sessionExplicitQualityId by remember(videoUrl) { mutableStateOf<String?>(null) }
@@ -694,8 +687,12 @@ fun NativeTvExoPlayer(
       normalized == TvPreferencesRepository.QUALITY_AUTO -> {
         builder
           .setForceLowestBitrate(false)
-          .clearVideoSizeConstraints()
           .setMaxVideoBitrate(Int.MAX_VALUE)
+        if (isConstrainedDevice && sessionExplicitQualityId == null && recoveryForcedHeight == null && !forceUnconstrainedSampleQueueRetry) {
+          builder.setMaxVideoSize(1280, 720)
+        } else {
+          builder.clearVideoSizeConstraints()
+        }
       }
       else -> {
         val targetHeight = normalized.toIntOrNull()
@@ -1166,7 +1163,23 @@ fun NativeTvExoPlayer(
     }
 
     val paramsBuilder = trackSelector.buildUponParameters()
+    if (forceUnconstrainedSampleQueueRetry) {
+      paramsBuilder
+        .clearOverridesOfType(C.TRACK_TYPE_VIDEO)
+        .setForceLowestBitrate(false)
+        .clearVideoSizeConstraints()
+        .setMaxVideoBitrate(Int.MAX_VALUE)
+      player.trackSelectionParameters = paramsBuilder.build()
+      return
+    }
     applyPrePrepareConstraints(paramsBuilder, normalized)
+
+    // Pre-prepare call (before STATE_READY): apply TrackSelectionParameters constraints only
+    // without forcing TrackSelectionOverride so audio/video sample queues bind cleanly.
+    if (tracksOverride != null && tracksOverride.groups.isEmpty()) {
+      player.trackSelectionParameters = paramsBuilder.build()
+      return
+    }
 
     var appliedExplicitOverride = false
     var chosenHeight = 0
@@ -1840,6 +1853,62 @@ fun NativeTvExoPlayer(
         )
         AppDiagnosticsLogger.recordBreadcrumb(context, "EXOPLAYER_ERR", "$httpCode attempt=$retryAttempt")
 
+        // Handle near-end EOF in the last 10 seconds as episode completion for Auto-Next
+        val durNowForEof = try { player.duration.coerceAtLeast(0L) } catch (_: Throwable) { 0L }
+        if (isUnexpectedEof &&
+          hasReachedReadyForUrl &&
+          hasActivelyAdvancedForUrl &&
+          durNowForEof > 30_000L &&
+          failurePosMs > 5_000L &&
+          (durNowForEof - failurePosMs) <= 10_000L &&
+          !latestNextEpisodeTitle.isNullOrBlank() &&
+          latestIsAutoPlayNextEnabled &&
+          !userCancelledNextEpisode &&
+          !hasTriggeredAutoNext
+        ) {
+          if (!hasAutoMarkedWatched) {
+            hasAutoMarkedWatched = true
+            latestOnAutoMarkWatched()
+          }
+          if (!showNextEpisodeCountdown) {
+            nextEpisodeCountdownSec = 5
+            showNextEpisodeCountdown = true
+          }
+          AppDiagnosticsLogger.log("AutoNext", "EOF in last 10s (pos=${failurePosMs}ms / dur=${durNowForEof}ms) -> triggering next episode: $latestNextEpisodeTitle")
+          return
+        }
+
+        // Explicitly handle HLS SampleQueueMappingException (e.g. VidTube/VideoTube mismatched CODECS headers)
+        if (ExoPlayerStabilityHelper.isSampleQueueMappingError(error)) {
+          val errHost = ExoPlayerStabilityHelper.extractNormalizedHost(curUrl)
+          if (errHost.isNotBlank() && sampleQueueRetriedHosts.add(errHost)) {
+            forceUnconstrainedSampleQueueRetry = true
+            activeRecoverySeekMs = failurePosMs
+            hasAppliedRecoverySeek = false
+            pendingResumeSeekMs = 0L
+            showResumePrompt = false
+            lastKnownGoodPositionMs = failurePosMs
+            AppDiagnosticsLogger.log(
+              "ExoPlayerRecovery",
+              "[ExoPlayerRecovery] attempt=$latestRecoveryAttemptId reason=sample_queue_mapping_retry host=$errHost pos=${failurePosMs}ms"
+            )
+            retryAttempt += 1
+            return
+          } else {
+            AppDiagnosticsLogger.log(
+              "ExoPlayerRecovery",
+              "[ExoPlayerRecovery] attempt=$latestRecoveryAttemptId reason=sample_queue_mapping_host_skip host=$errHost pos=${failurePosMs}ms",
+              isError = true
+            )
+            escalateRecoveryOnce(
+              httpStatusCode = 0,
+              reason = "sample_queue_mapping_host_skip",
+              failurePosMs = failurePosMs
+            )
+            return
+          }
+        }
+
         // Smart mid-stream retry on Cast: cap at 2 quick retries max (1.2s, 2.5s) when stuck at the same
         // position (|currentPos - lastErrorPos| < 3000ms), then immediately escalate to TV-side re-extraction
         // and alternativeServers failover.
@@ -2061,11 +2130,15 @@ fun NativeTvExoPlayer(
   // - After STATE_READY, must advance >= 500ms within 10s while playback is requested
   // Cancels cleanly on manual server switch, episode change, user pause, playback end, or release.
   LaunchedEffect(recoveryEpisodeKey, recoveryAttemptId, pendingAltTrackNonce, videoUrl, isPlayerReleased) {
+    stallWatchdogJob?.cancel()
+    stallWatchdogJob = null
+    val capturedGen = ++serverGeneration
     val watchingAltTrack = pendingAltTrackNonce > 0 && pendingAltTrackTargetHeight > 0
     val watchingRecoveryLoad = recoveryAttemptId > 0L
     if ((!watchingRecoveryLoad && !watchingAltTrack) || videoUrl.isBlank() || isPlayerReleased) {
       return@LaunchedEffect
     }
+    stallWatchdogJob = currentCoroutineContext()[Job]
     val attemptKey = if (watchingAltTrack && pendingAltTrackAttemptKey.isNotBlank()) {
       pendingAltTrackAttemptKey
     } else if (recoveryAttemptId > 0L) {
@@ -2083,9 +2156,9 @@ fun NativeTvExoPlayer(
     var readyBaselinePosMs = 0L
     var readyFirstSeenElapsedMs = 0L
 
-    while (!isPlayerReleased) {
+    while (!isPlayerReleased && capturedGen == serverGeneration) {
       delay(500L)
-      if (isPlayerReleased || userPausedDuringRecovery || latestExternalPause || showResumePrompt) {
+      if (isPlayerReleased || capturedGen != serverGeneration || userPausedDuringRecovery || latestExternalPause || showResumePrompt) {
         return@LaunchedEffect
       }
       val nowElapsed = android.os.SystemClock.elapsedRealtime()
@@ -2280,6 +2353,9 @@ fun NativeTvExoPlayer(
       playerViewRef = null
     }
     if (!isPlayerReleased) {
+      stallWatchdogJob?.cancel()
+      stallWatchdogJob = null
+      serverGeneration += 1L
       showResumePrompt = false
       isPlayerReleased = true
       try {
@@ -2590,8 +2666,14 @@ fun NativeTvExoPlayer(
         // so ExoPlayer never downloads a single 1080p segment on startup!
         lastTrackOverrideSignature = ""
         applyQualityToTrackSelector(latestSelectedQuality, Tracks.EMPTY)
+        playerViewRef?.let { pv ->
+          if (pv.player !== player) {
+            pv.player = player
+          }
+        }
         if (lowerUrl.contains(".m3u8")) {
           val hlsMediaSource = HlsMediaSource.Factory(httpDataSourceFactory)
+            .setAllowChunklessPreparation(false)
             .setLoadErrorHandlingPolicy(resilientLoadErrorPolicy)
             .createMediaSource(mediaItem)
           player.setMediaSource(hlsMediaSource, resumePositionMs)
@@ -2611,11 +2693,16 @@ fun NativeTvExoPlayer(
         latestOnFallbackToWebPlayer()
       }
     } else {
-      // Stop and clear previous episode media when transitioning between episodes so STATE_ENDED never leaks
+      // Stop, clear media, and release Surface immediately when transitioning or handing off to WebView (1GB RAM safety)
+      stallWatchdogJob?.cancel()
+      stallWatchdogJob = null
+      serverGeneration += 1L
       try {
         player.playWhenReady = false
         player.stop()
         player.clearMediaItems()
+        player.clearVideoSurface()
+        playerViewRef?.player = null
       } catch (_: Throwable) {}
     }
   }

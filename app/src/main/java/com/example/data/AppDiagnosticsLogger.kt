@@ -521,17 +521,18 @@ object AppDiagnosticsLogger {
     SearchAndSubtitlesService.buildSslTolerantHttpClient()
       .newBuilder()
       .protocols(listOf(Protocol.HTTP_1_1))
-      .connectTimeout(15, TimeUnit.SECONDS)
-      .readTimeout(25, TimeUnit.SECONDS)
-      .writeTimeout(20, TimeUnit.SECONDS)
+      .connectTimeout(5, TimeUnit.SECONDS)
+      .readTimeout(5, TimeUnit.SECONDS)
+      .writeTimeout(5, TimeUnit.SECONDS)
+      .callTimeout(5, TimeUnit.SECONDS)
       .followRedirects(true)
       .followSslRedirects(true)
       .build()
   }
 
   /**
-   * Uploads the privacy-masked diagnostic report to `https://dpaste.org/api/`
-   * as `multipart/form-data` with fields `content`, `format=url`, and `expires=3600`.
+   * Uploads the privacy-masked diagnostic report using prioritized paste hosts
+   * (`dpaste.org` primary, `dpaste.com` fallback) with a 5-second timeout per host.
    * On failure, returns an exception whose message contains ONLY the HTTP status code (e.g. `HTTP 400`).
    */
   suspend fun uploadReportToPasteRs(reportText: String): Result<String> = withContext(Dispatchers.IO) {
@@ -542,65 +543,65 @@ object AppDiagnosticsLogger {
       val sanitizedBytes = sanitizeAndTrimForPasteRs(reportText, maxUtf8Bytes = 64 * 1024)
       val cleanLogText = maskSensitiveLogData(String(sanitizedBytes, Charsets.UTF_8))
 
-      // Primary endpoint: dpaste.com API v2 (fast, reliable on Android 7 / SDK 25)
+      // Primary endpoint: dpaste.org API (most reliable in QR paste upload)
       try {
-        val dpasteComForm = FormBody.Builder()
-          .add("content", cleanLogText)
-          .add("syntax", "text")
-          .add("expiry_days", "1")
+        val multipartBody = MultipartBody.Builder()
+          .setType(MultipartBody.FORM)
+          .addFormDataPart("content", cleanLogText)
+          .addFormDataPart("format", "url")
+          .addFormDataPart("expires", "3600")
           .build()
 
-        val dpasteComReq = Request.Builder()
-          .url("https://dpaste.com/api/v2/")
-          .post(dpasteComForm)
+        val dpasteOrgReq = Request.Builder()
+          .url("https://dpaste.org/api/")
+          .post(multipartBody)
           .header("User-Agent", "curl/8.0")
           .header("Accept", "text/plain, */*")
           .build()
 
-        logUploadHttpClient.newCall(dpasteComReq).execute().use { response ->
+        logUploadHttpClient.newCall(dpasteOrgReq).execute().use { response ->
           lastStatusCode = response.code
           val bodyText = response.body?.string()?.trim().orEmpty()
-          val pasteUrl = bodyText.lineSequence()
+          val dpasteUrl = bodyText.lineSequence()
             .map { it.trim().trim('"') }
-            .firstOrNull { it.startsWith("https://dpaste.com/") || it.startsWith("http://dpaste.com/") }
+            .firstOrNull { it.startsWith("https://dpaste.org/") || it.startsWith("http://dpaste.org/") }
             ?: response.header("Location")?.trim()?.takeIf { it.startsWith("http") }
 
-          if (response.isSuccessful && !pasteUrl.isNullOrBlank()) {
-            val rawTxtUrl = if (pasteUrl.endsWith(".txt")) pasteUrl else "${pasteUrl.trimEnd('/')}.txt"
-            log("LogExport", "Uploaded log to dpaste.com (HTTP $lastStatusCode): $rawTxtUrl")
-            return@withContext Result.success(rawTxtUrl)
+          if (response.isSuccessful && !dpasteUrl.isNullOrBlank()) {
+            log("LogExport", "Uploaded log to dpaste.org (HTTP $lastStatusCode): $dpasteUrl")
+            return@withContext Result.success(dpasteUrl)
           }
         }
       } catch (_: Exception) {
         // Fall through to secondary endpoint
       }
 
-      // Secondary fallback: dpaste.org API
-      val multipartBody = MultipartBody.Builder()
-        .setType(MultipartBody.FORM)
-        .addFormDataPart("content", cleanLogText)
-        .addFormDataPart("format", "url")
-        .addFormDataPart("expires", "3600")
+      // Secondary fallback: dpaste.com API v2
+      val dpasteComForm = FormBody.Builder()
+        .add("content", cleanLogText)
+        .add("syntax", "text")
+        .add("expiry_days", "1")
         .build()
 
-      val request = Request.Builder()
-        .url("https://dpaste.org/api/")
-        .post(multipartBody)
+      val dpasteComReq = Request.Builder()
+        .url("https://dpaste.com/api/v2/")
+        .post(dpasteComForm)
         .header("User-Agent", "curl/8.0")
         .header("Accept", "text/plain, */*")
         .build()
 
-      logUploadHttpClient.newCall(request).execute().use { response ->
+      logUploadHttpClient.newCall(dpasteComReq).execute().use { response ->
         lastStatusCode = response.code
         val bodyText = response.body?.string()?.trim().orEmpty()
-        val dpasteUrl = bodyText.lineSequence()
+        val pasteUrl = bodyText.lineSequence()
           .map { it.trim().trim('"') }
-          .firstOrNull { it.startsWith("https://dpaste.org/") || it.startsWith("http://dpaste.org/") }
+          .firstOrNull { it.startsWith("https://dpaste.com/") || it.startsWith("http://dpaste.com/") }
           ?: response.header("Location")?.trim()?.takeIf { it.startsWith("http") }
 
-        if (response.isSuccessful && !dpasteUrl.isNullOrBlank()) {
-          log("LogExport", "Uploaded log to dpaste.org (HTTP $lastStatusCode): $dpasteUrl")
-          return@withContext Result.success(dpasteUrl)
+        if (response.isSuccessful && !pasteUrl.isNullOrBlank()) {
+          val rawTxtUrl = if (pasteUrl.endsWith(".txt")) pasteUrl else "${pasteUrl.trimEnd('/')}.txt"
+          log("LogExport", "Uploaded log to dpaste.com (HTTP $lastStatusCode): $rawTxtUrl")
+          return@withContext Result.success(rawTxtUrl)
         }
 
         log("LogExport", "Log upload failed -> HTTP $lastStatusCode", isError = true)
