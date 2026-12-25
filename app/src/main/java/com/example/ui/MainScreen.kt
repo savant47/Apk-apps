@@ -1208,6 +1208,7 @@ fun MainScreen(
   val audioBoostPercent by repository.audioBoostPercentFlow.collectAsState()
   val watchedEpisodes by repository.watchedEpisodesFlow.collectAsState()
   var webVideoCurrentTimeMs by remember { mutableStateOf(0L) }
+  val webVideoFineTimeMsRef = remember { java.util.concurrent.atomic.AtomicLong(0L) }
   var webVideoDurationMs by remember { mutableLongStateOf(0L) }
   var isWebVideoPaused by remember { mutableStateOf(false) }
   var showAppBottomBarInWebView by remember { mutableStateOf(false) }
@@ -1312,6 +1313,7 @@ fun MainScreen(
   var activeFailoverJob by remember { mutableStateOf<Job?>(null) }
   var failoverSession by remember { mutableStateOf<PlaybackFailoverSession?>(null) }
   var userSelectedServerManually by remember { mutableStateOf(false) }
+  var castUserSelectedServerManually by remember { mutableStateOf(false) }
   var isOfflinePlaybackError by remember { mutableStateOf(false) }
   var lastOfflineRetryAction by remember { mutableStateOf<(() -> Unit)?>(null) }
   var gearMenuInitialCategory by remember { mutableStateOf<PlayerGearCategory?>(null) }
@@ -2102,6 +2104,7 @@ fun MainScreen(
   fun switchCastSessionServer(targetSrv: com.example.cast.CastAlternativeServer, targetIdx: Int) {
     val curSession = activeCastSession ?: return
     if (castRecoveryJob?.isActive == true) return
+    castUserSelectedServerManually = true
     val currentPos = com.example.cast.CastPlaybackBridge.localPlaybackFlow.value.positionMs
     activeCastSession = curSession.copy(
       isRecovering = true,
@@ -2165,6 +2168,7 @@ fun MainScreen(
       toggleVideoFullscreen(false)
     }
     activeCastSession = null
+    castUserSelectedServerManually = false
     playNativeVideoUrl = null
     detectedVideoUrl = null
     detectedVideoHeaders = emptyMap()
@@ -5981,10 +5985,20 @@ fun MainScreen(
                   },
                   onVideoTimeUpdate = { curSec, _ ->
                     post {
-                      webVideoCurrentTimeMs = (curSec * 1000f).toLong()
+                      val ms = (curSec * 1000f).toLong()
+                      webVideoFineTimeMsRef.set(ms)
+                      if (ms / 1000L != webVideoCurrentTimeMs / 1000L) webVideoCurrentTimeMs = ms
                     }
                   },
-                  onVideoTimeMs = { t -> post { val ms = t?.trim()?.toDoubleOrNull()?.toLong() ?: 0L; if (ms > 0L) webVideoCurrentTimeMs = ms } },
+                  onVideoTimeMs = { t ->
+                    post {
+                      val ms = t?.trim()?.toDoubleOrNull()?.toLong() ?: 0L
+                      if (ms > 0L) {
+                        webVideoFineTimeMsRef.set(ms)
+                        if (ms / 1000L != webVideoCurrentTimeMs / 1000L) webVideoCurrentTimeMs = ms
+                      }
+                    }
+                  },
                   onCenterClickFiltered = { _, _ -> },
                   onVideoDetected = { url ->
                     post {
@@ -7541,9 +7555,10 @@ fun MainScreen(
 
         // Live synchronized Subtitle Cue Overlay when using Embedded WebView Player
         if (activeSubtitleItem != null) {
-          ActiveSubtitleCueOverlay(
+          WebViewSubtitleCueHost(
             activeSubtitle = activeSubtitleItem,
-            currentPositionMs = webVideoCurrentTimeMs,
+            fineTimeMsRef = webVideoFineTimeMsRef,
+            fallbackPositionMs = webVideoCurrentTimeMs,
             subtitleStyle = subtitleStyle,
             modifier = Modifier
               .align(Alignment.BottomCenter)
@@ -9436,6 +9451,7 @@ fun MainScreen(
         activeServerIndex = castSession.activeServerIndex,
         activeServerName = castSession.activeServerName,
         isCastPlaybackMode = true,
+        userSelectedServerManually = castUserSelectedServerManually,
         isFullscreen = isFullscreenVideo,
         onToggleFullscreen = { toggleVideoFullscreen(!isFullscreenVideo) },
         onOpenDiagnostics = { showDiagnosticsDialog = true },
@@ -10295,4 +10311,32 @@ private fun WatchTopBarSquareBtn(
       )
     }
   }
+}
+
+@Composable
+private fun WebViewSubtitleCueHost(
+  activeSubtitle: SubtitleItem?,
+  fineTimeMsRef: java.util.concurrent.atomic.AtomicLong,
+  fallbackPositionMs: Long,
+  subtitleStyle: SubtitleStyleConfig,
+  modifier: Modifier = Modifier
+) {
+  var currentPosMs by remember(activeSubtitle) {
+    mutableLongStateOf(fineTimeMsRef.get().takeIf { it > 0L } ?: fallbackPositionMs)
+  }
+  LaunchedEffect(activeSubtitle, fineTimeMsRef) {
+    while (true) {
+      val next = fineTimeMsRef.get()
+      if (next > 0L && next != currentPosMs) {
+        currentPosMs = next
+      }
+      delay(200L)
+    }
+  }
+  ActiveSubtitleCueOverlay(
+    activeSubtitle = activeSubtitle,
+    currentPositionMs = currentPosMs,
+    subtitleStyle = subtitleStyle,
+    modifier = modifier
+  )
 }

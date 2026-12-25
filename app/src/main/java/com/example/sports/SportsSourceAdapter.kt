@@ -1,5 +1,6 @@
 package com.example.sports
 
+import android.util.Base64
 import com.example.data.AppDiagnosticsLogger
 import com.example.data.SearchAndSubtitlesService
 import com.example.model.MatchStatus
@@ -680,7 +681,7 @@ object SportsHtmlToolkit {
     for (m in ATOB_B64_REGEX.findAll(unescaped)) {
       val b64 = m.groupValues[1]
       try {
-        val decoded = String(java.util.Base64.getDecoder().decode(b64), Charsets.UTF_8)
+        val decoded = String(Base64.decode(b64, Base64.DEFAULT), Charsets.UTF_8)
         if (decoded.contains(".m3u8", ignoreCase = true) || decoded.contains(".mp4", ignoreCase = true)) {
           val inner = DIRECT_M3U8_REGEX.find(decoded)?.value
             ?: DIRECT_MP4_REGEX.find(decoded)?.value

@@ -5822,44 +5822,33 @@ class SearchAndSubtitlesService {
 
     private val remoteConfigFetchedThisSession = java.util.concurrent.atomic.AtomicBoolean(false)
 
-    private const val MODERN_MOBILE_CHROME_UA =
-      "Mozilla/5.0 (Linux; Android 13; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Mobile Safari/537.36"
-
     @Volatile
     private var sslInstalled = false
 
     @Volatile
     private var cachedWebViewCleanUa: String? = null
 
-    private val modernMobileChromeUa: String
-      get() = MODERN_MOBILE_CHROME_UA
-
     fun resolveSharedChromeUserAgent(context: Context? = com.example.AppRuntimeMemoryGuard.appContext): String {
       cachedWebViewCleanUa?.let { return it }
       if (context != null) {
         try {
           val rawUa = android.webkit.WebSettings.getDefaultUserAgent(context)
-          val chromeMajor = Regex("Chrome/(\\d+)")
-            .find(rawUa)
-            ?.groupValues
-            ?.getOrNull(1)
-            ?.toIntOrNull()
-            ?: 0
           val cleanNative = rawUa
             .replace("; wv)", ")")
             .replace("Version/4.0 ", "")
             .replace(Regex("\\s+"), " ")
             .trim()
-          val chosen = if (chromeMajor >= 110 && cleanNative.isNotBlank()) {
-            cleanNative
-          } else {
-            modernMobileChromeUa
+          if (cleanNative.isNotBlank()) {
+            cachedWebViewCleanUa = cleanNative
+            return cleanNative
           }
-          cachedWebViewCleanUa = chosen
-          return chosen
         } catch (_: Throwable) {}
       }
-      return modernMobileChromeUa
+      return try {
+        System.getProperty("http.agent")?.trim().orEmpty()
+      } catch (_: Throwable) {
+        ""
+      }
     }
 
     private const val CIRCUIT_BREAKER_FAILURE_THRESHOLD = 2

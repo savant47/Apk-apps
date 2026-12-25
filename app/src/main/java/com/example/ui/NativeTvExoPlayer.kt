@@ -535,10 +535,10 @@ fun NativeTvExoPlayer(
     failurePosMs: Long,
     expectedAttemptKey: String = currentRecoveryAttemptKey(),
     expectedAttemptId: Long = latestRecoveryAttemptId
-  ) {
-    if (isPlayerReleased) return
-    if (expectedAttemptKey != currentRecoveryAttemptKey()) return
-    if (!escalatedRecoveryAttemptKeys.add(expectedAttemptKey)) return
+  ): Boolean {
+    if (isPlayerReleased) return false
+    if (expectedAttemptKey != currentRecoveryAttemptKey()) return false
+    if (!escalatedRecoveryAttemptKeys.add(expectedAttemptKey)) return false
     stallWatchdogJob?.cancel()
     stallWatchdogJob = null
     cancelFirstFrameWatchdog(bumpGeneration = false)
@@ -557,6 +557,7 @@ fun NativeTvExoPlayer(
       AppDiagnosticsLogger.activePlayerMode = "WebView Fallback (بسبب $reason)"
       latestOnFallbackToWebPlayer()
     }
+    return true
   }
 
   LaunchedEffect(selectedResizeMode) {
@@ -2203,7 +2204,7 @@ fun NativeTvExoPlayer(
 
   // Single Bounded Recovery Watchdog keyed to active episode and recovery attempt (not positive resume position):
   // - For live alternate-track attempts: requires callback confirmation within 8s
-  // - Must reach STATE_READY within 15s
+  // - Must reach STATE_READY within 7s
   // - After STATE_READY, must advance >= 500ms within 10s while playback is requested
   // Cancels cleanly on manual server switch, episode change, user pause, playback end, or release.
   LaunchedEffect(recoveryEpisodeKey, recoveryAttemptId, pendingAltTrackNonce, videoUrl, isPlayerReleased) {
@@ -2730,6 +2731,12 @@ fun NativeTvExoPlayer(
         // Enforce saved/Data-Saver TrackSelectionParameters BEFORE player.prepare()
         // so ExoPlayer never downloads a single 1080p segment on startup!
         lastTrackOverrideSignature = ""
+        cancelFirstFrameWatchdog(bumpGeneration = false)
+        hasRenderedFirstFrameForCurrentUrl = false
+        firstFrameLoggedForCurrentUrl = false
+        isInSampleQueueRetryTransition = false
+        showStallRetryUi = false
+        prepareStartElapsedMs = android.os.SystemClock.elapsedRealtime()
         applyQualityToTrackSelector(latestSelectedQuality, Tracks.EMPTY)
         playerViewRef?.let { pv ->
           if (pv.player !== player) {
@@ -2746,12 +2753,6 @@ fun NativeTvExoPlayer(
         } else {
           player.setMediaItem(mediaItem, resumePositionMs)
         }
-        cancelFirstFrameWatchdog(bumpGeneration = false)
-        hasRenderedFirstFrameForCurrentUrl = false
-        firstFrameLoggedForCurrentUrl = false
-        isInSampleQueueRetryTransition = false
-        showStallRetryUi = false
-        prepareStartElapsedMs = android.os.SystemClock.elapsedRealtime()
         val watchdogGen = ++serverGeneration
         val watchdogSessionKey = latestRecoveryEpisodeKey
         val watchdogUrl = latestVideoUrl
@@ -2793,14 +2794,17 @@ fun NativeTvExoPlayer(
               "[ExoPlayerRecovery] STALL_BEFORE_READY_FAILOVER after 7000ms attempt=$latestRecoveryAttemptId server=#$latestActiveServerIndex($latestActiveServerName) host=${extractHostForRecoveryLog(watchdogUrl)} pos=${seekPos}ms",
               isError = true
             )
-            try { player.stop() } catch (_: Throwable) {}
             if (latestOnCdnHttpRecoveryRequested != null) {
-              escalateRecoveryOnce(
+              val dispatched = escalateRecoveryOnce(
                 httpStatusCode = 0,
                 reason = "stall_before_ready",
                 failurePosMs = seekPos
               )
+              if (dispatched) {
+                try { player.stop() } catch (_: Throwable) {}
+              }
             } else {
+              try { player.stop() } catch (_: Throwable) {}
               showStallRetryUi = true
               areControlsVisible = true
             }
@@ -3217,7 +3221,7 @@ fun NativeTvExoPlayer(
       .focusRequester(playerRootFocusRequester)
       .focusable(enabled = !isAnyOverlaySheetOrMenuOpen)
   ) {
-    if (videoUrl.isNotBlank()) {
+    if (videoUrl.isNotBlank() && !showStallRetryUi) {
       AndroidView(
         factory = { ctx ->
           val container = PlayerTouchContainerFrameLayout(ctx) {

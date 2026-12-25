@@ -5,6 +5,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.webkit.WebView
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -38,12 +39,18 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
@@ -487,10 +494,12 @@ fun UnifiedSettingsDialog(
             // =================================================================
             // GROUP 3: النظام
             // =================================================================
-            var estimatedCacheBytes by remember {
-              mutableStateOf(
+            val cacheScope = rememberCoroutineScope()
+            var estimatedCacheBytes by remember { mutableStateOf(0L) }
+            LaunchedEffect(Unit) {
+              estimatedCacheBytes = withContext(Dispatchers.IO) {
                 runCatching { com.example.AppRuntimeMemoryGuard.getEstimatedAppCacheBytes(context) }.getOrDefault(0L)
-              )
+              }
             }
             val formattedCacheSize = remember(estimatedCacheBytes) {
               val mb = estimatedCacheBytes.toDouble() / (1024.0 * 1024.0)
@@ -522,22 +531,62 @@ fun UnifiedSettingsDialog(
                   subtitle = "تفريغ ذاكرة الصور وملفات الويب المؤقتة ($formattedCacheSize) دون حذف بياناتك".toWesternDigits(),
                   badgeText = formattedCacheSize,
                   onClick = {
-                    val freedBytes = runCatching {
-                      com.example.AppRuntimeMemoryGuard.clearAllAppCaches(context)
-                    }.getOrDefault(0L)
-                    estimatedCacheBytes = runCatching {
-                      com.example.AppRuntimeMemoryGuard.getEstimatedAppCacheBytes(context)
-                    }.getOrDefault(0L)
-                    val freedMb = freedBytes.toDouble() / (1024.0 * 1024.0)
-                    val freedLabel = if (freedMb >= 0.5) {
-                      String.format(java.util.Locale.ENGLISH, "%.1f MB", freedMb)
-                    } else {
-                      "الكاش المؤقت"
+                    cacheScope.launch {
+                      val beforeBytes = withContext(Dispatchers.IO) {
+                        runCatching { com.example.AppRuntimeMemoryGuard.getEstimatedAppCacheBytes(context) }.getOrDefault(0L)
+                      }
+                      runCatching {
+                        val loader = coil.Coil.imageLoader(context)
+                        loader.memoryCache?.clear()
+                        withContext(Dispatchers.IO) {
+                          @Suppress("OPT_IN_USAGE")
+                          loader.diskCache?.clear()
+                        }
+                      }
+                      if (com.example.AppRuntimeMemoryGuard.hasWebViewBeenCreated) {
+                        withContext(Dispatchers.Main) {
+                          runCatching {
+                            val act = com.example.AppRuntimeMemoryGuard.getForegroundActivity()
+                            if (act != null) {
+                              WebView(act).apply {
+                                clearCache(true)
+                                destroy()
+                              }
+                            }
+                          }
+                        }
+                      }
+                      val afterBytes = withContext(Dispatchers.IO) {
+                        fun deleteDirContents(dir: File?) {
+                          if (dir == null || !dir.exists()) return
+                          val files = dir.listFiles() ?: return
+                          for (f in files) {
+                            runCatching {
+                              if (f.isDirectory) deleteDirContents(f)
+                              f.delete()
+                            }
+                          }
+                        }
+                        runCatching {
+                          deleteDirContents(context.cacheDir)
+                          deleteDirContents(context.externalCacheDir)
+                        }
+                        runCatching { com.example.data.AppDiagnosticsLogger.trimInMemoryLogs(30) }
+                        runCatching { com.example.AppRuntimeMemoryGuard.getEstimatedAppCacheBytes(context) }.getOrDefault(0L)
+                      }
+                      val freedBytes = (beforeBytes - afterBytes).coerceAtLeast(0L)
+                      estimatedCacheBytes = afterBytes
+                      val freedMb = freedBytes.toDouble() / (1024.0 * 1024.0)
+                      val freedLabel = if (freedMb >= 0.5) {
+                        String.format(java.util.Locale.ENGLISH, "%.1f MB", freedMb)
+                      } else {
+                        "الكاش المؤقت"
+                      }
+                      SafeToast.show(
+                        context,
+                        "تم مسح كاش التطبيق بنجاح ($freedLabel)".toWesternDigits()
+                      )
                     }
-                    SafeToast.show(
-                      context,
-                      "تم مسح كاش التطبيق بنجاح ($freedLabel)".toWesternDigits()
-                    )
                   },
                   testTag = "settings_row_clear_cache"
                 )

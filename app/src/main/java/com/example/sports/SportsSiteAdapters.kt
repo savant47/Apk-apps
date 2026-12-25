@@ -1,6 +1,7 @@
 package com.example.sports
 
 import android.content.Context
+import android.util.Base64
 import com.example.data.AppDiagnosticsLogger
 import com.example.model.MatchGoalEvent
 import com.example.model.MatchLineup
@@ -2333,11 +2334,11 @@ class YacineAdapter(
         while (sb.length % 4 != 0) {
           sb.append('=')
         }
-        val rawBytes = java.util.Base64.getDecoder().decode(sb.toString())
+        val rawBytes = Base64.decode(sb.toString(), Base64.DEFAULT)
         if (rawBytes.size <= 28) return ""
         val iv = rawBytes.copyOfRange(0, 12)
         val cipherBytes = rawBytes.copyOfRange(12, rawBytes.size)
-        val keyBytes = java.util.Base64.getDecoder().decode(KORA_API_KEY_B64)
+        val keyBytes = Base64.decode(KORA_API_KEY_B64, Base64.DEFAULT)
         val cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
         val keySpec = javax.crypto.spec.SecretKeySpec(keyBytes, "AES")
         val gcmSpec = javax.crypto.spec.GCMParameterSpec(128, iv)
@@ -2353,14 +2354,14 @@ class YacineAdapter(
      */
     fun encodeKoraApiPayloadForTest(plainJson: String): String {
       val iv = ByteArray(12) { (it + 1).toByte() }
-      val keyBytes = java.util.Base64.getDecoder().decode(KORA_API_KEY_B64)
+      val keyBytes = Base64.decode(KORA_API_KEY_B64, Base64.DEFAULT)
       val cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
       val keySpec = javax.crypto.spec.SecretKeySpec(keyBytes, "AES")
       val gcmSpec = javax.crypto.spec.GCMParameterSpec(128, iv)
       cipher.init(javax.crypto.Cipher.ENCRYPT_MODE, keySpec, gcmSpec)
       val encrypted = cipher.doFinal(plainJson.toByteArray(Charsets.UTF_8))
       val combined = iv + encrypted
-      val stdB64 = java.util.Base64.getEncoder().withoutPadding().encodeToString(combined)
+      val stdB64 = Base64.encodeToString(combined, Base64.NO_PADDING or Base64.NO_WRAP)
       val customSb = StringBuilder(stdB64.length)
       for (ch in stdB64) {
         val idx = KORA_STD_B64_ALPHABET.indexOf(ch)
