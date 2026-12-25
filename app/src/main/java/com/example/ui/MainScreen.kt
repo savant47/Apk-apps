@@ -10318,7 +10318,7 @@ private fun WebViewSubtitleCueHost(
   activeSubtitle: SubtitleItem?,
   fineTimeMsRef: java.util.concurrent.atomic.AtomicLong,
   fallbackPositionMs: Long,
-  subtitleStyle: SubtitleStyleConfig,
+  subtitleStyle: com.example.model.SubtitleStyleConfig,
   modifier: Modifier = Modifier
 ) {
   var currentPosMs by remember(activeSubtitle) {
