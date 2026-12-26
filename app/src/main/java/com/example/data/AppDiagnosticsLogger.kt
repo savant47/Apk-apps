@@ -651,6 +651,8 @@ object AppDiagnosticsLogger {
     sb.appendLine("Selected Quality: $selectedQualityId | Actual Video Size: $actualPlayingResolution")
     sb.appendLine("Last Error: ${maskSensitiveLogData(lastPlayerError)}")
     sb.appendLine("-----------------------------------------")
+    sb.appendLine(PlaybackForensicsTracker.buildPlaybackHealthBlock())
+    sb.appendLine("-----------------------------------------")
     sb.appendLine("=== App Events Log (${_logsFlow.value.size} entries) ===")
     for (entry in _logsFlow.value.takeLast(80)) {
       val prefix = if (entry.isError) "❌ [ERR]" else "ℹ️ [LOG]"

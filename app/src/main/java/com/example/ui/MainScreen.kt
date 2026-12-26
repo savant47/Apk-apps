@@ -145,6 +145,7 @@ import com.example.data.SearchAndSubtitlesService
 import com.example.data.TraktFullSyncResult
 import com.example.data.NetworkReachabilityGuard
 import com.example.data.PlaybackFailoverSession
+import com.example.data.PlaybackForensicsTracker
 import com.example.data.TraktSyncService
 import com.example.data.TvPreferencesRepository
 import com.example.data.db.AccountAuthRepository
@@ -1317,6 +1318,7 @@ fun MainScreen(
   var isOfflinePlaybackError by remember { mutableStateOf(false) }
   var lastOfflineRetryAction by remember { mutableStateOf<(() -> Unit)?>(null) }
   var gearMenuInitialCategory by remember { mutableStateOf<PlayerGearCategory?>(null) }
+  val serverExtractionFailCounts = remember { mutableMapOf<String, Int>() }
 
   fun resetEpisodeRecoveryState(clearFailedSets: Boolean) {
     activeFailoverJob?.cancel()
@@ -1341,6 +1343,7 @@ fun MainScreen(
       failedServerEmbedUrls.clear()
       failedServerNames.clear()
       okHttpRefreshedServerKeys.clear()
+      serverExtractionFailCounts.clear()
     }
   }
 
@@ -3380,101 +3383,109 @@ fun MainScreen(
         .forEach { session = session.withFailedHost(it) }
       failoverSession = session
 
-      // Stage 1: Strictly ONE same-episode re-resolution via OkHttp (never restarts on host/token change)
-      val canReResolveOnce = !hasPerformedEpisodeReResolve &&
+      // Stage 1: Never reuse a dead direct URL — discard cached direct URL and re-run extraction.
+      // If extraction fails twice for the same server, fall through to Stage 2 and log [SERVER_SWITCH].
+      val oldUrlAgeSec = PlaybackForensicsTracker.getUrlAgeSeconds().coerceAtLeast(0L)
+      val currentServerKey = (currentServer?.embedUrl?.trim()?.lowercase()?.ifBlank { currentServerLabel.trim().lowercase() }
+        ?: currentServerLabel.trim().lowercase()).ifBlank { "default" }
+      val priorExtractFails = serverExtractionFailCounts[currentServerKey] ?: 0
+      val canReResolve = priorExtractFails < 2 &&
         (currentServer != null || activeWatchPageUrl.startsWith("http", ignoreCase = true))
 
-      if (canReResolveOnce) {
+      if (canReResolve) {
         hasPerformedEpisodeReResolve = true
-        AppDiagnosticsLogger.log(
-          "ExoPlayerRecovery",
-          "[ExoPlayerRecovery] attempt=$fromAttemptId reason=$reason stage=re_resolve_start server=#$currentSrvIdx($currentServerLabel) host=${extractRecoveryHostForLog(failedUrl)} pos=${capturedPosMs}ms"
-        )
-        var freshDirectUrl = ""
-        var freshReferer = activeEmbedRefererUrl.ifBlank { refererPage }
-        var freshOrigin = ""
-        var freshQualities: List<VideoQualityOption> = emptyList()
+        // Discard cached dead direct URL before re-running extraction
+        detectedVideoUrl = null
+        playNativeVideoUrl = null
 
-        if (currentServer != null && currentServer.embedUrl.isNotBlank()) {
-          val akwamRef = "${StreamingPortal.effectiveBaseUrl(StreamingPortal.AKWAM)}/"
-          val resolution = runCatching {
-            searchService.extractDirectStreamFromServer(
-              embedUrl = currentServer.embedUrl,
-              refererUrl = if (activePortal == StreamingPortal.AKWAM) {
-                akwamRef
-              } else {
-                refererPage
-              }
-            )
-          }.getOrNull()
-          if (resolution != null && resolution.primaryStreamUrl.isNotBlank()) {
-            freshQualities = resolution.detectedQualities
-            freshDirectUrl = selectPreferredDirectStreamUrl(
-              resolution.primaryStreamUrl,
-              resolution.detectedQualities,
-              activePortal
-            )
-            freshReferer = resolution.refererUrl.ifBlank {
-              if (activePortal == StreamingPortal.AKWAM) akwamRef else currentServer.embedUrl
-            }
-            freshOrigin = resolution.originUrl
-          }
-        } else if (activeWatchPageUrl.startsWith("http", ignoreCase = true)) {
-          val rescraped = runCatching {
-            searchService.scrapeSeasonsAndEpisodes(
-              pageUrl = activeWatchPageUrl,
-              portal = activePortal,
-              titleHint = seriesStructure.seriesTitle.ifBlank { pageTitle },
-              selectedSeasonNumber = seriesStructure.selectedSeasonNumber.coerceAtLeast(1),
-              selectedEpisodeNumber = seriesStructure.currentEpisodeNumber,
-              preferredServerName = currentServerLabel
-            )
-          }.getOrNull()
-          if (rescraped != null && rescraped.directStreamUrl.isNotBlank()) {
-            freshQualities = rescraped.detectedQualities
-            freshDirectUrl = selectPreferredDirectStreamUrl(
-              rescraped.directStreamUrl,
-              rescraped.detectedQualities,
-              activePortal
-            )
-            freshReferer = rescraped.directStreamReferer.ifBlank {
-              if (activePortal == StreamingPortal.AKWAM) {
-                "${StreamingPortal.effectiveBaseUrl(StreamingPortal.AKWAM)}/"
-              } else {
-                rescraped.bestCleanPlayerUrl.ifBlank { refererPage }
-              }
-            }
-            freshOrigin = rescraped.directStreamOrigin
-          }
-        }
-
-        if (!isActive || isHomeActive || "$episodeSubKey#$episodeRecoveryGeneration" != expectedEpisodeKey) return@launch
-
-        if (freshDirectUrl.isNotBlank() && isLikelySingleVariantChildPlaylistUrl(freshDirectUrl)) {
-          val upgradedMaster = searchService.resolveMasterPlaylistUrl(
-            m3u8Url = freshDirectUrl,
-            refererUrl = freshReferer,
-            userAgentOverride = desktopChromeUa,
-            blockedMediaKeys = failedMediaKeys.toSet()
+        var extractAttempt = priorExtractFails
+        while (extractAttempt < 2) {
+          extractAttempt += 1
+          AppDiagnosticsLogger.log(
+            "ExoPlayerRecovery",
+            "[ExoPlayerRecovery] attempt=$fromAttemptId reason=$reason stage=re_resolve_start extractTry=$extractAttempt/2 server=#$currentSrvIdx($currentServerLabel) host=${extractRecoveryHostForLog(failedUrl)} pos=${capturedPosMs}ms"
           )
-          if (upgradedMaster.isNotBlank() && upgradedMaster != freshDirectUrl && !isSameFailedRendition(upgradedMaster)) {
-            freshDirectUrl = upgradedMaster
-            val masterQuals = searchService.parseHlsQualitiesFromManifest(upgradedMaster, freshReferer, desktopChromeUa)
-            if (masterQuals.isNotEmpty()) {
-              freshQualities = masterQuals
+          var freshDirectUrl = ""
+          var freshReferer = activeEmbedRefererUrl.ifBlank { refererPage }
+          var freshOrigin = ""
+          var freshQualities: List<VideoQualityOption> = emptyList()
+
+          if (currentServer != null && currentServer.embedUrl.isNotBlank()) {
+            val akwamRef = "${StreamingPortal.effectiveBaseUrl(StreamingPortal.AKWAM)}/"
+            val resolution = runCatching {
+              searchService.extractDirectStreamFromServer(
+                embedUrl = currentServer.embedUrl,
+                refererUrl = if (activePortal == StreamingPortal.AKWAM) {
+                  akwamRef
+                } else {
+                  refererPage
+                }
+              )
+            }.getOrNull()
+            if (resolution != null && resolution.primaryStreamUrl.isNotBlank()) {
+              freshQualities = resolution.detectedQualities
+              freshDirectUrl = selectPreferredDirectStreamUrl(
+                resolution.primaryStreamUrl,
+                resolution.detectedQualities,
+                activePortal
+              )
+              freshReferer = resolution.refererUrl.ifBlank {
+                if (activePortal == StreamingPortal.AKWAM) akwamRef else currentServer.embedUrl
+              }
+              freshOrigin = resolution.originUrl
+            }
+          } else if (activeWatchPageUrl.startsWith("http", ignoreCase = true)) {
+            val rescraped = runCatching {
+              searchService.scrapeSeasonsAndEpisodes(
+                pageUrl = activeWatchPageUrl,
+                portal = activePortal,
+                titleHint = seriesStructure.seriesTitle.ifBlank { pageTitle },
+                selectedSeasonNumber = seriesStructure.selectedSeasonNumber.coerceAtLeast(1),
+                selectedEpisodeNumber = seriesStructure.currentEpisodeNumber,
+                preferredServerName = currentServerLabel
+              )
+            }.getOrNull()
+            if (rescraped != null && rescraped.directStreamUrl.isNotBlank()) {
+              freshQualities = rescraped.detectedQualities
+              freshDirectUrl = selectPreferredDirectStreamUrl(
+                rescraped.directStreamUrl,
+                rescraped.detectedQualities,
+                activePortal
+              )
+              freshReferer = rescraped.directStreamReferer.ifBlank {
+                if (activePortal == StreamingPortal.AKWAM) {
+                  "${StreamingPortal.effectiveBaseUrl(StreamingPortal.AKWAM)}/"
+                } else {
+                  rescraped.bestCleanPlayerUrl.ifBlank { refererPage }
+                }
+              }
+              freshOrigin = rescraped.directStreamOrigin
             }
           }
-        }
 
-        if (!isActive || isHomeActive || "$episodeSubKey#$episodeRecoveryGeneration" != expectedEpisodeKey) return@launch
+          if (!isActive || isHomeActive || "$episodeSubKey#$episodeRecoveryGeneration" != expectedEpisodeKey) return@launch
 
-        if (freshDirectUrl.isNotBlank()) {
-          if (isSameFailedRendition(freshDirectUrl)) {
-            AppDiagnosticsLogger.log(
-              "ExoPlayerRecovery",
-              "[ExoPlayerRecovery] attempt=$fromAttemptId reason=skip_same_failed_rendition stage=re_resolve server=#$currentSrvIdx($currentServerLabel) host=${extractRecoveryHostForLog(freshDirectUrl)} pos=${capturedPosMs}ms"
+          if (freshDirectUrl.isNotBlank() && isLikelySingleVariantChildPlaylistUrl(freshDirectUrl)) {
+            val upgradedMaster = searchService.resolveMasterPlaylistUrl(
+              m3u8Url = freshDirectUrl,
+              refererUrl = freshReferer,
+              userAgentOverride = desktopChromeUa,
+              blockedMediaKeys = failedMediaKeys.toSet()
             )
-          } else {
+            if (upgradedMaster.isNotBlank() && upgradedMaster != freshDirectUrl && !isSameFailedRendition(upgradedMaster)) {
+              freshDirectUrl = upgradedMaster
+              val masterQuals = searchService.parseHlsQualitiesFromManifest(upgradedMaster, freshReferer, desktopChromeUa)
+              if (masterQuals.isNotEmpty()) {
+                freshQualities = masterQuals
+              }
+            }
+          }
+
+          if (!isActive || isHomeActive || "$episodeSubKey#$episodeRecoveryGeneration" != expectedEpisodeKey) return@launch
+
+          if (freshDirectUrl.isNotBlank() && freshDirectUrl != failedUrl && !isSameFailedRendition(freshDirectUrl)) {
+            serverExtractionFailCounts.remove(currentServerKey)
+            PlaybackForensicsTracker.recordRelink(oldUrlAgeSec, freshDirectUrl)
             val nextAttemptId = ++recoveryAttemptCounter
             activeRecoveryAttemptId = nextAttemptId
             session = session.withNextAttempt(
@@ -3496,12 +3507,24 @@ fun MainScreen(
             pendingWebResumeSeekMs = capturedPosMs
             webViewStatusBannerMessage = null
             AppDiagnosticsLogger.log(
+              "RECOVERY",
+              "[RECOVERY] attempt=${session.attemptNumber} server=$currentServerLabel result=relinked"
+            )
+            AppDiagnosticsLogger.log(
               "ExoPlayerRecovery",
               "[FAILOVER_SERVER] attempt=${session.attemptNumber} portal=${activePortal.id} server=#$currentSrvIdx($currentServerLabel) host=${extractRecoveryHostForLog(freshDirectUrl)} pos=${capturedPosMs}ms stage=re_resolve"
             )
             hardDestroyWebView("Tier-2 OkHttp fresh-token recovery")
             playNativeVideoUrl = freshDirectUrl
             return@launch
+          } else {
+            serverExtractionFailCounts[currentServerKey] = extractAttempt
+            val failReason = if (freshDirectUrl.isBlank()) "empty" else "same_dead_url"
+            AppDiagnosticsLogger.log(
+              "RECOVERY",
+              "[RECOVERY] attempt=$fromAttemptId server=$currentServerLabel result=extract_failed($extractAttempt/2,$failReason)",
+              isError = true
+            )
           }
         }
       }
@@ -3589,6 +3612,10 @@ fun MainScreen(
         )
         failoverSession = session
 
+        AppDiagnosticsLogger.log(
+          "SERVER_SWITCH",
+          "[SERVER_SWITCH] ${currentServerLabel.ifBlank { "server#$currentSrvIdx" }} -> ${nextServer.name}"
+        )
         AppDiagnosticsLogger.log(
           "ExoPlayerRecovery",
           "[FAILOVER_SERVER] attempt=${session.attemptNumber} portal=${activePortal.id} from=${currentServerLabel.ifBlank { "server#$currentSrvIdx" }} to=${nextServer.name} index=$nextIdx/${seriesStructure.watchServers.size} pos=${capturedPosMs}ms"

@@ -162,6 +162,7 @@ import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
 import com.example.R
 import com.example.data.AppDiagnosticsLogger
+import com.example.data.PlaybackForensicsTracker
 import com.example.data.SearchAndSubtitlesService
 import com.example.data.TvPreferencesRepository
 import com.example.model.StreamingPortal
@@ -490,6 +491,7 @@ fun NativeTvExoPlayer(
   var serverGeneration by remember { mutableLongStateOf(0L) }
   var stallWatchdogJob by remember { mutableStateOf<Job?>(null) }
   var firstFrameWatchdogJob by remember { mutableStateOf<Job?>(null) }
+  var stallRecoveryAttempts by remember(recoveryEpisodeKey) { mutableIntStateOf(0) }
   val sampleQueueRetriedHosts = remember(recoveryEpisodeKey) { mutableSetOf<String>() }
   var forceUnconstrainedSampleQueueRetry by remember(videoUrl, recoveryAttemptId) { mutableStateOf(false) }
   var useChunklessHlsPreparation by remember(videoUrl, recoveryEpisodeKey) { mutableStateOf(true) }
@@ -623,6 +625,7 @@ fun NativeTvExoPlayer(
   val streamingOkHttpClient = remember {
     SearchAndSubtitlesService.buildSslTolerantHttpClient()
       .newBuilder()
+      .addInterceptor(PlaybackForensicsTracker.buildStreamHttpLoggingInterceptor())
       .retryOnConnectionFailure(true)
       .protocols(listOf(Protocol.HTTP_1_1))
       .connectionPool(ConnectionPool(6, 3, TimeUnit.MINUTES))
@@ -1921,6 +1924,12 @@ fun NativeTvExoPlayer(
           (hasReachedReadyOnce || failurePosMs > 0L) &&
           (httpStatusCode in setOf(502, 503, 504) || error.errorCode == PlaybackException.ERROR_CODE_TIMEOUT || isIoUnspecified)
 
+        val errorHost = extractHostForRecoveryLog(curUrl)
+        AppDiagnosticsLogger.log(
+          "PLAYER_ERROR",
+          "[PLAYER_ERROR] errorCode=${error.errorCodeName} message=${error.message ?: "none"} causeClass=${cause?.javaClass?.name ?: "none"} causeMessage=${cause?.message ?: "none"} host=$errorHost",
+          isError = true
+        )
         AppDiagnosticsLogger.log(
           "ExoPlayerError",
           "Attempt $retryAttempt failed ($httpCode, eof=$isUnexpectedEof, ioUnspecified=$isIoUnspecified, pos=${failurePosMs}ms, cast=$latestIsCastPlaybackMode): ${cause?.message ?: error.message} | URL=$curUrl",
@@ -2376,6 +2385,97 @@ fun NativeTvExoPlayer(
     }
   }
 
+  // Mid-episode Stall Watchdog:
+  // Polls every 5s; if playWhenReady==true, playbackState==READY, and position advances < 500ms
+  // across 15s, logs [STALL] and triggers recovery (capped at 3 attempts per episode).
+  LaunchedEffect(player, videoUrl, isPlayerReleased) {
+    if (videoUrl.isBlank() || isPlayerReleased) return@LaunchedEffect
+    var stallAnchorPosMs = -1L
+    var stallAnchorElapsedMs = 0L
+    while (!isPlayerReleased) {
+      delay(5_000L)
+      if (isPlayerReleased) break
+      val nowElapsed = android.os.SystemClock.elapsedRealtime()
+      val pos = try { player.currentPosition.coerceAtLeast(0L) } catch (_: Throwable) { 0L }
+      val dur = try { player.duration.coerceAtLeast(0L) } catch (_: Throwable) { 0L }
+      val buf = try { player.bufferedPosition.coerceAtLeast(0L) } catch (_: Throwable) { 0L }
+      val state = try { player.playbackState } catch (_: Throwable) { Player.STATE_IDLE }
+      val pwr = try { player.playWhenReady } catch (_: Throwable) { false }
+
+      PlaybackForensicsTracker.updatePositions(pos, buf)
+
+      if (pwr && state == Player.STATE_READY && !showResumePrompt && !latestExternalPause && mediaItemPreparedForUrl) {
+        if (stallAnchorPosMs < 0L || (pos - stallAnchorPosMs) >= 500L) {
+          if (PlaybackForensicsTracker.isCurrentlyStalled) {
+            PlaybackForensicsTracker.onStallRecovered()
+          }
+          stallAnchorPosMs = pos
+          stallAnchorElapsedMs = nowElapsed
+        } else if ((nowElapsed - stallAnchorElapsedMs) >= 15_000L) {
+          PlaybackForensicsTracker.onStallDeclared(
+            positionMs = pos,
+            bufferedPositionMs = buf
+          )
+          val qualityLabel = actualVideoResolution.ifBlank { latestSelectedQuality.ifBlank { "unknown" } }
+          val serverLabel = latestActiveServerName.ifBlank { "server#$latestActiveServerIndex" }
+          val hostLabel = extractHostForRecoveryLog(latestVideoUrl)
+          val urlAgeSec = PlaybackForensicsTracker.getUrlAgeSeconds()
+          AppDiagnosticsLogger.log(
+            "STALL",
+            "[STALL] pos=${pos}ms dur=${dur}ms buf=${buf}ms state=READY playWhenReady=true quality=$qualityLabel server=$serverLabel host=$hostLabel urlAge=${if (urlAgeSec >= 0L) "${urlAgeSec}s" else "unknown"}",
+            isError = true
+          )
+
+          if (stallRecoveryAttempts < 3) {
+            stallRecoveryAttempts += 1
+            val attemptNum = stallRecoveryAttempts
+            val recoveryCb = latestOnCdnHttpRecoveryRequested
+            if (recoveryCb != null) {
+              val dispatched = escalateRecoveryOnce(
+                httpStatusCode = 0,
+                reason = "mid_episode_stall",
+                failurePosMs = pos
+              )
+              AppDiagnosticsLogger.log(
+                "RECOVERY",
+                "[RECOVERY] attempt=$attemptNum server=$serverLabel result=${if (dispatched) "dispatched_relink" else "skipped_already_escalated"}"
+              )
+            } else {
+              try {
+                player.stop()
+                player.prepare()
+                player.seekTo(pos)
+                player.playWhenReady = true
+                AppDiagnosticsLogger.log(
+                  "RECOVERY",
+                  "[RECOVERY] attempt=$attemptNum server=$serverLabel result=local_reload_seeked"
+                )
+              } catch (t: Throwable) {
+                AppDiagnosticsLogger.log(
+                  "RECOVERY",
+                  "[RECOVERY] attempt=$attemptNum server=$serverLabel result=failed:${t.javaClass.simpleName}",
+                  isError = true
+                )
+              }
+            }
+            stallAnchorPosMs = pos
+            stallAnchorElapsedMs = nowElapsed
+          } else {
+            AppDiagnosticsLogger.log(
+              "RECOVERY",
+              "[RECOVERY] attempt=$stallRecoveryAttempts server=$serverLabel result=cap_reached_3",
+              isError = true
+            )
+            break
+          }
+        }
+      } else {
+        stallAnchorPosMs = -1L
+        stallAnchorElapsedMs = 0L
+      }
+    }
+  }
+
   LaunchedEffect(player, videoUrl, context) {
     while (!isPlayerReleased) {
       delay(10 * 60_000L)
@@ -2583,6 +2683,7 @@ fun NativeTvExoPlayer(
   LaunchedEffect(videoUrl, refererUrl, capturedHeaders, userAgent, retryAttempt, recoveryAttemptId) {
     if (videoUrl.isNotBlank()) {
       AppDiagnosticsLogger.extractedStreamUrl = videoUrl
+      PlaybackForensicsTracker.onUrlResolved(videoUrl)
       val videoHostOrigin = try {
         val vUri = Uri.parse(videoUrl)
         "${vUri.scheme}://${vUri.host}"
