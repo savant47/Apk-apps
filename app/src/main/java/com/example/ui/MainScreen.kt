@@ -6040,6 +6040,17 @@ fun MainScreen(
                       )
                     }
                   },
+                  onVideoDetectedWithHeaders = { url, pageHeaders ->
+                    post {
+                      recordNativeStreamCandidate(url)
+                      // Use exactly the headers reported by the page — never invent or substitute.
+                      onStreamUrlIntercepted(
+                        url = url,
+                        headers = pageHeaders,
+                        sourceTag = "JS-Bridge"
+                      )
+                    }
+                  },
                   onQualitiesDetected = { heightsList ->
                     post {
                       try {

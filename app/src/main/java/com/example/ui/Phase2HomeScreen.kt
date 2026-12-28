@@ -1,0 +1,627 @@
+package com.example.ui
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.items
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import coil.compose.AsyncImage
+import coil.request.ImageRequest
+import com.example.data.HistoryEntry
+import com.example.data.LocalLibraryStore
+import com.example.data.TmdbCatalogClient
+import com.example.data.TmdbWorkSummary
+import com.example.data.TvPreferencesRepository
+import com.example.ui.theme.AppColors
+import com.example.ui.theme.AppRadius
+import com.example.ui.theme.toWesternDigits
+
+enum class Phase2BottomTab(val labelAr: String, val icon: ImageVector) {
+  HOME("الرئيسية", AppIcons.Tv),
+  RECOMMENDATIONS("ترشيحات", AppIcons.Layers),
+  MOVIES("الأفلام", AppIcons.Film),
+  SERIES("المسلسلات", AppIcons.ListEpisodes),
+  LIBRARY("مكتبتي", AppIcons.Bookmark)
+}
+
+/**
+ * Phase 2 Home shell:
+ * - Bottom nav: الرئيسية, ترشيحات, الأفلام, المسلسلات, مكتبتي.
+ * - Home rows: Hero banner for one featured title, then كمّل مشاهدة, أحدث الأفلام, أحدث المسلسلات, ترشيحات لك.
+ * - Each row loads lazily ONLY when it scrolls into view (LaunchedEffect inside LazyColumn item).
+ * - Nothing preloads off screen; all image loading goes through the existing Coil ImageLoader.
+ */
+@Composable
+fun Phase2HomeScreen(
+  repository: TvPreferencesRepository,
+  onOpenWork: (TmdbWorkSummary) -> Unit,
+  onResumeHistory: (HistoryEntry) -> Unit,
+  onOpenSearch: (query: String) -> Unit,
+  onOpenSettings: () -> Unit,
+  modifier: Modifier = Modifier
+) {
+  val context = LocalContext.current
+  var selectedTab by remember { mutableIntStateOf(0) }
+  val tabs = remember { Phase2BottomTab.values() }
+
+  // Lazy per-feed caches in composition scope (only fetched once scrolled into view)
+  var trendingItems by remember { mutableStateOf<List<TmdbWorkSummary>?>(null) }
+  var moviesItems by remember { mutableStateOf<List<TmdbWorkSummary>?>(null) }
+  var seriesItems by remember { mutableStateOf<List<TmdbWorkSummary>?>(null) }
+
+  val history by repository.historyFlow.collectAsState()
+  val tmdbMap by LocalLibraryStore.tmdbMapFlow.collectAsState()
+  LaunchedEffect(Unit) {
+    LocalLibraryStore.ensureLoaded(context)
+  }
+
+  val continueWatching = remember(history, tmdbMap) {
+    val seen = HashSet<String>()
+    history
+      .filter { it.url.isNotBlank() }
+      .filter { entry ->
+        val mapped = LocalLibraryStore.lookupTmdbId(entry.title)
+        val key = if (mapped > 0) "tmdb:$mapped" else "t:${LocalLibraryStore.normalizeTitleKey(entry.title)}"
+        seen.add(key)
+      }
+      .take(16)
+  }
+
+  CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+    Column(
+      modifier = modifier
+        .fillMaxSize()
+        .background(AppColors.Background)
+        .testTag("phase2_home_screen")
+    ) {
+      // Main content area per selected bottom nav tab
+      Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+        when (tabs[selectedTab]) {
+          Phase2BottomTab.HOME -> {
+            LazyColumn(
+              modifier = Modifier.fillMaxSize(),
+              contentPadding = PaddingValues(bottom = 20.dp),
+              verticalArrangement = Arrangement.spacedBy(18.dp)
+            ) {
+              // Hero banner (loads trending lazily when visible)
+              item(key = "home_hero") {
+                LaunchedEffect(Unit) {
+                  if (trendingItems == null) {
+                    trendingItems = TmdbCatalogClient.getTrendingAll(context)
+                  }
+                }
+                val featured = trendingItems?.firstOrNull()
+                if (featured != null) {
+                  Phase2HeroBanner(
+                    work = featured,
+                    onClick = { onOpenWork(featured) }
+                  )
+                } else {
+                  Box(
+                    modifier = Modifier
+                      .fillMaxWidth()
+                      .aspectRatio(16f / 7f)
+                      .background(AppColors.Surface),
+                    contentAlignment = Alignment.Center
+                  ) {
+                    CircularProgressIndicator(
+                      color = AppColors.Accent,
+                      strokeWidth = 2.dp,
+                      modifier = Modifier.size(24.dp)
+                    )
+                  }
+                }
+              }
+
+              // Row 1: كمّل مشاهدة
+              if (continueWatching.isNotEmpty()) {
+                item(key = "row_continue_watching") {
+                  Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                  ) {
+                    AppGroupLabel(
+                      text = "كمّل مشاهدة",
+                      modifier = Modifier.padding(horizontal = 16.dp)
+                    )
+                    LazyRow(
+                      contentPadding = PaddingValues(horizontal = 16.dp),
+                      horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                      items(continueWatching, key = { "cw_${it.id}" }) { entry ->
+                        ContinueWatchingCompactCard(
+                          entry = entry,
+                          onClick = { onResumeHistory(entry) }
+                        )
+                      }
+                    }
+                  }
+                }
+              }
+
+              // Row 2: أحدث الأفلام (lazy on scroll into view)
+              item(key = "row_latest_movies") {
+                LaunchedEffect(Unit) {
+                  if (moviesItems == null) {
+                    moviesItems = TmdbCatalogClient.getNowPlayingMovies(context)
+                  }
+                }
+                LazyPosterFeedRow(
+                  title = "أحدث الأفلام",
+                  items = moviesItems,
+                  onOpenWork = onOpenWork
+                )
+              }
+
+              // Row 3: أحدث المسلسلات (lazy on scroll into view)
+              item(key = "row_latest_series") {
+                LaunchedEffect(Unit) {
+                  if (seriesItems == null) {
+                    seriesItems = TmdbCatalogClient.getOnTheAirSeries(context)
+                  }
+                }
+                LazyPosterFeedRow(
+                  title = "أحدث المسلسلات",
+                  items = seriesItems,
+                  onOpenWork = onOpenWork
+                )
+              }
+
+              // Row 4: ترشيحات لك (lazy on scroll into view)
+              item(key = "row_recommendations") {
+                LaunchedEffect(Unit) {
+                  if (trendingItems == null) {
+                    trendingItems = TmdbCatalogClient.getTrendingAll(context)
+                  }
+                }
+                LazyPosterFeedRow(
+                  title = "ترشيحات لك",
+                  items = trendingItems?.drop(1),
+                  onOpenWork = onOpenWork
+                )
+              }
+            }
+          }
+
+          Phase2BottomTab.RECOMMENDATIONS -> {
+            LaunchedEffect(Unit) {
+              if (trendingItems == null) {
+                trendingItems = TmdbCatalogClient.getTrendingAll(context)
+              }
+            }
+            Phase2FeedGridTab(
+              title = "ترشيحات",
+              items = trendingItems,
+              onOpenWork = onOpenWork
+            )
+          }
+
+          Phase2BottomTab.MOVIES -> {
+            LaunchedEffect(Unit) {
+              if (moviesItems == null) {
+                moviesItems = TmdbCatalogClient.getNowPlayingMovies(context)
+              }
+            }
+            Phase2FeedGridTab(
+              title = "الأفلام",
+              items = moviesItems,
+              onOpenWork = onOpenWork
+            )
+          }
+
+          Phase2BottomTab.SERIES -> {
+            LaunchedEffect(Unit) {
+              if (seriesItems == null) {
+                seriesItems = TmdbCatalogClient.getOnTheAirSeries(context)
+              }
+            }
+            Phase2FeedGridTab(
+              title = "المسلسلات",
+              items = seriesItems,
+              onOpenWork = onOpenWork
+            )
+          }
+
+          Phase2BottomTab.LIBRARY -> {
+            LibraryScreen(
+              repository = repository,
+              onOpenWork = onOpenWork,
+              onResumeHistory = onResumeHistory,
+              onSearchQuery = onOpenSearch,
+              onBack = { selectedTab = 0 }
+            )
+          }
+        }
+      }
+
+      // Bottom Navigation Bar: الرئيسية, ترشيحات, الأفلام, المسلسلات, مكتبتي
+      HorizontalDivider(color = AppColors.Border, thickness = 1.dp)
+      Row(
+        modifier = Modifier
+          .fillMaxWidth()
+          .background(AppColors.Surface)
+          .padding(horizontal = 4.dp, vertical = 6.dp)
+          .testTag("phase2_bottom_nav"),
+        horizontalArrangement = Arrangement.SpaceEvenly,
+        verticalAlignment = Alignment.CenterVertically
+      ) {
+        tabs.forEachIndexed { idx, tab ->
+          val selected = idx == selectedTab
+          val interactionSource = remember { MutableInteractionSource() }
+          val isFocused by interactionSource.collectIsFocusedAsState()
+          Column(
+            modifier = Modifier
+              .weight(1f)
+              .clip(AppRadius.ButtonShape)
+              .background(if (isFocused) AppColors.AccentSubtle else AppColors.Surface)
+              .border(
+                width = if (isFocused) 2.dp else 0.dp,
+                color = if (isFocused) AppColors.AccentFocus else AppColors.Surface,
+                shape = AppRadius.ButtonShape
+              )
+              .focusable(interactionSource = interactionSource)
+              .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+                onClick = { selectedTab = idx }
+              )
+              .padding(vertical = 6.dp)
+              .testTag("phase2_nav_${tab.name.lowercase()}"),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+          ) {
+            Icon(
+              imageVector = tab.icon,
+              contentDescription = tab.labelAr,
+              tint = if (selected || isFocused) AppColors.Accent else AppColors.TextSecondary,
+              modifier = Modifier.size(20.dp)
+            )
+            Text(
+              text = tab.labelAr,
+              color = if (selected || isFocused) AppColors.Accent else AppColors.TextSecondary,
+              fontSize = 11.sp,
+              fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+              maxLines = 1,
+              softWrap = false
+            )
+          }
+        }
+      }
+    }
+  }
+}
+
+@Composable
+private fun Phase2HeroBanner(
+  work: TmdbWorkSummary,
+  onClick: () -> Unit
+) {
+  val context = LocalContext.current
+  val interactionSource = remember { MutableInteractionSource() }
+  val isFocused by interactionSource.collectIsFocusedAsState()
+  val imageUrl = work.backdropUrl.ifBlank { work.posterUrl }
+
+  Box(
+    modifier = Modifier
+      .fillMaxWidth()
+      .aspectRatio(16f / 7f)
+      .background(AppColors.Surface)
+      .border(
+        width = if (isFocused) 2.dp else 0.dp,
+        color = if (isFocused) AppColors.AccentFocus else AppColors.Background
+      )
+      .focusable(interactionSource = interactionSource)
+      .clickable(
+        interactionSource = interactionSource,
+        indication = null,
+        onClick = onClick
+      )
+      .testTag("phase2_hero_banner")
+  ) {
+    if (imageUrl.isNotBlank()) {
+      AsyncImage(
+        model = ImageRequest.Builder(context)
+          .data(imageUrl)
+          .crossfade(false)
+          .build(),
+        contentDescription = work.title,
+        contentScale = ContentScale.Crop,
+        modifier = Modifier.fillMaxSize()
+      )
+    }
+    Box(
+      modifier = Modifier
+        .fillMaxSize()
+        .background(AppColors.Background.copy(alpha = 0.4f))
+    )
+    Column(
+      modifier = Modifier
+        .align(Alignment.BottomStart)
+        .padding(16.dp),
+      verticalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+      Surface(
+        color = AppColors.ChipSurface,
+        shape = AppRadius.ChipShape,
+        border = BorderStroke(1.dp, AppColors.Border)
+      ) {
+        Text(
+          text = work.typeBadgeAr,
+          color = AppColors.Accent,
+          fontSize = 11.sp,
+          fontWeight = FontWeight.Bold,
+          modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+        )
+      }
+      Text(
+        text = work.title,
+        color = AppColors.TextPrimary,
+        fontSize = 20.sp,
+        fontWeight = FontWeight.Bold,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis
+      )
+      Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (work.year.isNotBlank()) {
+          Text(
+            text = work.year.toWesternDigits(),
+            color = AppColors.TextSecondary,
+            fontSize = 12.sp
+          )
+        }
+        if (work.rating.isNotBlank()) {
+          Text(
+            text = "★ ${work.rating}".toWesternDigits(),
+            color = AppColors.RatingAmber,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Bold
+          )
+        }
+      }
+    }
+  }
+}
+
+@Composable
+private fun LazyPosterFeedRow(
+  title: String,
+  items: List<TmdbWorkSummary>?,
+  onOpenWork: (TmdbWorkSummary) -> Unit
+) {
+  Column(
+    modifier = Modifier.fillMaxWidth(),
+    verticalArrangement = Arrangement.spacedBy(8.dp)
+  ) {
+    AppGroupLabel(
+      text = title,
+      modifier = Modifier.padding(horizontal = 16.dp)
+    )
+    if (items == null) {
+      Box(
+        modifier = Modifier
+          .fillMaxWidth()
+          .padding(vertical = 18.dp),
+        contentAlignment = Alignment.Center
+      ) {
+        CircularProgressIndicator(
+          color = AppColors.Accent,
+          strokeWidth = 2.dp,
+          modifier = Modifier.size(20.dp)
+        )
+      }
+    } else if (items.isNotEmpty()) {
+      LazyRow(
+        contentPadding = PaddingValues(horizontal = 16.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp)
+      ) {
+        items(items, key = { "${title}_${it.tmdbId}" }) { work ->
+          CompactTmdbPosterCard(work = work, onClick = { onOpenWork(work) })
+        }
+      }
+    }
+  }
+}
+
+@Composable
+private fun Phase2FeedGridTab(
+  title: String,
+  items: List<TmdbWorkSummary>?,
+  onOpenWork: (TmdbWorkSummary) -> Unit
+) {
+  Column(modifier = Modifier.fillMaxSize()) {
+    AppGroupLabel(
+      text = title,
+      modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)
+    )
+    if (items == null) {
+      Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+        CircularProgressIndicator(
+          color = AppColors.Accent,
+          strokeWidth = 2.dp,
+          modifier = Modifier.size(26.dp)
+        )
+      }
+    } else {
+      LazyVerticalGrid(
+        columns = GridCells.Fixed(3),
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+      ) {
+        items(items, key = { "${title}_grid_${it.tmdbId}" }) { work ->
+          CompactTmdbPosterCard(
+            work = work,
+            onClick = { onOpenWork(work) },
+            fillWidth = true
+          )
+        }
+      }
+    }
+  }
+}
+
+@Composable
+private fun CompactTmdbPosterCard(
+  work: TmdbWorkSummary,
+  onClick: () -> Unit,
+  fillWidth: Boolean = false
+) {
+  val context = LocalContext.current
+  val interactionSource = remember { MutableInteractionSource() }
+  val isFocused by interactionSource.collectIsFocusedAsState()
+
+  Column(
+    modifier = (if (fillWidth) Modifier.fillMaxWidth() else Modifier.width(120.dp))
+      .clip(AppRadius.CardShape)
+      .background(AppColors.Surface)
+      .border(
+        width = if (isFocused) 2.dp else 1.dp,
+        color = if (isFocused) AppColors.AccentFocus else AppColors.Border,
+        shape = AppRadius.CardShape
+      )
+      .focusable(interactionSource = interactionSource)
+      .clickable(
+        interactionSource = interactionSource,
+        indication = null,
+        onClick = onClick
+      )
+  ) {
+    Box(
+      modifier = Modifier
+        .fillMaxWidth()
+        .aspectRatio(2f / 3f)
+        .background(AppColors.SurfaceAlt)
+    ) {
+      if (work.posterUrl.isNotBlank()) {
+        AsyncImage(
+          model = ImageRequest.Builder(context)
+            .data(work.posterUrl)
+            .crossfade(false)
+            .build(),
+          contentDescription = work.title,
+          contentScale = ContentScale.Crop,
+          modifier = Modifier.fillMaxSize()
+        )
+      }
+      if (work.rating.isNotBlank()) {
+        Surface(
+          color = AppColors.ChipSurface,
+          shape = AppRadius.ChipShape,
+          modifier = Modifier
+            .align(Alignment.BottomEnd)
+            .padding(4.dp)
+        ) {
+          Text(
+            text = "★ ${work.rating}".toWesternDigits(),
+            color = AppColors.RatingAmber,
+            fontSize = 10.sp,
+            fontWeight = FontWeight.Bold,
+            modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+          )
+        }
+      }
+    }
+    Text(
+      text = work.title,
+      color = AppColors.TextPrimary,
+      fontSize = 12.sp,
+      fontWeight = FontWeight.Medium,
+      maxLines = 2,
+      overflow = TextOverflow.Ellipsis,
+      modifier = Modifier.padding(6.dp)
+    )
+  }
+}
+
+@Composable
+private fun ContinueWatchingCompactCard(
+  entry: HistoryEntry,
+  onClick: () -> Unit
+) {
+  val interactionSource = remember { MutableInteractionSource() }
+  val isFocused by interactionSource.collectIsFocusedAsState()
+
+  Column(
+    modifier = Modifier
+      .width(164.dp)
+      .clip(AppRadius.CardShape)
+      .background(if (isFocused) AppColors.SurfaceAlt else AppColors.Surface)
+      .border(
+        width = if (isFocused) 2.dp else 1.dp,
+        color = if (isFocused) AppColors.AccentFocus else AppColors.Border,
+        shape = AppRadius.CardShape
+      )
+      .focusable(interactionSource = interactionSource)
+      .clickable(
+        interactionSource = interactionSource,
+        indication = null,
+        onClick = onClick
+      )
+      .padding(10.dp),
+    verticalArrangement = Arrangement.spacedBy(3.dp)
+  ) {
+    Text(
+      text = entry.title.toWesternDigits(),
+      color = AppColors.TextPrimary,
+      fontSize = 13.sp,
+      fontWeight = FontWeight.Bold,
+      maxLines = 1,
+      overflow = TextOverflow.Ellipsis
+    )
+    if (entry.seasonNumber > 0 && entry.episodeNumber > 0) {
+      Text(
+        text = "S${entry.seasonNumber}E${entry.episodeNumber}".toWesternDigits(),
+        color = AppColors.Accent,
+        fontSize = 11.sp,
+        fontWeight = FontWeight.Medium
+      )
+    }
+  }
+}
