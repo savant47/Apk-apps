@@ -60,6 +60,7 @@ import com.example.data.TmdbCatalogClient
 import com.example.data.TmdbEmbedProviders
 import com.example.data.TmdbWorkSummary
 import com.example.data.TvPreferencesRepository
+import com.example.model.UpNextItem
 import com.example.ui.theme.AppColors
 import com.example.ui.theme.AppRadius
 import com.example.ui.theme.toWesternDigits
@@ -84,8 +85,8 @@ fun Phase2HomeScreen(
   repository: TvPreferencesRepository,
   onOpenWork: (TmdbWorkSummary) -> Unit,
   onResumeHistory: (HistoryEntry) -> Unit,
+  onPlayUpNext: (UpNextItem) -> Unit = {},
   onOpenSearch: (query: String) -> Unit,
-  onOpenClassicHome: () -> Unit = {},
   onOpenSettings: () -> Unit,
   modifier: Modifier = Modifier
 ) {
@@ -100,10 +101,23 @@ fun Phase2HomeScreen(
   var feedRetryNonce by remember { mutableIntStateOf(0) }
 
   val history by repository.historyFlow.collectAsState()
+  val upNextQueue by repository.upNextFlow.collectAsState()
+  val traktConnected by repository.traktConnectedFlow.collectAsState()
   val tmdbMap by LocalLibraryStore.tmdbMapFlow.collectAsState()
   LaunchedEffect(Unit) {
     LocalLibraryStore.ensureLoaded(context)
     TmdbEmbedProviders.refreshFromRemoteConfigIfNeeded(context)
+  }
+
+  val displayedUpNext = remember(upNextQueue, traktConnected) {
+    upNextQueue.filter { item ->
+      item.fromTrakt &&
+        item.seasonNumber > 0 &&
+        item.episodeNumber > 0 &&
+        item.firstAiredIso.isNotBlank() &&
+        item.watchedCount > 0 &&
+        item.totalCount > item.watchedCount
+    }
   }
 
   val continueWatching = remember(history, tmdbMap) {
@@ -175,12 +189,6 @@ fun Phase2HomeScreen(
           }
         }
 
-        AppOutlineButton(
-          text = "الرئيسية الكلاسيكية",
-          onClick = onOpenClassicHome,
-          testTag = "phase2_open_classic_home_btn"
-        )
-
         AppIconButton(
           icon = AppIcons.Settings,
           contentDescription = "الإعدادات",
@@ -247,6 +255,32 @@ fun Phase2HomeScreen(
                         ContinueWatchingCompactCard(
                           entry = entry,
                           onClick = { onResumeHistory(entry) }
+                        )
+                      }
+                    }
+                  }
+                }
+              }
+
+              // Row 2: التالي للمشاهدة (Trakt Up Next — preserves exact tap-to-search-and-play behavior)
+              if (displayedUpNext.isNotEmpty()) {
+                item(key = "row_trakt_up_next") {
+                  Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                  ) {
+                    AppGroupLabel(
+                      text = "التالي للمشاهدة",
+                      modifier = Modifier.padding(horizontal = 16.dp)
+                    )
+                    LazyRow(
+                      contentPadding = PaddingValues(horizontal = 16.dp),
+                      horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                      items(displayedUpNext.take(20), key = { "upnext_${it.id}" }) { item ->
+                        UpNextCompactCard(
+                          item = item,
+                          onClick = { onPlayUpNext(item) }
                         )
                       }
                     }
@@ -728,5 +762,51 @@ private fun ContinueWatchingCompactCard(
         fontWeight = FontWeight.Medium
       )
     }
+  }
+}
+
+@Composable
+private fun UpNextCompactCard(
+  item: UpNextItem,
+  onClick: () -> Unit
+) {
+  val interactionSource = remember { MutableInteractionSource() }
+  val isFocused by interactionSource.collectIsFocusedAsState()
+
+  Column(
+    modifier = Modifier
+      .width(164.dp)
+      .clip(AppRadius.CardShape)
+      .background(if (isFocused) AppColors.SurfaceAlt else AppColors.Surface)
+      .border(
+        width = if (isFocused) 2.dp else 1.dp,
+        color = if (isFocused) AppColors.AccentFocus else AppColors.Border,
+        shape = AppRadius.CardShape
+      )
+      .focusable(interactionSource = interactionSource)
+      .clickable(
+        interactionSource = interactionSource,
+        indication = null,
+        onClick = onClick
+      )
+      .padding(10.dp),
+    verticalArrangement = Arrangement.spacedBy(3.dp)
+  ) {
+    Text(
+      text = item.showTitle.toWesternDigits(),
+      color = AppColors.TextPrimary,
+      fontSize = 13.sp,
+      fontWeight = FontWeight.Bold,
+      maxLines = 1,
+      overflow = TextOverflow.Ellipsis
+    )
+    Text(
+      text = "S${item.seasonNumber}E${item.episodeNumber}${if (item.episodeTitle.isNotBlank()) " • ${item.episodeTitle}" else ""}".toWesternDigits(),
+      color = AppColors.Accent,
+      fontSize = 11.sp,
+      fontWeight = FontWeight.Medium,
+      maxLines = 1,
+      overflow = TextOverflow.Ellipsis
+    )
   }
 }
