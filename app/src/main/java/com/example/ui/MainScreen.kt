@@ -3122,17 +3122,18 @@ fun MainScreen(
           activeTmdbProviderName = nextTmdbProvider.provider.displayName
           activeServerName = nextTmdbProvider.provider.displayName
           AppDiagnosticsLogger.activeServerName = nextTmdbProvider.provider.displayName
-          navigateTo(
-            url = nextUrl,
-            portal = activePortal,
-            title = pageTitle.ifBlank { lastSearchQuery },
-            isGeneralBrowser = false,
-            autoScrapeAndLoadEmbed = false,
-            selectedSeasonNum = if (activeTmdbIsMovie) 0 else activeTmdbSeason,
-            selectedEpisodeNum = if (activeTmdbIsMovie) 0 else activeTmdbEpisode,
-            isMovieHint = activeTmdbIsMovie,
-            showPrePlayQualitySheet = false
-          )
+          currentUrl = nextUrl
+          activeEmbedRefererUrl = nextUrl
+          isCurrentUrlDirectEmbed = true
+          webViewRef?.let { wv ->
+            executeWebViewLoad(
+              wv = wv,
+              cleanTargetUrl = nextUrl,
+              isDirectEmbed = true,
+              refererPage = nextUrl,
+              isGeneralBrowser = false
+            )
+          }
           return
         }
       }
