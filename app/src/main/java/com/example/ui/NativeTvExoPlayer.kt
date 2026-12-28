@@ -350,11 +350,7 @@ fun NativeTvExoPlayer(
   isCastPlaybackMode: Boolean = false,
   onCastToTv: ((positionMs: Long, isPlaying: Boolean, activeHeight: Int) -> Unit)? = null,
   activePortal: StreamingPortal = StreamingPortal.TOP_CINEMA,
-  availablePortals: List<StreamingPortal> = listOf(
-    StreamingPortal.TOP_CINEMA,
-    StreamingPortal.AKWAM,
-    StreamingPortal.WATCH_SERIES
-  ),
+  availablePortals: List<StreamingPortal> = com.example.data.PlaybackFailoverSession.enabledSourceOrder(),
   onSwitchPortal: ((StreamingPortal) -> Unit)? = null,
   availableServers: List<PlayerGearServerOption> = emptyList(),
   isTvMode: Boolean = false,

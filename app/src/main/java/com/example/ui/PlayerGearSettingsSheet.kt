@@ -129,11 +129,7 @@ fun PlayerGearSettingsSheet(
   activePortal: StreamingPortal,
   activeServerName: String,
   activeSourceLabel: String? = null,
-  availablePortals: List<StreamingPortal> = listOf(
-    StreamingPortal.TOP_CINEMA,
-    StreamingPortal.AKWAM,
-    StreamingPortal.WATCH_SERIES
-  ),
+  availablePortals: List<StreamingPortal> = com.example.data.PlaybackFailoverSession.enabledSourceOrder(),
   availableServers: List<PlayerGearServerOption> = emptyList(),
   onSwitchPortal: ((StreamingPortal) -> Unit)? = null,
   selectedQualityId: String,

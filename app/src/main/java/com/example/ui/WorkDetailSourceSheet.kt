@@ -66,13 +66,9 @@ fun WorkDetailSourceSheet(
   val backFocusRequester = remember { FocusRequester() }
   val mediaType = if (isMovie) "movie" else "tv"
 
-  // Strictly the three built-in portals, deduplicated so TopCinema can never appear twice.
+  // Single source of truth: TopCinema -> Akwam -> EgyBest -> WatchSeries (enabled & deduplicated).
   val enabledPortals = remember {
-    listOf(
-      StreamingPortal.TOP_CINEMA,
-      StreamingPortal.AKWAM,
-      StreamingPortal.WATCH_SERIES
-    ).filter { it.isEnabled }.distinct()
+    com.example.data.PlaybackFailoverSession.enabledSourceOrder().distinct()
   }
 
   var retryNonce by remember { mutableIntStateOf(0) }

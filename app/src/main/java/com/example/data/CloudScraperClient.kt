@@ -118,6 +118,7 @@ object CloudScraperClient {
   fun portalToWorkerId(portal: StreamingPortal): String = when (portal) {
     StreamingPortal.TOP_CINEMA -> "topcinema"
     StreamingPortal.AKWAM -> "akwam"
+    StreamingPortal.EGYBEST -> "egbest"
     StreamingPortal.WATCH_SERIES -> "watchseries"
     StreamingPortal.LAROZA -> "laroza"
     StreamingPortal.PORTAL_5 -> "arabseed"
@@ -126,6 +127,7 @@ object CloudScraperClient {
   private fun workerIdToPortal(id: String): StreamingPortal? = when (id.trim().lowercase(Locale.US)) {
     "topcinema", "top_cinema" -> StreamingPortal.TOP_CINEMA
     "akwam" -> StreamingPortal.AKWAM
+    "egbest", "egybest" -> StreamingPortal.EGYBEST
     "watchseries", "watch_series" -> StreamingPortal.WATCH_SERIES
     "laroza" -> StreamingPortal.LAROZA
     "arabseed" -> StreamingPortal.PORTAL_5

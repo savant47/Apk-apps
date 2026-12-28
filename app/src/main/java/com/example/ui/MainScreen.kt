@@ -3081,9 +3081,14 @@ fun MainScreen(
     detail: String
   ) {
     if (isHomeActive || isGeneralBrowserSession || playNativeVideoUrl != null) return
-    if (activePortal == StreamingPortal.AKWAM) {
-      hardDestroyWebView("Akwam does not use WebView failover")
-      webViewStatusBannerMessage = SearchAndSubtitlesService.lastAkwamStatusMessage ?: "المصدر غير متاح حاليا"
+    if (activePortal == StreamingPortal.AKWAM || activePortal == StreamingPortal.EGYBEST) {
+      hardDestroyWebView("${activePortal.displayNameEnglish} does not use WebView failover")
+      PlaybackFailoverSession.logAttempt(activePortal, activeServerName, "http_only_no_webview")
+      webViewStatusBannerMessage = if (activePortal == StreamingPortal.EGYBEST) {
+        "تعذر تشغيل هذا السيرفر عبر HTTP"
+      } else {
+        SearchAndSubtitlesService.lastAkwamStatusMessage ?: "المصدر غير متاح حاليا"
+      }
       return
     }
     val activeEmbed = currentUrl.ifBlank { failedUrl }

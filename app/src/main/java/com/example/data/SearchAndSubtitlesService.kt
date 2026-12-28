@@ -877,6 +877,9 @@ class SearchAndSubtitlesService {
           }
         } catch (_: Exception) { emptyList() }
       }
+      StreamingPortal.EGYBEST -> {
+        try { EgyBestClient.search(cleanQuery) } catch (_: Exception) { emptyList() }
+      }
       StreamingPortal.WATCH_SERIES -> {
         try { searchWatchSeries(cleanQuery, normalizedMediaType) } catch (_: Exception) { emptyList() }
       }
@@ -903,6 +906,9 @@ class SearchAndSubtitlesService {
       }
       StreamingPortal.AKWAM -> {
         try { searchAkwamSinglePage(cleanQuery, normalizedMediaType, page = 1) { !isActive }.items } catch (_: Exception) { emptyList() }
+      }
+      StreamingPortal.EGYBEST -> {
+        try { EgyBestClient.search(cleanQuery) } catch (_: Exception) { emptyList() }
       }
       StreamingPortal.WATCH_SERIES -> {
         try { searchWatchSeries(cleanQuery, normalizedMediaType) } catch (_: Exception) { emptyList() }
@@ -2801,6 +2807,9 @@ class SearchAndSubtitlesService {
   ): ScrapedSeriesStructure = withContext(Dispatchers.IO) {
     val scrapeStartMs = System.currentTimeMillis()
     var normalizedWatchUrl = StreamingPortal.sanitizePortalWatchUrl(pageUrl.trim(), portal)
+    if (portal == StreamingPortal.EGYBEST) {
+      return@withContext EgyBestClient.scrapeTitlePage(normalizedWatchUrl)
+    }
     val cleanSeriesTitleHint = stripEpisodeAndSeasonSuffix(titleHint).ifBlank { titleHint.trim() }
     val seasons = mutableListOf<ScrapedSeasonItem>()
     val episodes = mutableListOf<ScrapedEpisodeItem>()
@@ -4162,6 +4171,13 @@ class SearchAndSubtitlesService {
     refererUrl: String,
     userAgentOverride: String = desktopUserAgent
   ): DirectStreamResolution = withContext(Dispatchers.IO) {
+    // Plain-HTTP extraction for EgyBest embed hosts (never opens a WebView).
+    if (refererUrl.contains("egbest.net", ignoreCase = true) || EgyBestClient.isSupportedHost(embedUrl)) {
+      val egbRes = EgyBestClient.extractDirectStream(embedUrl, refererUrl)
+      if (egbRes.primaryStreamUrl.isNotBlank()) return@withContext egbRes
+      if (refererUrl.contains("egbest.net", ignoreCase = true)) return@withContext DirectStreamResolution()
+    }
+
     // Support lazy TopCinema AJAX servers resolved on-demand only when selected
     var resolvedEmbedUrl = embedUrl
     if (embedUrl.startsWith("topcinema-ajax://")) {
@@ -6298,29 +6314,12 @@ class SearchAndSubtitlesService {
       mediaType: String? = null,
       preferArabicPortals: Boolean = false
     ): List<StreamingPortal> {
+      // Single source of truth: PlaybackFailoverSession.CROSS_PORTAL_FAILOVER_ORDER
+      val ordered = PlaybackFailoverSession.enabledSourceOrder()
       if (preferArabicPortals) {
-        return listOf(
-          StreamingPortal.TOP_CINEMA,
-          StreamingPortal.AKWAM
-        )
+        return ordered.filter { it != StreamingPortal.WATCH_SERIES }
       }
-      return when (mediaType?.trim()?.lowercase()) {
-        "movie" -> listOf(
-          StreamingPortal.TOP_CINEMA,
-          StreamingPortal.AKWAM,
-          StreamingPortal.WATCH_SERIES
-        )
-        "tv", "series" -> listOf(
-          StreamingPortal.TOP_CINEMA,
-          StreamingPortal.AKWAM,
-          StreamingPortal.WATCH_SERIES
-        )
-        else -> listOf(
-          StreamingPortal.TOP_CINEMA,
-          StreamingPortal.AKWAM,
-          StreamingPortal.WATCH_SERIES
-        )
-      }
+      return ordered
     }
 
     fun isSyntheticFallbackResult(item: SearchResultItem): Boolean {

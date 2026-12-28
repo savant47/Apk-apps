@@ -31,6 +31,15 @@ enum class StreamingPortal(
     description = "مكتبة أكوام للأفلام والمسلسلات العربية والأجنبية بروابط مباشرة سريعة",
     isEnabled = true
   ),
+  EGYBEST(
+    id = "egbest",
+    displayNameArabic = "إيجي بست",
+    displayNameEnglish = "EgyBest",
+    homeUrl = "https://egbest.net/home/",
+    searchBaseUrl = "https://egbest.net/home/?q=",
+    description = "أفلام ومسلسلات إيجي بست بقرآءة HTTP مباشرة بدون WebView",
+    isEnabled = true
+  ),
   WATCH_SERIES(
     id = "watchseries",
     displayNameArabic = "ووتش سيريز",
@@ -79,6 +88,9 @@ enum class StreamingPortal(
         val base = homeUrl.trimEnd('/').ifBlank { AKWAM_BASE_URL }
         "$base/search?q=$encoded"
       }
+      EGYBEST -> {
+        "${homeUrl.substringBefore("/home").ifBlank { "https://egbest.net" }}/home/?q=$encoded"
+      }
       WATCH_SERIES -> {
         val base = homeUrl.substringBefore("/home")
         "$base/search/$encoded?q=$encoded"
@@ -103,6 +115,7 @@ enum class StreamingPortal(
       val fallback = when (portal) {
         TOP_CINEMA -> "https://topcineema.co"
         AKWAM -> AKWAM_BASE_URL
+        EGYBEST -> "https://egbest.net"
         WATCH_SERIES -> "https://watchseries.bar"
         LAROZA -> "https://llaroza.boats"
         PORTAL_5 -> ""
@@ -128,6 +141,7 @@ enum class StreamingPortal(
         "watchseries", "fmovies", "flixer", "spacepowerfan" -> WATCH_SERIES
         "laroza" -> LAROZA
         "akwam", "akwam.ss", "ak.sv" -> AKWAM
+        "egbest", "egybest", "egbest.net" -> EGYBEST
         "portal5" -> PORTAL_5
         else -> null
       }
@@ -164,6 +178,10 @@ enum class StreamingPortal(
         AKWAM -> {
           portal.homeUrl = origin
           portal.searchBaseUrl = cleanSearchOverride.ifBlank { "$origin/search?q=" }
+        }
+        EGYBEST -> {
+          portal.homeUrl = if (hasCustomPath) normalized else "$origin/home/"
+          portal.searchBaseUrl = cleanSearchOverride.ifBlank { "$origin/home/?q=" }
         }
         WATCH_SERIES -> {
           portal.homeUrl = if (hasCustomPath) normalized else "$origin/home"
@@ -284,6 +302,7 @@ enum class StreamingPortal(
       return when (portal) {
         TOP_CINEMA -> host.contains("topcinema") || host.contains("topcineema")
         AKWAM -> host.contains("akwam") || host.contains("ak.sv")
+        EGYBEST -> host.contains("egbest") || host.contains("egybest")
         WATCH_SERIES -> host.contains("watchseries")
         LAROZA -> host.contains("laroza") || host.contains("llaroza") || host.contains("larooza")
         PORTAL_5 -> {

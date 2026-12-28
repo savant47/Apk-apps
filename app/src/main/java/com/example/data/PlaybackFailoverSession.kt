@@ -78,8 +78,20 @@ data class PlaybackFailoverSession(
     val CROSS_PORTAL_FAILOVER_ORDER: List<StreamingPortal> = listOf(
       StreamingPortal.TOP_CINEMA,
       StreamingPortal.AKWAM,
+      StreamingPortal.EGYBEST,
       StreamingPortal.WATCH_SERIES
     )
+
+    fun enabledSourceOrder(): List<StreamingPortal> {
+      return CROSS_PORTAL_FAILOVER_ORDER.filter { it.isEnabled }
+    }
+
+    fun logAttempt(portal: StreamingPortal, serverName: String, outcome: String) {
+      AppDiagnosticsLogger.log(
+        "SOURCE_ORDER",
+        "[SOURCE_ORDER] portal=${portal.id} server=${serverName.ifBlank { "-" }} outcome=$outcome"
+      )
+    }
 
     fun nextUntriedPortal(session: PlaybackFailoverSession): StreamingPortal? {
       val alreadyTried = session.triedPortals + session.currentPortal
