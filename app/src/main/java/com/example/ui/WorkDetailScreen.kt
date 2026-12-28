@@ -65,6 +65,7 @@ import com.example.data.TmdbEpisode
 import com.example.data.TmdbSeasonSummary
 import com.example.data.TmdbWorkDetail
 import com.example.data.TmdbWorkSummary
+import com.example.model.SearchResultItem
 import com.example.model.StreamingPortal
 import com.example.ui.theme.AppColors
 import com.example.ui.theme.AppRadius
@@ -96,6 +97,7 @@ fun WorkDetailScreen(
   onPlayMovie: (query: String, year: String, tmdbId: Int) -> Unit,
   onPlayEpisode: (query: String, seasonNumber: Int, episodeNumber: Int, year: String, tmdbId: Int) -> Unit,
   onPlayDirectEmbedUrl: (url: String, providerId: String, providerName: String, title: String, tmdbId: Int, isMovie: Boolean, season: Int, episode: Int) -> Unit = { _, _, _, _, _, _, _, _ -> },
+  onLaunchPortalResult: ((item: SearchResultItem, isMovie: Boolean, season: Int, episode: Int, tmdbId: Int) -> Unit)? = null,
   onBack: () -> Unit,
   modifier: Modifier = Modifier
 ) {
@@ -133,6 +135,7 @@ fun WorkDetailScreen(
   var seasonDropdownExpanded by remember { mutableStateOf(false) }
   var episodes by remember(summary.tmdbId, selectedSeasonNumber) { mutableStateOf<List<TmdbEpisode>>(emptyList()) }
   var isLoadingEpisodes by remember(summary.tmdbId, selectedSeasonNumber) { mutableStateOf(false) }
+  var sourceSheetTarget by remember(summary.tmdbId) { mutableStateOf<Pair<Int, Int>?>(null) } // null=closed, (season, episode) where (0,0)=movie
 
   val enabledPortals = remember(summary.mediaType) {
     SearchAndSubtitlesService.resolveSearchPortals(mediaType = summary.mediaType)
@@ -228,6 +231,47 @@ fun WorkDetailScreen(
   }
 
   val playQuery = activeDetail.originalTitle.ifBlank { activeDetail.title }
+
+  val pendingSourceTarget = sourceSheetTarget
+  if (pendingSourceTarget != null) {
+    val (sheetSeason, sheetEpisode) = pendingSourceTarget
+    val sheetIsMovie = activeDetail.isMovie || sheetEpisode <= 0
+    WorkDetailSourceSheet(
+      title = activeDetail.title,
+      searchQuery = playQuery,
+      year = activeDetail.year,
+      tmdbId = activeDetail.tmdbId,
+      isMovie = sheetIsMovie,
+      seasonNumber = sheetSeason,
+      episodeNumber = sheetEpisode,
+      searchService = searchService,
+      onSelectTmdbProvider = { provider, builtUrl ->
+        sourceSheetTarget = null
+        onPlayDirectEmbedUrl(
+          builtUrl,
+          provider.id,
+          provider.displayName,
+          activeDetail.title,
+          activeDetail.tmdbId,
+          sheetIsMovie,
+          if (sheetIsMovie) 0 else sheetSeason,
+          if (sheetIsMovie) 0 else sheetEpisode
+        )
+      },
+      onSelectPortalResult = { item ->
+        sourceSheetTarget = null
+        if (onLaunchPortalResult != null) {
+          onLaunchPortalResult(item, sheetIsMovie, sheetSeason, sheetEpisode, activeDetail.tmdbId)
+        } else if (sheetIsMovie) {
+          onPlayMovie(playQuery, activeDetail.year, activeDetail.tmdbId)
+        } else {
+          onPlayEpisode(playQuery, sheetSeason, sheetEpisode, activeDetail.year, activeDetail.tmdbId)
+        }
+      },
+      onDismiss = { sourceSheetTarget = null }
+    )
+    return
+  }
 
   CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
     Column(
@@ -594,7 +638,7 @@ fun WorkDetailScreen(
                     LocalLibraryStore.recordTmdbMapping(context, activeDetail.title, activeDetail.tmdbId)
                     LocalLibraryStore.recordTmdbMapping(context, playQuery, activeDetail.tmdbId)
                   }
-                  onPlayMovie(playQuery, activeDetail.year, activeDetail.tmdbId)
+                  sourceSheetTarget = 0 to 0
                 },
                 modifier = Modifier.fillMaxWidth(),
                 testTag = "work_detail_play_movie_btn"
@@ -722,13 +766,7 @@ fun WorkDetailScreen(
                     LocalLibraryStore.recordTmdbMapping(context, activeDetail.title, activeDetail.tmdbId)
                     LocalLibraryStore.recordTmdbMapping(context, playQuery, activeDetail.tmdbId)
                   }
-                  onPlayEpisode(
-                    playQuery,
-                    ep.seasonNumber,
-                    ep.episodeNumber,
-                    activeDetail.year,
-                    activeDetail.tmdbId
-                  )
+                  sourceSheetTarget = ep.seasonNumber to ep.episodeNumber
                 },
                 modifier = Modifier.padding(horizontal = 16.dp)
               )

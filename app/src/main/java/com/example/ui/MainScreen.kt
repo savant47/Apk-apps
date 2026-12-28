@@ -9096,6 +9096,27 @@ fun MainScreen(
                   }
                 },
                 onBack = { activePhase2Work = null },
+                onLaunchPortalResult = { item, isMovie, season, episode, tmdbId ->
+                  activePhase2Work = null
+                  isWatchSidePanelOpen = false
+                  activeTmdbProviderId = ""
+                  activeTmdbProviderName = ""
+                  activeTmdbId = tmdbId
+                  activeTmdbIsMovie = isMovie
+                  activeTmdbSeason = season.coerceAtLeast(1)
+                  activeTmdbEpisode = episode.coerceAtLeast(1)
+                  navigateTo(
+                    url = item.url,
+                    portal = item.portal,
+                    title = item.title,
+                    isGeneralBrowser = false,
+                    autoScrapeAndLoadEmbed = true,
+                    selectedSeasonNum = if (isMovie) 0 else season.coerceAtLeast(1),
+                    selectedEpisodeNum = if (isMovie) 0 else episode.coerceAtLeast(1),
+                    isMovieHint = isMovie,
+                    showPrePlayQualitySheet = (item.portal != StreamingPortal.WATCH_SERIES)
+                  )
+                },
                 modifier = Modifier.weight(1f)
               )
             } else {
