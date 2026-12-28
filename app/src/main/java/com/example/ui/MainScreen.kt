@@ -8832,7 +8832,11 @@ fun MainScreen(
                     "PLAY_PATH",
                     "[PLAY_PATH] portal=${item.portal.id} title=${item.title} reusedLoadedList=true"
                   )
-                  activePhase2Work = null
+                  AppDiagnosticsLogger.log(
+                    "TITLE_SOURCE",
+                    "[TITLE_SOURCE] source=tmdb title=${selectedWork.originalTitle.ifBlank { selectedWork.title }}"
+                  )
+                  // Keep activePhase2Work set so Back from player returns to the card, then back to results/home.
                   isWatchSidePanelOpen = false
                   activeTmdbId = tmdbId
                   activeTmdbIsMovie = isMovie
@@ -8841,7 +8845,7 @@ fun MainScreen(
                   navigateTo(
                     url = targetUrl,
                     portal = item.portal,
-                    title = item.title,
+                    title = selectedWork.originalTitle.ifBlank { item.title },
                     isGeneralBrowser = false,
                     autoScrapeAndLoadEmbed = true,
                     selectedSeasonNum = if (isMovie) 0 else season.coerceAtLeast(1),

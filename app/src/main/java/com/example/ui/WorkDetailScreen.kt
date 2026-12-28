@@ -330,15 +330,27 @@ fun WorkDetailScreen(
               horizontalArrangement = Arrangement.SpaceBetween,
               verticalAlignment = Alignment.CenterVertically
             ) {
-              Text(
-                text = activeDetail.title,
-                color = AppColors.TextPrimary,
-                fontSize = 22.sp,
-                fontWeight = FontWeight.Bold,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f)
-              )
+              Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                  text = activeDetail.originalTitle.ifBlank { activeDetail.title },
+                  color = AppColors.TextPrimary,
+                  fontSize = 22.sp,
+                  fontWeight = FontWeight.Bold,
+                  maxLines = 2,
+                  overflow = TextOverflow.Ellipsis
+                )
+                if (activeDetail.originalTitle.isNotBlank() &&
+                  !activeDetail.originalTitle.equals(activeDetail.title, ignoreCase = true)
+                ) {
+                  Text(
+                    text = activeDetail.title,
+                    color = AppColors.TextSecondary,
+                    fontSize = 13.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                  )
+                }
+              }
               AppOutlineButton(
                 text = if (isSaved) "محفوظ" else "حفظ",
                 icon = AppIcons.Bookmark,

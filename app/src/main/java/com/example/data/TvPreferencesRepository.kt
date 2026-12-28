@@ -2331,6 +2331,27 @@ class TvPreferencesRepository(context: Context) {
         val prePortal = if (isTraktCrossDeviceUrl) declaredPortal else resolveCanonicalPortal(rawUrl, declaredPortal)
         val sanitizedUrl = if (isTraktCrossDeviceUrl) rawUrl else StreamingPortal.sanitizePortalWatchUrl(rawUrl, prePortal)
         if (sanitizedUrl.isBlank()) continue
+        val urlLowerForPurge = sanitizedUrl.lowercase()
+        val rawTitleForPurge = obj.optString("title", "").trim().lowercase()
+        if (!isTraktCrossDeviceUrl && (
+            urlLowerForPurge.contains("/contact") ||
+              urlLowerForPurge.contains("/privacy") ||
+              urlLowerForPurge.contains("/dmca") ||
+              urlLowerForPurge.contains("/terms") ||
+              urlLowerForPurge.contains("/about") ||
+              urlLowerForPurge.contains("/request") ||
+              urlLowerForPurge.contains("/login") ||
+              urlLowerForPurge.contains("/register") ||
+              rawTitleForPurge.contains("اتصل بنا") ||
+              rawTitleForPurge.contains("التواصل والطلبات") ||
+              rawTitleForPurge.contains("سياسة الخصوصية") ||
+              rawTitleForPurge.contains("من نحن") ||
+              rawTitleForPurge.contains("الشروط والأحكام")
+            )
+        ) {
+          selfHealedAnyPortal = true
+          continue
+        }
         val portal = if (isTraktCrossDeviceUrl) declaredPortal else resolveCanonicalPortal(sanitizedUrl, prePortal)
         if (!isTraktCrossDeviceUrl && portal != declaredPortal) {
           selfHealedAnyPortal = true

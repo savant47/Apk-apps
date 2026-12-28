@@ -131,19 +131,24 @@ object EgyBestClient {
     val seenUrls = HashSet<String>()
     val out = ArrayList<SearchResultItem>()
 
+    val NON_TITLE_PATHS = listOf(
+      "/wp-", "/category/", "/genre/", "/tag/", "/page/", "/feed", "/watch/",
+      "/contact", "/privacy", "/dmca", "/terms", "/about", "/request",
+      "/login", "/register", "/account", "/cookies", "/sitemap"
+    )
+    val NON_TITLE_TITLES = listOf(
+      "اتصل بنا", "التواصل والطلبات", "سياسة الخصوصية", "من نحن",
+      "الشروط والأحكام", "الطلبات", "تسجيل الدخول", "الرئيسية", "contact us", "privacy policy"
+    )
     for (a in doc.select("a[href]")) {
+      // Never take header, nav, footer or sidebar links as titles
+      if (a.closest("header, nav, footer, aside") != null) continue
       val rawHref = a.attr("abs:href").ifBlank { a.attr("href") }.trim()
         .substringBefore("#")
       if (!rawHref.startsWith("http", ignoreCase = true)) continue
       val lower = rawHref.lowercase(Locale.US)
       if (!lower.contains("egybesttv.net")) continue
-      if (lower.contains("/wp-") ||
-        lower.contains("/category/") ||
-        lower.contains("/genre/") ||
-        lower.contains("/tag/") ||
-        lower.contains("/page/") ||
-        lower.contains("/feed") ||
-        lower.contains("/watch/") ||
+      if (NON_TITLE_PATHS.any { lower.contains(it) } ||
         lower.endsWith("/movies/") ||
         lower.endsWith("/series/") ||
         lower == "$EGYBEST_BASE_URL/" ||
@@ -164,6 +169,8 @@ object EgyBestClient {
         a.text()
       }.trim()
       if (title.length < 2) continue
+      val titleLower = title.lowercase(Locale.US)
+      if (NON_TITLE_TITLES.any { titleLower.contains(it) }) continue
 
       val year = Regex("""\b(19\d{2}|20\d{2})\b""").find("$title $rawHref")?.groupValues?.getOrNull(1).orEmpty()
       val isSeries = lower.contains("%d9%85%d8%b3%d9%84%d8%b3%d9%84") ||
@@ -235,6 +242,8 @@ object EgyBestClient {
       val norm = normalizeEmbedUrl(decodedUrl)
       if (!seenDecodedUrls.add(norm)) return
       val host = extractHost(decodedUrl).ifBlank { return }
+      // Reject any decoded URL pointing back at egybesttv.net itself.
+      if (host.contains("egybesttv.net")) return
       if (isRemovedHost(host)) return
       val rank = serverOrderRank(host)
       val isUqload = host.contains("uqload.")
@@ -253,14 +262,10 @@ object EgyBestClient {
       )
     }
 
+    // Strictly read ONLY elements carrying loadIframe(this,'.../watch/?url=<base64>')
     for (el in doc.select("[onclick*=loadIframe]")) {
       val m = urlParamRegex.find(el.attr("onclick")) ?: continue
       addDecodedUrl(decodeBase64WatchParam(m.groupValues[1]))
-    }
-    if (rawCandidates.isEmpty()) {
-      for (m in urlParamRegex.findAll(html)) {
-        addDecodedUrl(decodeBase64WatchParam(m.groupValues[1]))
-      }
     }
 
     val orderedServers = rawCandidates
@@ -298,7 +303,7 @@ object EgyBestClient {
 
     ScrapedSeriesStructure(
       isSeries = seasonItems.isNotEmpty() || episodeItems.isNotEmpty(),
-      seriesTitle = pageTitle,
+      seriesTitle = "", // Never overwrite search/TMDB title with scraped page heading
       currentSeason = 1,
       selectedSeasonNumber = 1,
       currentEpisodeNumber = episodeItems.firstOrNull()?.episodeNumber ?: 1,

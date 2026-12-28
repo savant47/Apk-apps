@@ -900,6 +900,7 @@ class SearchAndSubtitlesService {
     if (cleanQuery.isBlank()) return@withContext emptyList()
     val normalizedMediaType = mediaType?.trim()?.lowercase()?.ifBlank { null }
     ensureActive()
+    AppDiagnosticsLogger.log("SEARCH_QUERY", "[SEARCH_QUERY] portal=${portal.id} query=$cleanQuery")
     when (portal) {
       StreamingPortal.TOP_CINEMA -> {
         try { searchTopCinemaPage(cleanQuery, normalizedMediaType, page = 1).items } catch (_: Exception) { emptyList() }
@@ -5183,17 +5184,55 @@ class SearchAndSubtitlesService {
     combined.addAll(openSubsDeferred.await())
 
     val deduped = combined.distinctBy { it.downloadUrl.ifBlank { it.id } }
-    val ranked = filterAndRankSubtitlesForEpisode(deduped, seasonNum, episodeNum)
+    val episodeRanked = filterAndRankSubtitlesForEpisode(deduped, seasonNum, episodeNum)
+    val ranked = filterAndRankSubtitlesByTitle(episodeRanked, cleanQuery)
 
     val elapsedMs = System.currentTimeMillis() - startMs
     val epLog = if (seasonNum != null && episodeNum != null) {
       " S%02dE%02d".format(seasonNum, episodeNum)
     } else ""
     AppDiagnosticsLogger.log(
+      "SUBTITLE_SEARCH",
+      "[SUBTITLE_SEARCH] query='${cleanQuery}'$epLog count=${ranked.size}"
+    )
+    AppDiagnosticsLogger.log(
       "SubtitlesSearch",
       "Finished '${cleanQuery}'$epLog ($languageCode, ${sourceFilter.name}) -> ${ranked.size}/${deduped.size} items in ${elapsedMs}ms"
     )
     ranked
+  }
+
+  private fun normalizeAsciiFold(input: String): String {
+    val decomposed = java.text.Normalizer.normalize(input, java.text.Normalizer.Form.NFD)
+    return decomposed.replace(Regex("""\p{InCombiningDiacriticalMarks}+"""), "")
+      .lowercase(Locale.US)
+  }
+
+  private fun filterAndRankSubtitlesByTitle(items: List<SubtitleItem>, rawQuery: String): List<SubtitleItem> {
+    val cleanQuery = stripEpisodeAndSeasonSuffix(rawQuery).trim()
+    if (cleanQuery.isBlank() || items.isEmpty()) return items
+    val stopWords = setOf("the", "and", "for", "with", "from", "that", "this", "part", "season", "episode", "movie", "film")
+    val foldedQuery = normalizeAsciiFold(cleanQuery)
+    val tokens = foldedQuery.split(Regex("""[^a-z0-9\u0600-\u06FF]+"""))
+      .filter { it.length >= 3 && it !in stopWords }
+      .distinct()
+    if (tokens.isEmpty()) return items
+
+    val matched = items.mapNotNull { item ->
+      if (item.source.contains("embed", ignoreCase = true) || item.source.contains("direct", ignoreCase = true)) {
+        return@mapNotNull Pair(3, item)
+      }
+      val foldedName = normalizeAsciiFold("${item.releaseName} ${item.id}")
+      val exactPhrase = foldedName.contains(foldedQuery.replace(Regex("""\s+"""), ".")) ||
+        foldedName.contains(foldedQuery)
+      val hitCount = tokens.count { foldedName.contains(it) }
+      when {
+        exactPhrase -> Pair(2, item)
+        hitCount > 0 -> Pair(1 + if (hitCount == tokens.size) 1 else 0, item)
+        else -> null // Drop unrelated titles (e.g. Love is Blind when searching The Åre Murders)
+      }
+    }
+    return matched.sortedByDescending { it.first }.map { it.second }
   }
 
   /**
