@@ -663,7 +663,7 @@ class TvWebViewClient(
         urlLower.contains("videoplayback") ||
         pathOnly.contains("/m3u8")
       )
-    if (isMediaCandidate) {
+    if (isMediaCandidate && com.example.data.StreamCandidateScorer.isCandidateAllowed(urlStr)) {
       var isBlockedAd = false
       for (ad in adHostKeywords) {
         if (host.contains(ad)) { isBlockedAd = true; break }
@@ -688,6 +688,7 @@ class TvWebViewClient(
           }
           if (fallbackReferer.isNotEmpty()) mapOf("Referer" to fallbackReferer) else emptyMap()
         }
+        com.example.data.StreamCandidateScorer.recordHeaders(urlStr, capturedHeaders)
         val frameTag = if (request.isForMainFrame) "main" else "iframe"
         AppDiagnosticsLogger.log(
           "NET_CAPTURE",
@@ -761,6 +762,11 @@ class TvWebViewClient(
         urlLower.contains("/sorry/")
     ) {
       return
+    }
+    if (!isGeneralBrowserMode() && com.example.data.RemoteSiteFlags.isCaptureScriptEnabled()) {
+      try {
+        view?.evaluateJavascript(DocumentStartCaptureScript.SCRIPT, null)
+      } catch (_: Throwable) {}
     }
     // Polyfills for legacy Chromium (v53-58 on Android 7) + Popup Blocker
     val preInjectJs = """
@@ -1130,6 +1136,12 @@ class TvWebViewClient(
     isCurrentlyOnLoginPage = urlLower.contains("/account/login") ||
       urlLower.contains("wp-login.php") ||
       urlLower.contains("/login/")
+
+    if (!isGeneralBrowserMode() && com.example.data.RemoteSiteFlags.isCaptureScriptEnabled()) {
+      try {
+        view?.evaluateJavascript(DocumentStartCaptureScript.SCRIPT, null)
+      } catch (_: Throwable) {}
+    }
 
     val detectIssueJs = """
       (function() {

@@ -56,6 +56,7 @@ import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.example.data.EgyptianCatalogCache
 import com.example.data.LocalLibraryStore
+import com.example.data.RemoteSiteFlags
 import com.example.data.SearchAndSubtitlesService
 import com.example.data.TmdbCatalogClient
 import com.example.data.TmdbEmbedProviders
@@ -147,6 +148,7 @@ fun Phase2HomeScreen(
   LaunchedEffect(Unit) {
     LocalLibraryStore.ensureLoaded(context)
     TmdbEmbedProviders.refreshFromRemoteConfigIfNeeded(context)
+    RemoteSiteFlags.refreshIfNeeded(context)
   }
 
   val displayedUpNext = remember(upNextQueue, traktConnected) {
@@ -273,17 +275,26 @@ fun Phase2HomeScreen(
                 }
               }
 
-              // Row 2: التالي للمشاهدة (Trakt Up Next — preserves exact tap-to-search-and-play behavior)
+              // Row 2: التالي للمشاهدة Trakt (red Trakt label next to title)
               if (displayedUpNext.isNotEmpty()) {
                 item(key = "row_trakt_up_next") {
                   Column(
                     modifier = Modifier.fillMaxWidth(),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                   ) {
-                    AppGroupLabel(
-                      text = "التالي للمشاهدة",
-                      modifier = Modifier.padding(horizontal = 16.dp)
-                    )
+                    Row(
+                      modifier = Modifier.padding(horizontal = 16.dp),
+                      horizontalArrangement = Arrangement.spacedBy(6.dp),
+                      verticalAlignment = Alignment.CenterVertically
+                    ) {
+                      AppGroupLabel(text = "التالي للمشاهدة")
+                      Text(
+                        text = "Trakt",
+                        color = AppColors.Danger,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold
+                      )
+                    }
                     LazyRow(
                       contentPadding = PaddingValues(horizontal = 16.dp),
                       horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -299,98 +310,68 @@ fun Phase2HomeScreen(
                 }
               }
 
-              // Row 3: الرائج اليوم (restored from classic home)
-              item(key = "row_trending_today") {
+              // 1. Trending now (movies & series together, Arabic & foreign mixed, deduped by TMDB id)
+              item(key = "row_home_trending_mixed") {
                 LaunchedEffect(Unit) {
                   if (trendingItems == null) {
                     trendingItems = TmdbCatalogClient.getTrendingAll(context)
                   }
+                  loadClassicCatalogIfNeeded()
+                }
+                val mixedTrending = remember(trendingItems, egyptianMovies, egyptianTvSeries) {
+                  val seen = HashSet<Int>()
+                  (trendingItems.orEmpty() + egyptianMovies.orEmpty().take(5) + egyptianTvSeries.orEmpty().take(5))
+                    .filter { it.tmdbId <= 0 || seen.add(it.tmdbId) }
                 }
                 LazyPosterFeedRow(
-                  title = "الرائج اليوم",
-                  items = trendingItems,
+                  title = "الرائج الآن",
+                  items = if (trendingItems == null && mixedTrending.isEmpty()) null else mixedTrending,
                   onOpenWork = onOpenWork
                 )
               }
 
-              // Row 4: أحدث الأفلام (lazy on scroll into view)
-              item(key = "row_latest_movies") {
-                LaunchedEffect(Unit) {
-                  if (moviesItems == null) {
-                    moviesItems = TmdbCatalogClient.getNowPlayingMovies(context)
-                  }
-                }
-                LazyPosterFeedRow(
-                  title = "أحدث الأفلام",
-                  items = moviesItems,
-                  onOpenWork = onOpenWork
-                )
-              }
-
-              // Row 5: أحدث المسلسلات (lazy on scroll into view)
-              item(key = "row_latest_series") {
-                LaunchedEffect(Unit) {
-                  if (seriesItems == null) {
-                    seriesItems = TmdbCatalogClient.getOnTheAirSeries(context)
-                  }
-                }
-                LazyPosterFeedRow(
-                  title = "أحدث المسلسلات",
-                  items = seriesItems,
-                  onOpenWork = onOpenWork
-                )
-              }
-
-              // Row 6: أفضل 10 أفلام (restored from classic home)
-              item(key = "row_top10_movies") {
+              // 2. Top 10 movies (Arabic & foreign mixed, deduped by TMDB id)
+              item(key = "row_home_top10_movies_mixed") {
                 LaunchedEffect(Unit) { loadClassicCatalogIfNeeded() }
+                val mixedMovies = remember(top10Movies, egyptianMovies) {
+                  val seen = HashSet<Int>()
+                  val eg = egyptianMovies.orEmpty()
+                  val gl = top10Movies.orEmpty()
+                  val interleaved = ArrayList<TmdbWorkSummary>(12)
+                  val maxLen = maxOf(eg.size, gl.size)
+                  for (i in 0 until maxLen) {
+                    if (i < gl.size && (gl[i].tmdbId <= 0 || seen.add(gl[i].tmdbId))) interleaved.add(gl[i])
+                    if (i < eg.size && (eg[i].tmdbId <= 0 || seen.add(eg[i].tmdbId))) interleaved.add(eg[i])
+                    if (interleaved.size >= 10) break
+                  }
+                  interleaved.take(10)
+                }
                 LazyPosterFeedRow(
                   title = "أفضل 10 أفلام",
-                  items = top10Movies,
+                  items = if (top10Movies == null && mixedMovies.isEmpty()) null else mixedMovies,
                   onOpenWork = onOpenWork
                 )
               }
 
-              // Row 7: أفضل 10 مسلسلات (restored from classic home)
-              item(key = "row_top10_tv") {
+              // 3. Top 10 TV series (Arabic & foreign mixed, deduped by TMDB id)
+              item(key = "row_home_top10_tv_mixed") {
                 LaunchedEffect(Unit) { loadClassicCatalogIfNeeded() }
-                LazyPosterFeedRow(
-                  title = "أفضل 10 مسلسلات",
-                  items = top10TvSeries,
-                  onOpenWork = onOpenWork
-                )
-              }
-
-              // Row 8: Top 10 أفلام مصرية رائجة الآن (restored from classic home / EgyptianCatalogCache)
-              item(key = "row_top10_egyptian_movies") {
-                LaunchedEffect(Unit) { loadClassicCatalogIfNeeded() }
-                LazyPosterFeedRow(
-                  title = "Top 10 أفلام مصرية رائجة الآن",
-                  items = egyptianMovies,
-                  onOpenWork = onOpenWork
-                )
-              }
-
-              // Row 9: Top 10 مسلسلات مصرية رائجة الآن (restored from classic home / EgyptianCatalogCache)
-              item(key = "row_top10_egyptian_tv") {
-                LaunchedEffect(Unit) { loadClassicCatalogIfNeeded() }
-                LazyPosterFeedRow(
-                  title = "Top 10 مسلسلات مصرية رائجة الآن",
-                  items = egyptianTvSeries,
-                  onOpenWork = onOpenWork
-                )
-              }
-
-              // Row 10: ترشيحات لك (lazy on scroll into view)
-              item(key = "row_recommendations") {
-                LaunchedEffect(Unit) {
-                  if (trendingItems == null) {
-                    trendingItems = TmdbCatalogClient.getTrendingAll(context)
+                val mixedTv = remember(top10TvSeries, egyptianTvSeries) {
+                  val seen = HashSet<Int>()
+                  val eg = egyptianTvSeries.orEmpty()
+                  val gl = top10TvSeries.orEmpty()
+                  val interleaved = ArrayList<TmdbWorkSummary>(12)
+                  val maxLen = maxOf(eg.size, gl.size)
+                  for (i in 0 until maxLen) {
+                    if (i < gl.size && (gl[i].tmdbId <= 0 || seen.add(gl[i].tmdbId))) interleaved.add(gl[i])
+                    if (i < eg.size && (eg[i].tmdbId <= 0 || seen.add(eg[i].tmdbId))) interleaved.add(eg[i])
+                    if (interleaved.size >= 10) break
                   }
+                  interleaved.take(10)
                 }
                 LazyPosterFeedRow(
-                  title = "ترشيحات لك",
-                  items = trendingItems,
+                  title = "أفضل 10 مسلسلات",
+                  items = if (top10TvSeries == null && mixedTv.isEmpty()) null else mixedTv,
                   onOpenWork = onOpenWork
                 )
               }

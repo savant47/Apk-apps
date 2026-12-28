@@ -2723,8 +2723,11 @@ fun MainScreen(
 
   fun onStreamUrlIntercepted(url: String, headers: Map<String, String>, sourceTag: String) {
     if (!url.startsWith("http")) return
+    if (!com.example.data.StreamCandidateScorer.isCandidateAllowed(url)) return
+    val incomingMergedHeaders = com.example.data.StreamCandidateScorer.getMergedHeaders(url, headers)
     // Unwrap proxy stream URLs (e.g. surge.flooderrr.store/mp/...&headers={...}&host=https://bcdnxw.hakunaymatata.com)
-    val (resolvedUrl, resolvedHeaders) = searchService.unwrapProxyStreamUrl(url, headers)
+    val (resolvedUrl, resolvedHeaders) = searchService.unwrapProxyStreamUrl(url, incomingMergedHeaders)
+    if (!com.example.data.StreamCandidateScorer.isCandidateAllowed(resolvedUrl)) return
     val lower = resolvedUrl.lowercase()
 
     // Ignore secondary bandwidth test probes (/mp/bt/) when a primary stream is already detected
@@ -2752,6 +2755,11 @@ fun MainScreen(
     // CRITICAL FIX: Never let a single-quality child variant playlist (e.g. index-v1-a1.m3u8)
     // overwrite a multi-quality Master HLS playlist (master.m3u8 / .urlset)!
     val existingUrl = playNativeVideoUrl ?: detectedVideoUrl ?: ""
+    val existingScore = com.example.data.StreamCandidateScorer.scoreCandidate(existingUrl)
+    val incomingScore = com.example.data.StreamCandidateScorer.scoreCandidate(resolvedUrl)
+    if (existingUrl.isNotBlank() && existingScore > incomingScore) {
+      return
+    }
     val existingIsMaster = existingUrl.contains("master.m3u8", ignoreCase = true) ||
         existingUrl.contains(".urlset", ignoreCase = true)
     val incomingIsChildVariant = (lower.contains("index-") ||
@@ -2840,6 +2848,10 @@ fun MainScreen(
       if (isOnlyTsSegment) {
         return
       }
+      // Pause & mute every video/audio element on the page so two soundtracks never play at once.
+      try {
+        webViewRef?.evaluateJavascript(com.example.tv.DocumentStartCaptureScript.PAUSE_AND_MUTE_ALL_MEDIA_JS, null)
+      } catch (_: Throwable) {}
       isWebPageMode = false
       webViewPageModeRef.set(false)
       showEmbedNoVideoBar = false
@@ -8470,6 +8482,9 @@ fun MainScreen(
             handleCdnHttpRecovery(attemptId, httpStatusCode, reason, failedUrl, failurePosMs)
           },
           onRecoveryPlaybackConfirmed = { confirmedAttemptId ->
+            tmdbAutoFailoverJob?.cancel()
+            tmdbAutoFailoverJob = null
+            webViewStatusBannerMessage = null
             if (activeTmdbProviderId.isNotBlank()) {
               com.example.data.TmdbEmbedProviders.recordSuccess(context, activeTmdbProviderId)
             }
@@ -8972,7 +8987,6 @@ fun MainScreen(
                         "TMDB_AUTO_ADVANCE",
                         "[TMDB_AUTO_ADVANCE] reason=timeout_14s failed='$currentPname' -> next='${nextTmdb.provider.displayName}' ($nextUrl)"
                       )
-                      SafeToast.show(context, "$currentPname: لا يوجد بث — تجربة ${nextTmdb.provider.displayName}")
                       activeTmdbProviderId = nextTmdb.provider.id
                       activeTmdbProviderName = nextTmdb.provider.displayName
                       activeServerName = nextTmdb.provider.displayName
@@ -9083,7 +9097,6 @@ fun MainScreen(
                         "TMDB_AUTO_ADVANCE",
                         "[TMDB_AUTO_ADVANCE] reason=timeout_14s failed='$currentPname' -> next='${nextTmdb.provider.displayName}' ($nextUrl)"
                       )
-                      SafeToast.show(context, "$currentPname: لا يوجد بث — تجربة ${nextTmdb.provider.displayName}")
                       activeTmdbProviderId = nextTmdb.provider.id
                       activeTmdbProviderName = nextTmdb.provider.displayName
                       activeServerName = nextTmdb.provider.displayName
