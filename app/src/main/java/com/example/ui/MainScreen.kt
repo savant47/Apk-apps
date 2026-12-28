@@ -8828,6 +8828,10 @@ fun MainScreen(
                     "PortalPlay",
                     "[PORTAL_PLAY_OPEN] portal=${item.portal.id} url=$targetUrl title=${item.title}"
                   )
+                  AppDiagnosticsLogger.log(
+                    "PLAY_PATH",
+                    "[PLAY_PATH] portal=${item.portal.id} title=${item.title} reusedLoadedList=true"
+                  )
                   activePhase2Work = null
                   isWatchSidePanelOpen = false
                   activeTmdbId = tmdbId
@@ -8843,7 +8847,7 @@ fun MainScreen(
                     selectedSeasonNum = if (isMovie) 0 else season.coerceAtLeast(1),
                     selectedEpisodeNum = if (isMovie) 0 else episode.coerceAtLeast(1),
                     isMovieHint = isMovie,
-                    showPrePlayQualitySheet = (item.portal != StreamingPortal.WATCH_SERIES)
+                    showPrePlayQualitySheet = (item.portal != StreamingPortal.WATCH_SERIES && item.portal != StreamingPortal.EGYBEST)
                   )
                 },
                 modifier = Modifier.weight(1f)

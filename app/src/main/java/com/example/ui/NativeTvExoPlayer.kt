@@ -627,7 +627,7 @@ fun NativeTvExoPlayer(
       .protocols(listOf(Protocol.HTTP_1_1))
       .connectionPool(ConnectionPool(6, 3, TimeUnit.MINUTES))
       .connectTimeout(10, TimeUnit.SECONDS)
-      .readTimeout(12, TimeUnit.SECONDS)
+      .readTimeout(25, TimeUnit.SECONDS)
       .writeTimeout(12, TimeUnit.SECONDS)
       .build()
   }

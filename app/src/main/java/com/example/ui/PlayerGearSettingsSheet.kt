@@ -499,12 +499,14 @@ fun PlayerGearSettingsSheet(
                   fontWeight = FontWeight.Bold
                 )
                 if (availableServers.isNotEmpty()) {
+                  val singleSelectedIdx = availableServers.indexOfFirst { it.isSelected }
                   availableServers.forEachIndexed { idx, srv ->
+                    val isSingleCurrent = idx == singleSelectedIdx
                     AppListRow(
-                      icon = if (srv.isSelected) AppIcons.Check else AppIcons.Server,
+                      icon = if (isSingleCurrent) AppIcons.Check else AppIcons.Server,
                       title = srv.name,
-                      isActive = srv.isSelected,
-                      badgeText = if (srv.isSelected) "الحالي" else null,
+                      isActive = isSingleCurrent,
+                      badgeText = if (isSingleCurrent) "الحالي" else null,
                       showDivider = idx < availableServers.lastIndex,
                       onClick = {
                         onDismiss()

@@ -344,21 +344,14 @@ fun Phase2HomeScreen(
                 )
               }
 
-              // 2. Top 10 movies (Arabic & foreign mixed, deduped by TMDB id)
+              // 2. Top 10 movies (10 foreign first, then 10 Arabic, deduped by TMDB id)
               item(key = "row_home_top10_movies_mixed") {
                 LaunchedEffect(classicRetryNonce) { loadClassicCatalogIfNeeded(force = classicRetryNonce > 0) }
                 val mixedMovies = remember(top10Movies, egyptianMovies) {
                   val seen = HashSet<Int>()
-                  val eg = egyptianMovies.orEmpty()
-                  val gl = top10Movies.orEmpty()
-                  val interleaved = ArrayList<TmdbWorkSummary>(12)
-                  val maxLen = maxOf(eg.size, gl.size)
-                  for (i in 0 until maxLen) {
-                    if (i < gl.size && (gl[i].tmdbId <= 0 || seen.add(gl[i].tmdbId))) interleaved.add(gl[i])
-                    if (i < eg.size && (eg[i].tmdbId <= 0 || seen.add(eg[i].tmdbId))) interleaved.add(eg[i])
-                    if (interleaved.size >= 10) break
-                  }
-                  interleaved.take(10)
+                  val foreign = top10Movies.orEmpty().filter { it.tmdbId <= 0 || seen.add(it.tmdbId) }.take(10)
+                  val arabic = egyptianMovies.orEmpty().filter { it.tmdbId <= 0 || seen.add(it.tmdbId) }.take(10)
+                  foreign + arabic
                 }
                 LazyPosterFeedRow(
                   title = "أفضل 10 أفلام",
@@ -372,21 +365,14 @@ fun Phase2HomeScreen(
                 )
               }
 
-              // 3. Top 10 TV series (Arabic & foreign mixed, deduped by TMDB id)
+              // 3. Top 10 TV series (10 foreign first, then 10 Arabic, deduped by TMDB id)
               item(key = "row_home_top10_tv_mixed") {
                 LaunchedEffect(classicRetryNonce) { loadClassicCatalogIfNeeded(force = classicRetryNonce > 0) }
                 val mixedTv = remember(top10TvSeries, egyptianTvSeries) {
                   val seen = HashSet<Int>()
-                  val eg = egyptianTvSeries.orEmpty()
-                  val gl = top10TvSeries.orEmpty()
-                  val interleaved = ArrayList<TmdbWorkSummary>(12)
-                  val maxLen = maxOf(eg.size, gl.size)
-                  for (i in 0 until maxLen) {
-                    if (i < gl.size && (gl[i].tmdbId <= 0 || seen.add(gl[i].tmdbId))) interleaved.add(gl[i])
-                    if (i < eg.size && (eg[i].tmdbId <= 0 || seen.add(eg[i].tmdbId))) interleaved.add(eg[i])
-                    if (interleaved.size >= 10) break
-                  }
-                  interleaved.take(10)
+                  val foreign = top10TvSeries.orEmpty().filter { it.tmdbId <= 0 || seen.add(it.tmdbId) }.take(10)
+                  val arabic = egyptianTvSeries.orEmpty().filter { it.tmdbId <= 0 || seen.add(it.tmdbId) }.take(10)
+                  foreign + arabic
                 }
                 LazyPosterFeedRow(
                   title = "أفضل 10 مسلسلات",
