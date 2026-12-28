@@ -1084,6 +1084,7 @@ fun MainScreen(
   var activeTmdbEpisode by remember { mutableIntStateOf(1) }
   var activeTmdbProviderId by remember { mutableStateOf("") }
   var activeTmdbProviderName by remember { mutableStateOf("") }
+  var tmdbAutoFailoverJob by remember { mutableStateOf<Job?>(null) }
   var pendingSourcePickShowTitle by remember { mutableStateOf("") }
   var pendingSourcePickSeason by remember { mutableIntStateOf(0) }
   var pendingSourcePickEpisode by remember { mutableIntStateOf(0) }
@@ -2769,9 +2770,6 @@ fun MainScreen(
     }
 
     AppDiagnosticsLogger.log("STREAM", "التقاط رابط فيديو مباشر ($sourceTag): $resolvedUrl")
-    if (activeTmdbProviderId.isNotBlank()) {
-      com.example.data.TmdbEmbedProviders.recordSuccess(context, activeTmdbProviderId)
-    }
     SearchAndSubtitlesService.recordServerSuccess(
       embedUrl = activeEmbedRefererUrl.ifBlank { currentUrl },
       serverName = activeServerName
@@ -2837,6 +2835,11 @@ fun MainScreen(
         "TurboWebView",
         "[TURBO_WEBVIEW_CAPTURED] mode=$modeTag host=$host blockedRequests=$blockedCount timeMs=$captureElapsedMs"
       )
+      // Keep WebView alive if we only saw a raw .ts segment so the main manifest request can still arrive.
+      val isOnlyTsSegment = lower.substringBefore('?').endsWith(".ts")
+      if (isOnlyTsSegment) {
+        return
+      }
       isWebPageMode = false
       webViewPageModeRef.set(false)
       showEmbedNoVideoBar = false
@@ -8426,9 +8429,50 @@ fun MainScreen(
           activeServerIndex = activeSrvIdxForPlayer,
           activeServerName = activeServerName,
           onCdnHttpRecoveryRequested = { attemptId, httpStatusCode, reason, failedUrl, failurePosMs ->
+            if (activeTmdbProviderId.isNotBlank() && activeTmdbId > 0 &&
+              (httpStatusCode == 403 || httpStatusCode == 404 || httpStatusCode == 502 || reason.contains("no_video", ignoreCase = true))
+            ) {
+              com.example.data.TmdbEmbedProviders.markFailedForEpisode(
+                tmdbId = activeTmdbId,
+                isMovie = activeTmdbIsMovie,
+                season = activeTmdbSeason,
+                episode = activeTmdbEpisode,
+                providerId = activeTmdbProviderId
+              )
+              val nextTmdb = com.example.data.TmdbEmbedProviders.getEnabledStates(
+                context = context,
+                tmdbId = activeTmdbId,
+                isMovie = activeTmdbIsMovie,
+                season = activeTmdbSeason,
+                episode = activeTmdbEpisode
+              ).firstOrNull { !it.failedForCurrentEpisode && it.provider.id != activeTmdbProviderId }
+              if (nextTmdb != null) {
+                val nextUrl = nextTmdb.provider.buildUrl(activeTmdbId, activeTmdbIsMovie, activeTmdbSeason, activeTmdbEpisode)
+                if (nextUrl.isNotBlank()) {
+                  AppDiagnosticsLogger.log(
+                    "TMDB_AUTO_ADVANCE",
+                    "[TMDB_AUTO_ADVANCE] reason=http_${httpStatusCode}_$reason failed='$activeTmdbProviderName' -> next='${nextTmdb.provider.displayName}' ($nextUrl)"
+                  )
+                  playNativeVideoUrl = null
+                  detectedVideoUrl = null
+                  activeTmdbProviderId = nextTmdb.provider.id
+                  activeTmdbProviderName = nextTmdb.provider.displayName
+                  activeServerName = nextTmdb.provider.displayName
+                  currentUrl = nextUrl
+                  activeEmbedRefererUrl = nextUrl
+                  isCurrentUrlDirectEmbed = true
+                  isWebViewMounted = true
+                  webViewServerLoadNonce += 1
+                  return@NativeTvExoPlayer
+                }
+              }
+            }
             handleCdnHttpRecovery(attemptId, httpStatusCode, reason, failedUrl, failurePosMs)
           },
           onRecoveryPlaybackConfirmed = { confirmedAttemptId ->
+            if (activeTmdbProviderId.isNotBlank()) {
+              com.example.data.TmdbEmbedProviders.recordSuccess(context, activeTmdbProviderId)
+            }
             if (confirmedAttemptId == activeRecoveryAttemptId) {
               AppDiagnosticsLogger.log(
                 "ExoPlayerRecovery",
@@ -8866,6 +8910,7 @@ fun MainScreen(
                 onPlayDirectEmbedUrl = { embedUrl, providerId, providerName, title, tmdbId, isMovie, season, episode ->
                   isMovieSearchScreenOpen = false
                   isWatchSidePanelOpen = false
+                  isHomeActive = false
                   activeTmdbId = tmdbId
                   activeTmdbIsMovie = isMovie
                   activeTmdbSeason = season.coerceAtLeast(1)
@@ -8888,6 +8933,56 @@ fun MainScreen(
                     isMovieHint = isMovie,
                     showPrePlayQualitySheet = false
                   )
+                  isCurrentUrlDirectEmbed = true
+                  activeEmbedRefererUrl = embedUrl
+                  currentUrl = embedUrl
+                  isWebViewMounted = true
+                  webViewServerLoadNonce += 1
+                  tmdbAutoFailoverJob?.cancel()
+                  tmdbAutoFailoverJob = scope.launch {
+                    while (!isHomeActive && playNativeVideoUrl == null && activeTmdbProviderId.isNotBlank()) {
+                      val currentPid = activeTmdbProviderId
+                      val currentPname = activeTmdbProviderName.ifBlank { currentPid }
+                      kotlinx.coroutines.delay(14_000L)
+                      if (isHomeActive || playNativeVideoUrl != null || activeTmdbProviderId != currentPid) break
+                      com.example.data.TmdbEmbedProviders.markFailedForEpisode(
+                        tmdbId = activeTmdbId,
+                        isMovie = activeTmdbIsMovie,
+                        season = activeTmdbSeason,
+                        episode = activeTmdbEpisode,
+                        providerId = currentPid
+                      )
+                      val nextTmdb = com.example.data.TmdbEmbedProviders.getEnabledStates(
+                        context = context,
+                        tmdbId = activeTmdbId,
+                        isMovie = activeTmdbIsMovie,
+                        season = activeTmdbSeason,
+                        episode = activeTmdbEpisode
+                      ).firstOrNull { !it.failedForCurrentEpisode && it.provider.id != currentPid }
+                      if (nextTmdb == null) {
+                        AppDiagnosticsLogger.log(
+                          "TMDB_AUTO_ADVANCE",
+                          "[TMDB_AUTO_ADVANCE] exhausted all enabled TMDB providers for tmdbId=$activeTmdbId"
+                        )
+                        SafeToast.show(context, "انتهت قائمة مصادر TMDB المتاحة لهذه الحلقة")
+                        break
+                      }
+                      val nextUrl = nextTmdb.provider.buildUrl(activeTmdbId, activeTmdbIsMovie, activeTmdbSeason, activeTmdbEpisode)
+                      AppDiagnosticsLogger.log(
+                        "TMDB_AUTO_ADVANCE",
+                        "[TMDB_AUTO_ADVANCE] reason=timeout_14s failed='$currentPname' -> next='${nextTmdb.provider.displayName}' ($nextUrl)"
+                      )
+                      SafeToast.show(context, "$currentPname: لا يوجد بث — تجربة ${nextTmdb.provider.displayName}")
+                      activeTmdbProviderId = nextTmdb.provider.id
+                      activeTmdbProviderName = nextTmdb.provider.displayName
+                      activeServerName = nextTmdb.provider.displayName
+                      currentUrl = nextUrl
+                      activeEmbedRefererUrl = nextUrl
+                      isCurrentUrlDirectEmbed = true
+                      isWebViewMounted = true
+                      webViewServerLoadNonce += 1
+                    }
+                  }
                 },
                 searchFocusRequester = movieSearchFocusRequester,
                 modifier = Modifier.weight(1f)
@@ -8926,6 +9021,7 @@ fun MainScreen(
                 onPlayDirectEmbedUrl = { embedUrl, providerId, providerName, title, tmdbId, isMovie, season, episode ->
                   activePhase2Work = null
                   isWatchSidePanelOpen = false
+                  isHomeActive = false
                   activeTmdbId = tmdbId
                   activeTmdbIsMovie = isMovie
                   activeTmdbSeason = season.coerceAtLeast(1)
@@ -8948,6 +9044,56 @@ fun MainScreen(
                     isMovieHint = isMovie,
                     showPrePlayQualitySheet = false
                   )
+                  isCurrentUrlDirectEmbed = true
+                  activeEmbedRefererUrl = embedUrl
+                  currentUrl = embedUrl
+                  isWebViewMounted = true
+                  webViewServerLoadNonce += 1
+                  tmdbAutoFailoverJob?.cancel()
+                  tmdbAutoFailoverJob = scope.launch {
+                    while (!isHomeActive && playNativeVideoUrl == null && activeTmdbProviderId.isNotBlank()) {
+                      val currentPid = activeTmdbProviderId
+                      val currentPname = activeTmdbProviderName.ifBlank { currentPid }
+                      kotlinx.coroutines.delay(14_000L)
+                      if (isHomeActive || playNativeVideoUrl != null || activeTmdbProviderId != currentPid) break
+                      com.example.data.TmdbEmbedProviders.markFailedForEpisode(
+                        tmdbId = activeTmdbId,
+                        isMovie = activeTmdbIsMovie,
+                        season = activeTmdbSeason,
+                        episode = activeTmdbEpisode,
+                        providerId = currentPid
+                      )
+                      val nextTmdb = com.example.data.TmdbEmbedProviders.getEnabledStates(
+                        context = context,
+                        tmdbId = activeTmdbId,
+                        isMovie = activeTmdbIsMovie,
+                        season = activeTmdbSeason,
+                        episode = activeTmdbEpisode
+                      ).firstOrNull { !it.failedForCurrentEpisode && it.provider.id != currentPid }
+                      if (nextTmdb == null) {
+                        AppDiagnosticsLogger.log(
+                          "TMDB_AUTO_ADVANCE",
+                          "[TMDB_AUTO_ADVANCE] exhausted all enabled TMDB providers for tmdbId=$activeTmdbId"
+                        )
+                        SafeToast.show(context, "انتهت قائمة مصادر TMDB المتاحة لهذه الحلقة")
+                        break
+                      }
+                      val nextUrl = nextTmdb.provider.buildUrl(activeTmdbId, activeTmdbIsMovie, activeTmdbSeason, activeTmdbEpisode)
+                      AppDiagnosticsLogger.log(
+                        "TMDB_AUTO_ADVANCE",
+                        "[TMDB_AUTO_ADVANCE] reason=timeout_14s failed='$currentPname' -> next='${nextTmdb.provider.displayName}' ($nextUrl)"
+                      )
+                      SafeToast.show(context, "$currentPname: لا يوجد بث — تجربة ${nextTmdb.provider.displayName}")
+                      activeTmdbProviderId = nextTmdb.provider.id
+                      activeTmdbProviderName = nextTmdb.provider.displayName
+                      activeServerName = nextTmdb.provider.displayName
+                      currentUrl = nextUrl
+                      activeEmbedRefererUrl = nextUrl
+                      isCurrentUrlDirectEmbed = true
+                      isWebViewMounted = true
+                      webViewServerLoadNonce += 1
+                    }
+                  }
                 },
                 onBack = { activePhase2Work = null },
                 modifier = Modifier.weight(1f)

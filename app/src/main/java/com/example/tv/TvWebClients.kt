@@ -653,7 +653,17 @@ class TvWebViewClient(
     }
     val pathOnly = urlLower.substringBefore('?').substringBefore('#')
     val isWrapperHtmlPage = pathOnly.contains("/video-embed-page") || pathOnly.endsWith(".html") || pathOnly.endsWith(".php")
-    if (!isWrapperHtmlPage && (pathOnly.endsWith(".m3u8") || pathOnly.endsWith(".mp4") || pathOnly.endsWith(".mpd") || urlLower.contains("videoplayback") || pathOnly.contains("/m3u8")) && !pathOnly.endsWith(".ts")) {
+    val isMediaCandidate = !isWrapperHtmlPage && (
+      pathOnly.endsWith(".m3u8") ||
+        pathOnly.endsWith(".mp4") ||
+        pathOnly.endsWith(".mpd") ||
+        urlLower.contains("manifest") ||
+        urlLower.contains("playlist") ||
+        pathOnly.endsWith(".ts") ||
+        urlLower.contains("videoplayback") ||
+        pathOnly.contains("/m3u8")
+      )
+    if (isMediaCandidate) {
       var isBlockedAd = false
       for (ad in adHostKeywords) {
         if (host.contains(ad)) { isBlockedAd = true; break }
@@ -678,9 +688,10 @@ class TvWebViewClient(
           }
           if (fallbackReferer.isNotEmpty()) mapOf("Referer" to fallbackReferer) else emptyMap()
         }
+        val frameTag = if (request.isForMainFrame) "main" else "iframe"
         AppDiagnosticsLogger.log(
-          "WebViewIntercept",
-          "Intercepted media stream: $urlStr | Referer=${capturedHeaders["Referer"] ?: capturedHeaders["referer"] ?: "none"}"
+          "NET_CAPTURE",
+          "[NET_CAPTURE] frame=$frameTag host=$host url=$urlStr | Referer=${capturedHeaders["Referer"] ?: capturedHeaders["referer"] ?: "none"}"
         )
         if (view != null) {
           view.post {
