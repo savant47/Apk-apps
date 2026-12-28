@@ -137,6 +137,12 @@ fun UnifiedSettingsDialog(
     mutableStateOf(repository.getStoredAdminTraktClientSecret())
   }
   var showTraktSecret by remember { mutableStateOf(false) }
+  var showVersionsRollbackDialog by remember { mutableStateOf(false) }
+
+  if (showVersionsRollbackDialog) {
+    VersionsRollbackDialog(onDismiss = { showVersionsRollbackDialog = false })
+    return
+  }
 
   val hasBuiltInSecrets = remember(traktKeysVersion) { repository.hasBuiltInTraktSecrets() }
   val hasAdminOverride = remember(traktKeysVersion) { repository.hasAdminTraktKeysOverride() }
@@ -524,6 +530,15 @@ fun UnifiedSettingsDialog(
                     onOpenUpdate()
                   },
                   testTag = "settings_row_update"
+                )
+                AppListRow(
+                  icon = AppIcons.History,
+                  title = "النسخ",
+                  subtitle = "الإصدار المثبّت والرجوع إلى إصدار سابق من GitHub",
+                  onClick = {
+                    showVersionsRollbackDialog = true
+                  },
+                  testTag = "settings_row_versions"
                 )
                 AppListRow(
                   icon = AppIcons.Trash,

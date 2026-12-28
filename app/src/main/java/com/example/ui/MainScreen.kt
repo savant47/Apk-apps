@@ -8644,7 +8644,7 @@ fun MainScreen(
               } else {
                 null
               }
-              MovieSearchScreen(
+              UnifiedSearchScreen(
                 initialQuery = movieSearchInitialQuery,
                 initialMediaType = movieSearchMediaType,
                 requestNonce = movieSearchRequestNonce,
