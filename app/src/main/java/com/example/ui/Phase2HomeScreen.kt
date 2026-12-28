@@ -54,12 +54,15 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
-import com.example.model.HistoryEntry
+import com.example.data.EgyptianCatalogCache
 import com.example.data.LocalLibraryStore
+import com.example.data.SearchAndSubtitlesService
 import com.example.data.TmdbCatalogClient
 import com.example.data.TmdbEmbedProviders
 import com.example.data.TmdbWorkSummary
 import com.example.data.TvPreferencesRepository
+import com.example.model.CatalogMediaItem
+import com.example.model.HistoryEntry
 import com.example.model.UpNextItem
 import com.example.ui.theme.AppColors
 import com.example.ui.theme.AppRadius
@@ -95,11 +98,46 @@ fun Phase2HomeScreen(
   val tabs = remember { Phase2BottomTab.values() }
 
   // Lazy per-feed caches in composition scope (only fetched once scrolled into view)
+  val catalogService = remember { SearchAndSubtitlesService() }
   var trendingItems by remember { mutableStateOf<List<TmdbWorkSummary>?>(null) }
   var moviesItems by remember { mutableStateOf<List<TmdbWorkSummary>?>(null) }
   var seriesItems by remember { mutableStateOf<List<TmdbWorkSummary>?>(null) }
+  var top10Movies by remember { mutableStateOf<List<TmdbWorkSummary>?>(null) }
+  var top10TvSeries by remember { mutableStateOf<List<TmdbWorkSummary>?>(null) }
+  var egyptianMovies by remember { mutableStateOf<List<TmdbWorkSummary>?>(null) }
+  var egyptianTvSeries by remember { mutableStateOf<List<TmdbWorkSummary>?>(null) }
+  var classicBundleRequested by remember { mutableStateOf(false) }
   var feedRetryNonce by remember { mutableIntStateOf(0) }
   var showSearchHistoryModal by remember { mutableStateOf(false) }
+
+  fun CatalogMediaItem.toWorkSummary(): TmdbWorkSummary = TmdbWorkSummary(
+    tmdbId = tmdbId,
+    mediaType = if (mediaType.equals("movie", ignoreCase = true)) "movie" else "tv",
+    title = title,
+    originalTitle = searchTitle.ifBlank { title },
+    year = year,
+    posterUrl = posterUrl,
+    backdropUrl = backdropUrl,
+    rating = rating,
+    overview = overview
+  )
+
+  suspend fun loadClassicCatalogIfNeeded() {
+    if (classicBundleRequested) return
+    classicBundleRequested = true
+    val cachedEg = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+      EgyptianCatalogCache.loadFresh(context)
+    }
+    if (cachedEg != null) {
+      egyptianMovies = cachedEg.movies.map { it.toWorkSummary() }
+      egyptianTvSeries = cachedEg.tvSeries.map { it.toWorkSummary() }
+    }
+    val bundle = catalogService.fetchHomeCatalogBundle(forceRefresh = false, context = context)
+    top10Movies = bundle.top10Movies.map { it.toWorkSummary() }
+    top10TvSeries = bundle.top10TvSeries.map { it.toWorkSummary() }
+    egyptianMovies = bundle.top10EgyptianMovies.map { it.toWorkSummary() }
+    egyptianTvSeries = bundle.top10EgyptianTvSeries.map { it.toWorkSummary() }
+  }
 
   val history by repository.historyFlow.collectAsState()
   val searchHistory by repository.searchHistoryFlow.collectAsState()
@@ -206,39 +244,9 @@ fun Phase2HomeScreen(
           Phase2BottomTab.HOME -> {
             LazyColumn(
               modifier = Modifier.fillMaxSize(),
-              contentPadding = PaddingValues(bottom = 20.dp),
+              contentPadding = PaddingValues(top = 12.dp, bottom = 20.dp),
               verticalArrangement = Arrangement.spacedBy(18.dp)
             ) {
-              // Hero banner (loads trending lazily when visible)
-              item(key = "home_hero") {
-                LaunchedEffect(Unit) {
-                  if (trendingItems == null) {
-                    trendingItems = TmdbCatalogClient.getTrendingAll(context)
-                  }
-                }
-                val featured = trendingItems?.firstOrNull()
-                if (featured != null) {
-                  Phase2HeroBanner(
-                    work = featured,
-                    onClick = { onOpenWork(featured) }
-                  )
-                } else {
-                  Box(
-                    modifier = Modifier
-                      .fillMaxWidth()
-                      .aspectRatio(16f / 7f)
-                      .background(AppColors.Surface),
-                    contentAlignment = Alignment.Center
-                  ) {
-                    CircularProgressIndicator(
-                      color = AppColors.Accent,
-                      strokeWidth = 2.dp,
-                      modifier = Modifier.size(24.dp)
-                    )
-                  }
-                }
-              }
-
               // Row 1: كمّل مشاهدة
               if (continueWatching.isNotEmpty()) {
                 item(key = "row_continue_watching") {
@@ -291,7 +299,21 @@ fun Phase2HomeScreen(
                 }
               }
 
-              // Row 2: أحدث الأفلام (lazy on scroll into view)
+              // Row 3: الرائج اليوم (restored from classic home)
+              item(key = "row_trending_today") {
+                LaunchedEffect(Unit) {
+                  if (trendingItems == null) {
+                    trendingItems = TmdbCatalogClient.getTrendingAll(context)
+                  }
+                }
+                LazyPosterFeedRow(
+                  title = "الرائج اليوم",
+                  items = trendingItems,
+                  onOpenWork = onOpenWork
+                )
+              }
+
+              // Row 4: أحدث الأفلام (lazy on scroll into view)
               item(key = "row_latest_movies") {
                 LaunchedEffect(Unit) {
                   if (moviesItems == null) {
@@ -305,7 +327,7 @@ fun Phase2HomeScreen(
                 )
               }
 
-              // Row 3: أحدث المسلسلات (lazy on scroll into view)
+              // Row 5: أحدث المسلسلات (lazy on scroll into view)
               item(key = "row_latest_series") {
                 LaunchedEffect(Unit) {
                   if (seriesItems == null) {
@@ -319,7 +341,47 @@ fun Phase2HomeScreen(
                 )
               }
 
-              // Row 4: ترشيحات لك (lazy on scroll into view)
+              // Row 6: أفضل 10 أفلام (restored from classic home)
+              item(key = "row_top10_movies") {
+                LaunchedEffect(Unit) { loadClassicCatalogIfNeeded() }
+                LazyPosterFeedRow(
+                  title = "أفضل 10 أفلام",
+                  items = top10Movies,
+                  onOpenWork = onOpenWork
+                )
+              }
+
+              // Row 7: أفضل 10 مسلسلات (restored from classic home)
+              item(key = "row_top10_tv") {
+                LaunchedEffect(Unit) { loadClassicCatalogIfNeeded() }
+                LazyPosterFeedRow(
+                  title = "أفضل 10 مسلسلات",
+                  items = top10TvSeries,
+                  onOpenWork = onOpenWork
+                )
+              }
+
+              // Row 8: Top 10 أفلام مصرية رائجة الآن (restored from classic home / EgyptianCatalogCache)
+              item(key = "row_top10_egyptian_movies") {
+                LaunchedEffect(Unit) { loadClassicCatalogIfNeeded() }
+                LazyPosterFeedRow(
+                  title = "Top 10 أفلام مصرية رائجة الآن",
+                  items = egyptianMovies,
+                  onOpenWork = onOpenWork
+                )
+              }
+
+              // Row 9: Top 10 مسلسلات مصرية رائجة الآن (restored from classic home / EgyptianCatalogCache)
+              item(key = "row_top10_egyptian_tv") {
+                LaunchedEffect(Unit) { loadClassicCatalogIfNeeded() }
+                LazyPosterFeedRow(
+                  title = "Top 10 مسلسلات مصرية رائجة الآن",
+                  items = egyptianTvSeries,
+                  onOpenWork = onOpenWork
+                )
+              }
+
+              // Row 10: ترشيحات لك (lazy on scroll into view)
               item(key = "row_recommendations") {
                 LaunchedEffect(Unit) {
                   if (trendingItems == null) {
@@ -328,7 +390,7 @@ fun Phase2HomeScreen(
                 }
                 LazyPosterFeedRow(
                   title = "ترشيحات لك",
-                  items = trendingItems?.drop(1),
+                  items = trendingItems,
                   onOpenWork = onOpenWork
                 )
               }
