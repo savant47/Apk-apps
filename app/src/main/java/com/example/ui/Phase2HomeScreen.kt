@@ -54,7 +54,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
-import com.example.data.HistoryEntry
+import com.example.model.HistoryEntry
 import com.example.data.LocalLibraryStore
 import com.example.data.TmdbCatalogClient
 import com.example.data.TmdbEmbedProviders
