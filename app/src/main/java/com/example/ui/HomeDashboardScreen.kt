@@ -2761,6 +2761,7 @@ private fun ProviderShowAllScreen(
   BackHandler(onBack = onBack)
 
   val listState = rememberLazyListState()
+  val dragScope = rememberCoroutineScope()
 
   Column(
     modifier = Modifier
@@ -2780,7 +2781,16 @@ private fun ProviderShowAllScreen(
       modifier = Modifier
         .weight(1f)
         .fillMaxWidth()
-        .focusGroup(),
+        .focusGroup()
+        .pointerInput(listState) {
+          androidx.compose.foundation.gestures.detectVerticalDragGestures { _, dragAmount ->
+            dragScope.launch {
+              androidx.compose.foundation.gestures.run {
+                listState.dispatchRawDelta(-dragAmount)
+              }
+            }
+          }
+        },
       contentPadding = PaddingValues(
         horizontal = if (isCompactMobile) 14.dp else 20.dp,
         vertical = 12.dp

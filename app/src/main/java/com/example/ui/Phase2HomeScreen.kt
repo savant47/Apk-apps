@@ -8,6 +8,8 @@ import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -16,18 +18,22 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -38,7 +44,10 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.input.pointer.pointerInput
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -205,7 +214,7 @@ fun Phase2HomeScreen(
     }
   }
 
-  val continueWatching = remember(history, tmdbMap) {
+  val continueWatching = remember(history, tmdbMap, upNextQueue) {
     val seen = HashSet<String>()
     history
       .filter { it.url.isNotBlank() }
@@ -213,6 +222,14 @@ fun Phase2HomeScreen(
         val mapped = LocalLibraryStore.lookupTmdbId(entry.title)
         val key = if (mapped > 0) "tmdb:$mapped" else "t:${LocalLibraryStore.normalizeTitleKey(entry.title)}"
         seen.add(key)
+      }
+      // Hide cards that have neither a TMDB id nor a known poster URL from Trakt Up Next
+      .filter { entry ->
+        val mapped = LocalLibraryStore.lookupTmdbId(entry.title)
+        val matchingPoster = upNextQueue.firstOrNull {
+          LocalLibraryStore.normalizeTitleKey(it.showTitle) == LocalLibraryStore.normalizeTitleKey(entry.title)
+        }?.posterUrl.orEmpty()
+        mapped > 0 || matchingPoster.isNotBlank()
       }
       .take(16)
   }
@@ -287,29 +304,54 @@ fun Phase2HomeScreen(
       Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
         when (tabs[selectedTab]) {
           Phase2BottomTab.HOME -> {
+            val homeColumnState = rememberLazyListState()
+            val homeDragScope = rememberCoroutineScope()
             LazyColumn(
-              modifier = Modifier.fillMaxSize(),
+              state = homeColumnState,
+              modifier = Modifier
+                .fillMaxSize()
+                .pointerInput(homeColumnState) {
+                  detectVerticalDragGestures { _, dragAmount ->
+                    homeDragScope.launch { homeColumnState.dispatchRawDelta(-dragAmount) }
+                  }
+                },
               contentPadding = PaddingValues(top = 12.dp, bottom = 20.dp),
-              verticalArrangement = Arrangement.spacedBy(18.dp)
+              verticalArrangement = Arrangement.spacedBy(20.dp)
             ) {
               // Row 1: كمّل مشاهدة
               if (continueWatching.isNotEmpty()) {
                 item(key = "row_continue_watching") {
+                  val cwRowState = rememberLazyListState()
+                  val cwScope = rememberCoroutineScope()
                   Column(
                     modifier = Modifier.fillMaxWidth(),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
                   ) {
-                    AppGroupLabel(
-                      text = "كمّل مشاهدة",
-                      modifier = Modifier.padding(horizontal = 16.dp)
+                    TvSectionHeaderWithArrows(
+                      title = "كمّل مشاهدة",
+                      listState = cwRowState,
+                      onScrollLeft = { cwScope.launch { cwRowState.dispatchRawDelta(560f) } },
+                      onScrollRight = { cwScope.launch { cwRowState.dispatchRawDelta(-560f) } }
                     )
                     LazyRow(
+                      state = cwRowState,
+                      modifier = Modifier.pointerInput(cwRowState) {
+                        detectHorizontalDragGestures { _, dragAmount ->
+                          cwScope.launch { cwRowState.dispatchRawDelta(-dragAmount) }
+                        }
+                      },
                       contentPadding = PaddingValues(horizontal = 16.dp),
                       horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                       items(continueWatching, key = { "cw_${it.id}" }) { entry ->
+                        val fallbackPoster = remember(entry.title, upNextQueue) {
+                          upNextQueue.firstOrNull {
+                            LocalLibraryStore.normalizeTitleKey(it.showTitle) == LocalLibraryStore.normalizeTitleKey(entry.title)
+                          }?.posterUrl.orEmpty()
+                        }
                         ContinueWatchingCompactCard(
                           entry = entry,
+                          fallbackPosterUrl = fallbackPoster,
                           onClick = { onResumeHistory(entry) }
                         )
                       }
@@ -318,27 +360,29 @@ fun Phase2HomeScreen(
                 }
               }
 
-              // Row 2: التالي للمشاهدة Trakt (red Trakt label next to title)
+              // Row 2: التالي للمشاهدة Trakt (red Trakt wordmark beside teal section title)
               if (displayedUpNext.isNotEmpty()) {
                 item(key = "row_trakt_up_next") {
+                  val upNextRowState = rememberLazyListState()
+                  val upNextScope = rememberCoroutineScope()
                   Column(
                     modifier = Modifier.fillMaxWidth(),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
                   ) {
-                    Row(
-                      modifier = Modifier.padding(horizontal = 16.dp),
-                      horizontalArrangement = Arrangement.spacedBy(6.dp),
-                      verticalAlignment = Alignment.CenterVertically
-                    ) {
-                      AppGroupLabel(text = "التالي للمشاهدة")
-                      Text(
-                        text = "Trakt",
-                        color = AppColors.Danger,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold
-                      )
-                    }
+                    TvSectionHeaderWithArrows(
+                      title = "التالي للمشاهدة",
+                      traktWordmark = true,
+                      listState = upNextRowState,
+                      onScrollLeft = { upNextScope.launch { upNextRowState.dispatchRawDelta(560f) } },
+                      onScrollRight = { upNextScope.launch { upNextRowState.dispatchRawDelta(-560f) } }
+                    )
                     LazyRow(
+                      state = upNextRowState,
+                      modifier = Modifier.pointerInput(upNextRowState) {
+                        detectHorizontalDragGestures { _, dragAmount ->
+                          upNextScope.launch { upNextRowState.dispatchRawDelta(-dragAmount) }
+                        }
+                      },
                       contentPadding = PaddingValues(horizontal = 16.dp),
                       horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
@@ -682,6 +726,70 @@ private fun Phase2HeroBanner(
 }
 
 @Composable
+private fun TvSectionHeaderWithArrows(
+  title: String,
+  listState: LazyListState? = null,
+  traktWordmark: Boolean = false,
+  onScrollLeft: (() -> Unit)? = null,
+  onScrollRight: (() -> Unit)? = null
+) {
+  Row(
+    modifier = Modifier
+      .fillMaxWidth()
+      .padding(horizontal = 16.dp),
+    horizontalArrangement = Arrangement.SpaceBetween,
+    verticalAlignment = Alignment.CenterVertically
+  ) {
+    Row(
+      horizontalArrangement = Arrangement.spacedBy(8.dp),
+      verticalAlignment = Alignment.CenterVertically
+    ) {
+      Box(
+        modifier = Modifier
+          .width(4.dp)
+          .height(22.dp)
+          .background(AppColors.Accent, AppRadius.ChipShape)
+      )
+      Text(
+        text = title,
+        color = AppColors.Accent,
+        fontSize = 20.sp,
+        fontWeight = FontWeight.ExtraBold,
+        letterSpacing = 0.5.sp,
+        maxLines = 1
+      )
+      if (traktWordmark) {
+        Text(
+          text = "Trakt",
+          color = AppColors.Danger,
+          fontSize = 15.sp,
+          fontWeight = FontWeight.ExtraBold,
+          letterSpacing = 0.4.sp,
+          maxLines = 1
+        )
+      }
+    }
+    if (listState != null && onScrollLeft != null && onScrollRight != null) {
+      Row(
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically
+      ) {
+        AppIconButton(
+          icon = AppIcons.ChevronRight,
+          contentDescription = "تمرير لليمين",
+          onClick = onScrollRight
+        )
+        AppIconButton(
+          icon = AppIcons.ChevronLeft,
+          contentDescription = "تمرير لليسار",
+          onClick = onScrollLeft
+        )
+      }
+    }
+  }
+}
+
+@Composable
 private fun Top10DualRowSection(
   title: String,
   foreignItems: List<TmdbWorkSummary>,
@@ -690,13 +798,28 @@ private fun Top10DualRowSection(
   onOpenWork: (TmdbWorkSummary) -> Unit,
   onRetry: () -> Unit
 ) {
+  val foreignState = rememberLazyListState()
+  val arabicState = rememberLazyListState()
+  val scope = rememberCoroutineScope()
   Column(
     modifier = Modifier.fillMaxWidth(),
     verticalArrangement = Arrangement.spacedBy(10.dp)
   ) {
-    AppGroupLabel(
-      text = title,
-      modifier = Modifier.padding(horizontal = 16.dp)
+    TvSectionHeaderWithArrows(
+      title = title,
+      listState = foreignState,
+      onScrollLeft = {
+        scope.launch {
+          foreignState.dispatchRawDelta(560f)
+          arabicState.dispatchRawDelta(560f)
+        }
+      },
+      onScrollRight = {
+        scope.launch {
+          foreignState.dispatchRawDelta(-560f)
+          arabicState.dispatchRawDelta(-560f)
+        }
+      }
     )
     when {
       isLoading -> {
@@ -735,6 +858,12 @@ private fun Top10DualRowSection(
       else -> {
         if (foreignItems.isNotEmpty()) {
           LazyRow(
+            state = foreignState,
+            modifier = Modifier.pointerInput(foreignState) {
+              detectHorizontalDragGestures { _, dragAmount ->
+                scope.launch { foreignState.dispatchRawDelta(-dragAmount) }
+              }
+            },
             contentPadding = PaddingValues(horizontal = 16.dp),
             horizontalArrangement = Arrangement.spacedBy(10.dp)
           ) {
@@ -745,6 +874,12 @@ private fun Top10DualRowSection(
         }
         if (arabicItems.isNotEmpty()) {
           LazyRow(
+            state = arabicState,
+            modifier = Modifier.pointerInput(arabicState) {
+              detectHorizontalDragGestures { _, dragAmount ->
+                scope.launch { arabicState.dispatchRawDelta(-dragAmount) }
+              }
+            },
             contentPadding = PaddingValues(horizontal = 16.dp),
             horizontalArrangement = Arrangement.spacedBy(10.dp)
           ) {
@@ -959,10 +1094,30 @@ private fun CompactTmdbPosterCard(
 @Composable
 private fun ContinueWatchingCompactCard(
   entry: HistoryEntry,
+  fallbackPosterUrl: String = "",
   onClick: () -> Unit
 ) {
+  val context = LocalContext.current
   val interactionSource = remember { MutableInteractionSource() }
   val isFocused by interactionSource.collectIsFocusedAsState()
+  val tmdbId = remember(entry.title) { LocalLibraryStore.lookupTmdbId(entry.title) }
+  var resolvedPoster by remember(entry.id, tmdbId, fallbackPosterUrl) { mutableStateOf(fallbackPosterUrl) }
+
+  LaunchedEffect(tmdbId, entry.isSeries) {
+    if (resolvedPoster.isBlank() && tmdbId > 0) {
+      val mediaType = if (entry.isSeries || entry.episodeNumber > 0) "tv" else "movie"
+      val detail = TmdbCatalogClient.getWorkDetail(context, tmdbId, mediaType)
+      val fetched = detail?.backdropUrl?.ifBlank { detail.posterUrl }.orEmpty()
+      if (fetched.isNotBlank()) {
+        resolvedPoster = fetched
+      }
+    }
+  }
+
+  val progressFraction = if (entry.durationMs > 0L && entry.positionMs > 0L) {
+    (entry.positionMs.toFloat() / entry.durationMs.toFloat()).coerceIn(0f, 1f)
+  } else 0f
+
   val episodeText = if (entry.seasonNumber > 0 && entry.episodeNumber > 0) {
     "الموسم ${entry.seasonNumber} • الحلقة ${entry.episodeNumber}".toWesternDigits()
   } else {
@@ -996,13 +1151,30 @@ private fun ContinueWatchingCompactCard(
         .fillMaxWidth()
         .aspectRatio(16f / 7f)
         .background(AppColors.SurfaceAlt)
-        .padding(10.dp)
     ) {
+      if (resolvedPoster.isNotBlank()) {
+        AsyncImage(
+          model = ImageRequest.Builder(context)
+            .data(resolvedPoster)
+            .crossfade(false)
+            .build(),
+          contentDescription = entry.title,
+          contentScale = ContentScale.Crop,
+          modifier = Modifier.fillMaxSize()
+        )
+      }
+      Box(
+        modifier = Modifier
+          .fillMaxSize()
+          .background(AppColors.Background.copy(alpha = 0.25f))
+      )
       Surface(
-        color = AppColors.AccentSubtle,
+        color = AppColors.ChipSurface,
         shape = AppRadius.ChipShape,
-        border = BorderStroke(1.dp, AppColors.Accent.copy(alpha = 0.5f)),
-        modifier = Modifier.align(Alignment.TopStart)
+        border = BorderStroke(1.dp, AppColors.Accent.copy(alpha = 0.55f)),
+        modifier = Modifier
+          .align(Alignment.TopStart)
+          .padding(8.dp)
       ) {
         Text(
           text = shortTag,
@@ -1012,14 +1184,17 @@ private fun ContinueWatchingCompactCard(
           modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
         )
       }
-      Icon(
-        imageVector = AppIcons.Play,
-        contentDescription = "متابعة",
-        tint = AppColors.Accent,
-        modifier = Modifier
-          .size(26.dp)
-          .align(Alignment.Center)
-      )
+      if (progressFraction > 0f) {
+        LinearProgressIndicator(
+          progress = { progressFraction },
+          color = AppColors.Accent,
+          trackColor = AppColors.Background.copy(alpha = 0.6f),
+          modifier = Modifier
+            .align(Alignment.BottomCenter)
+            .fillMaxWidth()
+            .height(3.dp)
+        )
+      }
     }
     Column(
       modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
