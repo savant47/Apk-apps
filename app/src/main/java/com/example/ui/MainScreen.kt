@@ -8832,28 +8832,36 @@ fun MainScreen(
                     "PLAY_PATH",
                     "[PLAY_PATH] portal=${item.portal.id} title=${item.title} reusedLoadedList=true"
                   )
+                  val (parsedUrlS, parsedUrlE) = if (item.portal == StreamingPortal.EGYBEST) {
+                    com.example.data.EgyBestClient.parseSeasonEpisodeFromUrl(targetUrl)
+                  } else {
+                    Pair(null, null)
+                  }
+                  val logSeason = if (isMovie) 0 else (parsedUrlS ?: season.coerceAtLeast(1))
+                  val logEpisode = if (isMovie) 0 else (parsedUrlE ?: episode.coerceAtLeast(1))
                   AppDiagnosticsLogger.log(
                     "EPISODE_OPEN",
-                    "[EPISODE_OPEN] portal=${item.portal.id} season=${if (isMovie) 0 else season.coerceAtLeast(1)} episode=${if (isMovie) 0 else episode.coerceAtLeast(1)} url=$targetUrl"
+                    "[EPISODE_OPEN] portal=${item.portal.id} season=$logSeason episode=$logEpisode url=$targetUrl"
                   )
                   AppDiagnosticsLogger.log(
                     "TITLE_SOURCE",
                     "[TITLE_SOURCE] source=tmdb title=${selectedWork.originalTitle.ifBlank { selectedWork.title }}"
                   )
                   // Keep activePhase2Work set so Back from player returns to the card, then back to results/home.
-                  isWatchSidePanelOpen = false
+                  // For EgyBest, show the server sheet first so all servers arrive & user picks one before quality + play.
+                  isWatchSidePanelOpen = (item.portal == StreamingPortal.EGYBEST)
                   activeTmdbId = tmdbId
                   activeTmdbIsMovie = isMovie
-                  activeTmdbSeason = season.coerceAtLeast(1)
-                  activeTmdbEpisode = episode.coerceAtLeast(1)
+                  activeTmdbSeason = logSeason.coerceAtLeast(1)
+                  activeTmdbEpisode = logEpisode.coerceAtLeast(1)
                   navigateTo(
                     url = targetUrl,
                     portal = item.portal,
                     title = selectedWork.originalTitle.ifBlank { item.title },
                     isGeneralBrowser = false,
-                    autoScrapeAndLoadEmbed = true,
-                    selectedSeasonNum = if (isMovie) 0 else season.coerceAtLeast(1),
-                    selectedEpisodeNum = if (isMovie) 0 else episode.coerceAtLeast(1),
+                    autoScrapeAndLoadEmbed = (item.portal != StreamingPortal.EGYBEST),
+                    selectedSeasonNum = logSeason,
+                    selectedEpisodeNum = logEpisode,
                     isMovieHint = isMovie,
                     showPrePlayQualitySheet = (item.portal != StreamingPortal.WATCH_SERIES)
                   )

@@ -96,11 +96,11 @@ fun WorkDetailSourceSheet(
           targetTmdbId = tmdbId
         ) { portal, items ->
           if (!enabledPortals.contains(portal)) return@searchAllPortalsProgressive
-          // Never accept portal home/search pages or synthetic fallback entries.
-          val realMatch = items.firstOrNull { cand ->
+          // Never accept portal home/search pages, synthetic fallback entries, or wrong episodes.
+          val validCandidates = items.filter { cand ->
             val u = cand.url.trim().lowercase()
             if (portal == StreamingPortal.EGYBEST && !com.example.data.EgyBestClient.isRealTitleUrl(cand.url)) {
-              return@firstOrNull false
+              return@filter false
             }
             !SearchAndSubtitlesService.isSyntheticFallbackResult(cand) &&
               u.startsWith("http") &&
@@ -108,6 +108,20 @@ fun WorkDetailSourceSheet(
               !u.endsWith("/home") &&
               !u.endsWith("/home1/?") &&
               !u.endsWith("/home1/")
+          }
+          val realMatch = if (!isMovie && portal == StreamingPortal.EGYBEST) {
+            val reqS = seasonNumber.coerceAtLeast(1)
+            val reqE = episodeNumber.coerceAtLeast(1)
+            // Prefer exact requested (S, E), then a general series page with no episode tag; never play a wrong episode.
+            validCandidates.firstOrNull { cand ->
+              val (s, e) = com.example.data.EgyBestClient.parseSeasonEpisodeFromUrl(cand.url)
+              (s == null || s == reqS) && e == reqE
+            } ?: validCandidates.firstOrNull { cand ->
+              val (_, e) = com.example.data.EgyBestClient.parseSeasonEpisodeFromUrl(cand.url)
+              e == null
+            }
+          } else {
+            validCandidates.firstOrNull()
           }
           if (realMatch != null && seenPortals.add(portal)) {
             AppDiagnosticsLogger.log(

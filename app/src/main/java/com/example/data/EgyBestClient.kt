@@ -136,6 +136,24 @@ object EgyBestClient {
   )
 
   /**
+   * Parses (season, episode) directly from an EgyBestTV URL (plain or percent-encoded),
+   * supporting Arabic ordinals (الأول/الثاني/الثالث...) and numeric markers.
+   */
+  fun parseSeasonEpisodeFromUrl(rawUrl: String): Pair<Int?, Int?> {
+    val decoded = try {
+      URLDecoder.decode(rawUrl, "UTF-8")
+    } catch (_: Throwable) {
+      rawUrl
+    }.replace('-', ' ').replace('_', ' ')
+    val season = SearchAndSubtitlesService.parseArabicOrdinalSeason(decoded)
+      ?: Regex("""(?:الموسم|season)\s*(\d+)""", RegexOption.IGNORE_CASE)
+        .find(decoded)?.groupValues?.getOrNull(1)?.toIntOrNull()
+    val episode = Regex("""(?:الحلقة|الحلقه|episode|ep)\s*(\d+)""", RegexOption.IGNORE_CASE)
+      .find(decoded)?.groupValues?.getOrNull(1)?.toIntOrNull()
+    return Pair(season, episode)
+  }
+
+  /**
    * Strict allowlist: accepts a URL as an EgyBestTV title ONLY when its path starts with
    * فيلم- / مسلسل- / انمي- (plain or percent-encoded). Rejects /trends/, /contact-us/, /category/, etc.
    */
