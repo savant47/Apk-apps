@@ -3839,6 +3839,14 @@ fun NativeTvExoPlayer(
             }
 
             if (showTopControlsBar) {
+              val isTelevisionUiMode = remember(context) {
+                try {
+                  val uiModeManager = context.getSystemService(android.content.Context.UI_MODE_SERVICE) as? android.app.UiModeManager
+                  uiModeManager?.currentModeType == android.content.res.Configuration.UI_MODE_TYPE_TELEVISION
+                } catch (_: Throwable) {
+                  false
+                }
+              }
               Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.End),
@@ -3858,6 +3866,21 @@ fun NativeTvExoPlayer(
                       onOpenEpisodesSheet()
                     },
                     testTag = "btn_player_open_episodes_sheet"
+                  )
+                }
+
+                // Restored phone-only fullscreen toggle next to the episodes button (decided strictly by UI mode).
+                if (!isTelevisionUiMode) {
+                  PlayerToolbarCapsuleButton(
+                    icon = if (isFullscreen) Icons.Default.FullscreenExit else Icons.Default.Fullscreen,
+                    contentDescription = if (isFullscreen) "إنهاء ملء الشاشة" else "ملء الشاشة",
+                    isActive = isFullscreen,
+                    onClick = {
+                      controllerAutoHideResetNonce += 1
+                      showGearSettingsMenu = false
+                      onToggleFullscreen()
+                    },
+                    testTag = "btn_player_top_fullscreen"
                   )
                 }
 

@@ -12,6 +12,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -66,6 +68,7 @@ import coil.request.ImageRequest
 import com.example.data.AppDisplayMode
 import com.example.data.SearchAndSubtitlesService
 import com.example.data.TmdbCatalogClient
+import com.example.data.TmdbEmbedProviders
 import com.example.data.TmdbWorkSummary
 import com.example.data.TvPreferencesRepository
 import com.example.model.SearchResultItem
@@ -81,6 +84,7 @@ import com.example.ui.theme.toWesternDigits
  * - Tapping a TMDB card opens WorkDetailScreen; tapping Play delegates directly to the existing
  *   MovieSearchScreen / source-selection flow unchanged.
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun UnifiedSearchScreen(
   initialQuery: String,
@@ -97,6 +101,7 @@ fun UnifiedSearchScreen(
     portalResultsMap: Map<StreamingPortal, List<SearchResultItem>>
   ) -> Unit,
   onCloseSearch: () -> Unit,
+  onPlayDirectEmbedUrl: (url: String, providerId: String, providerName: String, title: String, tmdbId: Int, isMovie: Boolean, season: Int, episode: Int) -> Unit = { _, _, _, _, _, _, _, _ -> },
   pendingTargetLabel: String? = null,
   targetSeason: Int = 0,
   targetEpisode: Int = 0,
@@ -221,6 +226,7 @@ fun UnifiedSearchScreen(
           tmdbId = tmdbId
         )
       },
+      onPlayDirectEmbedUrl = onPlayDirectEmbedUrl,
       onBack = { selectedWork = null },
       modifier = modifier
     )
@@ -247,6 +253,81 @@ fun UnifiedSearchScreen(
           selectedTab = tab
         }
       )
+      if (sourceTargetTmdbId > 0) {
+        val isMovieTarget = sourceMediaType == "movie" || sourceTargetEpisode <= 0
+        val providersVer by TmdbEmbedProviders.stateVersion.collectAsState()
+        val enabledProviders = remember(providersVer, sourceTargetTmdbId, isMovieTarget, sourceTargetSeason, sourceTargetEpisode) {
+          TmdbEmbedProviders.getEnabledStates(
+            context = context,
+            tmdbId = sourceTargetTmdbId,
+            isMovie = isMovieTarget,
+            season = sourceTargetSeason.coerceAtLeast(1),
+            episode = sourceTargetEpisode.coerceAtLeast(1)
+          )
+        }
+        if (enabledProviders.isNotEmpty()) {
+          CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+            Column(
+              modifier = Modifier
+                .fillMaxWidth()
+                .background(AppColors.Surface)
+                .padding(horizontal = 14.dp, vertical = 8.dp),
+              verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+              Text(
+                text = "مصادر TMDB (${enabledProviders.size})".toWesternDigits(),
+                color = AppColors.TextSecondary,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Medium
+              )
+              FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+              ) {
+                enabledProviders.forEach { st ->
+                  val p = st.provider
+                  val failed = st.failedForCurrentEpisode
+                  Surface(
+                    color = if (failed) AppColors.DangerSubtle else AppColors.Background,
+                    shape = AppRadius.ChipShape,
+                    border = BorderStroke(
+                      1.dp,
+                      if (failed) AppColors.Danger.copy(alpha = 0.55f) else AppColors.Border
+                    ),
+                    modifier = Modifier.clickable {
+                      val url = p.buildUrl(
+                        tmdbId = sourceTargetTmdbId,
+                        isMovie = isMovieTarget,
+                        season = sourceTargetSeason.coerceAtLeast(1),
+                        episode = sourceTargetEpisode.coerceAtLeast(1)
+                      )
+                      if (url.isNotBlank()) {
+                        onPlayDirectEmbedUrl(
+                          url,
+                          p.id,
+                          p.displayName,
+                          sourceQuery.ifBlank { "TMDB #$sourceTargetTmdbId" },
+                          sourceTargetTmdbId,
+                          isMovieTarget,
+                          if (isMovieTarget) 0 else sourceTargetSeason.coerceAtLeast(1),
+                          if (isMovieTarget) 0 else sourceTargetEpisode.coerceAtLeast(1)
+                        )
+                      }
+                    }
+                  ) {
+                    Text(
+                      text = (if (failed) "${p.displayName} (فشل)" else p.displayName).toWesternDigits(),
+                      color = if (failed) AppColors.Danger else AppColors.TextPrimary,
+                      fontSize = 11.sp,
+                      modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                    )
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
       MovieSearchScreen(
         initialQuery = sourceQuery,
         initialMediaType = sourceMediaType,

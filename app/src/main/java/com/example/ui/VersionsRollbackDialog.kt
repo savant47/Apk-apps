@@ -49,6 +49,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.BuildConfig
 import com.example.data.AppUpdateManager
+import com.example.data.UpdateReleaseInfo
 import com.example.ui.theme.AppColors
 import com.example.ui.theme.AppRadius
 import com.example.ui.theme.toWesternDigits
@@ -94,6 +95,10 @@ fun VersionsRollbackDialog(
   var downloadingTag by remember { mutableStateOf<String?>(null) }
   var downloadProgress by remember { mutableFloatStateOf(0f) }
   var downloadLabel by remember { mutableStateOf("") }
+
+  var isCheckingLatest by remember { mutableStateOf(false) }
+  var latestCheckInfo by remember { mutableStateOf<UpdateReleaseInfo?>(null) }
+  var latestCheckStatus by remember { mutableStateOf<String?>(null) }
 
   suspend fun fetchPublicReleases(): Result<List<PublicReleaseEntry>> = withContext(Dispatchers.IO) {
     try {
@@ -233,6 +238,100 @@ fun VersionsRollbackDialog(
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Bold,
                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                  )
+                }
+              }
+            }
+          }
+
+          // Check latest release & direct in-app download/install
+          item(key = "check_latest_release") {
+            AppCardContainer {
+              Column(
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+              ) {
+                Row(
+                  modifier = Modifier.fillMaxWidth(),
+                  horizontalArrangement = Arrangement.SpaceBetween,
+                  verticalAlignment = Alignment.CenterVertically
+                ) {
+                  Text(
+                    text = "فحص أحدث إصدار (savant47/Apk-apps)",
+                    color = AppColors.TextPrimary,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.weight(1f)
+                  )
+                  AppOutlineButton(
+                    text = if (isCheckingLatest) "جاري الفحص..." else "تحقق الآن",
+                    enabled = !isCheckingLatest && downloadingTag == null,
+                    onClick = {
+                      isCheckingLatest = true
+                      latestCheckStatus = null
+                      scope.launch {
+                        updateManager.checkForUpdates("savant47/Apk-apps", BuildConfig.VERSION_NAME)
+                          .onSuccess { info ->
+                            latestCheckInfo = info
+                            latestCheckStatus = if (info.isNewer) {
+                              "يتوفر إصدار أحدث: ${info.tagName}".toWesternDigits()
+                            } else {
+                              "أنت تستخدم أحدث إصدار (${info.tagName})".toWesternDigits()
+                            }
+                          }
+                          .onFailure { err ->
+                            latestCheckStatus = err.message ?: "فشل التحقق من أحدث إصدار"
+                          }
+                        isCheckingLatest = false
+                      }
+                    },
+                    testTag = "btn_versions_check_latest"
+                  )
+                }
+                if (!latestCheckStatus.isNullOrBlank()) {
+                  Text(
+                    text = latestCheckStatus.orEmpty(),
+                    color = if (latestCheckInfo?.isNewer == true) AppColors.Success else AppColors.TextSecondary,
+                    fontSize = 12.sp
+                  )
+                }
+                val latest = latestCheckInfo
+                if (latest != null && latest.isNewer && latest.apkDownloadUrl.isNotBlank()) {
+                  AppPrimaryButton(
+                    text = "تنزيل وتثبيت ${latest.tagName}".toWesternDigits(),
+                    icon = AppIcons.Download,
+                    enabled = downloadingTag == null,
+                    onClick = {
+                      downloadingTag = latest.tagName
+                      downloadProgress = 0f
+                      downloadLabel = ""
+                      scope.launch {
+                        val dlResult = updateManager.downloadApk(
+                          downloadUrl = latest.apkDownloadUrl,
+                          apiAssetUrl = latest.apkApiAssetUrl,
+                          githubToken = "",
+                          onProgress = { progress, dlMb, totalMb ->
+                            downloadProgress = progress
+                            downloadLabel = "($dlMb / $totalMb MB)"
+                          }
+                        )
+                        downloadingTag = null
+                        dlResult
+                          .onSuccess { apkFile ->
+                            updateManager.installApk(apkFile)
+                              .onFailure { err ->
+                                SafeToast.show(context, err.message ?: "فشل فتح المثبّت")
+                              }
+                          }
+                          .onFailure { err ->
+                            SafeToast.show(context, err.message ?: "فشل تنزيل الإصدار")
+                          }
+                      }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    testTag = "btn_versions_download_latest"
                   )
                 }
               }

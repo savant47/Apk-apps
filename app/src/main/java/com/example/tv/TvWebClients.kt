@@ -1050,7 +1050,15 @@ class TvWebViewClient(
                     lower.indexOf('/mp/bt/') === -1 &&
                     window.__asserLastDetectedSrc !== u) {
                   window.__asserLastDetectedSrc = u;
-                  if (window.AndroidTvBridge && typeof window.AndroidTvBridge.onVideoDetected === 'function') {
+                  if (window.AndroidTvBridge && typeof window.AndroidTvBridge.onVideoDetectedWithHeaders === 'function') {
+                    window.AndroidTvBridge.onVideoDetectedWithHeaders(
+                      u,
+                      (typeof navigator !== 'undefined' && navigator.userAgent) ? navigator.userAgent : '',
+                      (typeof document !== 'undefined' && document.referrer) ? document.referrer : '',
+                      (typeof location !== 'undefined' && location.origin) ? location.origin : '',
+                      (typeof document !== 'undefined' && document.cookie) ? document.cookie : ''
+                    );
+                  } else if (window.AndroidTvBridge && typeof window.AndroidTvBridge.onVideoDetected === 'function') {
                     window.AndroidTvBridge.onVideoDetected(u);
                   }
                 }
@@ -1424,7 +1432,15 @@ class TvWebViewClient(
               }
               if (src && src.startsWith('http') && src.indexOf('.ts') === -1 && window.__asserLastDetectedSrc !== src) {
                 window.__asserLastDetectedSrc = src;
-                if (window.AndroidTvBridge && typeof window.AndroidTvBridge.onVideoDetected === 'function') {
+                if (window.AndroidTvBridge && typeof window.AndroidTvBridge.onVideoDetectedWithHeaders === 'function') {
+                  window.AndroidTvBridge.onVideoDetectedWithHeaders(
+                    src,
+                    (typeof navigator !== 'undefined' && navigator.userAgent) ? navigator.userAgent : '',
+                    (typeof document !== 'undefined' && document.referrer) ? document.referrer : '',
+                    (typeof location !== 'undefined' && location.origin) ? location.origin : '',
+                    (typeof document !== 'undefined' && document.cookie) ? document.cookie : ''
+                  );
+                } else if (window.AndroidTvBridge && typeof window.AndroidTvBridge.onVideoDetected === 'function') {
                   window.AndroidTvBridge.onVideoDetected(src);
                 }
               }
@@ -2026,6 +2042,7 @@ open class TvPlayerBridge(
   private val onVideoTimeUpdate: (currentTime: Float, duration: Float) -> Unit = { _, _ -> },
   private val onCenterClickFiltered: (target: String, isPlaying: Boolean) -> Unit = { _, _ -> },
   private val onVideoDetected: (String) -> Unit = {},
+  private val onVideoDetectedWithHeaders: (String, Map<String, String>) -> Unit = { _, _ -> },
   private val onQualitiesDetected: (List<Int>) -> Unit = {},
   private val onAdBlocked: (String) -> Unit = {},
   private val onServerIssueDetected: (url: String, isHumanCheck: Boolean, reason: String) -> Unit = { _, _, _ -> },
@@ -2046,6 +2063,27 @@ open class TvPlayerBridge(
   open fun onVideoDetected(src: String) {
     if (!src.isNullOrBlank() && src.startsWith("http")) {
       this.onVideoDetected.invoke(src)
+    }
+  }
+
+  @android.webkit.JavascriptInterface
+  open fun onVideoDetectedWithHeaders(
+    src: String,
+    userAgent: String?,
+    referer: String?,
+    origin: String?,
+    cookie: String?
+  ) {
+    if (!src.isNullOrBlank() && src.startsWith("http")) {
+      val pageHeaders = LinkedHashMap<String, String>(4)
+      if (!userAgent.isNullOrBlank()) pageHeaders["User-Agent"] = userAgent
+      if (!referer.isNullOrBlank()) pageHeaders["Referer"] = referer
+      if (!origin.isNullOrBlank()) pageHeaders["Origin"] = origin
+      if (!cookie.isNullOrBlank()) pageHeaders["Cookie"] = cookie
+      this.onVideoDetectedWithHeaders.invoke(src, pageHeaders)
+      if (pageHeaders.isEmpty()) {
+        this.onVideoDetected.invoke(src)
+      }
     }
   }
 

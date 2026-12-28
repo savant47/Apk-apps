@@ -281,7 +281,7 @@ private tailrec fun Context.findActivity(): Activity? = when (this) {
   else -> null
 }
 
-private val JS_SUBTITLE_TIME_PUMP_START = """(function(){if(window.__stp)return;function f(d){var v=d.querySelector('video');if(v)return v;var a=d.querySelectorAll('iframe');for(var i=0;i<a.length;i++){try{var s=a[i].contentDocument||(a[i].contentWindow&&a[i].contentWindow.document);if(s){var w=s.querySelector('video');if(w)return w}}catch(e){}}return null}window.__stp=setInterval(function(){try{var v=f(document);if(!v)return;if(window.AndroidTvBridge&&typeof window.AndroidTvBridge.onVideoTimeMs==='function')window.AndroidTvBridge.onVideoTimeMs(String(Math.round(v.currentTime*1000)))}catch(e){}},200)})();"""
+private val JS_SUBTITLE_TIME_PUMP_START = """(function(){if(window.__stp)return;function f(d){var v=d.querySelector('video');if(v)return v;var a=d.querySelectorAll('iframe');for(var i=0;i<a.length;i++){try{var s=a[i].contentDocument||(a[i].contentWindow&&a[i].contentWindow.document);if(s){var w=s.querySelector('video');if(w)return w}}catch(e){}}return null}function emit(v){try{if(!v)return;if(window.AndroidTvBridge&&typeof window.AndroidTvBridge.onVideoTimeMs==='function')window.AndroidTvBridge.onVideoTimeMs(String(Math.round(v.currentTime*1000)))}catch(e){}}function bind(v){if(v&&!v.__stpBound){v.__stpBound=true;v.addEventListener('timeupdate',function(){emit(v)});}}window.__stp=setInterval(function(){try{var v=f(document);if(!v)return;bind(v);emit(v);}catch(e){}},100)})();"""
 private val JS_SUBTITLE_TIME_PUMP_STOP = """(function(){try{if(window.__stp)clearInterval(window.__stp);window.__stp=null}catch(e){}})();"""
 
 private fun extractRecoveryHostForLog(rawUrl: String?): String {
@@ -1077,6 +1077,7 @@ fun MainScreen(
   var movieSearchTargetTmdbId by remember { mutableIntStateOf(0) }
   var movieSearchPreferArabicPortals by remember { mutableStateOf(false) }
   var movieSearchRequestNonce by remember { mutableIntStateOf(0) }
+  var activePhase2Work by remember { mutableStateOf<com.example.data.TmdbWorkSummary?>(null) }
   var pendingSourcePickShowTitle by remember { mutableStateOf("") }
   var pendingSourcePickSeason by remember { mutableIntStateOf(0) }
   var pendingSourcePickEpisode by remember { mutableIntStateOf(0) }
@@ -2804,18 +2805,14 @@ fun MainScreen(
       }
     }
 
-    val activeEmbedUrlLower = activeEmbedRefererUrl.ifBlank { currentUrl }.lowercase()
-    val isProtectedDirectEmbed = com.example.data.ServerFailoverSelector.shouldBlockWebViewStreamHijack(
-      isDirectEmbed = isCurrentUrlDirectEmbed,
-      portalId = activePortal.id,
-      activeEmbedUrl = activeEmbedUrlLower,
-      isVisiblePlayback = false
-    )
+    // Allow direct captured stream URLs (JS-Bridge / WebView-Interceptor) to hand off to ExoPlayer
+    // with their exact captured headers; keep WebView only when playback is explicitly pinned to visible WebView.
+    val isProtectedDirectEmbed = webViewVisiblePlaybackRef.get()
 
     if (isProtectedDirectEmbed && !isGeneralBrowserSession) {
       AppDiagnosticsLogger.log(
         "TurboWebView",
-        "[DIRECT_EMBED_KEEP_WEBVIEW] skipped $sourceTag hijack to ExoPlayer for $activeEmbedUrlLower"
+        "[DIRECT_EMBED_KEEP_WEBVIEW] kept visible WebView playback for ${activeEmbedRefererUrl.ifBlank { currentUrl }.lowercase()}"
       )
       return
     }
@@ -6040,6 +6037,17 @@ fun MainScreen(
                       )
                     }
                   },
+                  onVideoDetectedWithHeaders = { url, pageHeaders ->
+                    post {
+                      recordNativeStreamCandidate(url)
+                      // Use exactly the headers reported by the page — never invent or substitute.
+                      onStreamUrlIntercepted(
+                        url = url,
+                        headers = pageHeaders,
+                        sourceTag = "JS-Bridge"
+                      )
+                    }
+                  },
                   onQualitiesDetected = { heightsList ->
                     post {
                       try {
@@ -8733,32 +8741,80 @@ fun MainScreen(
                   pendingSourcePickIsMovie = false
                   pendingSourcePickResumeMs = 0L
                 },
+                onPlayDirectEmbedUrl = { embedUrl, providerId, providerName, title, tmdbId, isMovie, season, episode ->
+                  isMovieSearchScreenOpen = false
+                  isWatchSidePanelOpen = false
+                  activeServerName = providerName
+                  navigateTo(
+                    url = embedUrl,
+                    portal = activePortal,
+                    title = title,
+                    isGeneralBrowser = false,
+                    autoScrapeAndLoadEmbed = false,
+                    selectedSeasonNum = season,
+                    selectedEpisodeNum = episode,
+                    isMovieHint = isMovie,
+                    showPrePlayQualitySheet = false
+                  )
+                },
                 searchFocusRequester = movieSearchFocusRequester,
                 modifier = Modifier.weight(1f)
               )
+            } else if (activePhase2Work != null) {
+              val selectedWork = activePhase2Work!!
+              WorkDetailScreen(
+                summary = selectedWork,
+                searchService = searchService,
+                onPlayMovie = { query, year, tmdbId ->
+                  activePhase2Work = null
+                  openMovieSearchScreen(
+                    query = query,
+                    mediaType = "movie",
+                    source = "phase2_work_detail",
+                    targetIsMovie = true,
+                    preservePendingTarget = true,
+                    targetYear = year,
+                    targetTmdbId = tmdbId
+                  )
+                },
+                onPlayEpisode = { query, seasonNumber, episodeNumber, year, tmdbId ->
+                  activePhase2Work = null
+                  openMovieSearchScreen(
+                    query = query,
+                    mediaType = "tv",
+                    source = "phase2_work_detail",
+                    targetSeason = seasonNumber,
+                    targetEpisode = episodeNumber,
+                    targetIsMovie = false,
+                    preservePendingTarget = true,
+                    targetYear = year,
+                    targetTmdbId = tmdbId
+                  )
+                },
+                onPlayDirectEmbedUrl = { embedUrl, providerId, providerName, title, tmdbId, isMovie, season, episode ->
+                  activePhase2Work = null
+                  isWatchSidePanelOpen = false
+                  activeServerName = providerName
+                  navigateTo(
+                    url = embedUrl,
+                    portal = activePortal,
+                    title = title,
+                    isGeneralBrowser = false,
+                    autoScrapeAndLoadEmbed = false,
+                    selectedSeasonNum = season,
+                    selectedEpisodeNum = episode,
+                    isMovieHint = isMovie,
+                    showPrePlayQualitySheet = false
+                  )
+                },
+                onBack = { activePhase2Work = null },
+                modifier = Modifier.weight(1f)
+              )
             } else {
-              HomeDashboardScreen(
+              Phase2HomeScreen(
                 repository = repository,
-                onLaunchUrl = { url, portal, title ->
-                  isWatchSidePanelOpen = false
-                  navigateTo(url, portal, title, isGeneralBrowser = false, autoScrapeAndLoadEmbed = true)
-                },
-                onLaunchResultWithSources = { url, portal, title, query, resultsMap ->
-                  lastSearchQuery = query
-                  lastSearchPortalResults = resultsMap
-                  isWatchSidePanelOpen = false
-                  navigateTo(url, portal, title, isGeneralBrowser = false, autoScrapeAndLoadEmbed = true)
-                },
-                onOpenBookmarks = { showFavoritesDialog = true },
-                onOpenHistory = { showHistoryDialog = true },
-                onOpenDisplayMode = { showDisplayModeDialog = true },
-                onOpenAdBlockSettings = { showAdBlockDialog = true },
-                onOpenUpdate = { showUpdateDialog = true },
-                onOpenSettings = { showSettingsDialog = true },
-                onOpenTrakt = {
-                  selectedMainTab = AppMainTab.TRAKT
-                  isHomeActive = true
-                },
+                onOpenWork = { work -> activePhase2Work = work },
+                onResumeHistory = { entry -> resumeHistoryEntry(entry) },
                 onPlayUpNext = { item ->
                   resolveAndLaunchShowEpisode(
                     showTitle = item.showTitle,
@@ -8769,55 +8825,11 @@ fun MainScreen(
                     directWatchUrl = item.watchUrl
                   )
                 },
-                onMarkUpNextWatched = { item ->
-                  markUpNextItemWatchedOfficial(item, showToast = true)
+                onOpenSearch = { q ->
+                  openMovieSearchScreen(query = q, mediaType = null, source = "phase2_home_search")
                 },
-                onPlayTraktCalendarItem = { calItem ->
-                  resolveAndLaunchShowEpisode(
-                    showTitle = calItem.showTitle,
-                    seasonNumber = calItem.seasonNumber,
-                    episodeNumber = calItem.episodeNumber,
-                    isMovie = false,
-                    preferredPortal = StreamingPortal.WATCH_SERIES
-                  )
-                },
-                onPlayTraktWatchlistItem = { wlItem ->
-                  resolveAndLaunchShowEpisode(
-                    showTitle = wlItem.title,
-                    seasonNumber = if (wlItem.mediaType == "movie") null else 1,
-                    episodeNumber = if (wlItem.mediaType == "movie") null else 1,
-                    isMovie = wlItem.mediaType == "movie",
-                    preferredPortal = StreamingPortal.WATCH_SERIES
-                  )
-                },
-                onSyncTraktFromHome = {
-                  triggerFullTraktSync(showToast = true)
-                },
-                onResumeHistory = { entry ->
-                  resumeHistoryEntry(entry)
-                },
-                onDeleteHistoryEntry = { entry ->
-                  deleteContinueWatchingEntry(entry.id)
-                },
-                onClearHistoryAll = {
-                  clearContinueWatchingHistory()
-                },
-                onOpenMovieSearch = { query, mediaType, source ->
-                  openMovieSearchScreen(query = query, mediaType = mediaType, source = source)
-                },
-                onOpenCatalogSearch = { query, mediaType, source, year, tmdbId, preferArabicPortals ->
-                  openMovieSearchScreen(
-                    query = query,
-                    mediaType = mediaType,
-                    source = source,
-                    targetYear = year,
-                    targetTmdbId = tmdbId,
-                    preferArabicPortals = preferArabicPortals
-                  )
-                },
-                searchFocusRequester = homeSearchFocusRequester,
-                modifier = Modifier.weight(1f),
-                searchService = searchService
+                onOpenSettings = { showSettingsDialog = true },
+                modifier = Modifier.weight(1f)
               )
             }
           }

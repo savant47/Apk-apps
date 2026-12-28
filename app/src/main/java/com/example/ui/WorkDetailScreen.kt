@@ -34,10 +34,12 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -55,8 +57,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import com.example.data.LocalLibraryStore
 import com.example.data.SearchAndSubtitlesService
 import com.example.data.TmdbCatalogClient
+import com.example.data.TmdbEmbedProviders
 import com.example.data.TmdbEpisode
 import com.example.data.TmdbSeasonSummary
 import com.example.data.TmdbWorkDetail
@@ -67,6 +71,7 @@ import com.example.ui.theme.AppRadius
 import com.example.ui.theme.toWesternDigits
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 private enum class PortalAvailabilityState {
@@ -90,13 +95,22 @@ fun WorkDetailScreen(
   searchService: SearchAndSubtitlesService,
   onPlayMovie: (query: String, year: String, tmdbId: Int) -> Unit,
   onPlayEpisode: (query: String, seasonNumber: Int, episodeNumber: Int, year: String, tmdbId: Int) -> Unit,
+  onPlayDirectEmbedUrl: (url: String, providerId: String, providerName: String, title: String, tmdbId: Int, isMovie: Boolean, season: Int, episode: Int) -> Unit = { _, _, _, _, _, _, _, _ -> },
   onBack: () -> Unit,
   modifier: Modifier = Modifier
 ) {
   BackHandler(onBack = onBack)
 
   val context = LocalContext.current
+  val scope = rememberCoroutineScope()
   val backFocusRequester = remember { FocusRequester() }
+  val bookmarks by LocalLibraryStore.bookmarksFlow.collectAsState()
+  val isSaved = remember(bookmarks, summary.tmdbId) {
+    bookmarks.any { it.tmdbId == summary.tmdbId }
+  }
+  LaunchedEffect(Unit) {
+    LocalLibraryStore.ensureLoaded(context)
+  }
 
   var detail by remember(summary.tmdbId, summary.mediaType) {
     mutableStateOf<TmdbWorkDetail?>(
@@ -202,6 +216,17 @@ fun WorkDetailScreen(
     overview = summary.overview
   )
 
+  val tmdbProvidersVersion by TmdbEmbedProviders.stateVersion.collectAsState()
+  val enabledTmdbProviders = remember(tmdbProvidersVersion, summary.tmdbId, summary.mediaType, selectedSeasonNumber) {
+    TmdbEmbedProviders.getEnabledStates(
+      context = context,
+      tmdbId = summary.tmdbId,
+      isMovie = summary.isMovie,
+      season = selectedSeasonNumber,
+      episode = 1
+    )
+  }
+
   val playQuery = activeDetail.originalTitle.ifBlank { activeDetail.title }
 
   CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
@@ -282,14 +307,41 @@ fun WorkDetailScreen(
               .padding(horizontal = 16.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
           ) {
-            Text(
-              text = activeDetail.title,
-              color = AppColors.TextPrimary,
-              fontSize = 22.sp,
-              fontWeight = FontWeight.Bold,
-              maxLines = 2,
-              overflow = TextOverflow.Ellipsis
-            )
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.SpaceBetween,
+              verticalAlignment = Alignment.CenterVertically
+            ) {
+              Text(
+                text = activeDetail.title,
+                color = AppColors.TextPrimary,
+                fontSize = 22.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+              )
+              AppOutlineButton(
+                text = if (isSaved) "محفوظ" else "حفظ",
+                icon = AppIcons.Bookmark,
+                onClick = {
+                  val workToSave = summary.copy(
+                    title = activeDetail.title,
+                    originalTitle = activeDetail.originalTitle,
+                    year = activeDetail.year,
+                    posterUrl = activeDetail.posterUrl.ifBlank { summary.posterUrl },
+                    backdropUrl = activeDetail.backdropUrl.ifBlank { summary.backdropUrl },
+                    rating = activeDetail.rating,
+                    overview = activeDetail.overview
+                  )
+                  scope.launch {
+                    val savedNow = LocalLibraryStore.toggleBookmark(context, workToSave)
+                    SafeToast.show(context, if (savedNow) "تم الحفظ في مكتبتي" else "تمت الإزالة من مكتبتي")
+                  }
+                },
+                testTag = "work_detail_bookmark_btn"
+              )
+            }
 
             Row(
               horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -436,6 +488,96 @@ fun WorkDetailScreen(
           }
         }
 
+        // Enabled TMDB Embed Providers (always offered even when the 3 portals return nothing)
+        if (enabledTmdbProviders.isNotEmpty()) {
+          item(key = "work_tmdb_providers") {
+            Column(
+              modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp),
+              verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+              Text(
+                text = "مصادر TMDB المباشرة (${enabledTmdbProviders.size})".toWesternDigits(),
+                color = AppColors.TextSecondary,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium
+              )
+              FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+              ) {
+                enabledTmdbProviders.forEach { st ->
+                  val p = st.provider
+                  val failed = st.failedForCurrentEpisode
+                  val interaction = remember { MutableInteractionSource() }
+                  val isFocused by interaction.collectIsFocusedAsState()
+                  Surface(
+                    color = when {
+                      isFocused -> AppColors.AccentSubtle
+                      failed -> AppColors.DangerSubtle
+                      else -> AppColors.Surface
+                    },
+                    shape = AppRadius.ChipShape,
+                    border = BorderStroke(
+                      width = if (isFocused) 2.dp else 1.dp,
+                      color = when {
+                        isFocused -> AppColors.AccentFocus
+                        failed -> AppColors.Danger.copy(alpha = 0.55f)
+                        else -> AppColors.Border
+                      }
+                    ),
+                    modifier = Modifier
+                      .focusable(interactionSource = interaction)
+                      .clickable(
+                        interactionSource = interaction,
+                        indication = null,
+                        onClick = {
+                          val seasonNum = if (activeDetail.isMovie) 0 else selectedSeasonNumber.coerceAtLeast(1)
+                          val episodeNum = if (activeDetail.isMovie) 0 else 1
+                          val embedUrl = p.buildUrl(
+                            tmdbId = activeDetail.tmdbId,
+                            isMovie = activeDetail.isMovie,
+                            season = seasonNum.coerceAtLeast(1),
+                            episode = episodeNum.coerceAtLeast(1)
+                          )
+                          if (embedUrl.isNotBlank()) {
+                            scope.launch {
+                              LocalLibraryStore.recordTmdbMapping(context, activeDetail.title, activeDetail.tmdbId)
+                            }
+                            onPlayDirectEmbedUrl(
+                              embedUrl,
+                              p.id,
+                              p.displayName,
+                              activeDetail.title,
+                              activeDetail.tmdbId,
+                              activeDetail.isMovie,
+                              seasonNum,
+                              episodeNum
+                            )
+                          }
+                        }
+                      )
+                  ) {
+                    val label = buildString {
+                      append(p.displayName)
+                      if (failed) append(" (فشل)")
+                      else if (st.successCount > 0) append(" (${st.successCount})")
+                    }
+                    Text(
+                      text = label.toWesternDigits(),
+                      color = if (failed) AppColors.Danger else AppColors.TextPrimary,
+                      fontSize = 11.sp,
+                      fontWeight = FontWeight.Medium,
+                      modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                    )
+                  }
+                }
+              }
+            }
+          }
+        }
+
         // Movie: Single Play button
         if (activeDetail.isMovie) {
           item(key = "work_movie_play") {
@@ -448,6 +590,10 @@ fun WorkDetailScreen(
                 text = "تشغيل",
                 icon = AppIcons.Play,
                 onClick = {
+                  scope.launch {
+                    LocalLibraryStore.recordTmdbMapping(context, activeDetail.title, activeDetail.tmdbId)
+                    LocalLibraryStore.recordTmdbMapping(context, playQuery, activeDetail.tmdbId)
+                  }
                   onPlayMovie(playQuery, activeDetail.year, activeDetail.tmdbId)
                 },
                 modifier = Modifier.fillMaxWidth(),
@@ -572,6 +718,10 @@ fun WorkDetailScreen(
                 episode = ep,
                 fallbackThumb = activeDetail.backdropUrl.ifBlank { activeDetail.posterUrl },
                 onClick = {
+                  scope.launch {
+                    LocalLibraryStore.recordTmdbMapping(context, activeDetail.title, activeDetail.tmdbId)
+                    LocalLibraryStore.recordTmdbMapping(context, playQuery, activeDetail.tmdbId)
+                  }
                   onPlayEpisode(
                     playQuery,
                     ep.seasonNumber,

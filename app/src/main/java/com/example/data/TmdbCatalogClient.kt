@@ -480,4 +480,88 @@ object TmdbCatalogClient {
       }
     }
   }
+
+  private fun parseFeedList(json: JSONObject?, forcedMediaType: String?): List<TmdbWorkSummary> {
+    val results = json?.optJSONArray("results") ?: return emptyList()
+    val out = ArrayList<TmdbWorkSummary>(results.length())
+    val seenIds = HashSet<Int>()
+    for (i in 0 until results.length()) {
+      val obj = results.optJSONObject(i) ?: continue
+      val mediaType = (forcedMediaType ?: obj.optString("media_type", "")).lowercase(Locale.US)
+      if (mediaType != "movie" && mediaType != "tv") continue
+      val id = obj.optInt("id", 0)
+      if (id <= 0 || !seenIds.add(id)) continue
+      val title = if (mediaType == "movie") {
+        obj.optString("title", "").ifBlank { obj.optString("original_title", "") }
+      } else {
+        obj.optString("name", "").ifBlank { obj.optString("original_name", "") }
+      }.trim()
+      if (title.isBlank()) continue
+      val originalTitle = if (mediaType == "movie") {
+        obj.optString("original_title", title)
+      } else {
+        obj.optString("original_name", title)
+      }.trim()
+      val dateStr = if (mediaType == "movie") {
+        obj.optString("release_date", "")
+      } else {
+        obj.optString("first_air_date", "")
+      }
+      val voteAverage = obj.optDouble("vote_average", 0.0)
+      out.add(
+        TmdbWorkSummary(
+          tmdbId = id,
+          mediaType = mediaType,
+          title = title,
+          originalTitle = originalTitle,
+          year = extractYear(dateStr),
+          posterUrl = buildImageUrl(POSTER_BASE, obj.optString("poster_path", "")),
+          backdropUrl = buildImageUrl(BACKDROP_BASE, obj.optString("backdrop_path", "")),
+          rating = formatRating(voteAverage),
+          voteAverage = voteAverage,
+          overview = obj.optString("overview", "").trim()
+        )
+      )
+    }
+    return out
+  }
+
+  private suspend fun fetchFeedCached(
+    context: Context,
+    cacheKeyPrefix: String,
+    endpointPath: String,
+    forcedMediaType: String?
+  ): List<TmdbWorkSummary> = withContext(Dispatchers.IO) {
+    val arUrl = "$BASE_URL$endpointPath?api_key=$TMDB_API_KEY&language=ar-SA&page=1"
+    val arJson = fetchJsonCached(context, "${cacheKeyPrefix}_ar", arUrl)
+    val arList = parseFeedList(arJson, forcedMediaType)
+    if (arList.isNotEmpty() && arList.none { it.posterUrl.isBlank() || it.overview.isBlank() }) {
+      return@withContext arList
+    }
+    val enUrl = "$BASE_URL$endpointPath?api_key=$TMDB_API_KEY&language=en-US&page=1"
+    val enJson = fetchJsonCached(context, "${cacheKeyPrefix}_en", enUrl)
+    val enList = parseFeedList(enJson, forcedMediaType)
+    if (arList.isEmpty()) return@withContext enList
+    val enMap = enList.associateBy { it.tmdbId }
+    arList.map { item ->
+      val fb = enMap[item.tmdbId] ?: return@map item
+      item.copy(
+        title = item.title.ifBlank { fb.title },
+        originalTitle = item.originalTitle.ifBlank { fb.originalTitle },
+        posterUrl = item.posterUrl.ifBlank { fb.posterUrl },
+        backdropUrl = item.backdropUrl.ifBlank { fb.backdropUrl },
+        overview = item.overview.ifBlank { fb.overview },
+        year = item.year.ifBlank { fb.year }
+      )
+    }
+  }
+
+  suspend fun getTrendingAll(context: Context): List<TmdbWorkSummary> =
+    fetchFeedCached(context, "feed_trending_all_day", "/trending/all/day", null)
+
+  suspend fun getNowPlayingMovies(context: Context): List<TmdbWorkSummary> =
+    fetchFeedCached(context, "feed_movie_now_playing", "/movie/now_playing", "movie")
+
+  suspend fun getOnTheAirSeries(context: Context): List<TmdbWorkSummary> =
+    fetchFeedCached(context, "feed_tv_on_the_air", "/tv/on_the_air", "tv")
 }
