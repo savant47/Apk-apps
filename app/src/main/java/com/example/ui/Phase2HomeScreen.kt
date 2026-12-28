@@ -4,6 +4,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
@@ -56,6 +57,7 @@ import coil.request.ImageRequest
 import com.example.data.HistoryEntry
 import com.example.data.LocalLibraryStore
 import com.example.data.TmdbCatalogClient
+import com.example.data.TmdbEmbedProviders
 import com.example.data.TmdbWorkSummary
 import com.example.data.TvPreferencesRepository
 import com.example.ui.theme.AppColors
@@ -83,6 +85,7 @@ fun Phase2HomeScreen(
   onOpenWork: (TmdbWorkSummary) -> Unit,
   onResumeHistory: (HistoryEntry) -> Unit,
   onOpenSearch: (query: String) -> Unit,
+  onOpenClassicHome: () -> Unit = {},
   onOpenSettings: () -> Unit,
   modifier: Modifier = Modifier
 ) {
@@ -94,11 +97,13 @@ fun Phase2HomeScreen(
   var trendingItems by remember { mutableStateOf<List<TmdbWorkSummary>?>(null) }
   var moviesItems by remember { mutableStateOf<List<TmdbWorkSummary>?>(null) }
   var seriesItems by remember { mutableStateOf<List<TmdbWorkSummary>?>(null) }
+  var feedRetryNonce by remember { mutableIntStateOf(0) }
 
   val history by repository.historyFlow.collectAsState()
   val tmdbMap by LocalLibraryStore.tmdbMapFlow.collectAsState()
   LaunchedEffect(Unit) {
     LocalLibraryStore.ensureLoaded(context)
+    TmdbEmbedProviders.refreshFromRemoteConfigIfNeeded(context)
   }
 
   val continueWatching = remember(history, tmdbMap) {
@@ -120,6 +125,70 @@ fun Phase2HomeScreen(
         .background(AppColors.Background)
         .testTag("phase2_home_screen")
     ) {
+      // Top search & utility bar (keeps existing search + classic HomeDashboardScreen reachable)
+      Row(
+        modifier = Modifier
+          .fillMaxWidth()
+          .background(AppColors.Surface)
+          .padding(horizontal = 12.dp, vertical = 8.dp)
+          .focusGroup(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically
+      ) {
+        val searchBtnInteraction = remember { MutableInteractionSource() }
+        val isSearchFocused by searchBtnInteraction.collectIsFocusedAsState()
+        Surface(
+          color = if (isSearchFocused) AppColors.AccentSubtle else AppColors.Background,
+          shape = AppRadius.ButtonShape,
+          border = BorderStroke(
+            width = if (isSearchFocused) 2.dp else 1.dp,
+            color = if (isSearchFocused) AppColors.AccentFocus else AppColors.Border
+          ),
+          modifier = Modifier
+            .weight(1f)
+            .focusable(interactionSource = searchBtnInteraction)
+            .clickable(
+              interactionSource = searchBtnInteraction,
+              indication = null,
+              onClick = { onOpenSearch("") }
+            )
+            .testTag("phase2_home_search_btn")
+        ) {
+          Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+          ) {
+            Icon(
+              imageVector = AppIcons.Search,
+              contentDescription = "بحث",
+              tint = AppColors.Accent,
+              modifier = Modifier.size(18.dp)
+            )
+            Text(
+              text = "ابحث عن فيلم أو مسلسل...",
+              color = AppColors.TextSecondary,
+              fontSize = 13.sp,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis
+            )
+          }
+        }
+
+        AppOutlineButton(
+          text = "الرئيسية الكلاسيكية",
+          onClick = onOpenClassicHome,
+          testTag = "phase2_open_classic_home_btn"
+        )
+
+        AppIconButton(
+          icon = AppIcons.Settings,
+          contentDescription = "الإعدادات",
+          onClick = onOpenSettings
+        )
+      }
+      HorizontalDivider(color = AppColors.Border, thickness = 1.dp)
+
       // Main content area per selected bottom nav tab
       Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
         when (tabs[selectedTab]) {
@@ -230,41 +299,53 @@ fun Phase2HomeScreen(
           }
 
           Phase2BottomTab.RECOMMENDATIONS -> {
-            LaunchedEffect(Unit) {
-              if (trendingItems == null) {
+            LaunchedEffect(feedRetryNonce) {
+              if (trendingItems.isNullOrEmpty()) {
                 trendingItems = TmdbCatalogClient.getTrendingAll(context)
               }
             }
             Phase2FeedGridTab(
               title = "ترشيحات",
               items = trendingItems,
-              onOpenWork = onOpenWork
+              onOpenWork = onOpenWork,
+              onRetry = {
+                trendingItems = null
+                feedRetryNonce += 1
+              }
             )
           }
 
           Phase2BottomTab.MOVIES -> {
-            LaunchedEffect(Unit) {
-              if (moviesItems == null) {
+            LaunchedEffect(feedRetryNonce) {
+              if (moviesItems.isNullOrEmpty()) {
                 moviesItems = TmdbCatalogClient.getNowPlayingMovies(context)
               }
             }
             Phase2FeedGridTab(
               title = "الأفلام",
               items = moviesItems,
-              onOpenWork = onOpenWork
+              onOpenWork = onOpenWork,
+              onRetry = {
+                moviesItems = null
+                feedRetryNonce += 1
+              }
             )
           }
 
           Phase2BottomTab.SERIES -> {
-            LaunchedEffect(Unit) {
-              if (seriesItems == null) {
+            LaunchedEffect(feedRetryNonce) {
+              if (seriesItems.isNullOrEmpty()) {
                 seriesItems = TmdbCatalogClient.getOnTheAirSeries(context)
               }
             }
             Phase2FeedGridTab(
               title = "المسلسلات",
               items = seriesItems,
-              onOpenWork = onOpenWork
+              onOpenWork = onOpenWork,
+              onRetry = {
+                seriesItems = null
+                feedRetryNonce += 1
+              }
             )
           }
 
@@ -287,6 +368,7 @@ fun Phase2HomeScreen(
           .fillMaxWidth()
           .background(AppColors.Surface)
           .padding(horizontal = 4.dp, vertical = 6.dp)
+          .focusGroup()
           .testTag("phase2_bottom_nav"),
         horizontalArrangement = Arrangement.SpaceEvenly,
         verticalAlignment = Alignment.CenterVertically
@@ -472,35 +554,58 @@ private fun LazyPosterFeedRow(
 private fun Phase2FeedGridTab(
   title: String,
   items: List<TmdbWorkSummary>?,
-  onOpenWork: (TmdbWorkSummary) -> Unit
+  onOpenWork: (TmdbWorkSummary) -> Unit,
+  onRetry: () -> Unit = {}
 ) {
   Column(modifier = Modifier.fillMaxSize()) {
     AppGroupLabel(
       text = title,
       modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)
     )
-    if (items == null) {
-      Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-        CircularProgressIndicator(
-          color = AppColors.Accent,
-          strokeWidth = 2.dp,
-          modifier = Modifier.size(26.dp)
-        )
-      }
-    } else {
-      LazyVerticalGrid(
-        columns = GridCells.Fixed(3),
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
-      ) {
-        items(items, key = { "${title}_grid_${it.tmdbId}" }) { work ->
-          CompactTmdbPosterCard(
-            work = work,
-            onClick = { onOpenWork(work) },
-            fillWidth = true
+    when {
+      items == null -> {
+        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+          CircularProgressIndicator(
+            color = AppColors.Accent,
+            strokeWidth = 2.dp,
+            modifier = Modifier.size(26.dp)
           )
+        }
+      }
+      items.isEmpty() -> {
+        Column(
+          modifier = Modifier
+            .fillMaxSize()
+            .padding(24.dp),
+          horizontalAlignment = Alignment.CenterHorizontally,
+          verticalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterVertically)
+        ) {
+          Text(
+            text = "تعذر تحميل المحتوى حالياً. تأكد من الاتصال بالإنترنت.",
+            color = AppColors.TextSecondary,
+            fontSize = 13.sp
+          )
+          AppOutlineButton(
+            text = "إعادة المحاولة",
+            onClick = onRetry
+          )
+        }
+      }
+      else -> {
+        LazyVerticalGrid(
+          columns = GridCells.Fixed(3),
+          modifier = Modifier.fillMaxSize(),
+          contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+          horizontalArrangement = Arrangement.spacedBy(10.dp),
+          verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+          items(items, key = { "${title}_grid_${it.tmdbId}" }) { work ->
+            CompactTmdbPosterCard(
+              work = work,
+              onClick = { onOpenWork(work) },
+              fillWidth = true
+            )
+          }
         }
       }
     }

@@ -1,10 +1,19 @@
 package com.example.data
 
 import android.content.Context
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * A single TMDB-ID-based embed provider.
@@ -45,6 +54,21 @@ object TmdbEmbedProviders {
   private const val PREFS_NAME = "tmdb_embed_providers_prefs"
   private const val KEY_ENABLED_PREFIX = "enabled_"
   private const val KEY_SUCCESS_PREFIX = "success_"
+  private const val KEY_REMOTE_LAST_FETCH_MS = "remote_providers_last_fetch_ms"
+  private const val REMOTE_CACHE_FILE = "tmdb_remote_providers.json"
+  private const val REMOTE_REFRESH_INTERVAL_MS = 24L * 60L * 60L * 1000L
+
+  @Volatile
+  private var activeProviders: List<TmdbEmbedProvider>? = null
+  private val remoteRefreshInFlight = AtomicBoolean(false)
+
+  private val remoteHttpClient: OkHttpClient by lazy {
+    OkHttpClient.Builder()
+      .connectTimeout(3, TimeUnit.SECONDS)
+      .readTimeout(4, TimeUnit.SECONDS)
+      .callTimeout(6, TimeUnit.SECONDS)
+      .build()
+  }
 
   // One template string per movie and series path (change a domain in one line).
   val ALL: List<TmdbEmbedProvider> = listOf(
@@ -179,8 +203,117 @@ object TmdbEmbedProviders {
     }
   }
 
+  fun currentProviders(context: Context): List<TmdbEmbedProvider> {
+    activeProviders?.let { return it }
+    val cached = loadCachedRemoteProviders(context)
+    val resolved = if (!cached.isNullOrEmpty()) cached else ALL
+    activeProviders = resolved
+    return resolved
+  }
+
+  private fun parseRemoteProvidersArray(arr: JSONArray?): List<TmdbEmbedProvider> {
+    if (arr == null || arr.length() == 0) return emptyList()
+    val parsed = ArrayList<TmdbEmbedProvider>(arr.length())
+    val seenIds = HashSet<String>()
+    for (i in 0 until arr.length()) {
+      val obj = arr.optJSONObject(i) ?: continue
+      val id = obj.optString("id", "").trim()
+      val name = obj.optString("name", "").trim()
+      val movie = obj.optString("movie", "").trim()
+      val series = obj.optString("series", "").trim()
+      val enabled = obj.optBoolean("enabled", true)
+      if (id.isBlank() || name.isBlank() || !seenIds.add(id)) continue
+      if (!movie.startsWith("http", ignoreCase = true) || !movie.contains("{id}")) continue
+      if (!series.startsWith("http", ignoreCase = true) ||
+        !series.contains("{id}") ||
+        !series.contains("{s}") ||
+        !series.contains("{e}")
+      ) continue
+      parsed.add(
+        TmdbEmbedProvider(
+          id = id,
+          displayName = name,
+          movieUrlTemplate = movie,
+          seriesUrlTemplate = series,
+          defaultEnabled = enabled
+        )
+      )
+    }
+    return parsed
+  }
+
+  private fun loadCachedRemoteProviders(context: Context): List<TmdbEmbedProvider>? {
+    return try {
+      val file = File(context.applicationContext.cacheDir, REMOTE_CACHE_FILE)
+      if (!file.exists() || file.length() == 0L) return null
+      val text = file.readText(Charsets.UTF_8)
+      val arr = JSONArray(text)
+      parseRemoteProvidersArray(arr).takeIf { it.isNotEmpty() }
+    } catch (_: Throwable) {
+      null
+    }
+  }
+
+  private fun saveCachedRemoteProviders(context: Context, arr: JSONArray) {
+    try {
+      val file = File(context.applicationContext.cacheDir, REMOTE_CACHE_FILE)
+      file.writeText(arr.toString(), Charsets.UTF_8)
+    } catch (_: Throwable) {}
+  }
+
+  /**
+   * Refreshes the TMDB embed provider registry from the existing Cloudflare Worker /config endpoint
+   * at most once every 24 hours in the background. Falls back cleanly to cached or built-in list.
+   * Does not alter any existing config fields.
+   */
+  suspend fun refreshFromRemoteConfigIfNeeded(
+    context: Context,
+    force: Boolean = false
+  ): Boolean = withContext(Dispatchers.IO) {
+    val appCtx = context.applicationContext
+    if (activeProviders == null) {
+      activeProviders = loadCachedRemoteProviders(appCtx) ?: ALL
+    }
+    val p = prefs(appCtx)
+    val lastFetchMs = p.getLong(KEY_REMOTE_LAST_FETCH_MS, 0L)
+    val now = System.currentTimeMillis()
+    if (!force && lastFetchMs > 0L && (now - lastFetchMs) < REMOTE_REFRESH_INTERVAL_MS) {
+      return@withContext false
+    }
+    if (!remoteRefreshInFlight.compareAndSet(false, true)) {
+      return@withContext false
+    }
+    try {
+      val req = Request.Builder()
+        .url("${SearchAndSubtitlesService.REMOTE_WORKER_BASE_URL}/config")
+        .header("Accept", "application/json")
+        .header("User-Agent", "AsserTV-Android")
+        .build()
+      remoteHttpClient.newCall(req).execute().use { resp ->
+        if (!resp.isSuccessful) return@withContext false
+        val body = resp.body?.string().orEmpty().trim()
+        if (body.isBlank()) return@withContext false
+        val json = runCatching { JSONObject(body) }.getOrNull() ?: return@withContext false
+        val arr = json.optJSONArray("tmdbProviders") ?: json.optJSONArray("providers")
+        val parsed = parseRemoteProvidersArray(arr)
+        if (parsed.isNotEmpty() && arr != null) {
+          saveCachedRemoteProviders(appCtx, arr)
+          activeProviders = parsed
+          p.edit().putLong(KEY_REMOTE_LAST_FETCH_MS, now).apply()
+          _stateVersion.value += 1
+          return@withContext true
+        }
+      }
+      false
+    } catch (_: Throwable) {
+      false
+    } finally {
+      remoteRefreshInFlight.set(false)
+    }
+  }
+
   fun isEnabled(context: Context, providerId: String): Boolean {
-    val provider = ALL.firstOrNull { it.id == providerId } ?: return false
+    val provider = currentProviders(context).firstOrNull { it.id == providerId } ?: return false
     return prefs(context).getBoolean(KEY_ENABLED_PREFIX + providerId, provider.defaultEnabled)
   }
 
@@ -202,7 +335,7 @@ object TmdbEmbedProviders {
 
   fun recordSuccessByUrl(context: Context, url: String) {
     val lower = url.lowercase()
-    val match = ALL.firstOrNull { p ->
+    val match = currentProviders(context).firstOrNull { p ->
       val host = p.movieUrlTemplate
         .removePrefix("https://")
         .removePrefix("http://")
@@ -250,7 +383,7 @@ object TmdbEmbedProviders {
     episode: Int = 1
   ): List<TmdbEmbedProviderState> {
     val p = prefs(context)
-    return ALL.mapIndexed { idx, provider ->
+    return currentProviders(context).mapIndexed { idx, provider ->
       val enabled = p.getBoolean(KEY_ENABLED_PREFIX + provider.id, provider.defaultEnabled)
       val count = p.getInt(KEY_SUCCESS_PREFIX + provider.id, 0)
       val failed = hasFailedForEpisode(tmdbId, isMovie, season, episode, provider.id)

@@ -1077,6 +1077,8 @@ fun MainScreen(
   var movieSearchTargetTmdbId by remember { mutableIntStateOf(0) }
   var movieSearchPreferArabicPortals by remember { mutableStateOf(false) }
   var movieSearchRequestNonce by remember { mutableIntStateOf(0) }
+  var showClassicHomeDashboard by remember { mutableStateOf(false) }
+  var activePhase2Work by remember { mutableStateOf<com.example.data.TmdbWorkSummary?>(null) }
   var pendingSourcePickShowTitle by remember { mutableStateOf("") }
   var pendingSourcePickSeason by remember { mutableIntStateOf(0) }
   var pendingSourcePickEpisode by remember { mutableIntStateOf(0) }
@@ -8747,7 +8749,54 @@ fun MainScreen(
                 searchFocusRequester = movieSearchFocusRequester,
                 modifier = Modifier.weight(1f)
               )
+            } else if (activePhase2Work != null) {
+              val selectedWork = activePhase2Work!!
+              WorkDetailScreen(
+                summary = selectedWork,
+                searchService = searchService,
+                onPlayMovie = { query, year, tmdbId ->
+                  activePhase2Work = null
+                  openMovieSearchScreen(
+                    query = query,
+                    mediaType = "movie",
+                    source = "phase2_work_detail",
+                    targetIsMovie = true,
+                    preservePendingTarget = true,
+                    targetYear = year,
+                    targetTmdbId = tmdbId
+                  )
+                },
+                onPlayEpisode = { query, seasonNumber, episodeNumber, year, tmdbId ->
+                  activePhase2Work = null
+                  openMovieSearchScreen(
+                    query = query,
+                    mediaType = "tv",
+                    source = "phase2_work_detail",
+                    targetSeason = seasonNumber,
+                    targetEpisode = episodeNumber,
+                    targetIsMovie = false,
+                    preservePendingTarget = true,
+                    targetYear = year,
+                    targetTmdbId = tmdbId
+                  )
+                },
+                onBack = { activePhase2Work = null },
+                modifier = Modifier.weight(1f)
+              )
+            } else if (!showClassicHomeDashboard) {
+              Phase2HomeScreen(
+                repository = repository,
+                onOpenWork = { work -> activePhase2Work = work },
+                onResumeHistory = { entry -> resumeHistoryEntry(entry) },
+                onOpenSearch = { q ->
+                  openMovieSearchScreen(query = q, mediaType = null, source = "phase2_home_search")
+                },
+                onOpenClassicHome = { showClassicHomeDashboard = true },
+                onOpenSettings = { showSettingsDialog = true },
+                modifier = Modifier.weight(1f)
+              )
             } else {
+              androidx.activity.compose.BackHandler { showClassicHomeDashboard = false }
               HomeDashboardScreen(
                 repository = repository,
                 onLaunchUrl = { url, portal, title ->
