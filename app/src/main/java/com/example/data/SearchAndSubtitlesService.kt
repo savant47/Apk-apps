@@ -5205,7 +5205,7 @@ class SearchAndSubtitlesService {
   private fun normalizeAsciiFold(input: String): String {
     val decomposed = java.text.Normalizer.normalize(input, java.text.Normalizer.Form.NFD)
     return decomposed.replace(Regex("""\p{InCombiningDiacriticalMarks}+"""), "")
-      .lowercase(Locale.US)
+      .lowercase(java.util.Locale.US)
   }
 
   private fun filterAndRankSubtitlesByTitle(items: List<SubtitleItem>, rawQuery: String): List<SubtitleItem> {
