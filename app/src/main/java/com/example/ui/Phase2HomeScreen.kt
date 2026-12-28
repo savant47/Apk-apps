@@ -83,6 +83,20 @@ enum class Phase2BottomTab(val labelAr: String, val icon: ImageVector) {
  * - Each row loads lazily ONLY when it scrolls into view (LaunchedEffect inside LazyColumn item).
  * - Nothing preloads off screen; all image loading goes through the existing Coil ImageLoader.
  */
+/**
+ * Process-scoped in-memory cache so Home catalog rows (especially Top 10 foreign + Arabic)
+ * survive search, work detail, and Back navigation without ever going blank or refetching.
+ */
+private object HomeCatalogMemoryCache {
+  @Volatile var trending: List<TmdbWorkSummary>? = null
+  @Volatile var movies: List<TmdbWorkSummary>? = null
+  @Volatile var series: List<TmdbWorkSummary>? = null
+  @Volatile var top10ForeignMovies: List<TmdbWorkSummary>? = null
+  @Volatile var top10ArabicMovies: List<TmdbWorkSummary>? = null
+  @Volatile var top10ForeignTv: List<TmdbWorkSummary>? = null
+  @Volatile var top10ArabicTv: List<TmdbWorkSummary>? = null
+}
+
 @Composable
 fun Phase2HomeScreen(
   repository: TvPreferencesRepository,
@@ -97,16 +111,23 @@ fun Phase2HomeScreen(
   var selectedTab by remember { mutableIntStateOf(0) }
   val tabs = remember { Phase2BottomTab.values() }
 
-  // Lazy per-feed caches in composition scope (only fetched once scrolled into view)
+  // Hydrated immediately from process-scoped memory cache so Back nav never clears rows
   val catalogService = remember { SearchAndSubtitlesService() }
-  var trendingItems by remember { mutableStateOf<List<TmdbWorkSummary>?>(null) }
-  var moviesItems by remember { mutableStateOf<List<TmdbWorkSummary>?>(null) }
-  var seriesItems by remember { mutableStateOf<List<TmdbWorkSummary>?>(null) }
-  var top10Movies by remember { mutableStateOf<List<TmdbWorkSummary>?>(null) }
-  var top10TvSeries by remember { mutableStateOf<List<TmdbWorkSummary>?>(null) }
-  var egyptianMovies by remember { mutableStateOf<List<TmdbWorkSummary>?>(null) }
-  var egyptianTvSeries by remember { mutableStateOf<List<TmdbWorkSummary>?>(null) }
-  var classicBundleRequested by remember { mutableStateOf(false) }
+  var trendingItems by remember { mutableStateOf(HomeCatalogMemoryCache.trending) }
+  var moviesItems by remember { mutableStateOf(HomeCatalogMemoryCache.movies) }
+  var seriesItems by remember { mutableStateOf(HomeCatalogMemoryCache.series) }
+  var top10Movies by remember { mutableStateOf(HomeCatalogMemoryCache.top10ForeignMovies) }
+  var top10TvSeries by remember { mutableStateOf(HomeCatalogMemoryCache.top10ForeignTv) }
+  var egyptianMovies by remember { mutableStateOf(HomeCatalogMemoryCache.top10ArabicMovies) }
+  var egyptianTvSeries by remember { mutableStateOf(HomeCatalogMemoryCache.top10ArabicTv) }
+  var classicBundleRequested by remember {
+    mutableStateOf(
+      !HomeCatalogMemoryCache.top10ForeignMovies.isNullOrEmpty() &&
+        !HomeCatalogMemoryCache.top10ArabicMovies.isNullOrEmpty() &&
+        !HomeCatalogMemoryCache.top10ForeignTv.isNullOrEmpty() &&
+        !HomeCatalogMemoryCache.top10ArabicTv.isNullOrEmpty()
+    )
+  }
   var classicCatalogLoading by remember { mutableStateOf(false) }
   var classicCatalogFailed by remember { mutableStateOf(false) }
   var classicRetryNonce by remember { mutableIntStateOf(0) }
@@ -135,16 +156,24 @@ fun Phase2HomeScreen(
         EgyptianCatalogCache.loadFresh(context)
       }
       if (cachedEg != null) {
-        egyptianMovies = cachedEg.movies.map { it.toWorkSummary() }
-        egyptianTvSeries = cachedEg.tvSeries.map { it.toWorkSummary() }
+        val egM = cachedEg.movies.map { it.toWorkSummary() }.take(10)
+        val egT = cachedEg.tvSeries.map { it.toWorkSummary() }.take(10)
+        egyptianMovies = egM
+        egyptianTvSeries = egT
+        HomeCatalogMemoryCache.top10ArabicMovies = egM
+        HomeCatalogMemoryCache.top10ArabicTv = egT
       }
       val bundle = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
         catalogService.fetchHomeCatalogBundle(forceRefresh = force, context = context)
       }
-      top10Movies = bundle.top10Movies.map { it.toWorkSummary() }
-      top10TvSeries = bundle.top10TvSeries.map { it.toWorkSummary() }
-      egyptianMovies = bundle.top10EgyptianMovies.map { it.toWorkSummary() }
-      egyptianTvSeries = bundle.top10EgyptianTvSeries.map { it.toWorkSummary() }
+      val glM = bundle.top10Movies.map { it.toWorkSummary() }.take(10)
+      val glT = bundle.top10TvSeries.map { it.toWorkSummary() }.take(10)
+      val egM = bundle.top10EgyptianMovies.map { it.toWorkSummary() }.take(10)
+      val egT = bundle.top10EgyptianTvSeries.map { it.toWorkSummary() }.take(10)
+      if (glM.isNotEmpty()) { top10Movies = glM; HomeCatalogMemoryCache.top10ForeignMovies = glM }
+      if (glT.isNotEmpty()) { top10TvSeries = glT; HomeCatalogMemoryCache.top10ForeignTv = glT }
+      if (egM.isNotEmpty()) { egyptianMovies = egM; HomeCatalogMemoryCache.top10ArabicMovies = egM }
+      if (egT.isNotEmpty()) { egyptianTvSeries = egT; HomeCatalogMemoryCache.top10ArabicTv = egT }
       if (top10Movies.isNullOrEmpty() && top10TvSeries.isNullOrEmpty()) {
         classicCatalogFailed = true
       }
@@ -344,43 +373,37 @@ fun Phase2HomeScreen(
                 )
               }
 
-              // 2. Top 10 movies (10 foreign first, then 10 Arabic, deduped by TMDB id)
+              // 2. Top 10 movies: ONE section header, TWO stacked rows (foreign on top, Arabic underneath)
               item(key = "row_home_top10_movies_mixed") {
                 LaunchedEffect(classicRetryNonce) { loadClassicCatalogIfNeeded(force = classicRetryNonce > 0) }
-                val mixedMovies = remember(top10Movies, egyptianMovies) {
-                  val seen = HashSet<Int>()
-                  val foreign = top10Movies.orEmpty().filter { it.tmdbId <= 0 || seen.add(it.tmdbId) }.take(10)
-                  val arabic = egyptianMovies.orEmpty().filter { it.tmdbId <= 0 || seen.add(it.tmdbId) }.take(10)
-                  foreign + arabic
-                }
-                LazyPosterFeedRow(
+                val foreignMovies = remember(top10Movies) { top10Movies.orEmpty().take(10) }
+                val arabicMovies = remember(egyptianMovies) { egyptianMovies.orEmpty().take(10) }
+                Top10DualRowSection(
                   title = "أفضل 10 أفلام",
-                  items = if (classicCatalogLoading && mixedMovies.isEmpty()) null else mixedMovies,
+                  foreignItems = foreignMovies,
+                  arabicItems = arabicMovies,
+                  isLoading = classicCatalogLoading && foreignMovies.isEmpty() && arabicMovies.isEmpty(),
                   onOpenWork = onOpenWork,
                   onRetry = {
-                    top10Movies = null
-                    egyptianMovies = null
+                    classicBundleRequested = false
                     classicRetryNonce += 1
                   }
                 )
               }
 
-              // 3. Top 10 TV series (10 foreign first, then 10 Arabic, deduped by TMDB id)
+              // 3. Top 10 TV series: ONE section header, TWO stacked rows (foreign on top, Arabic underneath)
               item(key = "row_home_top10_tv_mixed") {
                 LaunchedEffect(classicRetryNonce) { loadClassicCatalogIfNeeded(force = classicRetryNonce > 0) }
-                val mixedTv = remember(top10TvSeries, egyptianTvSeries) {
-                  val seen = HashSet<Int>()
-                  val foreign = top10TvSeries.orEmpty().filter { it.tmdbId <= 0 || seen.add(it.tmdbId) }.take(10)
-                  val arabic = egyptianTvSeries.orEmpty().filter { it.tmdbId <= 0 || seen.add(it.tmdbId) }.take(10)
-                  foreign + arabic
-                }
-                LazyPosterFeedRow(
+                val foreignTv = remember(top10TvSeries) { top10TvSeries.orEmpty().take(10) }
+                val arabicTv = remember(egyptianTvSeries) { egyptianTvSeries.orEmpty().take(10) }
+                Top10DualRowSection(
                   title = "أفضل 10 مسلسلات",
-                  items = if (classicCatalogLoading && mixedTv.isEmpty()) null else mixedTv,
+                  foreignItems = foreignTv,
+                  arabicItems = arabicTv,
+                  isLoading = classicCatalogLoading && foreignTv.isEmpty() && arabicTv.isEmpty(),
                   onOpenWork = onOpenWork,
                   onRetry = {
-                    top10TvSeries = null
-                    egyptianTvSeries = null
+                    classicBundleRequested = false
                     classicRetryNonce += 1
                   }
                 )
@@ -652,6 +675,83 @@ private fun Phase2HeroBanner(
             fontSize = 12.sp,
             fontWeight = FontWeight.Bold
           )
+        }
+      }
+    }
+  }
+}
+
+@Composable
+private fun Top10DualRowSection(
+  title: String,
+  foreignItems: List<TmdbWorkSummary>,
+  arabicItems: List<TmdbWorkSummary>,
+  isLoading: Boolean,
+  onOpenWork: (TmdbWorkSummary) -> Unit,
+  onRetry: () -> Unit
+) {
+  Column(
+    modifier = Modifier.fillMaxWidth(),
+    verticalArrangement = Arrangement.spacedBy(10.dp)
+  ) {
+    AppGroupLabel(
+      text = title,
+      modifier = Modifier.padding(horizontal = 16.dp)
+    )
+    when {
+      isLoading -> {
+        Box(
+          modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 18.dp),
+          contentAlignment = Alignment.Center
+        ) {
+          CircularProgressIndicator(
+            color = AppColors.Accent,
+            strokeWidth = 2.dp,
+            modifier = Modifier.size(20.dp)
+          )
+        }
+      }
+      foreignItems.isEmpty() && arabicItems.isEmpty() -> {
+        Row(
+          modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+          horizontalArrangement = Arrangement.SpaceBetween,
+          verticalAlignment = Alignment.CenterVertically
+        ) {
+          Text(
+            text = "تعذر تحميل القائمة حالياً.",
+            color = AppColors.TextSecondary,
+            fontSize = 12.sp
+          )
+          AppOutlineButton(
+            text = "إعادة المحاولة",
+            onClick = onRetry
+          )
+        }
+      }
+      else -> {
+        if (foreignItems.isNotEmpty()) {
+          LazyRow(
+            contentPadding = PaddingValues(horizontal = 16.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+          ) {
+            items(foreignItems, key = { "${title}_f_${it.tmdbId}" }) { work ->
+              CompactTmdbPosterCard(work = work, onClick = { onOpenWork(work) })
+            }
+          }
+        }
+        if (arabicItems.isNotEmpty()) {
+          LazyRow(
+            contentPadding = PaddingValues(horizontal = 16.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+          ) {
+            items(arabicItems, key = { "${title}_a_${it.tmdbId}" }) { work ->
+              CompactTmdbPosterCard(work = work, onClick = { onOpenWork(work) })
+            }
+          }
         }
       }
     }

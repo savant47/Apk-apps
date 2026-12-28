@@ -8855,7 +8855,7 @@ fun MainScreen(
                     selectedSeasonNum = if (isMovie) 0 else season.coerceAtLeast(1),
                     selectedEpisodeNum = if (isMovie) 0 else episode.coerceAtLeast(1),
                     isMovieHint = isMovie,
-                    showPrePlayQualitySheet = (item.portal != StreamingPortal.WATCH_SERIES && item.portal != StreamingPortal.EGYBEST)
+                    showPrePlayQualitySheet = (item.portal != StreamingPortal.WATCH_SERIES)
                   )
                 },
                 modifier = Modifier.weight(1f)

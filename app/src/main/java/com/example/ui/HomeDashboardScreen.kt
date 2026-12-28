@@ -970,10 +970,14 @@ fun MovieSearchScreen(
         ) { portal, items ->
           withContext(Dispatchers.Main) {
             if (searchSeq == mySeq) {
-              val updated = portalResultsMap.toMutableMap()
+              val updated = LinkedHashMap<StreamingPortal, List<SearchResultItem>>(portalResultsMap)
               updated[portal] = items
               portalResultsMap = updated
               searchingPortals = searchingPortals - portal
+              AppDiagnosticsLogger.log(
+                "SEARCH_MERGE",
+                "[SEARCH_MERGE] portal=${portal.id} count=${items.size} shown=${updated[portal]?.size ?: 0}"
+              )
               if (portal == StreamingPortal.TOP_CINEMA || portal == StreamingPortal.AKWAM) {
                 if (!portalNextPageMap.containsKey(portal)) {
                   portalNextPageMap = portalNextPageMap + (portal to 2)

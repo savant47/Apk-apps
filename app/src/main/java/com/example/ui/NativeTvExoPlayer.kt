@@ -2877,35 +2877,32 @@ fun NativeTvExoPlayer(
           }
           val curPos = try { player.currentPosition.coerceAtLeast(0L) } catch (_: Throwable) { 0L }
           val seekPos = maxOf(curPos, lastKnownGoodPositionMs, activeRecoverySeekMs, currentPlaybackPosMs)
-          if (latestUserSelectedServerManually) {
-            AppDiagnosticsLogger.log(
-              "ExoPlayerRecovery",
-              "[ExoPlayerRecovery] STALL_BEFORE_READY_NO_AUTOSWITCH after 7000ms attempt=$latestRecoveryAttemptId server=#$latestActiveServerIndex($latestActiveServerName) host=${extractHostForRecoveryLog(watchdogUrl)} pos=${seekPos}ms",
-              isError = true
+          AppDiagnosticsLogger.log(
+            "FAILOVER_NEXT_SERVER",
+            "[FAILOVER_NEXT_SERVER] portal=${activePortal.id} from=#$latestActiveServerIndex($latestActiveServerName) reason=stall_before_ready_7s pos=${seekPos}ms",
+            isError = true
+          )
+          AppDiagnosticsLogger.log(
+            "ExoPlayerRecovery",
+            "[ExoPlayerRecovery] STALL_BEFORE_READY_FAILOVER after 7000ms attempt=$latestRecoveryAttemptId server=#$latestActiveServerIndex($latestActiveServerName) host=${extractHostForRecoveryLog(watchdogUrl)} pos=${seekPos}ms",
+            isError = true
+          )
+          if (latestOnCdnHttpRecoveryRequested != null) {
+            val dispatched = escalateRecoveryOnce(
+              httpStatusCode = 0,
+              reason = "stall_before_ready",
+              failurePosMs = seekPos
             )
-            showStallRetryUi = true
-            areControlsVisible = true
-            SafeToast.show(context, "السيرفر الذي اخترته لم يبدأ — يمكنك إعادة المحاولة أو اختيار سيرفر آخر", isLong = true)
-          } else {
-            AppDiagnosticsLogger.log(
-              "ExoPlayerRecovery",
-              "[ExoPlayerRecovery] STALL_BEFORE_READY_FAILOVER after 7000ms attempt=$latestRecoveryAttemptId server=#$latestActiveServerIndex($latestActiveServerName) host=${extractHostForRecoveryLog(watchdogUrl)} pos=${seekPos}ms",
-              isError = true
-            )
-            if (latestOnCdnHttpRecoveryRequested != null) {
-              val dispatched = escalateRecoveryOnce(
-                httpStatusCode = 0,
-                reason = "stall_before_ready",
-                failurePosMs = seekPos
-              )
-              if (dispatched) {
-                try { player.stop() } catch (_: Throwable) {}
-              }
-            } else {
+            if (dispatched) {
               try { player.stop() } catch (_: Throwable) {}
+            } else {
               showStallRetryUi = true
               areControlsVisible = true
             }
+          } else {
+            try { player.stop() } catch (_: Throwable) {}
+            showStallRetryUi = true
+            areControlsVisible = true
           }
         }
       } catch (t: Throwable) {
