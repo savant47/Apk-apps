@@ -1,7 +1,6 @@
 package com.example.ui
 
 import androidx.activity.compose.BackHandler
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -15,31 +14,26 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.data.AppDiagnosticsLogger
 import com.example.data.SearchAndSubtitlesService
-import com.example.data.TmdbEmbedProvider
-import com.example.data.TmdbEmbedProviders
 import com.example.model.SearchResultItem
 import com.example.model.StreamingPortal
 import com.example.ui.theme.AppColors
@@ -50,9 +44,9 @@ import kotlinx.coroutines.withContext
 
 /**
  * Direct source sheet opened when pressing Play on a movie or episode in WorkDetailScreen.
- * - Shows all enabled TMDB providers immediately (never waits, never re-searches the film).
- * - Resolves the 3 portals lazily in the background and adds matches as they arrive with a loading state.
- * - Picking any TMDB provider or portal server plays it directly without asking the user to pick the film twice.
+ * Shows ONLY the three built-in portals (TopCinema, Akwam, WatchSeries), strictly deduplicated
+ * so no portal ever appears twice, resolving them lazily in the background.
+ * Filters out portal home/search/synthetic fallback URLs so a server tap plays the actual title.
  */
 @Composable
 fun WorkDetailSourceSheet(
@@ -64,42 +58,36 @@ fun WorkDetailSourceSheet(
   seasonNumber: Int,
   episodeNumber: Int,
   searchService: SearchAndSubtitlesService,
-  onSelectTmdbProvider: (provider: TmdbEmbedProvider, embedUrl: String) -> Unit,
   onSelectPortalResult: (item: SearchResultItem) -> Unit,
   onDismiss: () -> Unit
 ) {
   BackHandler(onBack = onDismiss)
 
-  val context = LocalContext.current
   val backFocusRequester = remember { FocusRequester() }
-  val providersVer by TmdbEmbedProviders.stateVersion.collectAsState()
-
-  val enabledTmdbProviders = remember(providersVer, tmdbId, isMovie, seasonNumber, episodeNumber) {
-    TmdbEmbedProviders.getEnabledStates(
-      context = context,
-      tmdbId = tmdbId,
-      isMovie = isMovie,
-      season = seasonNumber.coerceAtLeast(1),
-      episode = episodeNumber.coerceAtLeast(1)
-    )
-  }
-
   val mediaType = if (isMovie) "movie" else "tv"
-  val enabledPortals = remember(mediaType) {
-    SearchAndSubtitlesService.resolveSearchPortals(mediaType = mediaType).filter { it.isEnabled }
+
+  // Strictly the three built-in portals, deduplicated so TopCinema can never appear twice.
+  val enabledPortals = remember {
+    listOf(
+      StreamingPortal.TOP_CINEMA,
+      StreamingPortal.AKWAM,
+      StreamingPortal.WATCH_SERIES
+    ).filter { it.isEnabled }.distinct()
   }
 
-  var isResolvingPortals by remember(tmdbId, seasonNumber, episodeNumber) { mutableStateOf(true) }
-  var portalResults by remember(tmdbId, seasonNumber, episodeNumber) {
+  var retryNonce by remember { mutableIntStateOf(0) }
+  var isResolvingPortals by remember(tmdbId, seasonNumber, episodeNumber, retryNonce) { mutableStateOf(true) }
+  var portalResults by remember(tmdbId, seasonNumber, episodeNumber, retryNonce) {
     mutableStateOf<List<Pair<StreamingPortal, SearchResultItem>>>(emptyList())
   }
 
-  LaunchedEffect(tmdbId, searchQuery, mediaType, year, seasonNumber, episodeNumber) {
+  LaunchedEffect(tmdbId, searchQuery, mediaType, year, seasonNumber, episodeNumber, retryNonce) {
     if (searchQuery.isBlank() || enabledPortals.isEmpty()) {
       isResolvingPortals = false
       return@LaunchedEffect
     }
     isResolvingPortals = true
+    val seenPortals = HashSet<StreamingPortal>()
     val accumulated = ArrayList<Pair<StreamingPortal, SearchResultItem>>()
     try {
       withContext(Dispatchers.IO) {
@@ -111,12 +99,31 @@ fun WorkDetailSourceSheet(
           targetYear = year,
           targetTmdbId = tmdbId
         ) { portal, items ->
-          val best = items.firstOrNull()
-          if (best != null && enabledPortals.contains(portal)) {
+          if (!enabledPortals.contains(portal)) return@searchAllPortalsProgressive
+          // Never accept portal home/search pages or synthetic fallback entries.
+          val realMatch = items.firstOrNull { cand ->
+            val u = cand.url.trim().lowercase()
+            !SearchAndSubtitlesService.isSyntheticFallbackResult(cand) &&
+              u.startsWith("http") &&
+              !u.contains("/search") &&
+              !u.endsWith("/home") &&
+              !u.endsWith("/home1/?") &&
+              !u.endsWith("/home1/")
+          }
+          if (realMatch != null && seenPortals.add(portal)) {
+            AppDiagnosticsLogger.log(
+              "PortalSourceSheet",
+              "[PORTAL_SOURCE_RESOLVED] portal=${portal.id} url=${realMatch.url}"
+            )
             withContext(Dispatchers.Main) {
-              accumulated.add(portal to best)
+              accumulated.add(portal to realMatch)
               portalResults = accumulated.toList()
             }
+          } else {
+            AppDiagnosticsLogger.log(
+              "PortalSourceSheet",
+              "[PORTAL_SOURCE_SKIPPED] portal=${portal.id} totalItems=${items.size} reason=no_real_title_url"
+            )
           }
         }
       }
@@ -169,14 +176,13 @@ fun WorkDetailSourceSheet(
           contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
           verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-          // 1. Portal results resolving lazily in the background
           item(key = "portal_sources_header") {
             Row(
               modifier = Modifier.fillMaxWidth(),
               horizontalArrangement = Arrangement.SpaceBetween,
               verticalAlignment = Alignment.CenterVertically
             ) {
-              AppGroupLabel(text = "البوابات (${portalResults.size})".toWesternDigits())
+              AppGroupLabel(text = "المصادر المتاحة (${portalResults.size})".toWesternDigits())
               if (isResolvingPortals) {
                 Row(
                   horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -188,7 +194,7 @@ fun WorkDetailSourceSheet(
                     modifier = Modifier.size(14.dp)
                   )
                   Text(
-                    text = "جاري البحث...",
+                    text = "جاري البحث في البوابات...",
                     color = AppColors.TextSecondary,
                     fontSize = 11.sp
                   )
@@ -218,51 +224,21 @@ fun WorkDetailSourceSheet(
             }
           } else if (!isResolvingPortals) {
             item(key = "portal_sources_empty") {
-              Text(
-                text = "لم تتوفر نتائج من البوابات الثلاث لهذا العمل. اختر أحد مصادر TMDB بالأسفل.",
-                color = AppColors.TextSecondary,
-                fontSize = 12.sp
-              )
-            }
-          }
-
-          item(key = "sources_divider") {
-            HorizontalDivider(color = AppColors.Border, thickness = 1.dp)
-          }
-
-          // 2. All enabled TMDB providers shown immediately
-          item(key = "tmdb_sources_header") {
-            AppGroupLabel(text = "مصادر TMDB المفعّلة (${enabledTmdbProviders.size})".toWesternDigits())
-          }
-
-          item(key = "tmdb_sources_list") {
-            AppCardContainer {
-              enabledTmdbProviders.forEachIndexed { idx, st ->
-                val p = st.provider
-                val failed = st.failedForCurrentEpisode
-                val subText = buildString {
-                  append("نجاح: ${st.successCount}")
-                  if (failed) append(" • فشل لهذه الحلقة")
-                }.toWesternDigits()
-                AppListRow(
-                  icon = AppIcons.Film,
-                  title = p.displayName,
-                  subtitle = subText,
-                  badgeText = if (failed) "فشل" else null,
-                  showDivider = idx < enabledTmdbProviders.lastIndex,
-                  onClick = {
-                    val builtUrl = p.buildUrl(
-                      tmdbId = tmdbId,
-                      isMovie = isMovie,
-                      season = seasonNumber.coerceAtLeast(1),
-                      episode = episodeNumber.coerceAtLeast(1)
-                    )
-                    if (builtUrl.isNotBlank()) {
-                      onDismiss()
-                      onSelectTmdbProvider(p, builtUrl)
-                    }
-                  },
-                  testTag = "source_sheet_tmdb_${p.id}"
+              Column(
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .padding(vertical = 18.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+              ) {
+                Text(
+                  text = "لم يتم العثور على رابط مباشر لهذا العمل في البوابات الثلاث.",
+                  color = AppColors.TextSecondary,
+                  fontSize = 13.sp
+                )
+                AppOutlineButton(
+                  text = "إعادة المحاولة",
+                  onClick = { retryNonce += 1 }
                 )
               }
             }

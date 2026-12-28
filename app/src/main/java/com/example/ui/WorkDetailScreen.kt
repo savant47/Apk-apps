@@ -60,7 +60,6 @@ import coil.request.ImageRequest
 import com.example.data.LocalLibraryStore
 import com.example.data.SearchAndSubtitlesService
 import com.example.data.TmdbCatalogClient
-import com.example.data.TmdbEmbedProviders
 import com.example.data.TmdbEpisode
 import com.example.data.TmdbSeasonSummary
 import com.example.data.TmdbWorkDetail
@@ -96,7 +95,6 @@ fun WorkDetailScreen(
   searchService: SearchAndSubtitlesService,
   onPlayMovie: (query: String, year: String, tmdbId: Int) -> Unit,
   onPlayEpisode: (query: String, seasonNumber: Int, episodeNumber: Int, year: String, tmdbId: Int) -> Unit,
-  onPlayDirectEmbedUrl: (url: String, providerId: String, providerName: String, title: String, tmdbId: Int, isMovie: Boolean, season: Int, episode: Int) -> Unit = { _, _, _, _, _, _, _, _ -> },
   onLaunchPortalResult: ((item: SearchResultItem, isMovie: Boolean, season: Int, episode: Int, tmdbId: Int) -> Unit)? = null,
   onBack: () -> Unit,
   modifier: Modifier = Modifier
@@ -219,17 +217,6 @@ fun WorkDetailScreen(
     overview = summary.overview
   )
 
-  val tmdbProvidersVersion by TmdbEmbedProviders.stateVersion.collectAsState()
-  val enabledTmdbProviders = remember(tmdbProvidersVersion, summary.tmdbId, summary.mediaType, selectedSeasonNumber) {
-    TmdbEmbedProviders.getEnabledStates(
-      context = context,
-      tmdbId = summary.tmdbId,
-      isMovie = summary.isMovie,
-      season = selectedSeasonNumber,
-      episode = 1
-    )
-  }
-
   val playQuery = activeDetail.originalTitle.ifBlank { activeDetail.title }
 
   val pendingSourceTarget = sourceSheetTarget
@@ -245,19 +232,6 @@ fun WorkDetailScreen(
       seasonNumber = sheetSeason,
       episodeNumber = sheetEpisode,
       searchService = searchService,
-      onSelectTmdbProvider = { provider, builtUrl ->
-        sourceSheetTarget = null
-        onPlayDirectEmbedUrl(
-          builtUrl,
-          provider.id,
-          provider.displayName,
-          activeDetail.title,
-          activeDetail.tmdbId,
-          sheetIsMovie,
-          if (sheetIsMovie) 0 else sheetSeason,
-          if (sheetIsMovie) 0 else sheetEpisode
-        )
-      },
       onSelectPortalResult = { item ->
         sourceSheetTarget = null
         if (onLaunchPortalResult != null) {
@@ -524,96 +498,6 @@ fun WorkDetailScreen(
                       fontSize = 11.sp,
                       fontWeight = FontWeight.Medium,
                       modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
-                    )
-                  }
-                }
-              }
-            }
-          }
-        }
-
-        // Enabled TMDB Embed Providers (always offered even when the 3 portals return nothing)
-        if (enabledTmdbProviders.isNotEmpty()) {
-          item(key = "work_tmdb_providers") {
-            Column(
-              modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp),
-              verticalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-              Text(
-                text = "مصادر TMDB المباشرة (${enabledTmdbProviders.size})".toWesternDigits(),
-                color = AppColors.TextSecondary,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Medium
-              )
-              FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-              ) {
-                enabledTmdbProviders.forEach { st ->
-                  val p = st.provider
-                  val failed = st.failedForCurrentEpisode
-                  val interaction = remember { MutableInteractionSource() }
-                  val isFocused by interaction.collectIsFocusedAsState()
-                  Surface(
-                    color = when {
-                      isFocused -> AppColors.AccentSubtle
-                      failed -> AppColors.DangerSubtle
-                      else -> AppColors.Surface
-                    },
-                    shape = AppRadius.ChipShape,
-                    border = BorderStroke(
-                      width = if (isFocused) 2.dp else 1.dp,
-                      color = when {
-                        isFocused -> AppColors.AccentFocus
-                        failed -> AppColors.Danger.copy(alpha = 0.55f)
-                        else -> AppColors.Border
-                      }
-                    ),
-                    modifier = Modifier
-                      .focusable(interactionSource = interaction)
-                      .clickable(
-                        interactionSource = interaction,
-                        indication = null,
-                        onClick = {
-                          val seasonNum = if (activeDetail.isMovie) 0 else selectedSeasonNumber.coerceAtLeast(1)
-                          val episodeNum = if (activeDetail.isMovie) 0 else 1
-                          val embedUrl = p.buildUrl(
-                            tmdbId = activeDetail.tmdbId,
-                            isMovie = activeDetail.isMovie,
-                            season = seasonNum.coerceAtLeast(1),
-                            episode = episodeNum.coerceAtLeast(1)
-                          )
-                          if (embedUrl.isNotBlank()) {
-                            scope.launch {
-                              LocalLibraryStore.recordTmdbMapping(context, activeDetail.title, activeDetail.tmdbId)
-                            }
-                            onPlayDirectEmbedUrl(
-                              embedUrl,
-                              p.id,
-                              p.displayName,
-                              activeDetail.title,
-                              activeDetail.tmdbId,
-                              activeDetail.isMovie,
-                              seasonNum,
-                              episodeNum
-                            )
-                          }
-                        }
-                      )
-                  ) {
-                    val label = buildString {
-                      append(p.displayName)
-                      if (failed) append(" (فشل)")
-                      else if (st.successCount > 0) append(" (${st.successCount})")
-                    }
-                    Text(
-                      text = label.toWesternDigits(),
-                      color = if (failed) AppColors.Danger else AppColors.TextPrimary,
-                      fontSize = 11.sp,
-                      fontWeight = FontWeight.Medium,
-                      modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
                     )
                   }
                 }

@@ -138,15 +138,9 @@ fun UnifiedSettingsDialog(
   }
   var showTraktSecret by remember { mutableStateOf(false) }
   var showVersionsRollbackDialog by remember { mutableStateOf(false) }
-  var showTmdbProvidersDialog by remember { mutableStateOf(false) }
 
   if (showVersionsRollbackDialog) {
     VersionsRollbackDialog(onDismiss = { showVersionsRollbackDialog = false })
-    return
-  }
-
-  if (showTmdbProvidersDialog) {
-    TmdbEmbedProvidersSettingsDialog(onDismiss = { showTmdbProvidersDialog = false })
     return
   }
 
@@ -545,15 +539,6 @@ fun UnifiedSettingsDialog(
                     showVersionsRollbackDialog = true
                   },
                   testTag = "settings_row_versions"
-                )
-                AppListRow(
-                  icon = AppIcons.Layers,
-                  title = "مصادر TMDB",
-                  subtitle = "تفعيل أو إيقاف المصادر الـ 19 ومراقبة عدّاد النجاح",
-                  onClick = {
-                    showTmdbProvidersDialog = true
-                  },
-                  testTag = "settings_row_tmdb_providers"
                 )
                 AppListRow(
                   icon = AppIcons.Trash,

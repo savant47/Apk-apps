@@ -68,7 +68,6 @@ import coil.request.ImageRequest
 import com.example.data.AppDisplayMode
 import com.example.data.SearchAndSubtitlesService
 import com.example.data.TmdbCatalogClient
-import com.example.data.TmdbEmbedProviders
 import com.example.data.TmdbWorkSummary
 import com.example.data.TvPreferencesRepository
 import com.example.model.SearchResultItem
@@ -101,7 +100,6 @@ fun UnifiedSearchScreen(
     portalResultsMap: Map<StreamingPortal, List<SearchResultItem>>
   ) -> Unit,
   onCloseSearch: () -> Unit,
-  onPlayDirectEmbedUrl: (url: String, providerId: String, providerName: String, title: String, tmdbId: Int, isMovie: Boolean, season: Int, episode: Int) -> Unit = { _, _, _, _, _, _, _, _ -> },
   pendingTargetLabel: String? = null,
   targetSeason: Int = 0,
   targetEpisode: Int = 0,
@@ -226,7 +224,6 @@ fun UnifiedSearchScreen(
           tmdbId = tmdbId
         )
       },
-      onPlayDirectEmbedUrl = onPlayDirectEmbedUrl,
       onBack = { selectedWork = null },
       modifier = modifier
     )

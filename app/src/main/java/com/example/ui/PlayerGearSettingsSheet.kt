@@ -38,7 +38,6 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -64,8 +63,6 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.audio.CleanAudioBoostMath
-import com.example.data.TmdbEmbedProvider
-import com.example.data.TmdbEmbedProviders
 import com.example.data.TvPreferencesRepository
 import com.example.model.StreamingPortal
 import com.example.model.SubtitleItem
@@ -137,12 +134,6 @@ fun PlayerGearSettingsSheet(
     StreamingPortal.AKWAM,
     StreamingPortal.WATCH_SERIES
   ),
-  tmdbId: Int = 0,
-  tmdbIsMovie: Boolean = true,
-  tmdbSeason: Int = 1,
-  tmdbEpisode: Int = 1,
-  activeTmdbProviderId: String = "",
-  onSelectTmdbProvider: ((provider: TmdbEmbedProvider, embedUrl: String) -> Unit)? = null,
   availableServers: List<PlayerGearServerOption> = emptyList(),
   onSwitchPortal: ((StreamingPortal) -> Unit)? = null,
   selectedQualityId: String,
@@ -480,12 +471,13 @@ fun PlayerGearSettingsSheet(
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Bold
                   )
+                  val dedupedPortals = availablePortals.distinct()
                   FlowRow(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                   ) {
-                    availablePortals.forEachIndexed { idx, portal ->
+                    dedupedPortals.forEachIndexed { idx, portal ->
                       val isCurrent = portal == activePortal
                       GearQuickChip(
                         label = portal.displayNameArabic,
@@ -536,71 +528,6 @@ fun PlayerGearSettingsSheet(
                     color = AppColors.TextSecondary,
                     fontSize = 12.5.sp
                   )
-                }
-
-                if (onSelectTmdbProvider != null) {
-                  val tmdbCtx = androidx.compose.ui.platform.LocalContext.current
-                  val tmdbVer by TmdbEmbedProviders.stateVersion.collectAsState()
-                  val enabledTmdbProviders = remember(tmdbVer, tmdbId, tmdbIsMovie, tmdbSeason, tmdbEpisode) {
-                    TmdbEmbedProviders.getEnabledStates(
-                      context = tmdbCtx,
-                      tmdbId = tmdbId,
-                      isMovie = tmdbIsMovie,
-                      season = tmdbSeason.coerceAtLeast(1),
-                      episode = tmdbEpisode.coerceAtLeast(1)
-                    )
-                  }
-                  if (enabledTmdbProviders.isNotEmpty()) {
-                    Spacer(modifier = Modifier.height(6.dp))
-                    HorizontalDivider(color = AppColors.Border, thickness = 1.dp)
-                    Spacer(modifier = Modifier.height(6.dp))
-                    Text(
-                      text = if (tmdbId > 0) {
-                        "مصادر TMDB المفعّلة (${enabledTmdbProviders.size})".toWesternDigits()
-                      } else {
-                        "مصادر TMDB المفعّلة (افتح من صفحة العمل لتحديد المعرّف)"
-                      },
-                      color = AppColors.TextSecondary,
-                      fontSize = 12.sp,
-                      fontWeight = FontWeight.Bold
-                    )
-                    enabledTmdbProviders.forEachIndexed { idx, st ->
-                      val p = st.provider
-                      val isCurrent = activeTmdbProviderId.isNotBlank() && activeTmdbProviderId == p.id
-                      val failed = st.failedForCurrentEpisode
-                      val subText = buildString {
-                        append("نجاح: ${st.successCount}")
-                        if (failed) append(" • فشل لهذه الحلقة")
-                      }.toWesternDigits()
-                      AppListRow(
-                        icon = if (isCurrent) AppIcons.Check else AppIcons.Film,
-                        title = p.displayName,
-                        subtitle = subText,
-                        isActive = isCurrent,
-                        badgeText = when {
-                          isCurrent -> "الحالي"
-                          failed -> "فشل"
-                          else -> null
-                        },
-                        showDivider = idx < enabledTmdbProviders.lastIndex,
-                        onClick = {
-                          if (tmdbId > 0) {
-                            val builtUrl = p.buildUrl(
-                              tmdbId = tmdbId,
-                              isMovie = tmdbIsMovie,
-                              season = tmdbSeason.coerceAtLeast(1),
-                              episode = tmdbEpisode.coerceAtLeast(1)
-                            )
-                            if (builtUrl.isNotBlank()) {
-                              onDismiss()
-                              onSelectTmdbProvider(p, builtUrl)
-                            }
-                          }
-                        },
-                        testTag = "gear_tmdb_${p.id}"
-                      )
-                    }
-                  }
                 }
 
                 if (!modeToggleLabel.isNullOrBlank() && onModeToggleClick != null) {

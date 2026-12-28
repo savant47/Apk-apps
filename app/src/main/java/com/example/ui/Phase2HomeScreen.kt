@@ -59,7 +59,6 @@ import com.example.data.LocalLibraryStore
 import com.example.data.RemoteSiteFlags
 import com.example.data.SearchAndSubtitlesService
 import com.example.data.TmdbCatalogClient
-import com.example.data.TmdbEmbedProviders
 import com.example.data.TmdbWorkSummary
 import com.example.data.TvPreferencesRepository
 import com.example.model.CatalogMediaItem
@@ -108,6 +107,9 @@ fun Phase2HomeScreen(
   var egyptianMovies by remember { mutableStateOf<List<TmdbWorkSummary>?>(null) }
   var egyptianTvSeries by remember { mutableStateOf<List<TmdbWorkSummary>?>(null) }
   var classicBundleRequested by remember { mutableStateOf(false) }
+  var classicCatalogLoading by remember { mutableStateOf(false) }
+  var classicCatalogFailed by remember { mutableStateOf(false) }
+  var classicRetryNonce by remember { mutableIntStateOf(0) }
   var feedRetryNonce by remember { mutableIntStateOf(0) }
   var showSearchHistoryModal by remember { mutableStateOf(false) }
 
@@ -123,21 +125,34 @@ fun Phase2HomeScreen(
     overview = overview
   )
 
-  suspend fun loadClassicCatalogIfNeeded() {
-    if (classicBundleRequested) return
+  suspend fun loadClassicCatalogIfNeeded(force: Boolean = false) {
+    if (classicBundleRequested && !force) return
     classicBundleRequested = true
-    val cachedEg = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-      EgyptianCatalogCache.loadFresh(context)
+    classicCatalogLoading = true
+    classicCatalogFailed = false
+    try {
+      val cachedEg = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+        EgyptianCatalogCache.loadFresh(context)
+      }
+      if (cachedEg != null) {
+        egyptianMovies = cachedEg.movies.map { it.toWorkSummary() }
+        egyptianTvSeries = cachedEg.tvSeries.map { it.toWorkSummary() }
+      }
+      val bundle = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+        catalogService.fetchHomeCatalogBundle(forceRefresh = force, context = context)
+      }
+      top10Movies = bundle.top10Movies.map { it.toWorkSummary() }
+      top10TvSeries = bundle.top10TvSeries.map { it.toWorkSummary() }
+      egyptianMovies = bundle.top10EgyptianMovies.map { it.toWorkSummary() }
+      egyptianTvSeries = bundle.top10EgyptianTvSeries.map { it.toWorkSummary() }
+      if (top10Movies.isNullOrEmpty() && top10TvSeries.isNullOrEmpty()) {
+        classicCatalogFailed = true
+      }
+    } catch (_: Throwable) {
+      classicCatalogFailed = true
+    } finally {
+      classicCatalogLoading = false
     }
-    if (cachedEg != null) {
-      egyptianMovies = cachedEg.movies.map { it.toWorkSummary() }
-      egyptianTvSeries = cachedEg.tvSeries.map { it.toWorkSummary() }
-    }
-    val bundle = catalogService.fetchHomeCatalogBundle(forceRefresh = false, context = context)
-    top10Movies = bundle.top10Movies.map { it.toWorkSummary() }
-    top10TvSeries = bundle.top10TvSeries.map { it.toWorkSummary() }
-    egyptianMovies = bundle.top10EgyptianMovies.map { it.toWorkSummary() }
-    egyptianTvSeries = bundle.top10EgyptianTvSeries.map { it.toWorkSummary() }
   }
 
   val history by repository.historyFlow.collectAsState()
@@ -147,7 +162,6 @@ fun Phase2HomeScreen(
   val tmdbMap by LocalLibraryStore.tmdbMapFlow.collectAsState()
   LaunchedEffect(Unit) {
     LocalLibraryStore.ensureLoaded(context)
-    TmdbEmbedProviders.refreshFromRemoteConfigIfNeeded(context)
     RemoteSiteFlags.refreshIfNeeded(context)
   }
 
@@ -332,7 +346,7 @@ fun Phase2HomeScreen(
 
               // 2. Top 10 movies (Arabic & foreign mixed, deduped by TMDB id)
               item(key = "row_home_top10_movies_mixed") {
-                LaunchedEffect(Unit) { loadClassicCatalogIfNeeded() }
+                LaunchedEffect(classicRetryNonce) { loadClassicCatalogIfNeeded(force = classicRetryNonce > 0) }
                 val mixedMovies = remember(top10Movies, egyptianMovies) {
                   val seen = HashSet<Int>()
                   val eg = egyptianMovies.orEmpty()
@@ -348,14 +362,19 @@ fun Phase2HomeScreen(
                 }
                 LazyPosterFeedRow(
                   title = "أفضل 10 أفلام",
-                  items = if (top10Movies == null && mixedMovies.isEmpty()) null else mixedMovies,
-                  onOpenWork = onOpenWork
+                  items = if (classicCatalogLoading && mixedMovies.isEmpty()) null else mixedMovies,
+                  onOpenWork = onOpenWork,
+                  onRetry = {
+                    top10Movies = null
+                    egyptianMovies = null
+                    classicRetryNonce += 1
+                  }
                 )
               }
 
               // 3. Top 10 TV series (Arabic & foreign mixed, deduped by TMDB id)
               item(key = "row_home_top10_tv_mixed") {
-                LaunchedEffect(Unit) { loadClassicCatalogIfNeeded() }
+                LaunchedEffect(classicRetryNonce) { loadClassicCatalogIfNeeded(force = classicRetryNonce > 0) }
                 val mixedTv = remember(top10TvSeries, egyptianTvSeries) {
                   val seen = HashSet<Int>()
                   val eg = egyptianTvSeries.orEmpty()
@@ -371,8 +390,13 @@ fun Phase2HomeScreen(
                 }
                 LazyPosterFeedRow(
                   title = "أفضل 10 مسلسلات",
-                  items = if (top10TvSeries == null && mixedTv.isEmpty()) null else mixedTv,
-                  onOpenWork = onOpenWork
+                  items = if (classicCatalogLoading && mixedTv.isEmpty()) null else mixedTv,
+                  onOpenWork = onOpenWork,
+                  onRetry = {
+                    top10TvSeries = null
+                    egyptianTvSeries = null
+                    classicRetryNonce += 1
+                  }
                 )
               }
             }
@@ -652,7 +676,8 @@ private fun Phase2HeroBanner(
 private fun LazyPosterFeedRow(
   title: String,
   items: List<TmdbWorkSummary>?,
-  onOpenWork: (TmdbWorkSummary) -> Unit
+  onOpenWork: (TmdbWorkSummary) -> Unit,
+  onRetry: (() -> Unit)? = null
 ) {
   Column(
     modifier = Modifier.fillMaxWidth(),
@@ -662,26 +687,48 @@ private fun LazyPosterFeedRow(
       text = title,
       modifier = Modifier.padding(horizontal = 16.dp)
     )
-    if (items == null) {
-      Box(
-        modifier = Modifier
-          .fillMaxWidth()
-          .padding(vertical = 18.dp),
-        contentAlignment = Alignment.Center
-      ) {
-        CircularProgressIndicator(
-          color = AppColors.Accent,
-          strokeWidth = 2.dp,
-          modifier = Modifier.size(20.dp)
-        )
+    when {
+      items == null -> {
+        Box(
+          modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 18.dp),
+          contentAlignment = Alignment.Center
+        ) {
+          CircularProgressIndicator(
+            color = AppColors.Accent,
+            strokeWidth = 2.dp,
+            modifier = Modifier.size(20.dp)
+          )
+        }
       }
-    } else if (items.isNotEmpty()) {
-      LazyRow(
-        contentPadding = PaddingValues(horizontal = 16.dp),
-        horizontalArrangement = Arrangement.spacedBy(10.dp)
-      ) {
-        items(items, key = { "${title}_${it.tmdbId}" }) { work ->
-          CompactTmdbPosterCard(work = work, onClick = { onOpenWork(work) })
+      items.isEmpty() && onRetry != null -> {
+        Row(
+          modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+          horizontalArrangement = Arrangement.SpaceBetween,
+          verticalAlignment = Alignment.CenterVertically
+        ) {
+          Text(
+            text = "تعذر تحميل القائمة حالياً.",
+            color = AppColors.TextSecondary,
+            fontSize = 12.sp
+          )
+          AppOutlineButton(
+            text = "إعادة المحاولة",
+            onClick = onRetry
+          )
+        }
+      }
+      items.isNotEmpty() -> {
+        LazyRow(
+          contentPadding = PaddingValues(horizontal = 16.dp),
+          horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+          items(items, key = { "${title}_${it.tmdbId}" }) { work ->
+            CompactTmdbPosterCard(work = work, onClick = { onOpenWork(work) })
+          }
         }
       }
     }
