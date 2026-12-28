@@ -75,6 +75,7 @@ import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -2783,7 +2784,7 @@ private fun ProviderShowAllScreen(
         .fillMaxWidth()
         .focusGroup()
         .pointerInput(listState) {
-          androidx.compose.foundation.gestures.detectVerticalDragGestures { _, dragAmount ->
+          detectVerticalDragGestures { _, dragAmount ->
             dragScope.launch {
               listState.dispatchRawDelta(-dragAmount)
             }
