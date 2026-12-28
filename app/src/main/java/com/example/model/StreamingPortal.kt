@@ -35,9 +35,9 @@ enum class StreamingPortal(
     id = "egbest",
     displayNameArabic = "إيجي بست",
     displayNameEnglish = "EgyBest",
-    homeUrl = "https://egbest.net/home/",
-    searchBaseUrl = "https://egbest.net/home/?q=",
-    description = "أفلام ومسلسلات إيجي بست بقرآءة HTTP مباشرة بدون WebView",
+    homeUrl = "https://egybesttv.net/",
+    searchBaseUrl = "https://egybesttv.net/?s=",
+    description = "أفلام ومسلسلات إيجي بست بقراءة HTTP مباشرة بدون WebView",
     isEnabled = true
   ),
   WATCH_SERIES(
@@ -89,7 +89,8 @@ enum class StreamingPortal(
         "$base/search?q=$encoded"
       }
       EGYBEST -> {
-        "${homeUrl.substringBefore("/home").ifBlank { "https://egbest.net" }}/home/?q=$encoded"
+        val base = homeUrl.trimEnd('/').ifBlank { "https://egybesttv.net" }
+        "$base/?s=$encoded"
       }
       WATCH_SERIES -> {
         val base = homeUrl.substringBefore("/home")
@@ -115,7 +116,7 @@ enum class StreamingPortal(
       val fallback = when (portal) {
         TOP_CINEMA -> "https://topcineema.co"
         AKWAM -> AKWAM_BASE_URL
-        EGYBEST -> "https://egbest.net"
+        EGYBEST -> "https://egybesttv.net"
         WATCH_SERIES -> "https://watchseries.bar"
         LAROZA -> "https://llaroza.boats"
         PORTAL_5 -> ""
@@ -141,7 +142,7 @@ enum class StreamingPortal(
         "watchseries", "fmovies", "flixer", "spacepowerfan" -> WATCH_SERIES
         "laroza" -> LAROZA
         "akwam", "akwam.ss", "ak.sv" -> AKWAM
-        "egbest", "egybest", "egbest.net" -> EGYBEST
+        "egbest", "egybest", "egybesttv.net" -> EGYBEST
         "portal5" -> PORTAL_5
         else -> null
       }

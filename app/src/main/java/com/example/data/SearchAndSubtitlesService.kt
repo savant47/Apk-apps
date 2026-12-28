@@ -4172,10 +4172,10 @@ class SearchAndSubtitlesService {
     userAgentOverride: String = desktopUserAgent
   ): DirectStreamResolution = withContext(Dispatchers.IO) {
     // Plain-HTTP extraction for EgyBest embed hosts (never opens a WebView).
-    if (refererUrl.contains("egbest.net", ignoreCase = true) || EgyBestClient.isSupportedHost(embedUrl)) {
+    if (refererUrl.contains("egybesttv.net", ignoreCase = true) || EgyBestClient.isSupportedHost(embedUrl)) {
       val egbRes = EgyBestClient.extractDirectStream(embedUrl, refererUrl)
       if (egbRes.primaryStreamUrl.isNotBlank()) return@withContext egbRes
-      if (refererUrl.contains("egbest.net", ignoreCase = true)) return@withContext DirectStreamResolution()
+      if (refererUrl.contains("egybesttv.net", ignoreCase = true)) return@withContext DirectStreamResolution()
     }
 
     // Support lazy TopCinema AJAX servers resolved on-demand only when selected

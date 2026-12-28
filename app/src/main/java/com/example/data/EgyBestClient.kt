@@ -1,5 +1,6 @@
 package com.example.data
 
+import android.util.Base64
 import com.example.model.DirectStreamResolution
 import com.example.model.ScrapedEpisodeItem
 import com.example.model.ScrapedSeasonItem
@@ -13,20 +14,22 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.jsoup.Jsoup
 import java.net.URI
+import java.net.URLDecoder
 import java.net.URLEncoder
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 /**
- * Plain-HTTP client for EgyBest (egbest.net).
+ * Plain-HTTP client for EgyBest (egybesttv.net).
  * - No JavaScript execution and no WebView.
- * - Reads `data-embed-url` server attributes directly from plain HTML.
- * - Extracts direct streams over HTTP for vidara.to, voe.sx, streamtape.com, and uqload.is.
- * - Logs every step as [EGYBEST] and logs each unsupported embed host once.
+ * - Search: GET https://egybesttv.net/?s=<query>.
+ * - Servers: decodes base64 URL from onclick="loadIframe(this,'https://egybesttv.net/watch/?url=<base64>')".
+ * - Extractors (no caching for vidmoly): vidmoly.org (m3u8), mixdrop & mp4upload (Packer decode).
+ * - Every other host is listed as unsupported and logged once.
  */
 object EgyBestClient {
-  const val EGYBEST_BASE_URL = "https://egbest.net"
+  const val EGYBEST_BASE_URL = "https://egybesttv.net"
 
   private const val USER_AGENT =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
@@ -84,16 +87,19 @@ object EgyBestClient {
         .substringBefore("#")
       if (!rawHref.startsWith("http", ignoreCase = true)) continue
       val lower = rawHref.lowercase(Locale.US)
-      if (!lower.contains("egbest.net")) continue
+      if (!lower.contains("egybesttv.net")) continue
       if (lower.contains("/wp-") ||
         lower.contains("/category/") ||
         lower.contains("/genre/") ||
         lower.contains("/tag/") ||
-        lower.contains("/home") ||
-        lower.contains("/smart-search") ||
+        lower.contains("/page/") ||
         lower.contains("/feed") ||
+        lower.contains("/watch/") ||
+        lower.endsWith("/movies/") ||
+        lower.endsWith("/series/") ||
         lower == "$EGYBEST_BASE_URL/" ||
-        lower == EGYBEST_BASE_URL
+        lower == EGYBEST_BASE_URL ||
+        lower.contains("?s=")
       ) continue
 
       val pathPart = lower.removePrefix(EGYBEST_BASE_URL).trim('/')
@@ -116,7 +122,10 @@ object EgyBestClient {
       val year = yearMatch?.groupValues?.getOrNull(1).orEmpty()
       val isSeries = lower.contains("%d9%85%d8%b3%d9%84%d8%b3%d9%84") ||
         lower.contains("مسلسل") ||
-        lower.contains("%d8%a7%d9%86%d9%85") ||
+        lower.contains("%d8%a7%d9%86%d9%85%d9%8a") ||
+        lower.contains("انمي") ||
+        lower.contains("الموسم") ||
+        lower.contains("الحلقة") ||
         title.contains("مسلسل") ||
         title.contains("انمي") ||
         title.contains("الموسم")
@@ -143,25 +152,28 @@ object EgyBestClient {
     val encoded = runCatching { URLEncoder.encode(clean, "UTF-8") }.getOrElse {
       clean.replace(" ", "+")
     }
-    val primaryUrl = "$EGYBEST_BASE_URL/home/?q=$encoded"
-    val primaryHtml = fetchHtml(primaryUrl)
-    val primaryResults = parseSearchHtml(primaryHtml, primaryUrl)
-    AppDiagnosticsLogger.log("EGYBEST", "[EGYBEST] search url=$primaryUrl count=${primaryResults.size}")
-    if (primaryResults.isNotEmpty()) return@withContext primaryResults
-
-    val fallbackUrl = "$EGYBEST_BASE_URL/smart-search/?q=$encoded"
-    val fallbackHtml = fetchHtml(fallbackUrl)
-    val fallbackResults = parseSearchHtml(fallbackHtml, fallbackUrl)
-    AppDiagnosticsLogger.log("EGYBEST", "[EGYBEST] search_fallback url=$fallbackUrl count=${fallbackResults.size}")
-    fallbackResults
+    val searchUrl = "$EGYBEST_BASE_URL/?s=$encoded"
+    val html = fetchHtml(searchUrl)
+    val results = parseSearchHtml(html, searchUrl)
+    AppDiagnosticsLogger.log("EGYBEST", "[EGYBEST] search url=$searchUrl count=${results.size}")
+    results
   }
 
   fun isSupportedHost(hostOrUrl: String): Boolean {
     val h = if (hostOrUrl.contains("://")) extractHost(hostOrUrl) else hostOrUrl.lowercase(Locale.US)
-    return h.contains("vidara.to") ||
-      h.contains("voe.sx") ||
-      h.contains("streamtape.com") ||
-      h.contains("uqload.")
+    return h.contains("vidmoly.") ||
+      h.contains("mixdrop") ||
+      h.contains("mp4upload")
+  }
+
+  private fun decodeBase64WatchParam(rawEncoded: String): String {
+    return try {
+      val urlDecoded = URLDecoder.decode(rawEncoded.trim(), "UTF-8")
+      val bytes = Base64.decode(urlDecoded, Base64.DEFAULT)
+      String(bytes, Charsets.UTF_8).trim()
+    } catch (_: Throwable) {
+      ""
+    }
   }
 
   suspend fun scrapeTitlePage(pageUrl: String): ScrapedSeriesStructure = withContext(Dispatchers.IO) {
@@ -176,28 +188,55 @@ object EgyBestClient {
     val pageTitle = doc.selectFirst("h1")?.text()?.trim()
       ?: doc.title().trim()
 
-    // Read every server element carrying data-embed-url directly (no JS, no WebView)
-    val serverElements = doc.select("[data-embed-url]")
+    // Extract servers from onclick="loadIframe(this,'https://egybesttv.net/watch/?url=<base64>')"
+    val onclickEls = doc.select("[onclick*=loadIframe]")
     val seenEmbeds = HashSet<String>()
     val servers = ArrayList<ScrapedWatchServer>()
-    for ((idx, el) in serverElements.withIndex()) {
-      val embedUrl = el.attr("data-embed-url").trim()
-      if (!embedUrl.startsWith("http", ignoreCase = true) || !seenEmbeds.add(embedUrl)) continue
-      val host = extractHost(embedUrl).ifBlank { "server-${idx + 1}" }
+    val urlParamRegex = Regex("""watch/\?url=([^'"\s)&]+)""", RegexOption.IGNORE_CASE)
+
+    for (el in onclickEls) {
+      val onclick = el.attr("onclick")
+      val m = urlParamRegex.find(onclick) ?: continue
+      val decodedUrl = decodeBase64WatchParam(m.groupValues[1])
+      if (!decodedUrl.startsWith("http", ignoreCase = true) || !seenEmbeds.add(decodedUrl)) continue
+      val host = extractHost(decodedUrl).ifBlank { "server-${servers.size + 1}" }
       val supported = isSupportedHost(host)
       if (!supported && unsupportedHostsLogged.add(host)) {
-        AppDiagnosticsLogger.log("EGYBEST", "[EGYBEST] unsupported host=$host url=$embedUrl")
+        AppDiagnosticsLogger.log("EGYBEST", "[EGYBEST] unsupported host=$host url=$decodedUrl")
       }
       val label = if (supported) host else "$host (غير مدعوم)"
       servers.add(
         ScrapedWatchServer(
-          id = "egb_srv_${idx + 1}",
+          id = "egb_srv_${servers.size + 1}",
           name = label,
-          embedUrl = embedUrl,
+          embedUrl = decodedUrl,
           qualityLabel = if (supported) "HTTP" else "غير مدعوم",
           isDirectEmbed = false
         )
       )
+    }
+
+    // Fallback scan across raw HTML for any watch/?url=<base64> occurrences not matched by DOM attr
+    if (servers.isEmpty()) {
+      for (m in urlParamRegex.findAll(html)) {
+        val decodedUrl = decodeBase64WatchParam(m.groupValues[1])
+        if (!decodedUrl.startsWith("http", ignoreCase = true) || !seenEmbeds.add(decodedUrl)) continue
+        val host = extractHost(decodedUrl).ifBlank { "server-${servers.size + 1}" }
+        val supported = isSupportedHost(host)
+        if (!supported && unsupportedHostsLogged.add(host)) {
+          AppDiagnosticsLogger.log("EGYBEST", "[EGYBEST] unsupported host=$host url=$decodedUrl")
+        }
+        val label = if (supported) host else "$host (غير مدعوم)"
+        servers.add(
+          ScrapedWatchServer(
+            id = "egb_srv_${servers.size + 1}",
+            name = label,
+            embedUrl = decodedUrl,
+            qualityLabel = if (supported) "HTTP" else "غير مدعوم",
+            isDirectEmbed = false
+          )
+        )
+      }
     }
 
     // Parse seasons & episodes if present on the title page
@@ -210,8 +249,9 @@ object EgyBestClient {
       val text = a.text().trim()
       if (!href.startsWith("http", ignoreCase = true) || text.isBlank()) continue
       val lower = href.lowercase(Locale.US)
+      if (!lower.contains("egybesttv.net")) continue
       val epMatch = Regex("""(?:الحلقة|episode|ep)\s*(\d+)""", RegexOption.IGNORE_CASE).find(text)
-      if (epMatch != null && (lower.contains("egbest.net")) && seenEpisodeUrls.add(href)) {
+      if (epMatch != null && seenEpisodeUrls.add(href)) {
         val epNum = epMatch.groupValues[1].toIntOrNull() ?: (episodeItems.size + 1)
         episodeItems.add(
           ScrapedEpisodeItem(
@@ -224,7 +264,7 @@ object EgyBestClient {
         continue
       }
       val sMatch = Regex("""(?:الموسم|season)\s*(\d+)""", RegexOption.IGNORE_CASE).find(text)
-      if (sMatch != null && lower.contains("egbest.net") && seenSeasonUrls.add(href)) {
+      if (sMatch != null && seenSeasonUrls.add(href)) {
         val sNum = sMatch.groupValues[1].toIntOrNull() ?: (seasonItems.size + 1)
         seasonItems.add(
           ScrapedSeasonItem(
@@ -255,6 +295,7 @@ object EgyBestClient {
 
   /**
    * Plain-HTTP stream extractor for EgyBest embed hosts. Never opens a WebView.
+   * vidmoly.org is ALWAYS fetched fresh (never cached) because its t/s/e query tokens expire (~12h).
    */
   suspend fun extractDirectStream(
     embedUrl: String,
@@ -275,10 +316,8 @@ object EgyBestClient {
     }
 
     val extractedUrl = when {
-      host.contains("vidara.to") -> extractGenericM3u8OrMp4(html)
-      host.contains("voe.sx") -> extractVoeStream(html)
-      host.contains("streamtape.com") -> extractStreamtapeStream(html)
-      host.contains("uqload.") -> extractGenericM3u8OrMp4(html)
+      host.contains("vidmoly.") -> extractVidmolyM3u8(html)
+      host.contains("mixdrop") || host.contains("mp4upload") -> extractFromPackedPlayer(html)
       else -> ""
     }
 
@@ -299,27 +338,53 @@ object EgyBestClient {
     }
   }
 
-  private fun extractGenericM3u8OrMp4(html: String): String {
+  private fun extractVidmolyM3u8(html: String): String {
     val m3u8 = Regex("""https?://[^\s"'<>\\]+\.m3u8[^\s"'<>\\]*""", RegexOption.IGNORE_CASE)
       .find(html)?.value?.replace("\\/", "/")
-    if (!m3u8.isNullOrBlank()) return m3u8
-    val mp4 = Regex("""https?://[^\s"'<>\\]+\.mp4[^\s"'<>\\]*""", RegexOption.IGNORE_CASE)
-      .find(html)?.value?.replace("\\/", "/")
-    return mp4.orEmpty()
+    return m3u8.orEmpty()
   }
 
-  private fun extractVoeStream(html: String): String {
-    val hlsDirect = Regex("""'hls'\s*:\s*'([^']+)'|"hls"\s*:\s*"([^"]+)"""").find(html)
-    val raw = hlsDirect?.groupValues?.getOrNull(1)?.ifBlank { hlsDirect.groupValues.getOrNull(2).orEmpty() }.orEmpty()
-    if (raw.startsWith("http")) return raw
-    return extractGenericM3u8OrMp4(html)
-  }
-
-  private fun extractStreamtapeStream(html: String): String {
-    val tokenMatch = Regex("""get_video\?id=([^&"']+)&expires=([^&"']+)&ip=([^&"']+)&token=([^&"']+)""").find(html)
-    if (tokenMatch != null) {
-      return "https://streamtape.com/get_video?id=${tokenMatch.groupValues[1]}&expires=${tokenMatch.groupValues[2]}&ip=${tokenMatch.groupValues[3]}&token=${tokenMatch.groupValues[4]}&stream=1"
+  private fun extractFromPackedPlayer(html: String): String {
+    val unpacked = unpackDeanEdwards(html)
+    val haystack = if (unpacked.isNotBlank()) unpacked else html
+    val mp4 = Regex("""(?:https?:)?//[^\s"'<>\\]+\.mp4[^\s"'<>\\]*""", RegexOption.IGNORE_CASE)
+      .find(haystack)?.value?.replace("\\/", "/")
+    if (!mp4.isNullOrBlank()) {
+      return if (mp4.startsWith("//")) "https:$mp4" else mp4
     }
-    return extractGenericM3u8OrMp4(html)
+    val m3u8 = Regex("""(?:https?:)?//[^\s"'<>\\]+\.m3u8[^\s"'<>\\]*""", RegexOption.IGNORE_CASE)
+      .find(haystack)?.value?.replace("\\/", "/")
+    if (!m3u8.isNullOrBlank()) {
+      return if (m3u8.startsWith("//")) "https:$m3u8" else m3u8
+    }
+    return ""
+  }
+
+  /**
+   * Standard Dean Edwards Packer decoder: eval(function(p,a,c,k,e,d){...}('payload',radix,count,'dict'.split('|')))
+   */
+  private fun unpackDeanEdwards(source: String): String {
+    return try {
+      val regex = Regex(
+        """eval\(function\(p,a,c,k,e,[dr]\)\{.*?\}\('((?:\\.|[^'\\])*)',(\d+),(\d+),'((?:\\.|[^'\\])*)'\.split\('\|'\)""",
+        setOf(RegexOption.DOT_MATCHES_ALL)
+      )
+      val m = regex.find(source) ?: return ""
+      var payload = m.groupValues[1]
+        .replace("\\'", "'")
+        .replace("\\\\", "\\")
+      val radix = m.groupValues[2].toIntOrNull()?.coerceIn(2, 36) ?: return ""
+      var count = m.groupValues[3].toIntOrNull() ?: return ""
+      val dict = m.groupValues[4].split('|')
+      while (count > 0) {
+        count -= 1
+        val key = count.toString(radix)
+        val replacement = dict.getOrNull(count).orEmpty().ifEmpty { key }
+        payload = Regex("""\b$key\b""").replace(payload) { replacement }
+      }
+      payload
+    } catch (_: Throwable) {
+      ""
+    }
   }
 }
