@@ -901,20 +901,28 @@ class SearchAndSubtitlesService {
     val normalizedMediaType = mediaType?.trim()?.lowercase()?.ifBlank { null }
     ensureActive()
     AppDiagnosticsLogger.log("SEARCH_QUERY", "[SEARCH_QUERY] portal=${portal.id} query=$cleanQuery")
-    when (portal) {
-      StreamingPortal.TOP_CINEMA -> {
-        try { searchTopCinemaPage(cleanQuery, normalizedMediaType, page = 1).items } catch (_: Exception) { emptyList() }
+    val timedResult = kotlinx.coroutines.withTimeoutOrNull(12_000L) {
+      when (portal) {
+        StreamingPortal.TOP_CINEMA -> {
+          try { searchTopCinemaPage(cleanQuery, normalizedMediaType, page = 1).items } catch (_: Exception) { emptyList() }
+        }
+        StreamingPortal.AKWAM -> {
+          try { searchAkwamSinglePage(cleanQuery, normalizedMediaType, page = 1) { !isActive }.items } catch (_: Exception) { emptyList() }
+        }
+        StreamingPortal.EGYBEST -> {
+          try { EgyBestClient.search(cleanQuery) } catch (_: Exception) { emptyList() }
+        }
+        StreamingPortal.WATCH_SERIES -> {
+          try { searchWatchSeries(cleanQuery, normalizedMediaType) } catch (_: Exception) { emptyList() }
+        }
+        StreamingPortal.LAROZA, StreamingPortal.PORTAL_5 -> emptyList()
       }
-      StreamingPortal.AKWAM -> {
-        try { searchAkwamSinglePage(cleanQuery, normalizedMediaType, page = 1) { !isActive }.items } catch (_: Exception) { emptyList() }
-      }
-      StreamingPortal.EGYBEST -> {
-        try { EgyBestClient.search(cleanQuery) } catch (_: Exception) { emptyList() }
-      }
-      StreamingPortal.WATCH_SERIES -> {
-        try { searchWatchSeries(cleanQuery, normalizedMediaType) } catch (_: Exception) { emptyList() }
-      }
-      StreamingPortal.LAROZA, StreamingPortal.PORTAL_5 -> emptyList()
+    }
+    if (timedResult == null) {
+      AppDiagnosticsLogger.log("PORTAL_TIMEOUT", "[PORTAL_TIMEOUT] portal=${portal.id} timeoutMs=12000 query=$cleanQuery", isError = true)
+      emptyList()
+    } else {
+      timedResult
     }
   }
 
@@ -1086,6 +1094,24 @@ class SearchAndSubtitlesService {
           if (cloudItems.isNotEmpty()) {
             cloudItems
           } else {
+            val res = kotlinx.coroutines.withTimeoutOrNull(12_000L) {
+              searchSinglePortal(
+                portal = portal,
+                query = cleanQuery,
+                mediaType = normalizedMediaType,
+                targetSeason = targetSeason,
+                targetEpisode = targetEpisode
+              )
+            }
+            if (res == null) {
+              AppDiagnosticsLogger.log("PORTAL_TIMEOUT", "[PORTAL_TIMEOUT] portal=${portal.id} timeoutMs=12000 query=$cleanQuery", isError = true)
+              emptyList()
+            } else {
+              res
+            }
+          }
+        } else {
+          val res = kotlinx.coroutines.withTimeoutOrNull(12_000L) {
             searchSinglePortal(
               portal = portal,
               query = cleanQuery,
@@ -1094,14 +1120,12 @@ class SearchAndSubtitlesService {
               targetEpisode = targetEpisode
             )
           }
-        } else {
-          searchSinglePortal(
-            portal = portal,
-            query = cleanQuery,
-            mediaType = normalizedMediaType,
-            targetSeason = targetSeason,
-            targetEpisode = targetEpisode
-          )
+          if (res == null) {
+            AppDiagnosticsLogger.log("PORTAL_TIMEOUT", "[PORTAL_TIMEOUT] portal=${portal.id} timeoutMs=12000 query=$cleanQuery", isError = true)
+            emptyList()
+          } else {
+            res
+          }
         }
         val items = if (targetYear.isNotBlank()) {
           EgyptianCatalogCache.boostResultsByYear(rawItems, targetYear)

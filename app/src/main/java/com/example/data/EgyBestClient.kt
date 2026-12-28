@@ -125,52 +125,61 @@ object EgyBestClient {
     }
   }
 
+  private val TITLE_PATH_PREFIXES = listOf(
+    "فيلم-", "%d9%81%d9%8a%d9%84%d9%85-",
+    "مسلسل-", "%d9%85%d8%b3%d9%84%d8%b3%d9%84-",
+    "انمي-", "%d8%a7%d9%86%d9%85%d9%8a-"
+  )
+
+  private val BADGE_ONLY_TITLES = setOf(
+    "البديل", "مترجم", "مدبلج", "جديد", "حصري", "hd", "fhd", "4k", "1080p", "720p", "web-dl", "bluray"
+  )
+
+  /**
+   * Strict allowlist: accepts a URL as an EgyBestTV title ONLY when its path starts with
+   * فيلم- / مسلسل- / انمي- (plain or percent-encoded). Rejects /trends/, /contact-us/, /category/, etc.
+   */
+  fun isRealTitleUrl(rawUrl: String): Boolean {
+    val clean = rawUrl.trim()
+    if (!clean.startsWith("http://", ignoreCase = true) && !clean.startsWith("https://", ignoreCase = true)) {
+      return false
+    }
+    val lower = clean.lowercase(Locale.US)
+    if (!lower.contains("egybesttv.net")) return false
+    val path = lower.substringAfter("egybesttv.net", "")
+      .substringBefore('?')
+      .substringBefore('#')
+      .trimStart('/')
+    return TITLE_PATH_PREFIXES.any { path.startsWith(it.lowercase(Locale.US)) }
+  }
+
   private fun parseSearchHtml(html: String, baseUrl: String): List<SearchResultItem> {
     if (html.isBlank()) return emptyList()
     val doc = Jsoup.parse(html, baseUrl)
     val seenUrls = HashSet<String>()
     val out = ArrayList<SearchResultItem>()
 
-    val NON_TITLE_PATHS = listOf(
-      "/wp-", "/category/", "/genre/", "/tag/", "/page/", "/feed", "/watch/",
-      "/contact", "/privacy", "/dmca", "/terms", "/about", "/request",
-      "/login", "/register", "/account", "/cookies", "/sitemap"
-    )
-    val NON_TITLE_TITLES = listOf(
-      "اتصل بنا", "التواصل والطلبات", "سياسة الخصوصية", "من نحن",
-      "الشروط والأحكام", "الطلبات", "تسجيل الدخول", "الرئيسية", "contact us", "privacy policy"
-    )
     for (a in doc.select("a[href]")) {
       // Never take header, nav, footer or sidebar links as titles
       if (a.closest("header, nav, footer, aside") != null) continue
       val rawHref = a.attr("abs:href").ifBlank { a.attr("href") }.trim()
         .substringBefore("#")
-      if (!rawHref.startsWith("http", ignoreCase = true)) continue
+      if (!isRealTitleUrl(rawHref) || !seenUrls.add(rawHref)) continue
       val lower = rawHref.lowercase(Locale.US)
-      if (!lower.contains("egybesttv.net")) continue
-      if (NON_TITLE_PATHS.any { lower.contains(it) } ||
-        lower.endsWith("/movies/") ||
-        lower.endsWith("/series/") ||
-        lower == "$EGYBEST_BASE_URL/" ||
-        lower == EGYBEST_BASE_URL ||
-        lower.contains("?s=")
-      ) continue
-
-      val pathPart = lower.removePrefix(EGYBEST_BASE_URL).trim('/')
-      if (pathPart.isBlank() || !seenUrls.add(rawHref)) continue
 
       val img = a.selectFirst("img") ?: a.parent()?.selectFirst("img")
       val poster = img?.let { it.attr("data-src").ifBlank { it.attr("src") } }?.trim().orEmpty()
-      val title = a.attr("title").ifBlank {
-        img?.attr("alt").orEmpty()
-      }.ifBlank {
-        a.selectFirst("h2, h3, .title")?.text().orEmpty()
-      }.ifBlank {
-        a.text()
-      }.trim()
-      if (title.length < 2) continue
-      val titleLower = title.lowercase(Locale.US)
-      if (NON_TITLE_TITLES.any { titleLower.contains(it) }) continue
+      // Take the card title strictly from its own title element (never badges/labels like "البديل").
+      val titleElText = a.selectFirst("h2, h3, h4, .title, .entry-title, .post-title")?.text()?.trim().orEmpty()
+        .ifBlank { a.parent()?.selectFirst("h2, h3, h4, .title, .entry-title, .post-title")?.text()?.trim().orEmpty() }
+      val title = listOf(
+        titleElText,
+        a.attr("title").trim(),
+        img?.attr("alt")?.trim().orEmpty()
+      ).firstOrNull { cand ->
+        cand.length >= 2 && cand.lowercase(Locale.US) !in BADGE_ONLY_TITLES
+      }.orEmpty()
+      if (title.isBlank()) continue
 
       val year = Regex("""\b(19\d{2}|20\d{2})\b""").find("$title $rawHref")?.groupValues?.getOrNull(1).orEmpty()
       val isSeries = lower.contains("%d9%85%d8%b3%d9%84%d8%b3%d9%84") ||
@@ -224,7 +233,10 @@ object EgyBestClient {
 
   suspend fun scrapeTitlePage(pageUrl: String): ScrapedSeriesStructure = withContext(Dispatchers.IO) {
     val cleanUrl = pageUrl.trim()
-    if (!cleanUrl.startsWith("http", ignoreCase = true)) return@withContext ScrapedSeriesStructure()
+    if (!isRealTitleUrl(cleanUrl)) {
+      AppDiagnosticsLogger.log("EGYBEST", "[EGYBEST] rejected non-title url=$cleanUrl", isError = true)
+      return@withContext ScrapedSeriesStructure()
+    }
     val html = fetchHtml(cleanUrl)
     if (html.isBlank()) {
       AppDiagnosticsLogger.log("EGYBEST", "[EGYBEST] scrape failed (empty html) url=$cleanUrl", isError = true)

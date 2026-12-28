@@ -8833,6 +8833,10 @@ fun MainScreen(
                     "[PLAY_PATH] portal=${item.portal.id} title=${item.title} reusedLoadedList=true"
                   )
                   AppDiagnosticsLogger.log(
+                    "EPISODE_OPEN",
+                    "[EPISODE_OPEN] portal=${item.portal.id} season=${if (isMovie) 0 else season.coerceAtLeast(1)} episode=${if (isMovie) 0 else episode.coerceAtLeast(1)} url=$targetUrl"
+                  )
+                  AppDiagnosticsLogger.log(
                     "TITLE_SOURCE",
                     "[TITLE_SOURCE] source=tmdb title=${selectedWork.originalTitle.ifBlank { selectedWork.title }}"
                   )

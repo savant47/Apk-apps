@@ -99,6 +99,9 @@ fun WorkDetailSourceSheet(
           // Never accept portal home/search pages or synthetic fallback entries.
           val realMatch = items.firstOrNull { cand ->
             val u = cand.url.trim().lowercase()
+            if (portal == StreamingPortal.EGYBEST && !com.example.data.EgyBestClient.isRealTitleUrl(cand.url)) {
+              return@firstOrNull false
+            }
             !SearchAndSubtitlesService.isSyntheticFallbackResult(cand) &&
               u.startsWith("http") &&
               !u.contains("/search") &&
