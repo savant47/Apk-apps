@@ -1078,6 +1078,12 @@ fun MainScreen(
   var movieSearchPreferArabicPortals by remember { mutableStateOf(false) }
   var movieSearchRequestNonce by remember { mutableIntStateOf(0) }
   var activePhase2Work by remember { mutableStateOf<com.example.data.TmdbWorkSummary?>(null) }
+  var activeTmdbId by remember { mutableIntStateOf(0) }
+  var activeTmdbIsMovie by remember { mutableStateOf(true) }
+  var activeTmdbSeason by remember { mutableIntStateOf(1) }
+  var activeTmdbEpisode by remember { mutableIntStateOf(1) }
+  var activeTmdbProviderId by remember { mutableStateOf("") }
+  var activeTmdbProviderName by remember { mutableStateOf("") }
   var pendingSourcePickShowTitle by remember { mutableStateOf("") }
   var pendingSourcePickSeason by remember { mutableIntStateOf(0) }
   var pendingSourcePickEpisode by remember { mutableIntStateOf(0) }
@@ -2763,6 +2769,9 @@ fun MainScreen(
     }
 
     AppDiagnosticsLogger.log("STREAM", "التقاط رابط فيديو مباشر ($sourceTag): $resolvedUrl")
+    if (activeTmdbProviderId.isNotBlank()) {
+      com.example.data.TmdbEmbedProviders.recordSuccess(context, activeTmdbProviderId)
+    }
     SearchAndSubtitlesService.recordServerSuccess(
       embedUrl = activeEmbedRefererUrl.ifBlank { currentUrl },
       serverName = activeServerName
@@ -3073,10 +3082,62 @@ fun MainScreen(
     }
     val honestMessage = if (isHumanCheck) {
       "This source asks for a human check"
+    } else if (detail.contains("not_found", ignoreCase = true)) {
+      "Not found on source"
     } else {
       "Source is down"
     }
     webViewStatusBannerMessage = honestMessage
+
+    // If playing a TMDB embed provider, mark it failed for this episode and advance to the next enabled one.
+    if (activeTmdbProviderId.isNotBlank() && activeTmdbId > 0) {
+      com.example.data.TmdbEmbedProviders.markFailedForEpisode(
+        tmdbId = activeTmdbId,
+        isMovie = activeTmdbIsMovie,
+        season = activeTmdbSeason,
+        episode = activeTmdbEpisode,
+        providerId = activeTmdbProviderId
+      )
+      val nextTmdbProvider = com.example.data.TmdbEmbedProviders.getEnabledStates(
+        context = context,
+        tmdbId = activeTmdbId,
+        isMovie = activeTmdbIsMovie,
+        season = activeTmdbSeason,
+        episode = activeTmdbEpisode
+      ).firstOrNull { !it.failedForCurrentEpisode && it.provider.id != activeTmdbProviderId }
+      if (nextTmdbProvider != null) {
+        val nextUrl = nextTmdbProvider.provider.buildUrl(
+          tmdbId = activeTmdbId,
+          isMovie = activeTmdbIsMovie,
+          season = activeTmdbSeason,
+          episode = activeTmdbEpisode
+        )
+        if (nextUrl.isNotBlank()) {
+          AppDiagnosticsLogger.log(
+            "TMDB_FAILOVER",
+            "$honestMessage on '${activeTmdbProviderName.ifBlank { activeTmdbProviderId }}' ($detail) -> trying '${nextTmdbProvider.provider.displayName}' ($nextUrl)"
+          )
+          SafeToast.show(context, "$activeTmdbProviderName: $honestMessage — جاري تجربة ${nextTmdbProvider.provider.displayName}")
+          activeTmdbProviderId = nextTmdbProvider.provider.id
+          activeTmdbProviderName = nextTmdbProvider.provider.displayName
+          activeServerName = nextTmdbProvider.provider.displayName
+          AppDiagnosticsLogger.activeServerName = nextTmdbProvider.provider.displayName
+          navigateTo(
+            url = nextUrl,
+            portal = activePortal,
+            title = pageTitle.ifBlank { lastSearchQuery },
+            isGeneralBrowser = false,
+            autoScrapeAndLoadEmbed = false,
+            selectedSeasonNum = if (activeTmdbIsMovie) 0 else activeTmdbSeason,
+            selectedEpisodeNum = if (activeTmdbIsMovie) 0 else activeTmdbEpisode,
+            isMovieHint = activeTmdbIsMovie,
+            showPrePlayQualitySheet = false
+          )
+          return
+        }
+      }
+    }
+
     SearchAndSubtitlesService.recordServerFailure(
       embedUrl = activeEmbed,
       serverName = activeServerName,
@@ -7669,7 +7730,33 @@ fun MainScreen(
           PlayerGearSettingsSheet(
             activePortal = activePortal,
             activeServerName = activeServerName,
+            activeSourceLabel = activeTmdbProviderName.ifBlank { null },
             availableServers = webServerOpts,
+            tmdbId = activeTmdbId,
+            tmdbIsMovie = activeTmdbIsMovie,
+            tmdbSeason = activeTmdbSeason,
+            tmdbEpisode = activeTmdbEpisode,
+            activeTmdbProviderId = activeTmdbProviderId,
+            onSelectTmdbProvider = { provider, builtUrl ->
+              activeTmdbProviderId = provider.id
+              activeTmdbProviderName = provider.displayName
+              activeServerName = provider.displayName
+              AppDiagnosticsLogger.log(
+                "TMDB_PROVIDER_OPEN",
+                "provider=${provider.displayName} tmdbId=$activeTmdbId isMovie=$activeTmdbIsMovie S${activeTmdbSeason}E${activeTmdbEpisode} url=$builtUrl"
+              )
+              navigateTo(
+                url = builtUrl,
+                portal = activePortal,
+                title = pageTitle.ifBlank { lastSearchQuery },
+                isGeneralBrowser = false,
+                autoScrapeAndLoadEmbed = false,
+                selectedSeasonNum = if (activeTmdbIsMovie) 0 else activeTmdbSeason,
+                selectedEpisodeNum = if (activeTmdbIsMovie) 0 else activeTmdbEpisode,
+                isMovieHint = activeTmdbIsMovie,
+                showPrePlayQualitySheet = false
+              )
+            },
             onSwitchPortal = { portal -> switchPortalFromPlayer(portal) },
             selectedQualityId = currentVideoQuality,
             qualityBadgeLabel = webQualityBadge,
@@ -8197,6 +8284,32 @@ fun MainScreen(
             null
           },
           activePortal = activePortal,
+          activeSourceLabel = activeTmdbProviderName.ifBlank { null },
+          tmdbId = activeTmdbId,
+          tmdbIsMovie = activeTmdbIsMovie,
+          tmdbSeason = activeTmdbSeason,
+          tmdbEpisode = activeTmdbEpisode,
+          activeTmdbProviderId = activeTmdbProviderId,
+          onSelectTmdbProvider = { provider, builtUrl ->
+            activeTmdbProviderId = provider.id
+            activeTmdbProviderName = provider.displayName
+            activeServerName = provider.displayName
+            AppDiagnosticsLogger.log(
+              "TMDB_PROVIDER_OPEN",
+              "provider=${provider.displayName} tmdbId=$activeTmdbId isMovie=$activeTmdbIsMovie S${activeTmdbSeason}E${activeTmdbEpisode} url=$builtUrl"
+            )
+            navigateTo(
+              url = builtUrl,
+              portal = activePortal,
+              title = pageTitle.ifBlank { lastSearchQuery },
+              isGeneralBrowser = false,
+              autoScrapeAndLoadEmbed = false,
+              selectedSeasonNum = if (activeTmdbIsMovie) 0 else activeTmdbSeason,
+              selectedEpisodeNum = if (activeTmdbIsMovie) 0 else activeTmdbEpisode,
+              isMovieHint = activeTmdbIsMovie,
+              showPrePlayQualitySheet = false
+            )
+          },
           onSwitchPortal = { portal -> switchPortalFromPlayer(portal) },
           availableServers = seriesStructure.watchServers.map { srv ->
             PlayerGearServerOption(
@@ -8696,6 +8809,14 @@ fun MainScreen(
                     ""
                   }
                   val finalTitle = if (epSuffix.isNotBlank() && !title.contains("S${targetSeason.toString().padStart(2, '0')}", ignoreCase = true)) "$title$epSuffix" else title
+                  activeTmdbProviderId = ""
+                  activeTmdbProviderName = ""
+                  if (movieSearchTargetTmdbId > 0) {
+                    activeTmdbId = movieSearchTargetTmdbId
+                    activeTmdbIsMovie = targetIsMovie
+                    activeTmdbSeason = targetSeason.coerceAtLeast(1)
+                    activeTmdbEpisode = targetEpisode.coerceAtLeast(1)
+                  }
                   // Direct Link-Handover on Phone: when TV Cast is connected, send watchPageUrl immediately
                   // without opening WebView or starting ExoPlayer on the phone first!
                   if (!isTvHardware && connectedCastDevice != null && targetUrl.startsWith("http", ignoreCase = true)) {
@@ -8744,7 +8865,17 @@ fun MainScreen(
                 onPlayDirectEmbedUrl = { embedUrl, providerId, providerName, title, tmdbId, isMovie, season, episode ->
                   isMovieSearchScreenOpen = false
                   isWatchSidePanelOpen = false
+                  activeTmdbId = tmdbId
+                  activeTmdbIsMovie = isMovie
+                  activeTmdbSeason = season.coerceAtLeast(1)
+                  activeTmdbEpisode = episode.coerceAtLeast(1)
+                  activeTmdbProviderId = providerId
+                  activeTmdbProviderName = providerName
                   activeServerName = providerName
+                  AppDiagnosticsLogger.log(
+                    "TMDB_PROVIDER_OPEN",
+                    "provider=$providerName tmdbId=$tmdbId isMovie=$isMovie S${activeTmdbSeason}E${activeTmdbEpisode} url=$embedUrl"
+                  )
                   navigateTo(
                     url = embedUrl,
                     portal = activePortal,
@@ -8794,7 +8925,17 @@ fun MainScreen(
                 onPlayDirectEmbedUrl = { embedUrl, providerId, providerName, title, tmdbId, isMovie, season, episode ->
                   activePhase2Work = null
                   isWatchSidePanelOpen = false
+                  activeTmdbId = tmdbId
+                  activeTmdbIsMovie = isMovie
+                  activeTmdbSeason = season.coerceAtLeast(1)
+                  activeTmdbEpisode = episode.coerceAtLeast(1)
+                  activeTmdbProviderId = providerId
+                  activeTmdbProviderName = providerName
                   activeServerName = providerName
+                  AppDiagnosticsLogger.log(
+                    "TMDB_PROVIDER_OPEN",
+                    "provider=$providerName tmdbId=$tmdbId isMovie=$isMovie S${activeTmdbSeason}E${activeTmdbEpisode} url=$embedUrl"
+                  )
                   navigateTo(
                     url = embedUrl,
                     portal = activePortal,

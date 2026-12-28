@@ -99,8 +99,10 @@ fun Phase2HomeScreen(
   var moviesItems by remember { mutableStateOf<List<TmdbWorkSummary>?>(null) }
   var seriesItems by remember { mutableStateOf<List<TmdbWorkSummary>?>(null) }
   var feedRetryNonce by remember { mutableIntStateOf(0) }
+  var showSearchHistoryModal by remember { mutableStateOf(false) }
 
   val history by repository.historyFlow.collectAsState()
+  val searchHistory by repository.searchHistoryFlow.collectAsState()
   val upNextQueue by repository.upNextFlow.collectAsState()
   val traktConnected by repository.traktConnectedFlow.collectAsState()
   val tmdbMap by LocalLibraryStore.tmdbMapFlow.collectAsState()
@@ -190,9 +192,10 @@ fun Phase2HomeScreen(
         }
 
         AppIconButton(
-          icon = AppIcons.Settings,
-          contentDescription = "الإعدادات",
-          onClick = onOpenSettings
+          icon = AppIcons.History,
+          contentDescription = "سجل البحث",
+          onClick = { showSearchHistoryModal = true },
+          testTag = "phase2_home_search_history_btn"
         )
       }
       HorizontalDivider(color = AppColors.Border, thickness = 1.dp)
@@ -449,6 +452,64 @@ fun Phase2HomeScreen(
           }
         }
       }
+    }
+
+    if (showSearchHistoryModal) {
+      androidx.compose.material3.AlertDialog(
+        onDismissRequest = { showSearchHistoryModal = false },
+        containerColor = AppColors.Surface,
+        title = {
+          Text(
+            text = "سجل البحث",
+            color = AppColors.TextPrimary,
+            fontSize = 17.sp,
+            fontWeight = FontWeight.Bold
+          )
+        },
+        text = {
+          if (searchHistory.isEmpty()) {
+            Text(
+              text = "لا يوجد سجل بحث بعد.",
+              color = AppColors.TextSecondary,
+              fontSize = 13.sp
+            )
+          } else {
+            LazyColumn(
+              modifier = Modifier.fillMaxWidth(),
+              verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+              items(searchHistory.take(15), key = { "modal_sh_${it.query}_${it.ts}" }) { item ->
+                Surface(
+                  color = AppColors.Background,
+                  shape = AppRadius.ButtonShape,
+                  border = BorderStroke(1.dp, AppColors.Border),
+                  modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable {
+                      showSearchHistoryModal = false
+                      onOpenSearch(item.query)
+                    }
+                ) {
+                  Text(
+                    text = item.query,
+                    color = AppColors.TextPrimary,
+                    fontSize = 14.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                  )
+                }
+              }
+            }
+          }
+        },
+        confirmButton = {
+          AppOutlineButton(
+            text = "إغلاق",
+            onClick = { showSearchHistoryModal = false }
+          )
+        }
+      )
     }
   }
 }
@@ -726,10 +787,20 @@ private fun ContinueWatchingCompactCard(
 ) {
   val interactionSource = remember { MutableInteractionSource() }
   val isFocused by interactionSource.collectIsFocusedAsState()
+  val episodeText = if (entry.seasonNumber > 0 && entry.episodeNumber > 0) {
+    "الموسم ${entry.seasonNumber} • الحلقة ${entry.episodeNumber}".toWesternDigits()
+  } else {
+    "فيلم"
+  }
+  val shortTag = if (entry.seasonNumber > 0 && entry.episodeNumber > 0) {
+    "S${entry.seasonNumber.toString().padStart(2, '0')}E${entry.episodeNumber.toString().padStart(2, '0')}".toWesternDigits()
+  } else {
+    "فيلم"
+  }
 
   Column(
     modifier = Modifier
-      .width(164.dp)
+      .width(214.dp)
       .clip(AppRadius.CardShape)
       .background(if (isFocused) AppColors.SurfaceAlt else AppColors.Surface)
       .border(
@@ -743,23 +814,56 @@ private fun ContinueWatchingCompactCard(
         indication = null,
         onClick = onClick
       )
-      .padding(10.dp),
-    verticalArrangement = Arrangement.spacedBy(3.dp)
   ) {
-    Text(
-      text = entry.title.toWesternDigits(),
-      color = AppColors.TextPrimary,
-      fontSize = 13.sp,
-      fontWeight = FontWeight.Bold,
-      maxLines = 1,
-      overflow = TextOverflow.Ellipsis
-    )
-    if (entry.seasonNumber > 0 && entry.episodeNumber > 0) {
+    Box(
+      modifier = Modifier
+        .fillMaxWidth()
+        .aspectRatio(16f / 7f)
+        .background(AppColors.SurfaceAlt)
+        .padding(10.dp)
+    ) {
+      Surface(
+        color = AppColors.AccentSubtle,
+        shape = AppRadius.ChipShape,
+        border = BorderStroke(1.dp, AppColors.Accent.copy(alpha = 0.5f)),
+        modifier = Modifier.align(Alignment.TopStart)
+      ) {
+        Text(
+          text = shortTag,
+          color = AppColors.Accent,
+          fontSize = 11.sp,
+          fontWeight = FontWeight.Bold,
+          modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+        )
+      }
+      Icon(
+        imageVector = AppIcons.Play,
+        contentDescription = "متابعة",
+        tint = AppColors.Accent,
+        modifier = Modifier
+          .size(26.dp)
+          .align(Alignment.Center)
+      )
+    }
+    Column(
+      modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+      verticalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
       Text(
-        text = "S${entry.seasonNumber}E${entry.episodeNumber}".toWesternDigits(),
+        text = entry.title.toWesternDigits(),
+        color = AppColors.TextPrimary,
+        fontSize = 15.sp,
+        fontWeight = FontWeight.Bold,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis
+      )
+      Text(
+        text = episodeText,
         color = AppColors.Accent,
-        fontSize = 11.sp,
-        fontWeight = FontWeight.Medium
+        fontSize = 13.sp,
+        fontWeight = FontWeight.Bold,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis
       )
     }
   }
@@ -770,12 +874,18 @@ private fun UpNextCompactCard(
   item: UpNextItem,
   onClick: () -> Unit
 ) {
+  val context = LocalContext.current
   val interactionSource = remember { MutableInteractionSource() }
   val isFocused by interactionSource.collectIsFocusedAsState()
+  val shortTag = "S${item.seasonNumber.toString().padStart(2, '0')}E${item.episodeNumber.toString().padStart(2, '0')}".toWesternDigits()
+  val episodeLine = buildString {
+    append("الموسم ${item.seasonNumber} • الحلقة ${item.episodeNumber}")
+    if (item.episodeTitle.isNotBlank()) append(" • ${item.episodeTitle}")
+  }.toWesternDigits()
 
   Column(
     modifier = Modifier
-      .width(164.dp)
+      .width(214.dp)
       .clip(AppRadius.CardShape)
       .background(if (isFocused) AppColors.SurfaceAlt else AppColors.Surface)
       .border(
@@ -789,24 +899,66 @@ private fun UpNextCompactCard(
         indication = null,
         onClick = onClick
       )
-      .padding(10.dp),
-    verticalArrangement = Arrangement.spacedBy(3.dp)
   ) {
-    Text(
-      text = item.showTitle.toWesternDigits(),
-      color = AppColors.TextPrimary,
-      fontSize = 13.sp,
-      fontWeight = FontWeight.Bold,
-      maxLines = 1,
-      overflow = TextOverflow.Ellipsis
-    )
-    Text(
-      text = "S${item.seasonNumber}E${item.episodeNumber}${if (item.episodeTitle.isNotBlank()) " • ${item.episodeTitle}" else ""}".toWesternDigits(),
-      color = AppColors.Accent,
-      fontSize = 11.sp,
-      fontWeight = FontWeight.Medium,
-      maxLines = 1,
-      overflow = TextOverflow.Ellipsis
-    )
+    Box(
+      modifier = Modifier
+        .fillMaxWidth()
+        .aspectRatio(16f / 7f)
+        .background(AppColors.SurfaceAlt)
+    ) {
+      if (item.posterUrl.isNotBlank()) {
+        AsyncImage(
+          model = ImageRequest.Builder(context)
+            .data(item.posterUrl)
+            .crossfade(false)
+            .build(),
+          contentDescription = item.showTitle,
+          contentScale = ContentScale.Crop,
+          modifier = Modifier.fillMaxSize()
+        )
+      }
+      Box(
+        modifier = Modifier
+          .fillMaxSize()
+          .background(AppColors.Background.copy(alpha = 0.25f))
+      )
+      Surface(
+        color = AppColors.ChipSurface,
+        shape = AppRadius.ChipShape,
+        border = BorderStroke(1.dp, AppColors.Accent.copy(alpha = 0.55f)),
+        modifier = Modifier
+          .align(Alignment.TopStart)
+          .padding(8.dp)
+      ) {
+        Text(
+          text = shortTag,
+          color = AppColors.Accent,
+          fontSize = 11.sp,
+          fontWeight = FontWeight.Bold,
+          modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+        )
+      }
+    }
+    Column(
+      modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+      verticalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+      Text(
+        text = item.showTitle.toWesternDigits(),
+        color = AppColors.TextPrimary,
+        fontSize = 15.sp,
+        fontWeight = FontWeight.Bold,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis
+      )
+      Text(
+        text = episodeLine,
+        color = AppColors.Accent,
+        fontSize = 13.sp,
+        fontWeight = FontWeight.Medium,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis
+      )
+    }
   }
 }

@@ -1453,6 +1453,25 @@ class TvWebViewClient(
                 window.AndroidTvBridge.onQualitiesDetected(qKey);
               }
             }
+
+            // Detect provider "not found" error pages so dead TMDB embeds mark failed and auto-advance
+            if (!window.__asserNotFoundReported && document.body && document.querySelectorAll('video').length === 0) {
+              var txt = (document.body.innerText || '').toLowerCase();
+              if (txt.length > 0 && txt.length < 1800 && (
+                txt.indexOf('this movie could not be found') !== -1 ||
+                txt.indexOf('movie not found') !== -1 ||
+                txt.indexOf('show not found') !== -1 ||
+                txt.indexOf('episode not found') !== -1 ||
+                txt.indexOf('media not found') !== -1 ||
+                txt.indexOf('video not found') !== -1 ||
+                txt.indexOf('title could not be found') !== -1
+              )) {
+                window.__asserNotFoundReported = true;
+                if (window.AndroidTvBridge && typeof window.AndroidTvBridge.onServerIssueDetected === 'function') {
+                  window.AndroidTvBridge.onServerIssueDetected(location.href || '', false, 'not_found');
+                }
+              }
+            }
           } catch(e) {}
         }
         setTimeout(sniffVideoUrls, 600);
