@@ -2785,9 +2785,7 @@ private fun ProviderShowAllScreen(
         .pointerInput(listState) {
           androidx.compose.foundation.gestures.detectVerticalDragGestures { _, dragAmount ->
             dragScope.launch {
-              androidx.compose.foundation.gestures.run {
-                listState.dispatchRawDelta(-dragAmount)
-              }
+              listState.dispatchRawDelta(-dragAmount)
             }
           }
         },
