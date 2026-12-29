@@ -115,7 +115,7 @@ object DirectEpisodeResolver {
     url: String = "",
     resolved: Boolean = matched > 0
   ) {
-    val sampleStr = sample.take(3).joinToString(" | ") { it.replace('\'', ' ').take(48) }
+    val sampleStr = sample.take(3).joinToString(" | ") { it.replace('\'', ' ').take(90) }
     AppDiagnosticsLogger.log(
       "EPISODE_DIRECT",
       "[EPISODE_DIRECT] portal=${portal.id} query='$query' via=$via http=$http raw=$raw matched=$matched rejected=$rejected sample='$sampleStr' url=$url resolved=$resolved reason=$reason",
@@ -280,7 +280,7 @@ object DirectEpisodeResolver {
 
     val matched = rawCandidates.filter { cand ->
       StreamingPortal.isRealTitleUrl(cand.url, StreamingPortal.TOP_CINEMA) &&
-        StrictTitleMatcher.normalize(cand.title) == normQuery
+        StrictTitleMatcher.match(query = q, candidateTitle = cand.title).accepted
     }
     val rejected = rawCandidates.size - matched.size
     val sample = rawCandidates.take(3).map { it.title }
@@ -376,7 +376,7 @@ object DirectEpisodeResolver {
         if (lastSample.isEmpty()) lastSample = hits.take(3).map { it.title }
         for (h in hits) {
           if (!seriesPathRegex.containsMatchIn(h.url)) continue
-          if (StrictTitleMatcher.normalize(h.title) != normEn) continue
+          if (StrictTitleMatcher.match(query = cleanTitle, candidateTitle = h.title).accepted.not()) continue
           if (seenUrls.add(h.url)) allMatched.add(h)
         }
       }
@@ -419,7 +419,8 @@ object DirectEpisodeResolver {
   }
 
   /**
-   * Resolves a series/episode on EgyBest using punctuation-free query (no premiere-year rejection).
+   * Resolves a series/episode on EgyBest using `a.postBlockCol` + single-token fallback (longest Latin token >= 4 first).
+   * Always validates candidates against the FULL original title via `StrictTitleMatcher`.
    */
   private suspend fun resolveEgyBestDirect(
     meta: TmdbShowMeta,
@@ -432,73 +433,103 @@ object DirectEpisodeResolver {
       return DirectEpisodePortalResult(StreamingPortal.EGYBEST, null, "", false, "blank_title")
     }
     val base = EgyBestClient.EGYBEST_BASE_URL.trimEnd('/')
-    val encoded = runCatching { URLEncoder.encode(q, "UTF-8") }.getOrElse { q }
-    val htmlPair = fetchHtml("$base/?s=$encoded", referer = "$base/")
-    if (htmlPair == null) {
-      logDiag(StreamingPortal.EGYBEST, q, "direct", "http_error", 0, 0, 0, emptyList(), "http_error", resolved = false)
-      return DirectEpisodePortalResult(StreamingPortal.EGYBEST, null, "", false, "http_error")
-    }
-    if (htmlPair.first.isBlank()) {
-      logDiag(StreamingPortal.EGYBEST, q, "direct", "parse_empty", 0, 0, 0, emptyList(), "parse_empty", resolved = false)
-      return DirectEpisodePortalResult(StreamingPortal.EGYBEST, null, "", false, "parse_empty")
+    val stopWords = setOf("the", "of", "in", "on", "at", "to", "and", "for", "a", "an")
+    val fallbackTokens = q.split(" ")
+      .map { it.trim() }
+      .filter { it.length >= 4 && it.lowercase(Locale.US) !in stopWords && it.all { ch -> ch in 'a'..'z' || ch in 'A'..'Z' } }
+      .distinctBy { it.lowercase(Locale.US) }
+      .sortedByDescending { it.length }
+      .take(3)
+
+    val attempts = buildList {
+      add(q to "direct")
+      for (tok in fallbackTokens) {
+        if (!tok.equals(q, ignoreCase = true)) {
+          add(tok to "direct(token=$tok)")
+        }
+      }
     }
 
-    val doc = Jsoup.parse(htmlPair.first, htmlPair.second)
-    val normQuery = StrictTitleMatcher.normalize(q)
     data class EgyCandidate(val url: String, val title: String, val parsedS: Int?, val parsedE: Int?)
-    val rawList = mutableListOf<EgyCandidate>()
+    val blockedCategoryTitles = setOf("أحدث الحلقات", "احدث الحلقات", "أحدث الأفلام", "احدث الافلام")
 
-    for (a in doc.select("a[href]")) {
-      val absUrl = a.absUrl("href").trim().ifBlank { a.attr("href").trim() }
-      if (!EgyBestClient.isRealTitleUrl(absUrl)) continue
-      val decoded = runCatching { URLDecoder.decode(absUrl, "UTF-8") }.getOrDefault(absUrl)
-      if (decoded.contains("فيلم-", ignoreCase = true)) continue
-      val rawTitle = a.attr("title").trim()
-        .ifBlank { a.selectFirst("h3, h2, .title")?.text()?.trim().orEmpty() }
-        .ifBlank { a.text().trim() }
-      if (rawTitle.isBlank()) continue
-      val (pS, pE) = EgyBestClient.parseSeasonEpisodeFromUrl(absUrl)
-      rawList.add(EgyCandidate(absUrl, rawTitle, pS, pE))
-    }
+    var totalRaw = 0
+    var lastVia = "direct"
+    var lastHttp = "ok"
+    var lastSample = emptyList<String>()
 
-    val sample = rawList.take(3).map { it.title }
-    val matched = rawList.filter { StrictTitleMatcher.normalize(it.title) == normQuery }
-    val rejected = rawList.size - matched.size
-
-    if (matched.isEmpty()) {
-      val reason = if (rawList.isEmpty()) "parse_empty" else "matcher_rejected"
-      logDiag(StreamingPortal.EGYBEST, q, "direct", "ok", rawList.size, 0, rejected, sample, reason, resolved = false)
-      return DirectEpisodePortalResult(StreamingPortal.EGYBEST, null, "", false, reason)
-    }
-
-    val directEpMatch = matched.firstOrNull { (it.parsedS == null || it.parsedS == season) && it.parsedE == episode }
-    val chosen = directEpMatch
-      ?: matched.firstOrNull { it.parsedS == season && it.parsedE == null }
-      ?: matched.firstOrNull { it.parsedE == null }
-      ?: matched.first()
-
-    var finalUrl = chosen.url
-    if (directEpMatch == null && chosen.parsedE == null) {
-      val scraped = runCatching { EgyBestClient.scrapeTitlePage(chosen.url) }.getOrNull()
-      val epMatch = scraped?.episodes?.firstOrNull {
-        (it.seasonNumber == season || it.seasonNumber <= 0) && it.episodeNumber == episode && it.url.isNotBlank()
+    for ((attemptQuery, viaLabel) in attempts) {
+      lastVia = viaLabel
+      val encoded = runCatching { URLEncoder.encode(attemptQuery, "UTF-8") }.getOrElse { attemptQuery }
+      val htmlPair = fetchHtml("$base/?s=$encoded", referer = "$base/")
+      if (htmlPair == null) {
+        lastHttp = "http_error"
+        continue
       }
-      if (epMatch != null) {
-        finalUrl = epMatch.url
+      lastHttp = "ok"
+      if (htmlPair.first.isBlank()) continue
+
+      val doc = Jsoup.parse(htmlPair.first, htmlPair.second)
+      val rawList = mutableListOf<EgyCandidate>()
+      for (a in doc.select("a.postBlockCol")) {
+        val absUrl = a.absUrl("href").trim().ifBlank { a.attr("href").trim() }.substringBefore("#")
+        val lower = absUrl.lowercase(Locale.US)
+        if (lower.endsWith("/movies/") || lower.endsWith("/movies") || lower.endsWith("/series/") || lower.endsWith("/series")) continue
+        if (!EgyBestClient.isRealTitleUrl(absUrl)) continue
+        val decoded = runCatching { URLDecoder.decode(absUrl, "UTF-8") }.getOrDefault(absUrl)
+        if (decoded.contains("فيلم-", ignoreCase = true)) continue
+        val rawTitle = a.attr("title").trim().ifBlank { a.text().trim() }
+        if (rawTitle.isBlank() || rawTitle in blockedCategoryTitles) continue
+        val (pS, pE) = EgyBestClient.parseSeasonEpisodeFromUrl(absUrl)
+        rawList.add(EgyCandidate(absUrl, rawTitle, pS, pE))
+      }
+
+      totalRaw += rawList.size
+      if (rawList.isNotEmpty() && lastSample.isEmpty()) {
+        lastSample = rawList.take(3).map { it.title }
+      }
+      // ALWAYS validate against the FULL original title q
+      val matched = rawList.filter { StrictTitleMatcher.match(query = q, candidateTitle = it.title).accepted }
+      if (matched.isNotEmpty()) {
+        val rejected = rawList.size - matched.size
+        val directEpMatch = matched.firstOrNull { (it.parsedS == null || it.parsedS == season) && it.parsedE == episode }
+        val chosen = directEpMatch
+          ?: matched.firstOrNull { it.parsedS == season && it.parsedE == null }
+          ?: matched.firstOrNull { it.parsedE == null }
+          ?: matched.first()
+
+        var finalUrl = chosen.url
+        if (directEpMatch == null && chosen.parsedE == null) {
+          val scraped = runCatching { EgyBestClient.scrapeTitlePage(chosen.url) }.getOrNull()
+          val epMatch = scraped?.episodes?.firstOrNull {
+            (it.seasonNumber == season || it.seasonNumber <= 0) && it.episodeNumber == episode && it.url.isNotBlank()
+          }
+          if (epMatch != null) {
+            finalUrl = epMatch.url
+          }
+        }
+
+        val item = SearchResultItem(
+          id = "egy_direct_${meta.tmdbId}_${season}_${episode}",
+          title = chosen.title.ifBlank { meta.exactTitle },
+          url = finalUrl,
+          portal = StreamingPortal.EGYBEST,
+          type = "مسلسل (EgyBest)",
+          year = meta.year,
+          quality = "1080p"
+        )
+        logDiag(StreamingPortal.EGYBEST, q, viaLabel, lastHttp, rawList.size, matched.size, rejected, rawList.take(3).map { it.title }, "ok", url = finalUrl, resolved = true)
+        return DirectEpisodePortalResult(StreamingPortal.EGYBEST, item, finalUrl, true, "ok")
       }
     }
 
-    val item = SearchResultItem(
-      id = "egy_direct_${meta.tmdbId}_${season}_${episode}",
-      title = chosen.title.ifBlank { meta.exactTitle },
-      url = finalUrl,
-      portal = StreamingPortal.EGYBEST,
-      type = "مسلسل (EgyBest)",
-      year = meta.year,
-      quality = "1080p"
-    )
-    logDiag(StreamingPortal.EGYBEST, q, "direct", "ok", rawList.size, matched.size, rejected, sample, "ok", url = finalUrl, resolved = true)
-    return DirectEpisodePortalResult(StreamingPortal.EGYBEST, item, finalUrl, true, "ok")
+    val reason = when {
+      lastHttp == "http_error" && totalRaw == 0 -> "http_error"
+      totalRaw == 0 -> "not_on_site"
+      else -> "matcher_rejected"
+    }
+    logDiag(StreamingPortal.EGYBEST, q, lastVia, lastHttp, totalRaw, 0, totalRaw, lastSample, reason, resolved = false)
+    return DirectEpisodePortalResult(StreamingPortal.EGYBEST, null, "", false, reason)
   }
 
   private fun fetchJson(url: String): JSONObject? {

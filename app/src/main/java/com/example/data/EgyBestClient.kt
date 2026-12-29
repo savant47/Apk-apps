@@ -194,27 +194,19 @@ object EgyBestClient {
     val seenUrls = HashSet<String>()
     val out = ArrayList<SearchResultItem>()
 
-    for (a in doc.select("a[href]")) {
-      // Never take header, nav, footer or sidebar links as titles
-      if (a.closest("header, nav, footer, aside") != null) continue
+    val blockedCategoryTitles = setOf("أحدث الحلقات", "احدث الحلقات", "أحدث الأفلام", "احدث الافلام")
+    for (a in doc.select("a.postBlockCol")) {
       val rawHref = a.attr("abs:href").ifBlank { a.attr("href") }.trim()
         .substringBefore("#")
-      if (!isRealTitleUrl(rawHref) || !seenUrls.add(rawHref)) continue
       val lower = rawHref.lowercase(Locale.US)
+      if (lower.endsWith("/movies/") || lower.endsWith("/movies") || lower.endsWith("/series/") || lower.endsWith("/series")) continue
+      if (!isRealTitleUrl(rawHref) || !seenUrls.add(rawHref)) continue
+
+      val title = a.attr("title").trim().ifBlank { a.text().trim() }
+      if (title.length < 2 || title.lowercase(Locale.US) in BADGE_ONLY_TITLES || title in blockedCategoryTitles) continue
 
       val img = a.selectFirst("img") ?: a.parent()?.selectFirst("img")
       val poster = img?.let { it.attr("data-src").ifBlank { it.attr("src") } }?.trim().orEmpty()
-      // Take the card title strictly from its own title element (never badges/labels like "البديل").
-      val titleElText = a.selectFirst("h2, h3, h4, .title, .entry-title, .post-title")?.text()?.trim().orEmpty()
-        .ifBlank { a.parent()?.selectFirst("h2, h3, h4, .title, .entry-title, .post-title")?.text()?.trim().orEmpty() }
-      val title = listOf(
-        titleElText,
-        a.attr("title").trim(),
-        img?.attr("alt")?.trim().orEmpty()
-      ).firstOrNull { cand ->
-        cand.length >= 2 && cand.lowercase(Locale.US) !in BADGE_ONLY_TITLES
-      }.orEmpty()
-      if (title.isBlank()) continue
 
       val year = Regex("""\b(19\d{2}|20\d{2})\b""").find("$title $rawHref")?.groupValues?.getOrNull(1).orEmpty()
       val isSeries = lower.contains("%d9%85%d8%b3%d9%84%d8%b3%d9%84") ||

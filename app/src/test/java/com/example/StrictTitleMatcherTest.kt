@@ -138,4 +138,48 @@ class StrictTitleMatcherTest {
       !StrictTitleMatcher.match("12 12 12", "122").accepted
     )
   }
+
+  @Test
+  fun bilingualArabicPrefixAndFeminineOrdinalsMatchCleanly() {
+    assertTrue(
+      StrictTitleMatcher.match(
+        query = "Signal",
+        candidateTitle = "مسلسل اشارة Signal الموسم الثاني الحلقة 8 مترجمة"
+      ).accepted
+    )
+    assertTrue(
+      StrictTitleMatcher.match(
+        query = "Signal",
+        candidateTitle = "مسلسل Signal الموسم الثاني الحلقة 6 السادسة مترجمة"
+      ).accepted
+    )
+    assertTrue(
+      StrictTitleMatcher.match(
+        query = "Signal",
+        candidateTitle = "مسلسل Signal الموسم الثاني الحلقة 7 السابعة مترجمة"
+      ).accepted
+    )
+    assertTrue(
+      StrictTitleMatcher.match(
+        query = "Only Murders in the Building",
+        candidateTitle = "مسلسل Only Murders in the Building الموسم الخامس الحلقة 9 مترجمة"
+      ).accepted
+    )
+    assertTrue(
+      StrictTitleMatcher.match(
+        query = "Dexter: Resurrection",
+        candidateTitle = "مسلسل Dexter: Resurrection الموسم الثاني الحلقة 7 السابعة مترجمة"
+      ).accepted
+    )
+  }
+
+  @Test
+  fun negativeCasesStayStrictlyRejected() {
+    assertTrue(!StrictTitleMatcher.match("Avengers: Doomsday", "Avengers: Infinity War").accepted)
+    assertTrue(!StrictTitleMatcher.match("Avengers: Doomsday", "Loki").accepted)
+    assertTrue(!StrictTitleMatcher.match("12 12 12", "مسلسل هنا ننتمي Here We Belong الحلقة 12 مترجمة").accepted)
+    assertTrue(!StrictTitleMatcher.match("Signal", "Signal at 11.30").accepted)
+    assertTrue(!StrictTitleMatcher.match("Signal", "Signal One").accepted)
+    assertTrue(!StrictTitleMatcher.match("Dexter: Resurrection", "مسلسل Dexter الموسم الثامن الحلقة 12 مترجمة").accepted)
+  }
 }

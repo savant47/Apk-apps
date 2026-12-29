@@ -25,19 +25,33 @@ object StrictTitleMatcher {
   private val DIACRITICS_REGEX = Regex("[\u064B-\u065F\u0670]")
   private val YEAR_REGEX = Regex("\\b(19\\d{2}|20\\d{2})\\b")
 
+  private val PURE_ARABIC_LETTERS_REGEX = Regex("^[\\u0621-\\u064A]+$")
+
   private val SEASON_EPISODE_REGEX by lazy {
     val ordinals = listOf(
-      "الاول", "اول", "الثاني", "ثاني", "الثالث", "ثالث", "الرابع", "رابع",
-      "الخامس", "خامس", "السادس", "سادس", "السابع", "سابع", "الثامن", "ثامن",
-      "التاسع", "تاسع", "العاشر", "عاشر",
-      "الحادي\\s*عشر", "حادي\\s*عشر", "الثاني\\s*عشر", "ثاني\\s*عشر",
-      "الثالث\\s*عشر", "ثالث\\s*عشر", "الرابع\\s*عشر", "رابع\\s*عشر",
-      "الخامس\\s*عشر", "خامس\\s*عشر", "السادس\\s*عشر", "سادس\\s*عشر",
-      "السابع\\s*عشر", "سابع\\s*عشر", "الثامن\\s*عشر", "ثامن\\s*عشر",
-      "التاسع\\s*عشر", "تاسع\\s*عشر", "العشرون", "عشرون", "العشرين"
+      "الاولي", "الاول", "اولي", "اول",
+      "الثانيه", "الثاني", "ثانيه", "ثاني",
+      "الثالثه", "الثالث", "ثالثه", "ثالث",
+      "الرابعه", "الرابع", "رابعه", "رابع",
+      "الخامسه", "الخامس", "خامسه", "خامس",
+      "السادسه", "السادس", "سادسه", "سادس",
+      "السابعه", "السابع", "سابعه", "سابع",
+      "الثامنه", "الثامن", "ثامنه", "ثامن",
+      "التاسعه", "التاسع", "تاسعه", "تاسع",
+      "العاشره", "العاشر", "عاشره", "عاشر",
+      "الحاديه\\s*عشره", "الحادي\\s*عشر", "حاديه\\s*عشره", "حادي\\s*عشر",
+      "الثانيه\\s*عشره", "الثاني\\s*عشر", "ثانيه\\s*عشره", "ثاني\\s*عشر",
+      "الثالثه\\s*عشره", "الثالث\\s*عشر", "ثالثه\\s*عشره", "ثالث\\s*عشر",
+      "الرابعه\\s*عشره", "الرابع\\s*عشر", "رابعه\\s*عشره", "رابع\\s*عشر",
+      "الخامسه\\s*عشره", "الخامس\\s*عشر", "خامسه\\s*عشره", "خامس\\s*عشر",
+      "السادسه\\s*عشره", "السادس\\s*عشر", "سادسه\\s*عشره", "سادس\\s*عشر",
+      "السابعه\\s*عشره", "السابع\\s*عشر", "سابعه\\s*عشره", "سابع\\s*عشر",
+      "الثامنه\\s*عشره", "الثامن\\s*عشر", "ثامنه\\s*عشره", "ثامن\\s*عشر",
+      "التاسعه\\s*عشره", "التاسع\\s*عشر", "تاسعه\\s*عشره", "تاسع\\s*عشر",
+      "العشرون", "عشرون", "العشرين"
     ).joinToString("|")
     Regex(
-      "(?:(?:الموسم|موسم)\\s*(?:$ordinals|\\d{1,2})|(?:الحلقه|حلقه|الحلقة|حلقة)\\s*\\d{1,3}|والاخيره|الاخيره|\\b(?:s\\d{1,2}\\s*e\\d{1,3}|s\\d{1,2}|e\\d{1,3}|season\\s*\\d{1,2}|episode\\s*\\d{1,3}|ep\\s*\\d{1,3})\\b)",
+      "(?:(?:الموسم|موسم)\\s*(?:$ordinals|\\d{1,2})|(?:الحلقه|حلقه|الحلقة|حلقة)\\s*\\d{1,3}(?:\\s+(?:$ordinals))?|والاخيره|الاخيره|\\b(?:s\\d{1,2}\\s*e\\d{1,3}|s\\d{1,2}|e\\d{1,3}|season\\s*\\d{1,2}|episode\\s*\\d{1,3}|ep\\s*\\d{1,3})\\b)",
       RegexOption.IGNORE_CASE
     )
   }
@@ -136,24 +150,32 @@ object StrictTitleMatcher {
       )
     }
 
-    // Rule b) starts with normalised query at a word boundary, and year within +/- 1 when both years known
-    if (normCand.startsWith("$normQuery ")) {
-      val qYear = extractYear(queryYear) ?: extractYear(query)
-      val cYear = extractYear(candidateYear) ?: extractYear(candidateTitle)
-      return if (qYear == null || cYear == null || abs(cYear - qYear) <= 1) {
-        MatchResult(
-          accepted = true,
-          rule = "prefix_word_boundary",
-          normalizedQuery = normQuery,
-          normalizedCandidate = normCand
-        )
-      } else {
-        MatchResult(
-          accepted = false,
-          rule = "year_mismatch",
-          normalizedQuery = normQuery,
-          normalizedCandidate = normCand
-        )
+    // Rule b) bilingual contiguous-run acceptance:
+    // Candidate contains ALL query tokens as a contiguous run, and EVERY remaining token
+    // consists purely of Arabic letters (no digits, no Arabic-Indic numerals, no Latin letters).
+    val qTokens = normQuery.split(" ").filter { it.isNotBlank() }
+    val cTokens = normCand.split(" ").filter { it.isNotBlank() }
+    if (qTokens.isNotEmpty() && cTokens.size > qTokens.size) {
+      var foundAt = -1
+      for (i in 0..(cTokens.size - qTokens.size)) {
+        if (cTokens.subList(i, i + qTokens.size) == qTokens) {
+          foundAt = i
+          break
+        }
+      }
+      if (foundAt >= 0) {
+        val allOthersPureArabic = cTokens.indices.all { idx ->
+          (idx >= foundAt && idx < foundAt + qTokens.size) ||
+            PURE_ARABIC_LETTERS_REGEX.matches(cTokens[idx])
+        }
+        if (allOthersPureArabic) {
+          return MatchResult(
+            accepted = true,
+            rule = "bilingual_contiguous",
+            normalizedQuery = normQuery,
+            normalizedCandidate = normCand
+          )
+        }
       }
     }
 
