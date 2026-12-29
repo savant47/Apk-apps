@@ -93,6 +93,7 @@ fun UnifiedSettingsDialog(
   hasAuthAccount: Boolean = false,
   onOpenAccount: () -> Unit = {},
   onOpenCast: () -> Unit = {},
+  onOpenSurahAlKahf: () -> Unit = {},
   onDismiss: () -> Unit
 ) {
   val context = LocalContext.current
@@ -495,6 +496,192 @@ fun UnifiedSettingsDialog(
                     onOpenAdBlock()
                   },
                   testTag = "settings_row_adblock"
+                )
+              }
+            }
+
+            // =================================================================
+            // ACCORDION: مؤقّت النوم
+            // =================================================================
+            val sleepOption by com.example.data.SleepTimerManager.optionFlow.collectAsState()
+            var sleepExpanded by remember { mutableStateOf(false) }
+            SettingsAccordionCard(
+              title = "مؤقّت النوم",
+              subtitle = "الحالي: ${sleepOption.labelAr}",
+              icon = AppIcons.History,
+              expanded = sleepExpanded,
+              onToggle = { sleepExpanded = !sleepExpanded }
+            ) {
+              com.example.data.SleepTimerOption.values().forEach { opt ->
+                AppListRow(
+                  icon = if (sleepOption == opt) AppIcons.Check else AppIcons.ChevronLeft,
+                  title = opt.labelAr,
+                  isActive = sleepOption == opt,
+                  onClick = { com.example.data.SleepTimerManager.setOption(opt) },
+                  showDivider = opt != com.example.data.SleepTimerOption.END_OF_EPISODE
+                )
+              }
+            }
+
+            // =================================================================
+            // ACCORDION: الساعة والطقس والمدينة
+            // =================================================================
+            val showClock by repository.showClockFlow.collectAsState()
+            val clockUse24 by repository.clockUse24HourFlow.collectAsState()
+            val showWeather by repository.showWeatherFlow.collectAsState()
+            val weatherUseF by repository.weatherUseFahrenheitFlow.collectAsState()
+            val selectedCityId by repository.selectedCityIdFlow.collectAsState()
+            val weatherScope = rememberCoroutineScope()
+            var clockWeatherExpanded by remember { mutableStateOf(false) }
+            var weatherStatusText by remember { mutableStateOf("") }
+            val currentCity = remember(selectedCityId) { com.example.data.WeatherClient.findCity(selectedCityId) }
+
+            SettingsAccordionCard(
+              title = "الساعة والطقس والمدينة",
+              subtitle = "المدينة: ${currentCity.nameAr}",
+              icon = AppIcons.Globe,
+              expanded = clockWeatherExpanded,
+              onToggle = { clockWeatherExpanded = !clockWeatherExpanded }
+            ) {
+              AppListRow(
+                icon = AppIcons.History,
+                title = "إظهار الساعة في الشريط العلوي",
+                checked = showClock,
+                onCheckedChange = { repository.setShowClock(it) }
+              )
+              AppListRow(
+                icon = AppIcons.Settings,
+                title = "نظام 24 ساعة (مغلق = 12 ساعة ص/م)",
+                checked = clockUse24,
+                onCheckedChange = { repository.setClockUse24Hour(it) }
+              )
+              AppListRow(
+                icon = AppIcons.Globe,
+                title = "إظهار الطقس ودرجة الحرارة",
+                checked = showWeather,
+                onCheckedChange = { repository.setShowWeather(it) }
+              )
+              AppListRow(
+                icon = AppIcons.Sliders,
+                title = "وحدة الحرارة فهرنهايت °F (مغلق = °C)",
+                checked = weatherUseF,
+                onCheckedChange = { repository.setWeatherUseFahrenheit(it) }
+              )
+              AppOutlineButton(
+                text = "تحديث الطقس الآن (${currentCity.nameAr})",
+                onClick = {
+                  weatherScope.launch {
+                    val snap = com.example.data.WeatherClient.fetchIfNeeded(context, currentCity.id, forceRefresh = true)
+                    weatherStatusText = if (snap != null) {
+                      "تم التحديث: ${snap.formatTemp(weatherUseF)}"
+                    } else {
+                      "تعذر التحديث حالياً"
+                    }
+                  }
+                },
+                modifier = Modifier.fillMaxWidth()
+              )
+              if (weatherStatusText.isNotBlank()) {
+                Text(
+                  text = weatherStatusText,
+                  color = AppColors.Accent,
+                  fontSize = 12.sp
+                )
+              }
+              Text(
+                text = "اختر المدينة:",
+                color = AppColors.TextSecondary,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Bold
+              )
+              com.example.data.WeatherClient.EGYPTIAN_CITIES.forEach { city ->
+                AppListRow(
+                  icon = if (city.id == currentCity.id) AppIcons.Check else AppIcons.ChevronLeft,
+                  title = city.nameAr,
+                  isActive = city.id == currentCity.id,
+                  onClick = { repository.setSelectedCityId(city.id) }
+                )
+              }
+            }
+
+            // =================================================================
+            // ACCORDION: مواقيت الصلاة والورد اليومي (اختياري بالكامل)
+            // =================================================================
+            val prayerMaster by repository.prayerTimesEnabledFlow.collectAsState()
+            val prayerAutoPause by repository.prayerAutoPauseEnabledFlow.collectAsState()
+            val prayerPauseMin by repository.prayerPauseMinutesFlow.collectAsState()
+            val prayerSound by repository.prayerSoundEnabledFlow.collectAsState()
+            val prayerCountdown by repository.prayerShowCountdownFlow.collectAsState()
+            val prayerKahfShortcut by repository.prayerShowKahfShortcutFlow.collectAsState()
+            var prayerExpanded by remember { mutableStateOf(false) }
+
+            SettingsAccordionCard(
+              title = "مواقيت الصلاة والورد اليومي (اختياري)",
+              subtitle = if (prayerMaster) "مفعّل • ${currentCity.nameAr}" else "مغلق بالكامل",
+              badgeText = if (prayerMaster) "مفعّل" else "مغلق",
+              icon = AppIcons.Star,
+              expanded = prayerExpanded,
+              onToggle = { prayerExpanded = !prayerExpanded }
+            ) {
+              AppListRow(
+                icon = AppIcons.Check,
+                title = "تفعيل مواقيت الصلاة والأذان (اختياري)",
+                subtitle = "عند إغلاقه تتعطّل تماماً التنبيهات والإيقاف والعدّاد واختصار الورد",
+                checked = prayerMaster,
+                onCheckedChange = { repository.setPrayerTimesEnabled(it) }
+              )
+              if (prayerMaster) {
+                AppListRow(
+                  icon = AppIcons.Pause,
+                  title = "الإيقاف المؤقت التلقائي وقت الصلاة",
+                  checked = prayerAutoPause,
+                  onCheckedChange = { repository.setPrayerAutoPauseEnabled(it) }
+                )
+                Row(
+                  modifier = Modifier.fillMaxWidth(),
+                  horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                  listOf(1, 2, 5).forEach { mins ->
+                    if (prayerPauseMin == mins) {
+                      AppPrimaryButton(
+                        text = "$mins د".toWesternDigits(),
+                        onClick = { repository.setPrayerPauseMinutes(mins) },
+                        modifier = Modifier.weight(1f)
+                      )
+                    } else {
+                      AppOutlineButton(
+                        text = "$mins د".toWesternDigits(),
+                        onClick = { repository.setPrayerPauseMinutes(mins) },
+                        modifier = Modifier.weight(1f)
+                      )
+                    }
+                  }
+                }
+                AppListRow(
+                  icon = AppIcons.VolumeUp,
+                  title = "تفعيل صوت الأذان / التنبيه",
+                  checked = prayerSound,
+                  onCheckedChange = { repository.setPrayerSoundEnabled(it) }
+                )
+                AppListRow(
+                  icon = AppIcons.History,
+                  title = "إظهار عدّاد الصلاة القادمة بجانب الساعة",
+                  checked = prayerCountdown,
+                  onCheckedChange = { repository.setPrayerShowCountdown(it) }
+                )
+                AppListRow(
+                  icon = AppIcons.Bookmark,
+                  title = "إظهار اختصار سورة الكهف / الورد في الرئيسية",
+                  checked = prayerKahfShortcut,
+                  onCheckedChange = { repository.setPrayerShowKahfShortcut(it) }
+                )
+                AppPrimaryButton(
+                  text = "فتح سورة الكهف (وضع المشي)",
+                  onClick = {
+                    onDismiss()
+                    onOpenSurahAlKahf()
+                  },
+                  modifier = Modifier.fillMaxWidth()
                 )
               }
             }

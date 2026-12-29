@@ -129,6 +129,98 @@ class TvPreferencesRepository(context: Context) {
   private val _showMatchesTabFlow = MutableStateFlow(true)
   val showMatchesTabFlow: StateFlow<Boolean> = _showMatchesTabFlow.asStateFlow()
 
+  // Clock & Weather Preferences
+  private val _showClockFlow = MutableStateFlow(true)
+  val showClockFlow: StateFlow<Boolean> = _showClockFlow.asStateFlow()
+
+  private val _clockUse24HourFlow = MutableStateFlow(false)
+  val clockUse24HourFlow: StateFlow<Boolean> = _clockUse24HourFlow.asStateFlow()
+
+  private val _showWeatherFlow = MutableStateFlow(true)
+  val showWeatherFlow: StateFlow<Boolean> = _showWeatherFlow.asStateFlow()
+
+  private val _weatherUseFahrenheitFlow = MutableStateFlow(false)
+  val weatherUseFahrenheitFlow: StateFlow<Boolean> = _weatherUseFahrenheitFlow.asStateFlow()
+
+  private val _selectedCityIdFlow = MutableStateFlow("cairo")
+  val selectedCityIdFlow: StateFlow<String> = _selectedCityIdFlow.asStateFlow()
+
+  // Optional Prayer Times & Surah Al-Kahf Preferences (Master toggle OFF by default)
+  private val _prayerTimesEnabledFlow = MutableStateFlow(false)
+  val prayerTimesEnabledFlow: StateFlow<Boolean> = _prayerTimesEnabledFlow.asStateFlow()
+
+  private val _prayerAutoPauseEnabledFlow = MutableStateFlow(true)
+  val prayerAutoPauseEnabledFlow: StateFlow<Boolean> = _prayerAutoPauseEnabledFlow.asStateFlow()
+
+  private val _prayerPauseMinutesFlow = MutableStateFlow(2)
+  val prayerPauseMinutesFlow: StateFlow<Int> = _prayerPauseMinutesFlow.asStateFlow()
+
+  private val _prayerSoundEnabledFlow = MutableStateFlow(true)
+  val prayerSoundEnabledFlow: StateFlow<Boolean> = _prayerSoundEnabledFlow.asStateFlow()
+
+  private val _prayerShowCountdownFlow = MutableStateFlow(true)
+  val prayerShowCountdownFlow: StateFlow<Boolean> = _prayerShowCountdownFlow.asStateFlow()
+
+  private val _prayerShowKahfShortcutFlow = MutableStateFlow(true)
+  val prayerShowKahfShortcutFlow: StateFlow<Boolean> = _prayerShowKahfShortcutFlow.asStateFlow()
+
+  fun setShowClock(enabled: Boolean) {
+    _showClockFlow.value = enabled
+    prefs.edit().putBoolean(KEY_SHOW_CLOCK, enabled).apply()
+  }
+
+  fun setClockUse24Hour(use24: Boolean) {
+    _clockUse24HourFlow.value = use24
+    prefs.edit().putBoolean(KEY_CLOCK_24H, use24).apply()
+  }
+
+  fun setShowWeather(enabled: Boolean) {
+    _showWeatherFlow.value = enabled
+    prefs.edit().putBoolean(KEY_SHOW_WEATHER, enabled).apply()
+  }
+
+  fun setWeatherUseFahrenheit(useF: Boolean) {
+    _weatherUseFahrenheitFlow.value = useF
+    prefs.edit().putBoolean(KEY_WEATHER_FAHRENHEIT, useF).apply()
+  }
+
+  fun setSelectedCityId(cityId: String) {
+    val clean = WeatherClient.findCity(cityId).id
+    _selectedCityIdFlow.value = clean
+    prefs.edit().putString(KEY_SELECTED_CITY_ID, clean).apply()
+  }
+
+  fun setPrayerTimesEnabled(enabled: Boolean) {
+    _prayerTimesEnabledFlow.value = enabled
+    prefs.edit().putBoolean(KEY_PRAYER_MASTER_ENABLED, enabled).apply()
+  }
+
+  fun setPrayerAutoPauseEnabled(enabled: Boolean) {
+    _prayerAutoPauseEnabledFlow.value = enabled
+    prefs.edit().putBoolean(KEY_PRAYER_AUTO_PAUSE, enabled).apply()
+  }
+
+  fun setPrayerPauseMinutes(minutes: Int) {
+    val clamped = if (minutes in listOf(1, 2, 5)) minutes else 2
+    _prayerPauseMinutesFlow.value = clamped
+    prefs.edit().putInt(KEY_PRAYER_PAUSE_MINUTES, clamped).apply()
+  }
+
+  fun setPrayerSoundEnabled(enabled: Boolean) {
+    _prayerSoundEnabledFlow.value = enabled
+    prefs.edit().putBoolean(KEY_PRAYER_SOUND_ENABLED, enabled).apply()
+  }
+
+  fun setPrayerShowCountdown(enabled: Boolean) {
+    _prayerShowCountdownFlow.value = enabled
+    prefs.edit().putBoolean(KEY_PRAYER_SHOW_COUNTDOWN, enabled).apply()
+  }
+
+  fun setPrayerShowKahfShortcut(enabled: Boolean) {
+    _prayerShowKahfShortcutFlow.value = enabled
+    prefs.edit().putBoolean(KEY_PRAYER_SHOW_KAHF_SHORTCUT, enabled).apply()
+  }
+
   private val _watchedEpisodesFlow = MutableStateFlow<Set<String>>(emptySet())
   val watchedEpisodesFlow: StateFlow<Set<String>> = _watchedEpisodesFlow.asStateFlow()
 
@@ -224,6 +316,17 @@ class TvPreferencesRepository(context: Context) {
     loadSportsSources()
     _preferredSportsQualityFlow.value = prefs.getInt(KEY_SPORTS_PREFERRED_QUALITY, 480).coerceIn(144, 2160)
     _preferredSportsCommentatorLangFlow.value = (prefs.getString(KEY_SPORTS_PREFERRED_LANG, "ar") ?: "ar").ifBlank { "ar" }
+    _showClockFlow.value = prefs.getBoolean(KEY_SHOW_CLOCK, true)
+    _clockUse24HourFlow.value = prefs.getBoolean(KEY_CLOCK_24H, false)
+    _showWeatherFlow.value = prefs.getBoolean(KEY_SHOW_WEATHER, true)
+    _weatherUseFahrenheitFlow.value = prefs.getBoolean(KEY_WEATHER_FAHRENHEIT, false)
+    _selectedCityIdFlow.value = WeatherClient.findCity(prefs.getString(KEY_SELECTED_CITY_ID, "cairo")).id
+    _prayerTimesEnabledFlow.value = prefs.getBoolean(KEY_PRAYER_MASTER_ENABLED, false)
+    _prayerAutoPauseEnabledFlow.value = prefs.getBoolean(KEY_PRAYER_AUTO_PAUSE, true)
+    _prayerPauseMinutesFlow.value = prefs.getInt(KEY_PRAYER_PAUSE_MINUTES, 2).let { if (it in listOf(1, 2, 5)) it else 2 }
+    _prayerSoundEnabledFlow.value = prefs.getBoolean(KEY_PRAYER_SOUND_ENABLED, true)
+    _prayerShowCountdownFlow.value = prefs.getBoolean(KEY_PRAYER_SHOW_COUNTDOWN, true)
+    _prayerShowKahfShortcutFlow.value = prefs.getBoolean(KEY_PRAYER_SHOW_KAHF_SHORTCUT, true)
     AppDiagnosticsLogger.log(
       "Prefs",
       "Loaded prefs: quality=${_preferredQualityFlow.value}, resize=${_videoResizeModeFlow.value}, audioBoost=${_audioBoostPercentFlow.value}%, subSize=${_subtitleStyleFlow.value.fontSizeSp.toInt()}sp, sportsSources=${_sportsSourcesFlow.value.size}"
@@ -2340,7 +2443,8 @@ class TvPreferencesRepository(context: Context) {
         val urlLowerForPurge = sanitizedUrl.lowercase()
         val rawTitleForPurge = obj.optString("title", "").trim().lowercase()
         if (!isTraktCrossDeviceUrl && (
-            urlLowerForPurge.contains("/contact") ||
+            DeadUrlSanitizer.isDeadPortalUrl(sanitizedUrl) ||
+              urlLowerForPurge.contains("/contact") ||
               urlLowerForPurge.contains("/privacy") ||
               urlLowerForPurge.contains("/dmca") ||
               urlLowerForPurge.contains("/terms") ||
@@ -2776,6 +2880,17 @@ class TvPreferencesRepository(context: Context) {
     private const val SPORTS_SOURCES_SCHEMA_VERSION = 3
     private const val KEY_SPORTS_PREFERRED_QUALITY = "sports_preferred_quality_v1"
     private const val KEY_SPORTS_PREFERRED_LANG = "sports_preferred_lang_v1"
+    private const val KEY_SHOW_CLOCK = "show_clock_v1"
+    private const val KEY_CLOCK_24H = "clock_use_24h_v1"
+    private const val KEY_SHOW_WEATHER = "show_weather_v1"
+    private const val KEY_WEATHER_FAHRENHEIT = "weather_use_fahrenheit_v1"
+    private const val KEY_SELECTED_CITY_ID = "selected_city_id_v1"
+    private const val KEY_PRAYER_MASTER_ENABLED = "prayer_master_enabled_v1"
+    private const val KEY_PRAYER_AUTO_PAUSE = "prayer_auto_pause_v1"
+    private const val KEY_PRAYER_PAUSE_MINUTES = "prayer_pause_minutes_v1"
+    private const val KEY_PRAYER_SOUND_ENABLED = "prayer_sound_enabled_v1"
+    private const val KEY_PRAYER_SHOW_COUNTDOWN = "prayer_show_countdown_v1"
+    private const val KEY_PRAYER_SHOW_KAHF_SHORTCUT = "prayer_show_kahf_shortcut_v1"
     const val QUALITY_LOWEST = "lowest"
     const val QUALITY_AUTO = "auto"
     const val RESIZE_MODE_FILL = "fill"

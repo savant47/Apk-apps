@@ -1082,6 +1082,9 @@ fun MainScreen(
   var movieSearchRequestNonce by remember { mutableIntStateOf(0) }
   var activePhase2Work by remember { mutableStateOf<com.example.data.TmdbWorkSummary?>(null) }
   var activeDirectEpisodeTarget by remember { mutableStateOf<com.example.data.DirectEpisodeTarget?>(null) }
+  var showSurahAlKahfScreen by remember { mutableStateOf(false) }
+  var activePrayerPauseName by remember { mutableStateOf<String?>(null) }
+  val triggeredPrayerKeys = remember { mutableStateOf<Set<String>>(emptySet()) }
   var activePortalRequestId by remember { mutableLongStateOf(0L) }
   var portalStatesMap by remember { mutableStateOf<Map<StreamingPortal, com.example.model.PortalResolution>>(emptyMap()) }
   var portalSwitchLoadingMessage by remember { mutableStateOf<String?>(null) }
@@ -4450,20 +4453,27 @@ fun MainScreen(
     val targetSeason = if (isSeriesEntry) entry.seasonNumber.coerceAtLeast(1) else 0
     val targetEpisode = if (isSeriesEntry) entry.episodeNumber.coerceAtLeast(1) else 0
 
-    // Cross-device Trakt /sync/playback entry (no local watchUrl yet)
-    if (targetWatchUrl.startsWith("trakt://", ignoreCase = true)) {
+    // Cross-device Trakt /sync/playback entry OR dead legacy watchseries.bar URL
+    val isDeadLegacyUrl = com.example.data.DeadUrlSanitizer.isDeadPortalUrl(targetWatchUrl)
+    if (isDeadLegacyUrl) {
+      AppDiagnosticsLogger.log(
+        "DEAD_URL_PURGED",
+        "[DEAD_URL_PURGED] title='$cleanShowTitle' url=$targetWatchUrl -> re-resolving on TopCinema/EgyBest/Akwam"
+      )
+    }
+    if (targetWatchUrl.startsWith("trakt://", ignoreCase = true) || isDeadLegacyUrl) {
       isMovieSearchScreenOpen = false
       isWatchSidePanelOpen = false
       val estimatedResumeMs = entry.positionMs.coerceAtLeast(0L)
       if (isSeriesEntry) {
         openEpisode(
-          tmdbId = 0,
+          tmdbId = entry.tmdbId,
           season = targetSeason,
           episode = targetEpisode,
           title = cleanShowTitle.ifBlank { realEntryTitle },
-          year = "",
+          year = entry.year,
           resumeSeekMs = estimatedResumeMs,
-          preferredPortal = entry.portal
+          preferredPortal = StreamingPortal.TOP_CINEMA
         )
       } else {
         resolveAndLaunchShowEpisode(
@@ -4471,7 +4481,7 @@ fun MainScreen(
           seasonNumber = null,
           episodeNumber = null,
           isMovie = true,
-          preferredPortal = entry.portal,
+          preferredPortal = StreamingPortal.TOP_CINEMA,
           resumeSeekMs = estimatedResumeMs
         )
       }
@@ -10537,6 +10547,55 @@ fun MainScreen(
     }
   }
 
+  // Optional Sleep Timer & Prayer Time Pause watcher (prayer watcher is completely inert when master toggle is OFF)
+  LaunchedEffect(isHomeActive, playNativeVideoUrl) {
+    while (!isHomeActive && playNativeVideoUrl != null) {
+      kotlinx.coroutines.delay(15_000L)
+      if (com.example.data.SleepTimerManager.isExpired()) {
+        com.example.data.SleepTimerManager.clear()
+        playNativeVideoUrl = null
+        hardDestroyWebView("Sleep timer expired")
+        SafeToast.show(context, "انتهى مؤقت النوم — تم إيقاف التشغيل")
+        break
+      }
+      if (repository.prayerTimesEnabledFlow.value && repository.prayerAutoPauseEnabledFlow.value) {
+        val city = com.example.data.WeatherClient.findCity(repository.selectedCityIdFlow.value)
+        val cal = java.util.Calendar.getInstance()
+        val nowMin = cal.get(java.util.Calendar.HOUR_OF_DAY) * 60 + cal.get(java.util.Calendar.MINUTE)
+        val dayKey = "${cal.get(java.util.Calendar.YEAR)}-${cal.get(java.util.Calendar.DAY_OF_YEAR)}"
+        val match = com.example.data.PrayerTimesCalculator.calculateForCity(city, cal)
+          .firstOrNull { it.totalMinutes == nowMin }
+        if (match != null) {
+          val triggerId = "${dayKey}_${match.id}"
+          if (!triggeredPrayerKeys.value.contains(triggerId)) {
+            triggeredPrayerKeys.value = triggeredPrayerKeys.value + triggerId
+            isExternalPauseRequested = true
+            activePrayerPauseName = match.nameAr
+          }
+        }
+      }
+    }
+  }
+
+  if (showSurahAlKahfScreen) {
+    SurahAlKahfScreen(onBack = { showSurahAlKahfScreen = false })
+  }
+
+  if (activePrayerPauseName != null) {
+    PrayerPauseOverlay(
+      prayerNameAr = activePrayerPauseName!!,
+      pauseDurationMinutes = repository.prayerPauseMinutesFlow.value,
+      onResume = {
+        activePrayerPauseName = null
+        isExternalPauseRequested = false
+      },
+      onSkip = {
+        activePrayerPauseName = null
+        isExternalPauseRequested = false
+      }
+    )
+  }
+
   if (showSettingsDialog) {
     UnifiedSettingsDialog(
       repository = repository,
@@ -10564,6 +10623,10 @@ fun MainScreen(
       hasAuthAccount = currentAccount != null,
       onOpenAccount = { showAccountDialog = true },
       onOpenCast = { castManager.openSheet() },
+      onOpenSurahAlKahf = {
+        showSettingsDialog = false
+        showSurahAlKahfScreen = true
+      },
       onDismiss = { showSettingsDialog = false }
     )
   }

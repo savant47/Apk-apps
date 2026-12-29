@@ -1,0 +1,65 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="48dp"
+    android:height="48dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Background rounded square -->
+    <path android:pathData="M24,4h60c11.046,0 20,8.954 20,20v60c0,11.046 -8.954,20 -20,20H24c-11.046,0 -20,-8.954 -20,-20V24c0,-11.046 8.954,-20 20,-20z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="linear"
+                android:startX="4"
+                android:startY="4"
+                android:endX="104"
+                android:endY="104">
+                <item android:offset="0" android:color="#FF08101E" />
+                <item android:offset="1" android:color="#FF0F1D33" />
+            </gradient>
+        </aapt:attr>
+    </path>
+    <!-- Rounded TV screen frame -->
+    <path
+        android:pathData="M28,23h52c6.627,0 12,5.373 12,12v32c0,6.627 -5.373,12 -12,12H28c-6.627,0 -12,-5.373 -12,-12V35c0,-6.627 5.373,-12 12,-12z"
+        android:fillColor="#00000000"
+        android:strokeWidth="4.8">
+        <aapt:attr name="android:strokeColor">
+            <gradient
+                android:type="linear"
+                android:startX="16"
+                android:startY="23"
+                android:endX="92"
+                android:endY="79">
+                <item android:offset="0" android:color="#FF22D3EE" />
+                <item android:offset="0.5" android:color="#FF38BDF8" />
+                <item android:offset="1" android:color="#FF0EA5E9" />
+            </gradient>
+        </aapt:attr>
+    </path>
+    <!-- Stand -->
+    <path
+        android:pathData="M40,86h28"
+        android:strokeColor="#FF0EA5E9"
+        android:strokeWidth="4"
+        android:strokeLineCap="round" />
+    <!-- Geometric 'A' -->
+    <path
+        android:pathData="M54,31 L71,70 L62.5,70 L54,48.5 L45.5,70 L37,70 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="linear"
+                android:startX="37"
+                android:startY="31"
+                android:endX="71"
+                android:endY="70">
+                <item android:offset="0" android:color="#FF22D3EE" />
+                <item android:offset="1" android:color="#FF0EA5E9" />
+            </gradient>
+        </aapt:attr>
+    </path>
+    <!-- Crisp white Play triangle -->
+    <path
+        android:pathData="M50,53 L60.5,59.5 L50,66 Z"
+        android:fillColor="#FFFFFFFF" />
+</vector>

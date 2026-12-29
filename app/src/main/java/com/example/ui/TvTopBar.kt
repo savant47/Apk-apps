@@ -101,7 +101,19 @@ fun TvTopBar(
   val keyboardController = LocalSoftwareKeyboardController.current
   val focusManager = LocalFocusManager.current
   val configuration = LocalConfiguration.current
+  val localContext = androidx.compose.ui.platform.LocalContext.current
   val isMobileLayout = currentDisplayMode == AppDisplayMode.MOBILE || configuration.screenWidthDp < 600
+
+  fun openCurrentUrlExternally() {
+    if (currentUrl.startsWith("http", ignoreCase = true)) {
+      runCatching {
+        val intent = android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(currentUrl)).apply {
+          addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        localContext.startActivity(intent)
+      }
+    }
+  }
 
   val quickSuggestions = listOf(
     "google.com",

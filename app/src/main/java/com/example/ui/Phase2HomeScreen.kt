@@ -248,61 +248,178 @@ fun Phase2HomeScreen(
         .background(AppColors.Background)
         .testTag("phase2_home_screen")
     ) {
-      // Top search & utility bar (keeps existing search + classic HomeDashboardScreen reachable)
-      Row(
-        modifier = Modifier
-          .fillMaxWidth()
-          .background(AppColors.Surface)
-          .padding(horizontal = 12.dp, vertical = 8.dp)
-          .focusGroup(),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalAlignment = Alignment.CenterVertically
-      ) {
-        val searchBtnInteraction = remember { MutableInteractionSource() }
-        val isSearchFocused by searchBtnInteraction.collectIsFocusedAsState()
-        Surface(
-          color = if (isSearchFocused) AppColors.AccentSubtle else AppColors.Background,
-          shape = AppRadius.ButtonShape,
-          border = BorderStroke(
-            width = if (isSearchFocused) 2.dp else 1.dp,
-            color = if (isSearchFocused) AppColors.AccentFocus else AppColors.Border
-          ),
-          modifier = Modifier
-            .weight(1f)
-            .focusable(interactionSource = searchBtnInteraction)
-            .clickable(
-              interactionSource = searchBtnInteraction,
-              indication = null,
-              onClick = { onOpenSearch("") }
-            )
-            .testTag("phase2_home_search_btn")
-        ) {
+      // Responsive Top Bar:
+      // - TV / wide (>= 600dp): 1 balanced row (Left: Logo+Asser TV | Center: Clock+Weather+optional Prayer | Right: Utility actions)
+      // - Mobile (< 600dp): 2 clean stacked rows (Top: Logo+Asser TV left + Clock/Weather right | Bottom: touch-friendly action buttons >= 44dp)
+      val screenWidthDp = androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp
+      val isWideTvTopBar = screenWidthDp >= 600
+      val prayerMasterOn by repository.prayerTimesEnabledFlow.collectAsState()
+      val showKahfShortcut by repository.prayerShowKahfShortcutFlow.collectAsState()
+
+      CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+        if (isWideTvTopBar) {
           Row(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier
+              .fillMaxWidth()
+              .background(AppColors.Surface)
+              .padding(horizontal = 24.dp, vertical = 10.dp)
+              .focusGroup(),
             verticalAlignment = Alignment.CenterVertically
           ) {
-            Icon(
-              imageVector = AppIcons.Search,
-              contentDescription = "بحث",
-              tint = AppColors.Accent,
-              modifier = Modifier.size(18.dp)
+            // Left: New Asser TV logo + wordmark
+            Row(
+              modifier = Modifier.weight(1f),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+              androidx.compose.foundation.Image(
+                painter = androidx.compose.ui.res.painterResource(com.example.R.drawable.ic_asser_tv_logo),
+                contentDescription = "Asser TV",
+                modifier = Modifier.size(34.dp)
+              )
+              Text(
+                text = "Asser TV",
+                color = AppColors.TextPrimary,
+                fontSize = 18.sp,
+                fontWeight = FontWeight.ExtraBold,
+                maxLines = 1
+              )
+            }
+            // Center: Clock + Weather + optional next prayer
+            ClockWeatherWidget(
+              repository = repository,
+              compact = false,
+              modifier = Modifier.padding(horizontal = 12.dp)
             )
-            Text(
-              text = "ابحث عن فيلم أو مسلسل...",
-              color = AppColors.TextSecondary,
-              fontSize = 13.sp,
-              maxLines = 1,
-              overflow = TextOverflow.Ellipsis
-            )
+            // Right: Action buttons
+            Row(
+              modifier = Modifier.weight(1f),
+              horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.End),
+              verticalAlignment = Alignment.CenterVertically
+            ) {
+              AppIconButton(
+                icon = AppIcons.Search,
+                contentDescription = "بحث",
+                onClick = { onOpenSearch("") },
+                testTag = "phase2_home_search_btn"
+              )
+              AppIconButton(
+                icon = AppIcons.History,
+                contentDescription = "سجل البحث",
+                onClick = { showSearchHistoryModal = true },
+                testTag = "phase2_home_search_history_btn"
+              )
+              AppIconButton(
+                icon = AppIcons.Settings,
+                contentDescription = "الإعدادات",
+                onClick = onOpenSettings
+              )
+            }
+          }
+        } else {
+          Column(
+            modifier = Modifier
+              .fillMaxWidth()
+              .background(AppColors.Surface)
+              .padding(horizontal = 12.dp, vertical = 8.dp)
+              .focusGroup(),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+          ) {
+            // Top row: Logo + Asser TV on left, Clock + Weather on right
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.SpaceBetween,
+              verticalAlignment = Alignment.CenterVertically
+            ) {
+              Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+              ) {
+                androidx.compose.foundation.Image(
+                  painter = androidx.compose.ui.res.painterResource(com.example.R.drawable.ic_asser_tv_logo),
+                  contentDescription = "Asser TV",
+                  modifier = Modifier.size(30.dp)
+                )
+                Text(
+                  text = "Asser TV",
+                  color = AppColors.TextPrimary,
+                  fontSize = 16.sp,
+                  fontWeight = FontWeight.ExtraBold,
+                  maxLines = 1
+                )
+              }
+              ClockWeatherWidget(repository = repository, compact = true)
+            }
+            // Bottom row: touch-friendly search + history + settings
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
+              verticalAlignment = Alignment.CenterVertically
+            ) {
+              val searchBtnInteraction = remember { MutableInteractionSource() }
+              val isSearchFocused by searchBtnInteraction.collectIsFocusedAsState()
+              Surface(
+                color = if (isSearchFocused) AppColors.AccentSubtle else AppColors.Background,
+                shape = AppRadius.ButtonShape,
+                border = BorderStroke(
+                  width = if (isSearchFocused) 2.dp else 1.dp,
+                  color = if (isSearchFocused) AppColors.AccentFocus else AppColors.Border
+                ),
+                modifier = Modifier
+                  .weight(1f)
+                  .focusable(interactionSource = searchBtnInteraction)
+                  .clickable(
+                    interactionSource = searchBtnInteraction,
+                    indication = null,
+                    onClick = { onOpenSearch("") }
+                  )
+                  .testTag("phase2_home_search_btn")
+              ) {
+                Row(
+                  modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                  horizontalArrangement = Arrangement.spacedBy(8.dp),
+                  verticalAlignment = Alignment.CenterVertically
+                ) {
+                  Icon(
+                    imageVector = AppIcons.Search,
+                    contentDescription = "بحث",
+                    tint = AppColors.Accent,
+                    modifier = Modifier.size(18.dp)
+                  )
+                  Text(
+                    text = "ابحث عن فيلم أو مسلسل...",
+                    color = AppColors.TextSecondary,
+                    fontSize = 13.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                  )
+                }
+              }
+              AppIconButton(
+                icon = AppIcons.History,
+                contentDescription = "سجل البحث",
+                onClick = { showSearchHistoryModal = true },
+                testTag = "phase2_home_search_history_btn"
+              )
+              AppIconButton(
+                icon = AppIcons.Settings,
+                contentDescription = "الإعدادات",
+                onClick = onOpenSettings
+              )
+            }
           }
         }
-
-        AppIconButton(
-          icon = AppIcons.History,
-          contentDescription = "سجل البحث",
-          onClick = { showSearchHistoryModal = true },
-          testTag = "phase2_home_search_history_btn"
+      }
+      if (prayerMasterOn && showKahfShortcut) {
+        Text(
+          text = "📖 سورة الكهف / الورد اليومي (مُفعّل من الإعدادات)",
+          color = AppColors.Accent,
+          fontSize = 11.sp,
+          fontWeight = FontWeight.SemiBold,
+          modifier = Modifier
+            .fillMaxWidth()
+            .background(AppColors.SurfaceAlt)
+            .padding(horizontal = 14.dp, vertical = 4.dp)
         )
       }
       HorizontalDivider(color = AppColors.Border, thickness = 1.dp)
