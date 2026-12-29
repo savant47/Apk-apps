@@ -8865,6 +8865,54 @@ fun MainScreen(
                   )
                 },
                 onBack = { activePhase2Work = null },
+                onConfirmPrePlay = { item, isMovie, season, episode, tmdbId, srvName, srvIdx, srvEmbed, qId ->
+                  val targetUrl = item.url.trim()
+                  if (!StreamingPortal.isRealTitleUrl(targetUrl, item.portal)) {
+                    AppDiagnosticsLogger.log(
+                      "NAV_GUARD",
+                      "[NAV_REJECTED] portal=${item.portal.id} reason=non_title_or_cross_portal url=$targetUrl",
+                      isError = true
+                    )
+                    SafeToast.show(context, "لم يتم العثور على رابط مباشر للعمل في ${item.portal.displayNameArabic}")
+                    return@WorkDetailScreen
+                  }
+                  // Clear previous title's episodes, servers, and player state BEFORE binding the new title.
+                  seriesStructure = ScrapedSeriesStructure()
+                  activeServerName = srvName
+                  AppDiagnosticsLogger.activeServerName = srvName
+                  activeEmbedRefererUrl = ""
+                  detectedVideoUrl = null
+                  playNativeVideoUrl = null
+                  detectedVideoHeaders = emptyMap()
+                  detectedVideoQualities = emptyList()
+                  AppDiagnosticsLogger.extractedStreamUrl = ""
+                  val boundTitle = selectedWork.originalTitle.ifBlank { item.title }
+                  AppDiagnosticsLogger.log(
+                    "TITLE_BIND",
+                    "[TITLE_BIND] title=$boundTitle tmdbId=$tmdbId url=$targetUrl"
+                  )
+                  isWatchSidePanelOpen = false
+                  activeTmdbId = tmdbId
+                  activeTmdbIsMovie = isMovie
+                  activeTmdbSeason = season.coerceAtLeast(1)
+                  activeTmdbEpisode = episode.coerceAtLeast(1)
+                  navigateTo(
+                    url = targetUrl,
+                    portal = item.portal,
+                    title = boundTitle,
+                    isGeneralBrowser = false,
+                    autoScrapeAndLoadEmbed = true,
+                    selectedSeasonNum = season,
+                    selectedEpisodeNum = episode,
+                    allowAutoPortalRecovery = false,
+                    isMovieHint = isMovie,
+                    preferredServerName = srvName,
+                    preferredServerIndex = srvIdx,
+                    preferredServerEmbedUrl = srvEmbed,
+                    preferredQualityId = qId,
+                    showPrePlayQualitySheet = false
+                  )
+                },
                 onLaunchPortalResult = { item, isMovie, season, episode, tmdbId ->
                   val targetUrl = item.url.trim()
                   val lowerUrl = targetUrl.lowercase()

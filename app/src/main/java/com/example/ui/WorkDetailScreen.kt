@@ -98,6 +98,17 @@ fun WorkDetailScreen(
   onPlayMovie: (query: String, year: String, tmdbId: Int) -> Unit,
   onPlayEpisode: (query: String, seasonNumber: Int, episodeNumber: Int, year: String, tmdbId: Int) -> Unit,
   onLaunchPortalResult: ((item: SearchResultItem, isMovie: Boolean, season: Int, episode: Int, tmdbId: Int) -> Unit)? = null,
+  onConfirmPrePlay: ((
+    item: SearchResultItem,
+    isMovie: Boolean,
+    season: Int,
+    episode: Int,
+    tmdbId: Int,
+    serverName: String,
+    serverIndex: Int,
+    serverEmbedUrl: String,
+    qualityId: String
+  ) -> Unit)? = null,
   onBack: () -> Unit,
   modifier: Modifier = Modifier
 ) {
@@ -225,23 +236,25 @@ fun WorkDetailScreen(
   if (pendingSourceTarget != null) {
     val (sheetSeason, sheetEpisode) = pendingSourceTarget
     val sheetIsMovie = activeDetail.isMovie || sheetEpisode <= 0
-    WorkDetailSourceSheet(
+    PrePlayConfirmSheet(
       title = activeDetail.title,
       searchQuery = playQuery,
       year = activeDetail.year,
       tmdbId = activeDetail.tmdbId,
       isMovie = sheetIsMovie,
-      seasonNumber = sheetSeason,
-      episodeNumber = sheetEpisode,
+      initialSeasonNumber = sheetSeason,
+      initialEpisodeNumber = sheetEpisode,
       searchService = searchService,
-      onSelectPortalResult = { item ->
+      onConfirmPlay = { item, isMov, s, e, tId, srvName, srvIdx, srvEmbed, qId ->
         sourceSheetTarget = null
-        if (onLaunchPortalResult != null) {
-          onLaunchPortalResult(item, sheetIsMovie, sheetSeason, sheetEpisode, activeDetail.tmdbId)
-        } else if (sheetIsMovie) {
+        if (onConfirmPrePlay != null) {
+          onConfirmPrePlay(item, isMov, s, e, tId, srvName, srvIdx, srvEmbed, qId)
+        } else if (onLaunchPortalResult != null) {
+          onLaunchPortalResult(item, isMov, s, e, tId)
+        } else if (isMov) {
           onPlayMovie(playQuery, activeDetail.year, activeDetail.tmdbId)
         } else {
-          onPlayEpisode(playQuery, sheetSeason, sheetEpisode, activeDetail.year, activeDetail.tmdbId)
+          onPlayEpisode(playQuery, s, e, activeDetail.year, activeDetail.tmdbId)
         }
       },
       onDismiss = { sourceSheetTarget = null }
