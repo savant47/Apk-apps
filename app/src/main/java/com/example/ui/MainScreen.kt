@@ -790,6 +790,8 @@ fun MainScreen(
     }
   }
 
+  var activeTmdbId by remember { mutableIntStateOf(0) }
+
   fun sendPlayerScrobbleToTrakt(
     showTitle: String,
     seasonNumber: Int,
@@ -1083,7 +1085,6 @@ fun MainScreen(
   var activePortalRequestId by remember { mutableLongStateOf(0L) }
   var portalStatesMap by remember { mutableStateOf<Map<StreamingPortal, com.example.model.PortalResolution>>(emptyMap()) }
   var portalSwitchLoadingMessage by remember { mutableStateOf<String?>(null) }
-  var activeTmdbId by remember { mutableIntStateOf(0) }
   var activeTmdbIsMovie by remember { mutableStateOf(true) }
   var activeTmdbSeason by remember { mutableIntStateOf(1) }
   var activeTmdbEpisode by remember { mutableIntStateOf(1) }
