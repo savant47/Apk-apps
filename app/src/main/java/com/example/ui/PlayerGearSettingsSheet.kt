@@ -5,6 +5,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.focusable
+import androidx.compose.foundation.gestures.ScrollableDefaults
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -324,8 +325,10 @@ fun PlayerGearSettingsSheet(
           Column(
             modifier = Modifier
               .weight(1f)
-              .verticalScroll(gearScrollState)
-              .mouseDragScrollVertical(gearScrollState),
+              .verticalScroll(
+                state = gearScrollState,
+                flingBehavior = ScrollableDefaults.flingBehavior()
+              ),
             verticalArrangement = Arrangement.spacedBy(8.dp)
           ) {
             when (activeCategory) {

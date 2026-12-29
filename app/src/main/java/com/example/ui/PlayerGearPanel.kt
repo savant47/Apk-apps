@@ -1,11 +1,6 @@
 package com.example.ui
 
-import androidx.compose.foundation.gestures.ScrollableDefaults
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.input.pointer.pointerInput
 import com.example.model.StreamingPortal
 import com.example.model.SubtitleItem
 import com.example.model.SubtitleStyleConfig
@@ -16,8 +11,8 @@ import com.example.model.VideoQualityOption
  *
  * - Keeps the panel outside `NativeTvExoPlayer`'s hot recomposition scope so high-frequency
  *   playback ticks (`currentPositionMs`, `bufferedPosition`) never cause stutter while scrolling.
- * - Consumes pointer events at the panel boundary so swipes and mouse-wheel scrolling are never
- *   stolen by background player seek/volume/brightness gestures.
+ * - Does NOT intercept or consume touch move/drag/wheel events so native fling and mouse-wheel
+ *   scrolling run smoothly in a single gesture.
  * - Preserves full D-pad focus navigation on Android 7.1.2 TV boxes.
  */
 @Composable
@@ -68,64 +63,51 @@ fun PlayerGearPanel(
   initialCategory: PlayerGearCategory? = null,
   onDismiss: () -> Unit
 ) {
-  ScrollableDefaults.flingBehavior()
-  Box(
-    modifier = Modifier
-      .fillMaxSize()
-      .pointerInput(Unit) {
-        awaitPointerEventScope {
-          while (true) {
-            awaitPointerEvent()
-          }
-        }
-      }
-  ) {
-    PlayerGearSettingsSheet(
-      activePortal = activePortal,
-      activeServerName = activeServerName,
-      activeSourceLabel = activeSourceLabel,
-      availablePortals = availablePortals,
-      availableServers = availableServers,
-      onSwitchPortal = onSwitchPortal,
-      selectedQualityId = selectedQualityId,
-      qualityBadgeLabel = qualityBadgeLabel,
-      availableQualities = availableQualities,
-      onSelectQuality = onSelectQuality,
-      activeSubtitle = activeSubtitle,
-      subtitleStyle = subtitleStyle,
-      onUpdateSubtitleStyle = onUpdateSubtitleStyle,
-      embeddedSubtitleTracks = embeddedSubtitleTracks,
-      onSelectEmbeddedSubtitleTrack = onSelectEmbeddedSubtitleTrack,
-      onClearActiveSubtitle = onClearActiveSubtitle,
-      onOpenSubtitlesSearch = onOpenSubtitlesSearch,
-      isClearSubtitleOnEpisodeChange = isClearSubtitleOnEpisodeChange,
-      onToggleClearSubtitleOnEpisodeChange = onToggleClearSubtitleOnEpisodeChange,
-      activeResizeMode = activeResizeMode,
-      onSelectResizeMode = onSelectResizeMode,
-      isTvMode = isTvMode,
-      isFullscreen = isFullscreen,
-      onToggleFullscreen = onToggleFullscreen,
-      audioTracks = audioTracks,
-      onSelectAudioTrack = onSelectAudioTrack,
-      audioBoostPercent = audioBoostPercent,
-      activeDspEngineLabel = activeDspEngineLabel,
-      onAudioBoostChanged = onAudioBoostChanged,
-      playbackSpeed = playbackSpeed,
-      isPlaybackSpeedSupported = isPlaybackSpeedSupported,
-      onSelectPlaybackSpeed = onSelectPlaybackSpeed,
-      modeToggleLabel = modeToggleLabel,
-      modeToggleBadge = modeToggleBadge,
-      onModeToggleClick = onModeToggleClick,
-      isFavorite = isFavorite,
-      onToggleFavorite = onToggleFavorite,
-      isCurrentEpisodeWatched = isCurrentEpisodeWatched,
-      onToggleWatchedManual = onToggleWatchedManual,
-      isAutoPlayNextEnabled = isAutoPlayNextEnabled,
-      onToggleAutoPlayNext = onToggleAutoPlayNext,
-      onCastToTv = onCastToTv,
-      onOpenDiagnostics = onOpenDiagnostics,
-      initialCategory = initialCategory,
-      onDismiss = onDismiss
-    )
-  }
+  PlayerGearSettingsSheet(
+    activePortal = activePortal,
+    activeServerName = activeServerName,
+    activeSourceLabel = activeSourceLabel,
+    availablePortals = availablePortals,
+    availableServers = availableServers,
+    onSwitchPortal = onSwitchPortal,
+    selectedQualityId = selectedQualityId,
+    qualityBadgeLabel = qualityBadgeLabel,
+    availableQualities = availableQualities,
+    onSelectQuality = onSelectQuality,
+    activeSubtitle = activeSubtitle,
+    subtitleStyle = subtitleStyle,
+    onUpdateSubtitleStyle = onUpdateSubtitleStyle,
+    embeddedSubtitleTracks = embeddedSubtitleTracks,
+    onSelectEmbeddedSubtitleTrack = onSelectEmbeddedSubtitleTrack,
+    onClearActiveSubtitle = onClearActiveSubtitle,
+    onOpenSubtitlesSearch = onOpenSubtitlesSearch,
+    isClearSubtitleOnEpisodeChange = isClearSubtitleOnEpisodeChange,
+    onToggleClearSubtitleOnEpisodeChange = onToggleClearSubtitleOnEpisodeChange,
+    activeResizeMode = activeResizeMode,
+    onSelectResizeMode = onSelectResizeMode,
+    isTvMode = isTvMode,
+    isFullscreen = isFullscreen,
+    onToggleFullscreen = onToggleFullscreen,
+    audioTracks = audioTracks,
+    onSelectAudioTrack = onSelectAudioTrack,
+    audioBoostPercent = audioBoostPercent,
+    activeDspEngineLabel = activeDspEngineLabel,
+    onAudioBoostChanged = onAudioBoostChanged,
+    playbackSpeed = playbackSpeed,
+    isPlaybackSpeedSupported = isPlaybackSpeedSupported,
+    onSelectPlaybackSpeed = onSelectPlaybackSpeed,
+    modeToggleLabel = modeToggleLabel,
+    modeToggleBadge = modeToggleBadge,
+    onModeToggleClick = onModeToggleClick,
+    isFavorite = isFavorite,
+    onToggleFavorite = onToggleFavorite,
+    isCurrentEpisodeWatched = isCurrentEpisodeWatched,
+    onToggleWatchedManual = onToggleWatchedManual,
+    isAutoPlayNextEnabled = isAutoPlayNextEnabled,
+    onToggleAutoPlayNext = onToggleAutoPlayNext,
+    onCastToTv = onCastToTv,
+    onOpenDiagnostics = onOpenDiagnostics,
+    initialCategory = initialCategory,
+    onDismiss = onDismiss
+  )
 }

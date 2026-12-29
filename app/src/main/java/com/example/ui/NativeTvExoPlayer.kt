@@ -4076,74 +4076,10 @@ fun NativeTvExoPlayer(
     // ANDROID 7-SAFE OFFLINE OVERLAY (NEVER HANGS IN FAILOVER OR PAGE_MODE)
     // =========================================================================
     if (isOfflineErrorVisible) {
-      val retryOfflineFocusRequester = remember { FocusRequester() }
-      TvOverlayFocusTrap(
-        initialFocusRequester = retryOfflineFocusRequester,
-        fallbackFocusRequester = retryOfflineFocusRequester,
-        modifier = Modifier
-          .fillMaxSize()
-          .background(Color.Black.copy(alpha = 0.88f)),
-        contentAlignment = Alignment.Center
-      ) {
-        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
-          Surface(
-            color = AppColors.Surface,
-            shape = AppRadius.CardShape,
-            border = BorderStroke(1.dp, AppColors.Danger),
-            modifier = Modifier
-              .fillMaxWidth(0.88f)
-              .widthIn(max = 440.dp)
-              .padding(16.dp)
-              .testTag("exo_offline_overlay")
-          ) {
-            Column(
-              modifier = Modifier.padding(22.dp),
-              horizontalAlignment = Alignment.CenterHorizontally,
-              verticalArrangement = Arrangement.spacedBy(14.dp)
-            ) {
-              Icon(
-                imageVector = AppIcons.AlertCircle,
-                contentDescription = null,
-                tint = AppColors.Danger,
-                modifier = Modifier.size(34.dp)
-              )
-              Text(
-                text = "انقطع الاتصال بالإنترنت — تأكد من الشبكة",
-                color = AppColors.TextPrimary,
-                fontSize = 16.sp,
-                fontWeight = FontWeight.Bold,
-                textAlign = TextAlign.Center
-              )
-              Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-              ) {
-                if (onRetryOfflinePlayback != null) {
-                  AppPrimaryButton(
-                    text = "إعادة المحاولة",
-                    icon = AppIcons.Refresh,
-                    onClick = onRetryOfflinePlayback,
-                    modifier = Modifier
-                      .weight(1f)
-                      .focusRequester(retryOfflineFocusRequester),
-                    testTag = "btn_offline_retry"
-                  )
-                }
-                AppOutlineButton(
-                  text = "رجوع",
-                  onClick = onDismiss,
-                  modifier = if (onRetryOfflinePlayback == null) {
-                    Modifier.weight(1f).focusRequester(retryOfflineFocusRequester)
-                  } else {
-                    Modifier.weight(1f)
-                  },
-                  testTag = "btn_offline_back"
-                )
-              }
-            }
-          }
-        }
-      }
+      PlayerOfflineOverlay(
+        onRetryOfflinePlayback = onRetryOfflinePlayback,
+        onDismiss = onDismiss
+      )
     }
     // =========================================================================
     // CROSS-SOURCE RESUME PLAYBACK OVERLAY (D-Pad / TV Remote Friendly + 10s Auto-Resume)

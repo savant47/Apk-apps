@@ -3424,7 +3424,19 @@ fun MainScreen(
       val currentServerKey = (currentServer?.embedUrl?.trim()?.lowercase()?.ifBlank { currentServerLabel.trim().lowercase() }
         ?: currentServerLabel.trim().lowercase()).ifBlank { "default" }
       val priorExtractFails = serverExtractionFailCounts[currentServerKey] ?: 0
-      val canReResolve = priorExtractFails < 2 &&
+      val hasOtherUntriedServer = seriesStructure.watchServers.indices.any { idx ->
+        if (idx == currentSrvIdx) return@any false
+        val cand = seriesStructure.watchServers[idx]
+        !failedServerNames.contains(cand.name.trim().lowercase()) &&
+          !failedServerEmbedUrls.contains(cand.embedUrl.trim().lowercase())
+      }
+      val isPreReadyStall = reason == "stall_before_ready" || capturedPosMs == 0L
+      val stalledHost = ExoPlayerStabilityHelper.extractNormalizedHost(failedUrl)
+      // On stall_before_ready: if another untried server exists (e.g. uqload.vc after vidmoly.org),
+      // skip re-resolving the stalled server completely and advance immediately!
+      val maxExtractAttempts = if (isPreReadyStall) 1 else 2
+      val canReResolve = !(isPreReadyStall && hasOtherUntriedServer) &&
+        priorExtractFails < maxExtractAttempts &&
         (currentServer != null || activeWatchPageUrl.startsWith("http", ignoreCase = true))
 
       if (canReResolve) {
@@ -3434,7 +3446,7 @@ fun MainScreen(
         playNativeVideoUrl = null
 
         var extractAttempt = priorExtractFails
-        while (extractAttempt < 2) {
+        while (extractAttempt < maxExtractAttempts) {
           extractAttempt += 1
           AppDiagnosticsLogger.log(
             "ExoPlayerRecovery",
@@ -3518,12 +3530,15 @@ fun MainScreen(
 
           if (!isActive || isHomeActive || "$episodeSubKey#$episodeRecoveryGeneration" != expectedEpisodeKey) return@launch
 
-          // Fix 3b: Compare FULL URL (not just path), and never reject a URL whose token (s=<unix>) is newer than the failed one.
+          // Reject re-resolved URL immediately if it points to the exact same stalled host on pre-ready stall
+          // (even when the ?s= timestamp token changed — fixes infinite vidmoly.org relink loop).
+          val freshHost = ExoPlayerStabilityHelper.extractNormalizedHost(freshDirectUrl)
+          val isSameStalledHost = isPreReadyStall && stalledHost.isNotBlank() && freshHost == stalledHost
           val failedTokenSec = Regex("[?&]s=(\\d+)").find(failedUrl)?.groupValues?.getOrNull(1)?.toLongOrNull() ?: 0L
           val freshTokenSec = Regex("[?&]s=(\\d+)").find(freshDirectUrl)?.groupValues?.getOrNull(1)?.toLongOrNull() ?: 0L
           val hasNewerToken = freshTokenSec > failedTokenSec && freshTokenSec > 0L
           val isFullUrlDifferent = freshDirectUrl.trim() != failedUrl.trim()
-          if (freshDirectUrl.isNotBlank() && (hasNewerToken || isFullUrlDifferent)) {
+          if (freshDirectUrl.isNotBlank() && !isSameStalledHost && (hasNewerToken || isFullUrlDifferent)) {
             serverExtractionFailCounts.remove(currentServerKey)
             PlaybackForensicsTracker.recordRelink(oldUrlAgeSec, freshDirectUrl)
             val nextAttemptId = ++recoveryAttemptCounter
