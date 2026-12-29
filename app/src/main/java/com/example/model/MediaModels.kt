@@ -151,6 +151,8 @@ data class UpNextItem(
   val totalCount: Int = 0,
   val traktSlug: String = "",
   val traktShowId: Long = 0L,
+  val tmdbId: Int = 0,
+  val year: String = "",
   val imdbId: String = "",
   val traktEpisodeUrl: String = "",
   val traktEpisodeId: String = "",

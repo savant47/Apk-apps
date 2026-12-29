@@ -1078,6 +1078,7 @@ fun MainScreen(
   var movieSearchPreferArabicPortals by remember { mutableStateOf(false) }
   var movieSearchRequestNonce by remember { mutableIntStateOf(0) }
   var activePhase2Work by remember { mutableStateOf<com.example.data.TmdbWorkSummary?>(null) }
+  var activeDirectEpisodeTarget by remember { mutableStateOf<com.example.data.DirectEpisodeTarget?>(null) }
   var activeTmdbId by remember { mutableIntStateOf(0) }
   var activeTmdbIsMovie by remember { mutableStateOf(true) }
   var activeTmdbSeason by remember { mutableIntStateOf(1) }
@@ -4258,6 +4259,48 @@ fun MainScreen(
     }
   }
 
+  /**
+   * Direct episode path used ONLY by Trakt التالي للمشاهدة cards and continue-watching
+   * when a specific episode is needed. Never opens the search screen.
+   */
+  fun openEpisode(
+    tmdbId: Int,
+    season: Int,
+    episode: Int,
+    title: String,
+    year: String = "",
+    resumeSeekMs: Long = 0L,
+    preferredPortal: StreamingPortal? = null
+  ) {
+    val cleanShow = SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix(title)
+      .ifBlank { title }
+      .trim()
+    if (cleanShow.isBlank() && tmdbId <= 0) return
+    val safeS = season.coerceAtLeast(1)
+    val safeE = episode.coerceAtLeast(1)
+
+    activeBackgroundPortalSearchJob?.cancel()
+    activeBackgroundPortalSearchJob = null
+    isScrapingSeries = false
+    isMovieSearchScreenOpen = false
+    isWatchSidePanelOpen = false
+
+    AppDiagnosticsLogger.log(
+      "EPISODE_DIRECT",
+      "[EPISODE_DIRECT] openEpisode tmdbId=$tmdbId season=$safeS episode=$safeE title='$cleanShow' year='$year' portal=${preferredPortal?.id ?: "auto"}"
+    )
+
+    activeDirectEpisodeTarget = com.example.data.DirectEpisodeTarget(
+      tmdbId = tmdbId,
+      season = safeS,
+      episode = safeE,
+      title = cleanShow,
+      year = year.trim(),
+      resumeSeekMs = resumeSeekMs,
+      preferredPortal = preferredPortal
+    )
+  }
+
   fun resolveAndLaunchShowEpisode(
     showTitle: String,
     seasonNumber: Int?,
@@ -4334,22 +4377,31 @@ fun MainScreen(
     val targetSeason = if (isSeriesEntry) entry.seasonNumber.coerceAtLeast(1) else 0
     val targetEpisode = if (isSeriesEntry) entry.episodeNumber.coerceAtLeast(1) else 0
 
-    // Cross-device Trakt /sync/playback entry (no local watchUrl yet): search & pick source cleanly
+    // Cross-device Trakt /sync/playback entry (no local watchUrl yet)
     if (targetWatchUrl.startsWith("trakt://", ignoreCase = true)) {
       isMovieSearchScreenOpen = false
       isWatchSidePanelOpen = false
-      val traktIdNum = targetWatchUrl.substringAfter("trakt://movie/", "")
-        .ifBlank { targetWatchUrl.substringAfter("trakt://show/", "").substringBefore("/") }
-        .toLongOrNull() ?: 0L
       val estimatedResumeMs = entry.positionMs.coerceAtLeast(0L)
-      resolveAndLaunchShowEpisode(
-        showTitle = cleanShowTitle.ifBlank { realEntryTitle },
-        seasonNumber = if (isSeriesEntry) targetSeason else null,
-        episodeNumber = if (isSeriesEntry) targetEpisode else null,
-        isMovie = !isSeriesEntry,
-        preferredPortal = entry.portal,
-        resumeSeekMs = estimatedResumeMs
-      )
+      if (isSeriesEntry) {
+        openEpisode(
+          tmdbId = 0,
+          season = targetSeason,
+          episode = targetEpisode,
+          title = cleanShowTitle.ifBlank { realEntryTitle },
+          year = "",
+          resumeSeekMs = estimatedResumeMs,
+          preferredPortal = entry.portal
+        )
+      } else {
+        resolveAndLaunchShowEpisode(
+          showTitle = cleanShowTitle.ifBlank { realEntryTitle },
+          seasonNumber = null,
+          episodeNumber = null,
+          isMovie = true,
+          preferredPortal = entry.portal,
+          resumeSeekMs = estimatedResumeMs
+        )
+      }
       return
     }
     val resumeContentKey = TvPreferencesRepository.buildNormalizedContentKey(
@@ -8684,6 +8736,16 @@ fun MainScreen(
                   preferredPortal = preferredPortal
                 )
               },
+              onPlayUpNextItem = { item, preferredPortal ->
+                openEpisode(
+                  tmdbId = item.tmdbId,
+                  season = item.seasonNumber,
+                  episode = item.episodeNumber,
+                  title = item.showTitle,
+                  year = item.year,
+                  preferredPortal = preferredPortal
+                )
+              },
               onMarkUpNextItemWatched = { item ->
                 markUpNextItemWatchedOfficial(item, showToast = true)
               },
@@ -8994,14 +9056,39 @@ fun MainScreen(
                 onOpenWork = { work -> activePhase2Work = work },
                 onResumeHistory = { entry -> resumeHistoryEntry(entry) },
                 onPlayUpNext = { item ->
-                  resolveAndLaunchShowEpisode(
-                    showTitle = item.showTitle,
-                    seasonNumber = item.seasonNumber,
-                    episodeNumber = item.episodeNumber,
-                    isMovie = false,
-                    preferredPortal = item.preferredPortal,
-                    directWatchUrl = item.watchUrl
-                  )
+                  if (!isTvHardware && connectedCastDevice != null && item.watchUrl.startsWith("http", ignoreCase = true)) {
+                    val cleanShow = SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix(item.showTitle)
+                      .ifBlank { item.showTitle }
+                      .trim()
+                    val epSuffix = " S${item.seasonNumber.coerceAtLeast(1).toString().padStart(2, '0')}E${item.episodeNumber.coerceAtLeast(1).toString().padStart(2, '0')}"
+                    castManager.castWatchLink(
+                      watchPageUrl = item.watchUrl,
+                      portalId = item.preferredPortal.id,
+                      mediaType = "tv",
+                      title = "$cleanShow$epSuffix",
+                      seriesTitle = cleanShow,
+                      seasonNumber = item.seasonNumber.coerceAtLeast(1),
+                      episodeNumber = item.episodeNumber.coerceAtLeast(1),
+                      resumePositionMs = 0L,
+                      onToast = { msg -> SafeToast.show(context, msg) },
+                      onCastDispatched = {
+                        hardDestroyWebView("Link-handover Cast dispatched from Trakt")
+                        playNativeVideoUrl = null
+                        detectedVideoUrl = null
+                        activeSportsPlayback = null
+                        isHomeActive = true
+                      }
+                    )
+                  } else {
+                    openEpisode(
+                      tmdbId = item.tmdbId,
+                      season = item.seasonNumber,
+                      episode = item.episodeNumber,
+                      title = item.showTitle,
+                      year = item.year,
+                      preferredPortal = item.preferredPortal
+                    )
+                  }
                 },
                 onOpenSearch = { q ->
                   openMovieSearchScreen(query = q, mediaType = null, source = "phase2_home_search")
@@ -10208,6 +10295,68 @@ fun MainScreen(
       hasAuthAccount = currentAccount != null,
       onOpenAccountDialog = { showAccountDialog = true },
       onDismiss = { castManager.dismissSheet() }
+    )
+  }
+
+  val directTarget = activeDirectEpisodeTarget
+  if (directTarget != null) {
+    PrePlayConfirmSheet(
+      title = directTarget.title,
+      searchQuery = directTarget.title,
+      year = directTarget.year,
+      tmdbId = directTarget.tmdbId,
+      isMovie = false,
+      initialSeasonNumber = directTarget.season,
+      initialEpisodeNumber = directTarget.episode,
+      searchService = searchService,
+      directEpisodeMode = true,
+      preferredPortal = directTarget.preferredPortal,
+      onConfirmPlay = { item, isMovie, season, episode, tmdbId, srvName, srvIdx, srvEmbed, qId ->
+        activeDirectEpisodeTarget = null
+        val targetUrl = item.url.trim()
+        if (!StreamingPortal.isRealTitleUrl(targetUrl, item.portal)) {
+          SafeToast.show(context, "لم يتم العثور على رابط مباشر للعمل في ${item.portal.displayNameArabic}")
+          return@PrePlayConfirmSheet
+        }
+        seriesStructure = ScrapedSeriesStructure()
+        activeServerName = srvName
+        AppDiagnosticsLogger.activeServerName = srvName
+        activeEmbedRefererUrl = ""
+        detectedVideoUrl = null
+        playNativeVideoUrl = null
+        detectedVideoHeaders = emptyMap()
+        detectedVideoQualities = emptyList()
+        AppDiagnosticsLogger.extractedStreamUrl = ""
+        val boundTitle = directTarget.title.ifBlank { item.title }
+        AppDiagnosticsLogger.log(
+          "TITLE_BIND",
+          "[TITLE_BIND] title=$boundTitle tmdbId=$tmdbId url=$targetUrl"
+        )
+        isMovieSearchScreenOpen = false
+        isWatchSidePanelOpen = false
+        activeTmdbId = tmdbId
+        activeTmdbIsMovie = isMovie
+        activeTmdbSeason = season.coerceAtLeast(1)
+        activeTmdbEpisode = episode.coerceAtLeast(1)
+        navigateTo(
+          url = targetUrl,
+          portal = item.portal,
+          title = boundTitle,
+          isGeneralBrowser = false,
+          autoScrapeAndLoadEmbed = true,
+          selectedSeasonNum = season,
+          selectedEpisodeNum = episode,
+          allowAutoPortalRecovery = false,
+          isMovieHint = isMovie,
+          preferredServerName = srvName,
+          preferredServerIndex = srvIdx,
+          preferredServerEmbedUrl = srvEmbed,
+          preferredQualityId = qId,
+          resumeSeekMs = directTarget.resumeSeekMs,
+          showPrePlayQualitySheet = false
+        )
+      },
+      onDismiss = { activeDirectEpisodeTarget = null }
     )
   }
 

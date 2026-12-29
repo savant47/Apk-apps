@@ -340,6 +340,8 @@ class TraktSyncService {
 
   private data class RawUpNextProgress(
     val traktShowId: Long,
+    val tmdbId: Int,
+    val year: String,
     val slug: String,
     val imdbId: String,
     val showTitle: String,
@@ -435,6 +437,8 @@ class TraktSyncService {
   ): ProgressCheckOutcome {
     val ids = showObj.optJSONObject("ids") ?: return ProgressCheckOutcome.FilteredNoNextEpisode(null)
     val traktShowId = ids.optLong("trakt", 0L)
+    val tmdbId = ids.optInt("tmdb", 0)
+    val year = showObj.optInt("year", 0).takeIf { it > 0 }?.toString().orEmpty()
     val showTitle = showObj.optString("title", "").trim()
     if (traktShowId <= 0L || showTitle.isBlank()) {
       return ProgressCheckOutcome.FilteredNoNextEpisode(null)
@@ -538,6 +542,8 @@ class TraktSyncService {
     return ProgressCheckOutcome.Active(
       RawUpNextProgress(
         traktShowId = traktShowId,
+        tmdbId = tmdbId,
+        year = year,
         slug = slug,
         imdbId = imdbId,
         showTitle = showTitle,
@@ -836,6 +842,8 @@ class TraktSyncService {
               totalCount = raw.airedCount,
               traktSlug = raw.slug,
               traktShowId = raw.traktShowId,
+              tmdbId = raw.tmdbId,
+              year = raw.year,
               imdbId = raw.imdbId,
               traktEpisodeUrl = if (raw.slug.isNotBlank()) "https://trakt.tv/shows/${raw.slug}/seasons/${raw.seasonNumber}/episodes/${raw.episodeNumber}" else "",
               traktEpisodeId = raw.epTraktId,

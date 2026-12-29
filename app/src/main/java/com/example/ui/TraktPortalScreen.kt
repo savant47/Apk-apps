@@ -183,6 +183,7 @@ fun TraktPortalScreen(
     isMovie: Boolean,
     preferredPortal: StreamingPortal
   ) -> Unit,
+  onPlayUpNextItem: ((UpNextItem, StreamingPortal) -> Unit)? = null,
   onMarkUpNextItemWatched: (UpNextItem) -> Unit,
   onTraktSyncNow: () -> Unit,
   onTraktCredentialsSaved: (
@@ -692,13 +693,18 @@ fun TraktPortalScreen(
                   item = item,
                   isMarkingWatched = markingItemId == item.id,
                   onPlay = {
-                    onPlayTraktTarget(
-                      item.showTitle,
-                      item.seasonNumber,
-                      item.episodeNumber,
-                      false,
-                      selectedLaunchPortal
-                    )
+                    val directHandler = onPlayUpNextItem
+                    if (directHandler != null) {
+                      directHandler(item, selectedLaunchPortal)
+                    } else {
+                      onPlayTraktTarget(
+                        item.showTitle,
+                        item.seasonNumber,
+                        item.episodeNumber,
+                        false,
+                        selectedLaunchPortal
+                      )
+                    }
                   },
                   onMarkWatched = {
                     if (markingItemId != null) return@TraktNextToWatchCard

@@ -1809,6 +1809,8 @@ class TvPreferencesRepository(context: Context) {
             totalCount = totalCount,
             traktSlug = obj.optString("traktSlug", ""),
             traktShowId = obj.optLong("traktShowId", 0L),
+            tmdbId = obj.optInt("tmdbId", 0),
+            year = obj.optString("year", ""),
             imdbId = obj.optString("imdbId", ""),
             traktEpisodeUrl = obj.optString("traktEpisodeUrl", ""),
             traktEpisodeId = obj.optString("traktEpisodeId", ""),
@@ -1844,6 +1846,8 @@ class TvPreferencesRepository(context: Context) {
           put("totalCount", item.totalCount)
           put("traktSlug", item.traktSlug)
           put("traktShowId", item.traktShowId)
+          put("tmdbId", item.tmdbId)
+          put("year", item.year)
           put("imdbId", item.imdbId)
           put("traktEpisodeUrl", item.traktEpisodeUrl)
           put("traktEpisodeId", item.traktEpisodeId)
@@ -1887,6 +1891,8 @@ class TvPreferencesRepository(context: Context) {
       merged.add(
         raw.copy(
           seriesKey = key,
+          tmdbId = if (raw.tmdbId > 0) raw.tmdbId else (prev?.tmdbId ?: 0),
+          year = raw.year.ifBlank { prev?.year.orEmpty() },
           posterUrl = raw.posterUrl.ifBlank { prev?.posterUrl.orEmpty() },
           preferredPortal = prev?.preferredPortal ?: raw.preferredPortal,
           fromTrakt = true

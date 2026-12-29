@@ -46,6 +46,8 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.AppDiagnosticsLogger
+import com.example.data.DirectEpisodeResolver
+import com.example.data.DirectEpisodeTarget
 import com.example.data.EgyBestClient
 import com.example.data.PlaybackFailoverSession
 import com.example.data.SearchAndSubtitlesService
@@ -83,6 +85,8 @@ fun PrePlayConfirmSheet(
   initialSeasonNumber: Int,
   initialEpisodeNumber: Int,
   searchService: SearchAndSubtitlesService,
+  directEpisodeMode: Boolean = false,
+  preferredPortal: StreamingPortal? = null,
   onConfirmPlay: (
     item: SearchResultItem,
     isMovie: Boolean,
@@ -136,54 +140,94 @@ fun PrePlayConfirmSheet(
     )
   }
 
-  // Step 1: Search all enabled portals using strict TMDB title + year matching
-  LaunchedEffect(tmdbId, searchQuery, mediaType, year) {
-    if (searchQuery.isBlank() || enabledPortals.isEmpty()) {
+  // Step 1: In direct episode mode (Trakt التالي للمشاهدة / continue-watching specific episode),
+  // resolve directly via TMDB ID without free-text search. Otherwise use the existing portal search unchanged.
+  LaunchedEffect(tmdbId, searchQuery, mediaType, year, directEpisodeMode, initialSeasonNumber, initialEpisodeNumber) {
+    if (enabledPortals.isEmpty() || (searchQuery.isBlank() && tmdbId <= 0)) {
       isSearchingPortals = false
       return@LaunchedEffect
     }
     isSearchingPortals = true
     val foundMap = LinkedHashMap<StreamingPortal, SearchResultItem>()
     try {
-      withContext(Dispatchers.IO) {
-        searchService.searchAllPortalsProgressive(
-          query = searchQuery,
-          mediaType = mediaType,
-          targetSeason = if (isMovie) 0 else initialSeasonNumber.coerceAtLeast(1),
-          targetEpisode = if (isMovie) 0 else initialEpisodeNumber.coerceAtLeast(1),
-          targetYear = year,
-          targetTmdbId = tmdbId
-        ) { portal, items ->
-          if (!enabledPortals.contains(portal)) return@searchAllPortalsProgressive
-          val validCandidates = items.filter { cand ->
-            if (!StreamingPortal.isRealTitleUrl(cand.url, portal)) return@filter false
-            if (SearchAndSubtitlesService.isSyntheticFallbackResult(cand)) return@filter false
-            StrictTitleMatcher.match(
-              query = searchQuery,
-              candidateTitle = cand.title,
-              queryYear = year,
-              candidateYear = cand.year
-            ).accepted
-          }
-          val chosen = if (!isMovie && portal == StreamingPortal.EGYBEST) {
-            val reqS = initialSeasonNumber.coerceAtLeast(1)
-            val reqE = initialEpisodeNumber.coerceAtLeast(1)
-            validCandidates.firstOrNull { cand ->
-              val (s, e) = EgyBestClient.parseSeasonEpisodeFromUrl(cand.url)
-              (s == null || s == reqS) && e == reqE
-            } ?: validCandidates.firstOrNull { cand ->
-              val (_, e) = EgyBestClient.parseSeasonEpisodeFromUrl(cand.url)
-              e == null
+      if (directEpisodeMode && !isMovie) {
+        val target = DirectEpisodeTarget(
+          tmdbId = tmdbId,
+          season = initialSeasonNumber.coerceAtLeast(1),
+          episode = initialEpisodeNumber.coerceAtLeast(1),
+          title = searchQuery.ifBlank { title },
+          year = year,
+          preferredPortal = preferredPortal
+        )
+        withContext(Dispatchers.IO) {
+          DirectEpisodeResolver.resolveAllPortalsDirect(
+            target = target,
+            enabledPortals = enabledPortals
+          ) { res ->
+            val matchedItem = res.item
+            if (res.resolved && matchedItem != null) {
+              withContext(Dispatchers.Main) {
+                foundMap[res.portal] = matchedItem
+                portalMatches = foundMap.toMap()
+                val shouldSelect = when {
+                  selectedPortal == null -> true
+                  preferredPortal != null && res.portal == preferredPortal -> true
+                  selectedPortal != preferredPortal && res.portal == StreamingPortal.WATCH_SERIES -> true
+                  else -> false
+                }
+                if (shouldSelect) {
+                  activeEpisodeUrl = matchedItem.url
+                  selectedPortal = res.portal
+                }
+              }
             }
-          } else {
-            validCandidates.firstOrNull()
           }
-          if (chosen != null) {
-            withContext(Dispatchers.Main) {
-              foundMap[portal] = chosen
-              portalMatches = foundMap.toMap()
-              if (selectedPortal == null) {
-                selectedPortal = portal
+        }
+      } else {
+        if (searchQuery.isBlank()) {
+          isSearchingPortals = false
+          return@LaunchedEffect
+        }
+        withContext(Dispatchers.IO) {
+          searchService.searchAllPortalsProgressive(
+            query = searchQuery,
+            mediaType = mediaType,
+            targetSeason = if (isMovie) 0 else initialSeasonNumber.coerceAtLeast(1),
+            targetEpisode = if (isMovie) 0 else initialEpisodeNumber.coerceAtLeast(1),
+            targetYear = year,
+            targetTmdbId = tmdbId
+          ) { portal, items ->
+            if (!enabledPortals.contains(portal)) return@searchAllPortalsProgressive
+            val validCandidates = items.filter { cand ->
+              if (!StreamingPortal.isRealTitleUrl(cand.url, portal)) return@filter false
+              if (SearchAndSubtitlesService.isSyntheticFallbackResult(cand)) return@filter false
+              StrictTitleMatcher.match(
+                query = searchQuery,
+                candidateTitle = cand.title,
+                queryYear = year,
+                candidateYear = cand.year
+              ).accepted
+            }
+            val chosen = if (!isMovie && portal == StreamingPortal.EGYBEST) {
+              val reqS = initialSeasonNumber.coerceAtLeast(1)
+              val reqE = initialEpisodeNumber.coerceAtLeast(1)
+              validCandidates.firstOrNull { cand ->
+                val (s, e) = EgyBestClient.parseSeasonEpisodeFromUrl(cand.url)
+                (s == null || s == reqS) && e == reqE
+              } ?: validCandidates.firstOrNull { cand ->
+                val (_, e) = EgyBestClient.parseSeasonEpisodeFromUrl(cand.url)
+                e == null
+              }
+            } else {
+              validCandidates.firstOrNull()
+            }
+            if (chosen != null) {
+              withContext(Dispatchers.Main) {
+                foundMap[portal] = chosen
+                portalMatches = foundMap.toMap()
+                if (selectedPortal == null) {
+                  selectedPortal = portal
+                }
               }
             }
           }
