@@ -334,6 +334,66 @@ object TmdbCatalogClient {
     return out.sortedBy { it.seasonNumber }
   }
 
+  private val arabicTitleCache = ConcurrentHashMap<String, String>()
+
+  /**
+   * Fetches the Arabic title for a TMDB work from `/translations` (iso_639_1 == "ar"),
+   * falling back to `/movie/{id}?language=ar-SA` or `/tv/{id}?language=ar-SA`.
+   * Returns empty string when TMDB has no Arabic title (caller should fall back to original title).
+   */
+  suspend fun getArabicTitle(tmdbId: Int, mediaType: String? = null): String = withContext(Dispatchers.IO) {
+    if (tmdbId <= 0) return@withContext ""
+    val normalizedType = if (mediaType.equals("movie", ignoreCase = true)) "movie" else "tv"
+    val cacheKey = "${normalizedType}_${tmdbId}_ar"
+    arabicTitleCache[cacheKey]?.let { return@withContext it }
+
+    val hasArabicScript = Regex("[\\u0600-\\u06FF]")
+    val transUrl = "$BASE_URL/$normalizedType/$tmdbId/translations?api_key=$TMDB_API_KEY"
+    val transJson = try {
+      val req = Request.Builder().url(transUrl).header("Accept", "application/json").build()
+      httpClient.newCall(req).execute().use { resp ->
+        if (resp.isSuccessful) resp.body?.string()?.let { JSONObject(it) } else null
+      }
+    } catch (_: Throwable) {
+      null
+    }
+
+    var arabicTitle = ""
+    val translations = transJson?.optJSONArray("translations")
+    if (translations != null) {
+      for (i in 0 until translations.length()) {
+        val tObj = translations.optJSONObject(i) ?: continue
+        val iso = tObj.optString("iso_639_1", "")
+        if (!iso.equals("ar", ignoreCase = true)) continue
+        val data = tObj.optJSONObject("data") ?: continue
+        val candidate = (if (normalizedType == "movie") data.optString("title", "") else data.optString("name", "")).trim()
+        if (candidate.isNotBlank() && hasArabicScript.containsMatchIn(candidate)) {
+          arabicTitle = candidate
+          break
+        }
+      }
+    }
+
+    if (arabicTitle.isBlank()) {
+      val detailUrl = "$BASE_URL/$normalizedType/$tmdbId?api_key=$TMDB_API_KEY&language=ar-SA"
+      val detailJson = try {
+        val req = Request.Builder().url(detailUrl).header("Accept", "application/json").build()
+        httpClient.newCall(req).execute().use { resp ->
+          if (resp.isSuccessful) resp.body?.string()?.let { JSONObject(it) } else null
+        }
+      } catch (_: Throwable) {
+        null
+      }
+      val candidate = detailJson?.optString(if (normalizedType == "movie") "title" else "name", "")?.trim().orEmpty()
+      if (candidate.isNotBlank() && hasArabicScript.containsMatchIn(candidate)) {
+        arabicTitle = candidate
+      }
+    }
+
+    arabicTitleCache[cacheKey] = arabicTitle
+    arabicTitle
+  }
+
   /**
    * Loads /movie/{id} or /tv/{id} in ar-SA with en-US fallback for missing fields.
    */

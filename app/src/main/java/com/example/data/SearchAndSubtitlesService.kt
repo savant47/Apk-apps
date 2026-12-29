@@ -1112,6 +1112,15 @@ class SearchAndSubtitlesService {
     val cloudEligible = activePortals.filter {
       it == StreamingPortal.TOP_CINEMA || it == StreamingPortal.AKWAM || it == StreamingPortal.PORTAL_5
     }
+    // Part 2: For Akwam (Arabic catalogue), fetch the Arabic title from TMDB translations (ar)
+    // and fall back to the original title when TMDB has none.
+    val akwamArabicTitleDef = if (activePortals.contains(StreamingPortal.AKWAM) && targetTmdbId > 0) {
+      async(Dispatchers.IO) {
+        runCatching { TmdbCatalogClient.getArabicTitle(targetTmdbId, normalizedMediaType) }.getOrDefault("")
+      }
+    } else {
+      null
+    }
     val cloudResultsDef = if (CloudScraperClient.isEnabled && cloudEligible.isNotEmpty()) {
       async(Dispatchers.IO) {
         CloudScraperClient.search(
@@ -1125,13 +1134,23 @@ class SearchAndSubtitlesService {
 
     val jobs = activePortals.map { portal ->
       launch(Dispatchers.IO) {
-        val rawItems = if (portal in cloudEligible && cloudResultsDef != null) {
-          val cloudMap = cloudResultsDef.await()
-          val cloudItems = cloudMap?.get(portal).orEmpty()
+        val akwamQuery = if (portal == StreamingPortal.AKWAM) {
+          akwamArabicTitleDef?.await()?.trim()?.takeIf { it.isNotBlank() } ?: cleanQuery
+        } else {
+          cleanQuery
+        }
+        val portalQuery = if (portal == StreamingPortal.AKWAM) akwamQuery else cleanQuery
+
+        var rawItems = if (portal in cloudEligible && cloudResultsDef != null) {
+          val cloudItems = if (portal == StreamingPortal.AKWAM && akwamQuery != cleanQuery) {
+            CloudScraperClient.search(query = akwamQuery, portals = listOf("akwam"))?.get(portal).orEmpty()
+          } else {
+            cloudResultsDef.await()?.get(portal).orEmpty()
+          }
           if (cloudItems.isNotEmpty()) {
             StrictTitleMatcher.filterAndLog(
               portalId = portal.id,
-              query = cleanQuery,
+              query = portalQuery,
               queryYear = targetYear,
               items = cloudItems
             )
@@ -1139,7 +1158,7 @@ class SearchAndSubtitlesService {
             val res = kotlinx.coroutines.withTimeoutOrNull(12_000L) {
               searchSinglePortal(
                 portal = portal,
-                query = cleanQuery,
+                query = portalQuery,
                 mediaType = normalizedMediaType,
                 targetSeason = targetSeason,
                 targetEpisode = targetEpisode,
@@ -1147,7 +1166,7 @@ class SearchAndSubtitlesService {
               )
             }
             if (res == null) {
-              AppDiagnosticsLogger.log("PORTAL_TIMEOUT", "[PORTAL_TIMEOUT] portal=${portal.id} timeoutMs=12000 query=$cleanQuery", isError = true)
+              AppDiagnosticsLogger.log("PORTAL_TIMEOUT", "[PORTAL_TIMEOUT] portal=${portal.id} timeoutMs=12000 query=$portalQuery", isError = true)
               emptyList()
             } else {
               res
@@ -1157,7 +1176,7 @@ class SearchAndSubtitlesService {
           val res = kotlinx.coroutines.withTimeoutOrNull(12_000L) {
             searchSinglePortal(
               portal = portal,
-              query = cleanQuery,
+              query = portalQuery,
               mediaType = normalizedMediaType,
               targetSeason = targetSeason,
               targetEpisode = targetEpisode,
@@ -1165,12 +1184,63 @@ class SearchAndSubtitlesService {
             )
           }
           if (res == null) {
-            AppDiagnosticsLogger.log("PORTAL_TIMEOUT", "[PORTAL_TIMEOUT] portal=${portal.id} timeoutMs=12000 query=$cleanQuery", isError = true)
+            AppDiagnosticsLogger.log("PORTAL_TIMEOUT", "[PORTAL_TIMEOUT] portal=${portal.id} timeoutMs=12000 query=$portalQuery", isError = true)
             emptyList()
           } else {
             res
           }
         }
+
+        // Part 3: AI title resolver runs ONLY when strict matcher accepted nothing for this portal,
+        // or when two candidates are equally close (same normalized title & year).
+        val hasEquallyCloseTie = rawItems.size >= 2 && run {
+          val topKeys = rawItems.map { cand ->
+            StrictTitleMatcher.normalize(cand.title) to (StrictTitleMatcher.extractYear(cand.year) ?: StrictTitleMatcher.extractYear(cand.title))
+          }
+          topKeys.groupBy { it }.values.any { it.size >= 2 }
+        }
+        if ((rawItems.isEmpty() || hasEquallyCloseTie) && portal != StreamingPortal.WATCH_SERIES) {
+          val aiOutcome = AiTitleResolver.resolve(
+            title = cleanQuery,
+            year = targetYear,
+            tmdbId = targetTmdbId,
+            portal = portal
+          )
+          val aiQuery = aiOutcome.query.trim()
+          if (aiQuery.isNotBlank() && !aiQuery.equals(portalQuery, ignoreCase = true)) {
+            val aiCloudItems = if (portal in cloudEligible && CloudScraperClient.isEnabled) {
+              val workerId = CloudScraperClient.portalToWorkerId(portal)
+              CloudScraperClient.search(query = aiQuery, portals = listOf(workerId))?.get(portal).orEmpty()
+            } else {
+              emptyList()
+            }
+            val aiMatched = if (aiCloudItems.isNotEmpty()) {
+              StrictTitleMatcher.filterAndLog(
+                portalId = portal.id,
+                query = aiQuery,
+                queryYear = targetYear,
+                items = aiCloudItems
+              )
+            } else {
+              val res = kotlinx.coroutines.withTimeoutOrNull(12_000L) {
+                searchSinglePortal(
+                  portal = portal,
+                  query = aiQuery,
+                  mediaType = normalizedMediaType,
+                  targetSeason = targetSeason,
+                  targetEpisode = targetEpisode,
+                  targetYear = targetYear
+                )
+              }
+              res.orEmpty()
+            }
+            if (aiMatched.isNotEmpty()) {
+              val seenUrls = rawItems.mapTo(HashSet()) { it.url }
+              rawItems = rawItems + aiMatched.filter { seenUrls.add(it.url) }
+            }
+          }
+        }
+
         val items = if (targetYear.isNotBlank()) {
           EgyptianCatalogCache.boostResultsByYear(rawItems, targetYear)
         } else {

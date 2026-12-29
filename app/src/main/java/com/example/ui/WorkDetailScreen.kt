@@ -203,6 +203,10 @@ fun WorkDetailScreen(
         ) { portal, items ->
           if (enabledPortals.contains(portal)) {
             val state = if (items.isNotEmpty()) PortalAvailabilityState.FOUND else PortalAvailabilityState.NOT_FOUND
+            com.example.data.AppDiagnosticsLogger.log(
+              "SEARCH_MERGE",
+              "[SEARCH_MERGE] portal=${portal.id} count=${items.size} shown=${items.size}"
+            )
             withContext(Dispatchers.Main) {
               portalStatusMap = portalStatusMap + (portal to (state to items.size))
             }

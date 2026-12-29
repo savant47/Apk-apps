@@ -131,6 +131,10 @@ fun WorkDetailSourceSheet(
           } else {
             validCandidates.firstOrNull()
           }
+          AppDiagnosticsLogger.log(
+            "SEARCH_MERGE",
+            "[SEARCH_MERGE] portal=${portal.id} count=${items.size} shown=${if (realMatch != null) 1 else 0}"
+          )
           if (realMatch != null && seenPortals.add(portal)) {
             AppDiagnosticsLogger.log(
               "PortalSourceSheet",

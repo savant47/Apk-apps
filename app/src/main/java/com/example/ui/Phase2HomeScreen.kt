@@ -1058,40 +1058,125 @@ private fun ContinueWatchingCompactCard(
   val context = LocalContext.current
   val interactionSource = remember { MutableInteractionSource() }
   val isFocused by interactionSource.collectIsFocusedAsState()
+  val isSeriesEntry = entry.isSeries || entry.episodeNumber > 0
+  val mediaType = if (isSeriesEntry) "tv" else "movie"
   val tmdbId = remember(entry.title) { LocalLibraryStore.lookupTmdbId(entry.title) }
-  var resolvedPoster by remember(entry.id, tmdbId, fallbackPosterUrl) { mutableStateOf(fallbackPosterUrl) }
 
-  LaunchedEffect(tmdbId, entry.isSeries) {
-    if (resolvedPoster.isBlank() && tmdbId > 0) {
-      val mediaType = if (entry.isSeries || entry.episodeNumber > 0) "tv" else "movie"
+  var resolvedPoster by remember(entry.id, tmdbId, fallbackPosterUrl) { mutableStateOf(fallbackPosterUrl) }
+  var resolvedRating by remember(entry.id, tmdbId) { mutableStateOf("") }
+  var resolvedYear by remember(entry.id, tmdbId) { mutableStateOf("") }
+  var tmdbLoaded by remember(entry.id, tmdbId) { mutableStateOf(tmdbId <= 0) }
+
+  LaunchedEffect(tmdbId, mediaType) {
+    if (tmdbId > 0) {
       val detail = TmdbCatalogClient.getWorkDetail(context, tmdbId, mediaType)
-      val fetched = detail?.backdropUrl?.ifBlank { detail.posterUrl }.orEmpty()
-      if (fetched.isNotBlank()) {
-        resolvedPoster = fetched
+      if (detail != null) {
+        if (detail.posterUrl.isNotBlank()) resolvedPoster = detail.posterUrl
+        if (detail.rating.isNotBlank()) resolvedRating = detail.rating
+        if (detail.year.isNotBlank()) resolvedYear = detail.year
       }
+      tmdbLoaded = true
     }
+  }
+
+  val cleanTitle = entry.title.trim().toWesternDigits()
+  // Never render a card without a poster and a title; hide once TMDB lookup completes with nothing.
+  if (cleanTitle.isBlank() || (tmdbLoaded && resolvedPoster.isBlank())) {
+    return
   }
 
   val progressFraction = if (entry.durationMs > 0L && entry.positionMs > 0L) {
     (entry.positionMs.toFloat() / entry.durationMs.toFloat()).coerceIn(0f, 1f)
   } else 0f
 
-  val episodeText = if (entry.seasonNumber > 0 && entry.episodeNumber > 0) {
-    "الموسم ${entry.seasonNumber} • الحلقة ${entry.episodeNumber}".toWesternDigits()
-  } else {
-    "فيلم"
-  }
-  val shortTag = if (entry.seasonNumber > 0 && entry.episodeNumber > 0) {
+  val subLine = if (isSeriesEntry && entry.seasonNumber > 0 && entry.episodeNumber > 0) {
     "S${entry.seasonNumber.toString().padStart(2, '0')}E${entry.episodeNumber.toString().padStart(2, '0')}".toWesternDigits()
+  } else if (!isSeriesEntry) {
+    resolvedYear.toWesternDigits()
   } else {
-    "فيلم"
+    ""
   }
 
+  UnifiedPortraitCard(
+    title = cleanTitle,
+    posterUrl = resolvedPoster,
+    rating = resolvedRating,
+    subLine = subLine,
+    progressFraction = progressFraction,
+    isFocused = isFocused,
+    interactionSource = interactionSource,
+    onClick = onClick
+  )
+}
+
+@Composable
+private fun UpNextCompactCard(
+  item: UpNextItem,
+  onClick: () -> Unit
+) {
+  val context = LocalContext.current
+  val interactionSource = remember { MutableInteractionSource() }
+  val isFocused by interactionSource.collectIsFocusedAsState()
+  val tmdbId = remember(item.tmdbId, item.showTitle) {
+    if (item.tmdbId > 0) item.tmdbId else LocalLibraryStore.lookupTmdbId(item.showTitle)
+  }
+
+  var resolvedPoster by remember(item.id, tmdbId, item.posterUrl) { mutableStateOf(item.posterUrl) }
+  var resolvedRating by remember(item.id, tmdbId) { mutableStateOf("") }
+  var tmdbLoaded by remember(item.id, tmdbId) { mutableStateOf(tmdbId <= 0) }
+
+  LaunchedEffect(tmdbId) {
+    if (tmdbId > 0) {
+      val detail = TmdbCatalogClient.getWorkDetail(context, tmdbId, "tv")
+      if (detail != null) {
+        if (detail.posterUrl.isNotBlank()) resolvedPoster = detail.posterUrl
+        if (detail.rating.isNotBlank()) resolvedRating = detail.rating
+      }
+      tmdbLoaded = true
+    }
+  }
+
+  val cleanTitle = item.showTitle.trim().toWesternDigits()
+  // Never render a card without a poster and a title; hide once TMDB lookup completes with nothing.
+  if (cleanTitle.isBlank() || (tmdbLoaded && resolvedPoster.isBlank())) {
+    return
+  }
+
+  val subLine = if (item.seasonNumber > 0 && item.episodeNumber > 0) {
+    "S${item.seasonNumber.toString().padStart(2, '0')}E${item.episodeNumber.toString().padStart(2, '0')}".toWesternDigits()
+  } else {
+    ""
+  }
+
+  UnifiedPortraitCard(
+    title = cleanTitle,
+    posterUrl = resolvedPoster,
+    rating = resolvedRating,
+    subLine = subLine,
+    progressFraction = 0f,
+    isFocused = isFocused,
+    interactionSource = interactionSource,
+    onClick = onClick
+  )
+}
+
+@Composable
+private fun UnifiedPortraitCard(
+  title: String,
+  posterUrl: String,
+  rating: String,
+  subLine: String,
+  progressFraction: Float,
+  isFocused: Boolean,
+  interactionSource: MutableInteractionSource,
+  onClick: () -> Unit
+) {
+  val context = LocalContext.current
   Column(
     modifier = Modifier
-      .width(214.dp)
+      .width(112.dp)
       .clip(AppRadius.CardShape)
-      .background(if (isFocused) AppColors.SurfaceAlt else AppColors.Surface)
+      .background(AppColors.Surface)
       .border(
         width = if (isFocused) 2.dp else 1.dp,
         color = if (isFocused) AppColors.AccentFocus else AppColors.Border,
@@ -1107,40 +1192,36 @@ private fun ContinueWatchingCompactCard(
     Box(
       modifier = Modifier
         .fillMaxWidth()
-        .aspectRatio(16f / 7f)
+        .aspectRatio(2f / 3f)
         .background(AppColors.SurfaceAlt)
     ) {
-      if (resolvedPoster.isNotBlank()) {
+      if (posterUrl.isNotBlank()) {
         AsyncImage(
           model = ImageRequest.Builder(context)
-            .data(resolvedPoster)
+            .data(posterUrl)
             .crossfade(false)
             .build(),
-          contentDescription = entry.title,
-          contentScale = ContentScale.Crop,
+          contentDescription = title,
+          contentScale = ContentScale.Fit,
           modifier = Modifier.fillMaxSize()
         )
       }
-      Box(
-        modifier = Modifier
-          .fillMaxSize()
-          .background(AppColors.Background.copy(alpha = 0.25f))
-      )
-      Surface(
-        color = AppColors.ChipSurface,
-        shape = AppRadius.ChipShape,
-        border = BorderStroke(1.dp, AppColors.Accent.copy(alpha = 0.55f)),
-        modifier = Modifier
-          .align(Alignment.TopStart)
-          .padding(8.dp)
-      ) {
-        Text(
-          text = shortTag,
-          color = AppColors.Accent,
-          fontSize = 11.sp,
-          fontWeight = FontWeight.Bold,
-          modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
-        )
+      if (rating.isNotBlank()) {
+        Surface(
+          color = AppColors.ChipSurface,
+          shape = AppRadius.ChipShape,
+          modifier = Modifier
+            .align(Alignment.BottomEnd)
+            .padding(4.dp)
+        ) {
+          Text(
+            text = "★ $rating".toWesternDigits(),
+            color = AppColors.RatingAmber,
+            fontSize = 10.sp,
+            fontWeight = FontWeight.Bold,
+            modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+          )
+        }
       }
       if (progressFraction > 0f) {
         LinearProgressIndicator(
@@ -1155,107 +1236,27 @@ private fun ContinueWatchingCompactCard(
       }
     }
     Column(
-      modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-      verticalArrangement = Arrangement.spacedBy(4.dp)
-    ) {
-      Text(
-        text = entry.title.toWesternDigits(),
-        color = AppColors.TextPrimary,
-        fontSize = 15.sp,
-        fontWeight = FontWeight.Bold,
-        maxLines = 1,
-        overflow = TextOverflow.Ellipsis
-      )
-      Text(
-        text = episodeText,
-        color = AppColors.Accent,
-        fontSize = 13.sp,
-        fontWeight = FontWeight.Bold,
-        maxLines = 1,
-        overflow = TextOverflow.Ellipsis
-      )
-    }
-  }
-}
-
-@Composable
-private fun UpNextCompactCard(
-  item: UpNextItem,
-  onClick: () -> Unit
-) {
-  val context = LocalContext.current
-  val interactionSource = remember { MutableInteractionSource() }
-  val isFocused by interactionSource.collectIsFocusedAsState()
-  val shortTag = "S${item.seasonNumber.toString().padStart(2, '0')}E${item.episodeNumber.toString().padStart(2, '0')}".toWesternDigits()
-
-  Column(
-    modifier = Modifier
-      .width(214.dp)
-      .clip(AppRadius.CardShape)
-      .background(if (isFocused) AppColors.SurfaceAlt else AppColors.Surface)
-      .border(
-        width = if (isFocused) 2.dp else 1.dp,
-        color = if (isFocused) AppColors.AccentFocus else AppColors.Border,
-        shape = AppRadius.CardShape
-      )
-      .focusable(interactionSource = interactionSource)
-      .clickable(
-        interactionSource = interactionSource,
-        indication = null,
-        onClick = onClick
-      )
-  ) {
-    Box(
-      modifier = Modifier
-        .fillMaxWidth()
-        .aspectRatio(16f / 7f)
-        .background(AppColors.SurfaceAlt)
-    ) {
-      if (item.posterUrl.isNotBlank()) {
-        AsyncImage(
-          model = ImageRequest.Builder(context)
-            .data(item.posterUrl)
-            .crossfade(false)
-            .build(),
-          contentDescription = item.showTitle,
-          contentScale = ContentScale.Crop,
-          modifier = Modifier.fillMaxSize()
-        )
-      }
-      Box(
-        modifier = Modifier
-          .fillMaxSize()
-          .background(AppColors.Background.copy(alpha = 0.25f))
-      )
-      Surface(
-        color = AppColors.ChipSurface,
-        shape = AppRadius.ChipShape,
-        border = BorderStroke(1.dp, AppColors.Accent.copy(alpha = 0.55f)),
-        modifier = Modifier
-          .align(Alignment.TopStart)
-          .padding(8.dp)
-      ) {
-        Text(
-          text = shortTag,
-          color = AppColors.Accent,
-          fontSize = 11.sp,
-          fontWeight = FontWeight.Bold,
-          modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
-        )
-      }
-    }
-    Column(
-      modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+      modifier = Modifier.padding(horizontal = 6.dp, vertical = 6.dp),
       verticalArrangement = Arrangement.spacedBy(2.dp)
     ) {
       Text(
-        text = item.showTitle.toWesternDigits(),
+        text = title,
         color = AppColors.TextPrimary,
-        fontSize = 15.sp,
-        fontWeight = FontWeight.Bold,
-        maxLines = 1,
+        fontSize = 12.sp,
+        fontWeight = FontWeight.Medium,
+        maxLines = 2,
         overflow = TextOverflow.Ellipsis
       )
+      if (subLine.isNotBlank()) {
+        Text(
+          text = subLine,
+          color = AppColors.Accent,
+          fontSize = 11.sp,
+          fontWeight = FontWeight.Bold,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis
+        )
+      }
     }
   }
 }

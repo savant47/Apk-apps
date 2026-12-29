@@ -221,6 +221,10 @@ fun PrePlayConfirmSheet(
             } else {
               validCandidates.firstOrNull()
             }
+            AppDiagnosticsLogger.log(
+              "SEARCH_MERGE",
+              "[SEARCH_MERGE] portal=${portal.id} count=${items.size} shown=${if (chosen != null) 1 else 0}"
+            )
             if (chosen != null) {
               withContext(Dispatchers.Main) {
                 foundMap[portal] = chosen
