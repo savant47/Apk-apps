@@ -3510,8 +3510,12 @@ fun MainScreen(
 
           if (!isActive || isHomeActive || "$episodeSubKey#$episodeRecoveryGeneration" != expectedEpisodeKey) return@launch
 
-          val isStallWithoutHttpError = httpStatusCode == 0 && freshDirectUrl.isNotBlank() && activePortal == StreamingPortal.AKWAM
-          if (freshDirectUrl.isNotBlank() && ((freshDirectUrl != failedUrl && !isSameFailedRendition(freshDirectUrl)) || isStallWithoutHttpError)) {
+          // Fix 3b: Compare FULL URL (not just path), and never reject a URL whose token (s=<unix>) is newer than the failed one.
+          val failedTokenSec = Regex("[?&]s=(\\d+)").find(failedUrl)?.groupValues?.getOrNull(1)?.toLongOrNull() ?: 0L
+          val freshTokenSec = Regex("[?&]s=(\\d+)").find(freshDirectUrl)?.groupValues?.getOrNull(1)?.toLongOrNull() ?: 0L
+          val hasNewerToken = freshTokenSec > failedTokenSec && freshTokenSec > 0L
+          val isFullUrlDifferent = freshDirectUrl.trim() != failedUrl.trim()
+          if (freshDirectUrl.isNotBlank() && (hasNewerToken || isFullUrlDifferent)) {
             serverExtractionFailCounts.remove(currentServerKey)
             PlaybackForensicsTracker.recordRelink(oldUrlAgeSec, freshDirectUrl)
             val nextAttemptId = ++recoveryAttemptCounter
@@ -3524,11 +3528,8 @@ fun MainScreen(
             failoverSession = session
             activeEmbedRefererUrl = freshReferer
             detectedVideoUrl = freshDirectUrl
-            // On cross-origin Akwam MP4 downloads, omit Origin header; on retry after stall, drop Referer.
-            val isDirectMp4 = freshDirectUrl.contains(".mp4", ignoreCase = true) && !freshDirectUrl.contains(".m3u8", ignoreCase = true)
-            val cleanOriginForMp4 = if (isDirectMp4 && activePortal == StreamingPortal.AKWAM) "" else freshOrigin
-            val retryReferer = if (isStallWithoutHttpError && isDirectMp4 && freshDirectUrl == failedUrl) "" else freshReferer
-            detectedVideoHeaders = buildSourceBoundHeaders(retryReferer, desktopChromeUa, explicitOrigin = cleanOriginForMp4)
+            // Keep existing headers unchanged (no Origin experiment).
+            detectedVideoHeaders = buildSourceBoundHeaders(freshReferer, desktopChromeUa, explicitOrigin = freshOrigin)
             if (isLikelySingleVariantChildPlaylistUrl(freshDirectUrl)) {
               detectedVideoQualities = emptyList()
             } else if (freshQualities.isNotEmpty()) {

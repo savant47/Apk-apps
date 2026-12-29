@@ -9,12 +9,10 @@ import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 /**
- * Lightweight off-main-thread HEAD (fallback to Range: bytes=0-1023 GET, 4s timeout)
- * probe for Akwam direct progressive MP4 URLs.
- *
- * - Never sends bogus cross-origin `Origin: https://akwam.ss` headers on direct MP4 downloads.
- * - Follows HTTP and SSL redirects cleanly.
- * - Logs `[AKWAM_PROBE] status=<code> contentType=<ct> acceptRanges=<ar> len=<cl> finalUrlHost=<h> ms=<ms> headersMode=<mode>`.
+ * Lightweight off-main-thread probe for Akwam direct progressive MP4 URLs.
+ * - Uses the existing Referer and User-Agent without modifying request headers or adding Origin experiments.
+ * - Measures first-byte latency (`firstByteMs`) and total probe latency (`totalMs`).
+ * - Logs `[AKWAM_PROBE] status=<code> contentType=<ct> acceptRanges=<ar> contentLength=<cl> firstByteMs=<fb> totalMs=<tot> finalUrlHost=<h>`.
  */
 object AkwamStreamProbe {
 
@@ -25,10 +23,10 @@ object AkwamStreamProbe {
     val contentType: String,
     val acceptRanges: String,
     val contentLength: String,
+    val firstByteMs: Long,
+    val totalMs: Long,
     val finalUrlHost: String,
-    val elapsedMs: Long,
-    val headersMode: String,
-    val isAliveVideo: Boolean
+    val isAliveProgressiveMp4: Boolean
   )
 
   private val client: OkHttpClient by lazy {
@@ -53,67 +51,61 @@ object AkwamStreamProbe {
     url: String,
     referer: String = "",
     userAgent: String = "",
-    cookies: String = "",
-    headersMode: String = "referer"
+    cookies: String = ""
   ): ProbeResult = withContext(Dispatchers.IO) {
     val startMs = System.currentTimeMillis()
     val cleanUrl = url.trim()
     if (!cleanUrl.startsWith("http", ignoreCase = true)) {
-      return@withContext ProbeResult(0, "", "", "", "", 0L, headersMode, false)
+      return@withContext ProbeResult(0, "", "", "", 0L, 0L, "", false)
     }
 
-    fun buildRequest(method: String, rangeHeader: String? = null): Request {
-      val builder = Request.Builder().url(cleanUrl)
-      if (userAgent.isNotBlank()) builder.header("User-Agent", userAgent)
-      if (headersMode == "referer" && referer.isNotBlank()) builder.header("Referer", referer)
-      if (cookies.isNotBlank()) builder.header("Cookie", cookies)
-      if (rangeHeader != null) builder.header("Range", rangeHeader)
-      // Explicitly omit Origin on cross-origin direct MP4 download requests.
-      return if (method == "HEAD") builder.head().build() else builder.get().build()
-    }
+    val builder = Request.Builder()
+      .url(cleanUrl)
+      .header("Range", "bytes=0-1023")
+      .get()
+    if (userAgent.isNotBlank()) builder.header("User-Agent", userAgent)
+    if (referer.isNotBlank()) builder.header("Referer", referer)
+    if (cookies.isNotBlank()) builder.header("Cookie", cookies)
 
     var code = 0
     var ct = ""
     var ar = ""
     var cl = ""
     var finalHost = hostOf(cleanUrl)
+    var firstByteMs = -1L
 
     try {
-      client.newCall(buildRequest("HEAD")).execute().use { resp ->
+      client.newCall(builder.build()).execute().use { resp ->
         code = resp.code
         ct = resp.header("Content-Type").orEmpty()
         ar = resp.header("Accept-Ranges").orEmpty()
-        cl = resp.header("Content-Length").orEmpty()
+        cl = resp.header("Content-Range")?.substringAfter('/', "")?.takeIf { it.isNotBlank() && it != "*" }
+          ?: resp.header("Content-Length").orEmpty()
         finalHost = hostOf(resp.request.url.toString())
+        val stream = resp.body?.byteStream()
+        if (stream != null) {
+          val firstByte = stream.read()
+          if (firstByte >= 0) {
+            firstByteMs = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
+          }
+        }
       }
     } catch (_: Throwable) {
-      code = 0
+      // Keep status=0 / firstByteMs=-1
     }
 
-    // Fallback to Range: bytes=0-1023 GET if HEAD failed or returned 403/405/0
-    if (code == 0 || code == 403 || code == 405 || code == 501) {
-      try {
-        client.newCall(buildRequest("GET", rangeHeader = "bytes=0-1023")).execute().use { resp ->
-          code = resp.code
-          ct = resp.header("Content-Type").orEmpty()
-          ar = resp.header("Accept-Ranges").orEmpty()
-          cl = resp.header("Content-Length").orEmpty()
-          finalHost = hostOf(resp.request.url.toString())
-        }
-      } catch (_: Throwable) {
-        // Keep previous code
-      }
-    }
-
-    val elapsedMs = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
+    val totalMs = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
     val isHtml = ct.contains("text/html", ignoreCase = true)
-    val isAlive = (code in 200..299) && !isHtml &&
-      (ct.contains("video", ignoreCase = true) || ct.contains("octet-stream", ignoreCase = true) || ar.equals("bytes", ignoreCase = true) || cleanUrl.lowercase(Locale.US).contains(".mp4"))
+    val hasByteRanges = ar.equals("bytes", ignoreCase = true) || code == 206
+    val isVideoOrOctet = ct.contains("video/mp4", ignoreCase = true) ||
+      ct.contains("video", ignoreCase = true) ||
+      (ct.contains("application/octet-stream", ignoreCase = true) && hasByteRanges)
+    val isAliveProgressive = (code == 200 || code == 206) && !isHtml && isVideoOrOctet
 
     AppDiagnosticsLogger.log(
       "AKWAM_PROBE",
-      "[AKWAM_PROBE] status=$code contentType=${ct.ifBlank { "-" }} acceptRanges=${ar.ifBlank { "-" }} len=${cl.ifBlank { "-" }} finalUrlHost=${finalHost.ifBlank { "-" }} ms=$elapsedMs headersMode=$headersMode",
-      isError = !isAlive
+      "[AKWAM_PROBE] status=$code contentType=${ct.ifBlank { "-" }} acceptRanges=${ar.ifBlank { "-" }} contentLength=${cl.ifBlank { "-" }} firstByteMs=$firstByteMs totalMs=$totalMs finalUrlHost=${finalHost.ifBlank { "-" }}",
+      isError = !isAliveProgressive
     )
 
     ProbeResult(
@@ -121,10 +113,10 @@ object AkwamStreamProbe {
       contentType = ct,
       acceptRanges = ar,
       contentLength = cl,
+      firstByteMs = firstByteMs,
+      totalMs = totalMs,
       finalUrlHost = finalHost,
-      elapsedMs = elapsedMs,
-      headersMode = headersMode,
-      isAliveVideo = isAlive
+      isAliveProgressiveMp4 = isAliveProgressive
     )
   }
 }

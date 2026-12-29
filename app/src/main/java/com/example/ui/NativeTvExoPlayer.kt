@@ -2861,19 +2861,19 @@ fun NativeTvExoPlayer(
           val isProgressiveMp4 = watchdogUrl.contains(".mp4", ignoreCase = true) &&
             !watchdogUrl.contains(".m3u8", ignoreCase = true)
           val stallTimeoutMs = if (isProgressiveMp4) {
-            // Probe progressive MP4 off main thread to confirm HTTP 200/206 video/mp4 before waiting 12s.
+            // Probe off main thread to measure firstByteMs and confirm video/mp4 or octet-stream with Accept-Ranges.
+            // Start the 15s watchdog AFTER the first byte arrives; keep 7s for HLS.
             val probeResult = com.example.data.AkwamStreamProbe.probe(
               url = watchdogUrl,
               referer = effectiveReferer,
               userAgent = headersMap["User-Agent"].orEmpty(),
-              cookies = headersMap["Cookie"].orEmpty(),
-              headersMode = if (headersMap.containsKey("Referer")) "referer" else "none"
+              cookies = headersMap["Cookie"].orEmpty()
             )
-            if (!probeResult.isAliveVideo) {
-              // Fail over immediately on 4xx/5xx/timeout/HTML instead of waiting 12s.
+            if (!probeResult.isAliveProgressiveMp4) {
+              // Fail over immediately on 4xx/5xx/timeout/HTML.
               0L
             } else {
-              12_000L
+              15_000L
             }
           } else {
             7_000L
