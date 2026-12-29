@@ -355,12 +355,13 @@ fun UnifiedSettingsDialog(
               else -> "الحالي: ${currentQuality}p"
             }
             // =================================================================
-            // ACCORDION: العرض والتشغيل والترجمة (starts collapsed)
+            // 1. ACCORDION: العرض والتشغيل ومؤقّت النوم (starts collapsed)
             // =================================================================
+            val sleepOption by com.example.data.SleepTimerManager.optionFlow.collectAsState()
             var displayExpanded by remember { mutableStateOf(false) }
             SettingsAccordionCard(
-              title = "العرض والتشغيل والترجمة",
-              subtitle = qualitySubtitle,
+              title = "العرض والتشغيل ومؤقّت النوم",
+              subtitle = "$qualitySubtitle • النوم: ${sleepOption.labelAr}",
               icon = if (displayMode == AppDisplayMode.TV) AppIcons.Tv else AppIcons.Smartphone,
               expanded = displayExpanded,
               onToggle = { displayExpanded = !displayExpanded }
@@ -416,111 +417,15 @@ fun UnifiedSettingsDialog(
                 onCheckedChange = { enabled ->
                   repository.setCloudWorkerEnabled(enabled)
                 },
-                showDivider = false,
+                showDivider = true,
                 testTag = "settings_row_cloud_worker"
               )
-            }
-
-            // =================================================================
-            // GROUP 1B: التبويبات الرئيسية (Home pinned, others toggleable)
-            // =================================================================
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-              AppGroupLabel(text = "التبويبات الرئيسية", modifier = Modifier.padding(horizontal = 4.dp))
-              AppCardContainer {
-                AppListRow(
-                  icon = AppIcons.Tv,
-                  iconTint = AppColors.Accent,
-                  title = "Asser TV (الصفحة الرئيسية)",
-                  subtitle = "ثابتة دائماً ولا يمكن إلغاؤها",
-                  badgeText = "أساسي",
-                  isActive = true,
-                  testTag = "settings_row_tab_home_locked"
-                )
-                AppListRow(
-                  icon = AppIcons.Globe,
-                  title = "تبويب المتصفح",
-                  subtitle = "إظهار أو إخفاء تبويب المتصفح وبحث جوجل",
-                  checked = showBrowserTab,
-                  onCheckedChange = { visible ->
-                    repository.setBrowserTabVisible(visible)
-                  },
-                  testTag = "settings_row_tab_browser"
-                )
-                AppListRow(
-                  icon = AppIcons.Trakt,
-                  title = "تبويب Trakt",
-                  subtitle = "عند الإخفاء تستمر مزامنة Trakt تلقائياً في الخلفية",
-                  checked = showTraktTab,
-                  onCheckedChange = { visible ->
-                    repository.setTraktTabVisible(visible)
-                  },
-                  testTag = "settings_row_tab_trakt"
-                )
-                AppListRow(
-                  icon = AppIcons.Football,
-                  title = "تبويب المباريات",
-                  subtitle = "إظهار أو إخفاء تبويب جدول المباريات والبث المباشر",
-                  checked = showMatchesTab,
-                  onCheckedChange = { visible ->
-                    repository.setMatchesTabVisible(visible)
-                  },
-                  showDivider = false,
-                  testTag = "settings_row_tab_matches"
-                )
-              }
-            }
-
-            // =================================================================
-            // GROUP 1C: البث والريموت عبر الواي فاي (بدون Google)
-            // =================================================================
-            com.example.cast.CastSettingsSection(
-              hasAuthAccount = hasAuthAccount,
-              onOpenAccountDialog = {
-                onDismiss()
-                onOpenAccount()
-              },
-              onOpenCastSheet = {
-                onDismiss()
-                onOpenCast()
-              }
-            )
-
-            // =================================================================
-            // GROUP 2: الحماية
-            // =================================================================
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-              AppGroupLabel(text = "الحماية", modifier = Modifier.padding(horizontal = 4.dp))
-              AppCardContainer {
-                AppListRow(
-                  icon = AppIcons.Shield,
-                  title = "مانع الإعلانات والحماية",
-                  subtitle = if (blockedAdsCount > 0) {
-                    "تم حجب $blockedAdsCount إعلان ونافذة منبثقة".toWesternDigits()
-                  } else {
-                    "حماية AdGuard ومنع النوافذ المنبثقة"
-                  },
-                  showDivider = false,
-                  onClick = {
-                    onDismiss()
-                    onOpenAdBlock()
-                  },
-                  testTag = "settings_row_adblock"
-                )
-              }
-            }
-
-            // =================================================================
-            // ACCORDION: مؤقّت النوم
-            // =================================================================
-            val sleepOption by com.example.data.SleepTimerManager.optionFlow.collectAsState()
-            var sleepExpanded by remember { mutableStateOf(false) }
-            SettingsAccordionCard(
-              title = "مؤقّت النوم",
-              subtitle = "الحالي: ${sleepOption.labelAr}",
-              icon = AppIcons.History,
-              expanded = sleepExpanded,
-              onToggle = { sleepExpanded = !sleepExpanded }
-            ) {
+              Text(
+                text = "مؤقّت النوم:",
+                color = AppColors.TextSecondary,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Bold
+              )
               com.example.data.SleepTimerOption.values().forEach { opt ->
                 AppListRow(
                   icon = if (sleepOption == opt) AppIcons.Check else AppIcons.ChevronLeft,
@@ -530,6 +435,83 @@ fun UnifiedSettingsDialog(
                   showDivider = opt != com.example.data.SleepTimerOption.END_OF_EPISODE
                 )
               }
+            }
+
+            // =================================================================
+            // 2. ACCORDION: التبويبات الرئيسية (starts collapsed)
+            // =================================================================
+            var tabsExpanded by remember { mutableStateOf(false) }
+            SettingsAccordionCard(
+              title = "التبويبات الرئيسية",
+              subtitle = "إظهار أو إخفاء المتصفح وTrakt والمباريات",
+              icon = AppIcons.Tv,
+              expanded = tabsExpanded,
+              onToggle = { tabsExpanded = !tabsExpanded }
+            ) {
+              AppListRow(
+                icon = AppIcons.Tv,
+                iconTint = AppColors.Accent,
+                title = "Asser TV (الصفحة الرئيسية)",
+                subtitle = "ثابتة دائماً ولا يمكن إلغاؤها",
+                badgeText = "أساسي",
+                isActive = true,
+                testTag = "settings_row_tab_home_locked"
+              )
+              AppListRow(
+                icon = AppIcons.Globe,
+                title = "تبويب المتصفح",
+                subtitle = "إظهار أو إخفاء تبويب المتصفح وبحث جوجل",
+                checked = showBrowserTab,
+                onCheckedChange = { visible ->
+                  repository.setBrowserTabVisible(visible)
+                },
+                testTag = "settings_row_tab_browser"
+              )
+              AppListRow(
+                icon = AppIcons.Trakt,
+                title = "تبويب Trakt",
+                subtitle = "عند الإخفاء تستمر مزامنة Trakt في الخلفية",
+                checked = showTraktTab,
+                onCheckedChange = { visible ->
+                  repository.setTraktTabVisible(visible)
+                },
+                testTag = "settings_row_tab_trakt"
+              )
+              AppListRow(
+                icon = AppIcons.Football,
+                title = "تبويب المباريات",
+                subtitle = "إظهار أو إخفاء جدول المباريات والبث المباشر",
+                checked = showMatchesTab,
+                onCheckedChange = { visible ->
+                  repository.setMatchesTabVisible(visible)
+                },
+                showDivider = false,
+                testTag = "settings_row_tab_matches"
+              )
+            }
+
+            // =================================================================
+            // 3. ACCORDION: البث والريموت عبر الواي فاي (starts collapsed)
+            // =================================================================
+            var castExpanded by remember { mutableStateOf(false) }
+            SettingsAccordionCard(
+              title = "البث والريموت عبر الواي فاي",
+              subtitle = "ربط الأجهزة واستقبال التشغيل بدون Google",
+              icon = com.example.cast.CastIcons.Cast,
+              expanded = castExpanded,
+              onToggle = { castExpanded = !castExpanded }
+            ) {
+              com.example.cast.CastSettingsSection(
+                hasAuthAccount = hasAuthAccount,
+                onOpenAccountDialog = {
+                  onDismiss()
+                  onOpenAccount()
+                },
+                onOpenCastSheet = {
+                  onDismiss()
+                  onOpenCast()
+                }
+              )
             }
 
             // =================================================================
@@ -747,9 +729,32 @@ fun UnifiedSettingsDialog(
               )
             }
 
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-              AppGroupLabel(text = "النظام", modifier = Modifier.padding(horizontal = 4.dp))
-              AppCardContainer {
+            // =================================================================
+            // 6. ACCORDION: الحماية والبيانات والكاش (starts collapsed)
+            // =================================================================
+            var privacyCacheExpanded by remember { mutableStateOf(false) }
+            SettingsAccordionCard(
+              title = "الحماية والبيانات والكاش",
+              subtitle = "مانع الإعلانات • الكاش: $formattedCacheSize".toWesternDigits(),
+              badgeText = formattedCacheSize,
+              icon = AppIcons.Shield,
+              expanded = privacyCacheExpanded,
+              onToggle = { privacyCacheExpanded = !privacyCacheExpanded }
+            ) {
+              AppListRow(
+                icon = AppIcons.Shield,
+                title = "مانع الإعلانات والحماية",
+                subtitle = if (blockedAdsCount > 0) {
+                  "تم حجب $blockedAdsCount إعلان ونافذة منبثقة".toWesternDigits()
+                } else {
+                  "حماية AdGuard ومنع النوافذ المنبثقة"
+                },
+                onClick = {
+                  onDismiss()
+                  onOpenAdBlock()
+                },
+                testTag = "settings_row_adblock"
+              )
                 AppListRow(
                   icon = AppIcons.Trash,
                   title = "مسح الكاش الخاص بالتطبيق",
@@ -813,30 +818,52 @@ fun UnifiedSettingsDialog(
                       )
                     }
                   },
+                  showDivider = false,
                   testTag = "settings_row_clear_cache"
                 )
-                AppListRow(
-                  icon = AppIcons.Bug,
-                  title = "سجل الأعطال والتشخيص",
-                  subtitle = "عرض ونسخ تقارير الأداء والذاكرة",
-                  showDivider = false,
-                  onClick = {
-                    onDismiss()
-                    onOpenDiagnostics()
-                  },
-                  testTag = "settings_row_diagnostics"
-                )
-              }
             }
 
             // =================================================================
-            // GROUP 4: متقدم (Locked Admin Group — Last)
+            // 8. ACCORDION: التشخيص والسجلات (starts collapsed)
             // =================================================================
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-              AppGroupLabel(text = "متقدم", modifier = Modifier.padding(horizontal = 4.dp))
-              AppCardContainer(
-                borderColor = if (isAdminUnlocked) AppColors.Accent else AppColors.Border
-              ) {
+            var diagnosticsExpanded by remember { mutableStateOf(false) }
+            SettingsAccordionCard(
+              title = "التشخيص والسجلات",
+              subtitle = "سجل الأعطال والتقارير (100 سطر)",
+              icon = AppIcons.Bug,
+              expanded = diagnosticsExpanded,
+              onToggle = { diagnosticsExpanded = !diagnosticsExpanded }
+            ) {
+              AppListRow(
+                icon = AppIcons.Bug,
+                title = "سجل الأعطال والتشخيص",
+                subtitle = "عرض ونسخ تقارير الأداء والذاكرة",
+                showDivider = false,
+                onClick = {
+                  onDismiss()
+                  onOpenDiagnostics()
+                },
+                testTag = "settings_row_diagnostics"
+              )
+            }
+
+            // =================================================================
+            // 9. ACCORDION: إعدادات المسؤول (Locked Admin Group — Last)
+            // =================================================================
+            var adminAccordionExpanded by remember { mutableStateOf(false) }
+            SettingsAccordionCard(
+              title = "إعدادات المسؤول",
+              subtitle = if (isAdminUnlocked) "مفتوح — تعديل روابط البوابات ومفاتيح Trakt" else "محمية بكلمة مرور المسؤول",
+              badgeText = if (isAdminUnlocked) "مفتوح" else "مقفول",
+              icon = if (isAdminUnlocked) AppIcons.Sliders else AppIcons.Lock,
+              expanded = adminAccordionExpanded || isAdminUnlocked || showPasswordBox,
+              onToggle = {
+                adminAccordionExpanded = !adminAccordionExpanded
+                if (!isAdminUnlocked && adminAccordionExpanded) {
+                  showPasswordBox = true
+                }
+              }
+            ) {
                 AppListRow(
                   icon = if (isAdminUnlocked) AppIcons.Sliders else AppIcons.Lock,
                   iconTint = if (isAdminUnlocked) AppColors.Accent else AppColors.TextSecondary,
@@ -1363,7 +1390,6 @@ fun UnifiedSettingsDialog(
                   }
                 }
               }
-            }
 
             Spacer(modifier = Modifier.height(12.dp))
           }

@@ -235,7 +235,7 @@ fun AppListRow(
           color = if (isActive) AppColors.Accent else AppColors.TextPrimary,
           fontSize = 15.sp,
           fontWeight = FontWeight.SemiBold,
-          maxLines = 1,
+          maxLines = 2,
           overflow = TextOverflow.Ellipsis
         )
         if (!subtitle.isNullOrBlank()) {
