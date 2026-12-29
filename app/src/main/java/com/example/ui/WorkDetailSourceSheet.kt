@@ -97,10 +97,9 @@ fun WorkDetailSourceSheet(
           targetTmdbId = tmdbId
         ) { portal, items ->
           if (!enabledPortals.contains(portal)) return@searchAllPortalsProgressive
-          // Never accept portal home/search pages, synthetic fallback entries, wrong titles, or wrong episodes.
+          // Never accept portal home/search/listing/category/cross-portal URLs, synthetic fallbacks, wrong titles, or wrong episodes.
           val validCandidates = items.filter { cand ->
-            val u = cand.url.trim().lowercase()
-            if (portal == StreamingPortal.EGYBEST && !com.example.data.EgyBestClient.isRealTitleUrl(cand.url)) {
+            if (!StreamingPortal.isRealTitleUrl(cand.url, portal)) {
               return@filter false
             }
             val titleMatch = com.example.data.StrictTitleMatcher.match(
@@ -116,12 +115,7 @@ fun WorkDetailSourceSheet(
               )
               return@filter false
             }
-            !SearchAndSubtitlesService.isSyntheticFallbackResult(cand) &&
-              u.startsWith("http") &&
-              !u.contains("/search") &&
-              !u.endsWith("/home") &&
-              !u.endsWith("/home1/?") &&
-              !u.endsWith("/home1/")
+            !SearchAndSubtitlesService.isSyntheticFallbackResult(cand)
           }
           val realMatch = if (!isMovie && portal == StreamingPortal.EGYBEST) {
             val reqS = seasonNumber.coerceAtLeast(1)

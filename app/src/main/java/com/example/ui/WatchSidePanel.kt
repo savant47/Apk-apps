@@ -95,6 +95,12 @@ fun WatchSidePanel(
 
   val headerTitle = if (searchQuery.isNotBlank()) searchQuery else activePortal.displayNameArabic
   val headerSubtitle = activePortal.displayNameArabic
+  LaunchedEffect(activePortal, headerTitle, seriesStructure.watchServers.size, seriesStructure.seasons.size) {
+    com.example.data.AppDiagnosticsLogger.log(
+      "SHEET_OPEN",
+      "[SHEET_OPEN] portal=${activePortal.id} title='$headerTitle' servers=${seriesStructure.watchServers.size} seasons=${seriesStructure.seasons.size}"
+    )
+  }
   val currentEpisodeFocusRequester = remember { FocusRequester() }
   val firstEpisodeFocusRequester = remember { FocusRequester() }
   val emptyRetryFocusRequester = remember { FocusRequester() }

@@ -277,6 +277,54 @@ enum class StreamingPortal(
     }
 
     /**
+     * Rejects any URL whose decoded path or query is a search, listing, category, tag, trend,
+     * contact, or home page on ANY portal so non-title URLs are never opened as a title.
+     */
+    fun isNonTitleListingOrSearchUrl(rawUrl: String): Boolean {
+      val trimmed = rawUrl.trim()
+      if (!trimmed.startsWith("http", ignoreCase = true)) return true
+      val lower = trimmed.lowercase()
+      val queryPart = lower.substringAfter('?', "").substringBefore('#')
+      if (queryPart.contains("s=") || queryPart.contains("query=") || queryPart.startsWith("q=") || queryPart.contains("&q=")) {
+        return true
+      }
+      val rawPath = trimmed.substringAfter("://", "")
+        .substringAfter("/", "")
+        .substringBefore('?')
+        .substringBefore('#')
+      val decodedPath = try {
+        java.net.URLDecoder.decode(rawPath, "UTF-8")
+      } catch (_: Throwable) {
+        rawPath
+      }.trim('/').lowercase()
+      if (decodedPath.isBlank()) return true
+      val blockedExact = setOf(
+        "home", "home1", "search", "trends", "trending", "categories", "category",
+        "genres", "genre", "tags", "tag", "movies", "series", "tv", "anime",
+        "contact", "contact-us", "about", "privacy", "dmca", "list", "lists",
+        "recent", "latest", "popular", "top", "browse"
+      )
+      if (decodedPath in blockedExact) return true
+      val blockedPrefixes = listOf(
+        "search/", "category/", "categories/", "genre/", "genres/", "tag/", "tags/",
+        "trends/", "contact", "home/", "home1/", "list/", "lists/", "browse/"
+      )
+      return blockedPrefixes.any { decodedPath.startsWith(it) }
+    }
+
+    /**
+     * Verifies the URL belongs to [portal] and points to a real title page (not a search,
+     * listing, category, or home page).
+     */
+    fun isRealTitleUrl(rawUrl: String, portal: StreamingPortal): Boolean {
+      if (isNonTitleListingOrSearchUrl(rawUrl)) return false
+      if (portal == EGYBEST) {
+        return com.example.data.EgyBestClient.isRealTitleUrl(rawUrl)
+      }
+      return belongsToPortalDomain(rawUrl, portal)
+    }
+
+    /**
      * Checks whether the URL host actually belongs to the specified streaming portal.
      */
     fun belongsToPortalDomain(url: String, portal: StreamingPortal): Boolean {

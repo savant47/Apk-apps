@@ -253,6 +253,10 @@ object EgyBestClient {
     val html = fetchHtml(searchUrl)
     val results = parseSearchHtml(html, searchUrl)
     AppDiagnosticsLogger.log("EGYBEST", "[EGYBEST] search url=$searchUrl count=${results.size}")
+    AppDiagnosticsLogger.log(
+      "SEARCH_COUNT",
+      "[SEARCH_COUNT] portal=egbest query='$clean' stage=raw_fetch raw=${results.size} htmlLen=${html.length}"
+    )
     results
   }
 

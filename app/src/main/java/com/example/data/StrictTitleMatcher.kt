@@ -42,8 +42,18 @@ object StrictTitleMatcher {
     )
   }
 
+  private val LEADING_TYPE_WORD_REGEX = Regex(
+    "^\\s*(?:مسلسل|فيلم|انمي|أنمي|انيمي|أنيمي|anime|movie|series)\\s+",
+    RegexOption.IGNORE_CASE
+  )
+
+  private val TRAILING_LANG_YEAR_REGEX = Regex(
+    "(?:\\s+(?:مترجم|مترجمة|مترجمه|مدبلج|مدبلجة|مدبلجه|19\\d{2}|20\\d{2}))+\\s*$",
+    RegexOption.IGNORE_CASE
+  )
+
   private val QUALITY_AND_LANG_REGEX = Regex(
-    "(?:^|\\s)(?:مشاهده|مشاهدة|تحميل|فيلم|مسلسل|برنامج|انمي|أنمي|مترجم|مترجمه|مدبلج|مدبلجه|اون|لاين|اونلاين|كامل|كامله|والاخيره|الاخيره|بجوده|عاليه|اكوام|أكوام|توب\\s*سينما|ايجي\\s*بست|watch|online|free|hd|fhd|uhd|4k|1080p|720p|480p|360p|web-dl|webdl|webrip|bluray|brrip|hdtv|x264|x265|hevc|aac|sub|dub|eng|arabic|akwam|topcinema|egybest)(?=\\s|$)",
+    "(?:^|\\s)(?:مشاهده|مشاهدة|تحميل|فيلم|مسلسل|برنامج|انمي|أنمي|انيمي|أنيمي|anime|movie|series|مترجم|مترجمه|مترجمة|مدبلج|مدبلجه|مدبلجة|اون|لاين|اونلاين|كامل|كامله|والاخيره|الاخيره|بجوده|عاليه|اكوام|أكوام|توب\\s*سينما|ايجي\\s*بست|watch|online|free|hd|fhd|uhd|4k|1080p|720p|480p|360p|web-dl|webdl|webrip|bluray|brrip|hdtv|x264|x265|hevc|aac|sub|dub|eng|arabic|akwam|topcinema|egybest)(?=\\s|$)",
     RegexOption.IGNORE_CASE
   )
 
@@ -58,7 +68,7 @@ object StrictTitleMatcher {
 
   fun normalize(raw: String): String {
     if (raw.isBlank()) return ""
-    val unified = raw
+    var preStripped = raw
       .lowercase()
       .replace(DIACRITICS_REGEX, "")
       .replace('أ', 'ا')
@@ -68,8 +78,16 @@ object StrictTitleMatcher {
       .replace('ى', 'ي')
       .replace('_', ' ')
       .replace('-', ' ')
+      .trim()
 
-    val stripped = unified
+    // Strip leading type words (مسلسل / فيلم / انمي / انيمي / anime / movie / series)
+    while (LEADING_TYPE_WORD_REGEX.containsMatchIn(preStripped)) {
+      preStripped = preStripped.replace(LEADING_TYPE_WORD_REGEX, "").trim()
+    }
+    // Strip trailing مترجم / مترجمة / مدبلج and trailing years
+    preStripped = preStripped.replace(TRAILING_LANG_YEAR_REGEX, "").trim()
+
+    val stripped = preStripped
       .replace(SEASON_EPISODE_REGEX, " ")
       .replace(YEAR_REGEX, " ")
       .replace(NON_ALNUM_REGEX, " ")
@@ -153,8 +171,16 @@ object StrictTitleMatcher {
     items: List<SearchResultItem>,
     logRejected: Boolean = true
   ): List<SearchResultItem> {
-    if (items.isEmpty()) return emptyList()
+    val rawCount = items.size
+    if (items.isEmpty()) {
+      AppDiagnosticsLogger.log(
+        "SEARCH_COUNT",
+        "[SEARCH_COUNT] portal=$portalId query='$query' raw=0 matched=0 rejected=0"
+      )
+      return emptyList()
+    }
     val kept = ArrayList<SearchResultItem>(items.size)
+    var rejectedCount = 0
     for (item in items) {
       val res = match(
         query = query,
@@ -170,8 +196,14 @@ object StrictTitleMatcher {
       }
       if (res.accepted) {
         kept.add(item)
+      } else {
+        rejectedCount++
       }
     }
+    AppDiagnosticsLogger.log(
+      "SEARCH_COUNT",
+      "[SEARCH_COUNT] portal=$portalId query='$query' raw=$rawCount matched=${kept.size} rejected=$rejectedCount"
+    )
     return kept
   }
 }

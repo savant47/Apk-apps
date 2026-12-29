@@ -4056,6 +4056,29 @@ fun MainScreen(
     }
     val isEmbedTarget = !isGeneralBrowser && StreamingPortal.isEmbedIframeUrl(cleanUrl)
 
+    // Guard 1: Never open another portal's URL under the new portal's name.
+    if (!isGeneralBrowser && !isEmbedTarget && cleanUrl.startsWith("http", ignoreCase = true) &&
+      !StreamingPortal.belongsToPortalDomain(cleanUrl, targetPortal)
+    ) {
+      AppDiagnosticsLogger.log(
+        "NAV_GUARD",
+        "[NAV_REJECTED] portal=${targetPortal.id} reason=cross_portal_url url=$cleanUrl",
+        isError = true
+      )
+      SafeToast.show(context, "الرابط لا ينتمي إلى ${targetPortal.displayNameArabic}")
+      return
+    }
+    // Guard 2: A search, listing, category, or home URL is never a title page.
+    if (!isGeneralBrowser && !isEmbedTarget && StreamingPortal.isNonTitleListingOrSearchUrl(cleanUrl)) {
+      AppDiagnosticsLogger.log(
+        "NAV_GUARD",
+        "[NAV_REJECTED] portal=${targetPortal.id} reason=non_title_url url=$cleanUrl",
+        isError = true
+      )
+      SafeToast.show(context, "لم يتم العثور على صفحة عمل مباشرة في ${targetPortal.displayNameArabic}")
+      return
+    }
+
     AppDiagnosticsLogger.recordBreadcrumb(
       context,
       if (isGeneralBrowser) "NAV_BROWSER" else "NAV_PORTAL",
@@ -5805,7 +5828,6 @@ fun MainScreen(
   }
 
   fun switchPortalFromPlayer(portal: StreamingPortal) {
-    cancelAllPlaybackJobsAndTearDownWebView("Manual portal switch from Unified Gear")
     val cleanShow = SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix(
       standardizedMediaInfo.cleanTitle.ifBlank { seriesStructure.seriesTitle.ifBlank { lastSearchQuery } }
     ).ifBlank { lastSearchQuery }
@@ -5814,31 +5836,41 @@ fun MainScreen(
     val existingRealHit = lastSearchPortalResults[portal]
       .orEmpty()
       .filterNot { SearchAndSubtitlesService.isSyntheticFallbackResult(it) }
-      .firstOrNull { cleanShow.isBlank() || it.title.contains(cleanShow, ignoreCase = true) }
-      ?: lastSearchPortalResults[portal]
-        .orEmpty()
-        .filterNot { SearchAndSubtitlesService.isSyntheticFallbackResult(it) }
-        .firstOrNull()
-    val targetUrl = existingRealHit?.url
-      ?: if (cleanShow.isNotBlank()) portal.buildSearchUrl(cleanShow) else portal.homeUrl
+      .filter { StreamingPortal.isRealTitleUrl(it.url, portal) }
+      .firstOrNull { cand ->
+        cleanShow.isBlank() || com.example.data.StrictTitleMatcher.match(
+          query = cleanShow,
+          candidateTitle = cand.title,
+          queryYear = "",
+          candidateYear = cand.year
+        ).accepted
+      }
+    if (existingRealHit == null) {
+      AppDiagnosticsLogger.log(
+        "NAV_GUARD",
+        "[PORTAL_SWITCH_BLOCKED] portal=${portal.id} query='$cleanShow' reason=no_real_title_url_for_portal"
+      )
+      SafeToast.show(context, "لم يتم العثور على هذا العمل في ${portal.displayNameArabic}")
+      return
+    }
+    cancelAllPlaybackJobsAndTearDownWebView("Manual portal switch from Unified Gear")
+    val targetUrl = existingRealHit.url
     val navTitle = when {
       cleanShow.isNotBlank() && targetEpisode > 0 -> buildCleanEpisodeNavTitle(targetSeason, targetEpisode, cleanShow)
       cleanShow.isNotBlank() -> cleanShow
       else -> portal.displayNameArabic
     }
-    if (existingRealHit != null) {
-      repository.updateHistoryPlaybackMemory(
-        watchUrl = existingRealHit.url,
-        portal = portal,
-        title = cleanShow.ifBlank { existingRealHit.title },
-        seasonNumber = if (seriesStructure.isSeries || targetEpisode > 0) targetSeason else 0,
-        episodeNumber = targetEpisode,
-        isSeries = seriesStructure.isSeries || targetEpisode > 0,
-        serverName = "",
-        serverIndex = -1,
-        serverEmbedUrl = ""
-      )
-    }
+    repository.updateHistoryPlaybackMemory(
+      watchUrl = existingRealHit.url,
+      portal = portal,
+      title = cleanShow.ifBlank { existingRealHit.title },
+      seasonNumber = if (seriesStructure.isSeries || targetEpisode > 0) targetSeason else 0,
+      episodeNumber = targetEpisode,
+      isSeries = seriesStructure.isSeries || targetEpisode > 0,
+      serverName = "",
+      serverIndex = -1,
+      serverEmbedUrl = ""
+    )
     navigateTo(
       url = targetUrl,
       portal = portal,
@@ -8884,8 +8916,12 @@ fun MainScreen(
                     "[TITLE_BIND] title=$boundTitle tmdbId=$tmdbId url=$targetUrl"
                   )
                   // Keep activePhase2Work set so Back from player returns to the card, then back to results/home.
-                  // For EgyBest, show the server sheet first so all servers arrive & user picks one before quality + play.
-                  isWatchSidePanelOpen = (item.portal == StreamingPortal.EGYBEST)
+                  // Open the season/server sheet for every portal after a title is chosen.
+                  isWatchSidePanelOpen = true
+                  AppDiagnosticsLogger.log(
+                    "SHEET_OPEN",
+                    "[SHEET_OPEN] portal=${item.portal.id} title='$boundTitle' servers=${seriesStructure.watchServers.size} seasons=${seriesStructure.seasons.size}"
+                  )
                   activeTmdbId = tmdbId
                   activeTmdbIsMovie = isMovie
                   activeTmdbSeason = logSeason.coerceAtLeast(1)
