@@ -37,7 +37,7 @@ object StrictTitleMatcher {
       "التاسع\\s*عشر", "تاسع\\s*عشر", "العشرون", "عشرون", "العشرين"
     ).joinToString("|")
     Regex(
-      "(?:(?:الموسم|موسم)\\s*(?:$ordinals|\\d{1,2})|(?:الحلقه|حلقه|الحلقة|حلقة)\\s*\\d{1,3}|\\b(?:s\\d{1,2}\\s*e\\d{1,3}|s\\d{1,2}|e\\d{1,3}|season\\s*\\d{1,2}|episode\\s*\\d{1,3}|ep\\s*\\d{1,3})\\b)",
+      "(?:(?:الموسم|موسم)\\s*(?:$ordinals|\\d{1,2})|(?:الحلقه|حلقه|الحلقة|حلقة)\\s*\\d{1,3}|والاخيره|الاخيره|\\b(?:s\\d{1,2}\\s*e\\d{1,3}|s\\d{1,2}|e\\d{1,3}|season\\s*\\d{1,2}|episode\\s*\\d{1,3}|ep\\s*\\d{1,3})\\b)",
       RegexOption.IGNORE_CASE
     )
   }
@@ -57,7 +57,7 @@ object StrictTitleMatcher {
     RegexOption.IGNORE_CASE
   )
 
-  private val PUNCTUATION_REGEX = Regex("[:;,.!?'\"()\\[\\]{}\\-_/\\\\|@#]+")
+  private val PUNCTUATION_REGEX = Regex("[:;,.!?'\"()\\[\\]{}\\-–_/\\\\|@#]+")
   private val ENGLISH_ARTICLES_REGEX = Regex("(?:^|\\s)(?:the|a|an)(?=\\s|$)", RegexOption.IGNORE_CASE)
   private val NON_ALNUM_REGEX = Regex("[^a-z0-9\\u0621-\\u064A]+")
   private val MULTI_SPACE_REGEX = Regex("\\s+")

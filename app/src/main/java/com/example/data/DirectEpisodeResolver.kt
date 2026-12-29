@@ -15,7 +15,6 @@ import java.net.URLDecoder
 import java.net.URLEncoder
 import java.util.Locale
 import java.util.concurrent.TimeUnit
-import kotlin.math.abs
 
 /**
  * Target for opening a known TV episode directly (from Trakt التالي للمشاهدة
@@ -50,11 +49,11 @@ data class TmdbShowMeta(
  * Direct episode resolver used ONLY by the Trakt next-to-watch cards and
  * continue-watching when a specific episode is requested.
  *
- * - Never opens the search screen.
- * - Never modifies or replaces existing search behavior.
- * - TopCinema, EgyBest & Akwam: resolves the show ONCE by exact title + year from TMDB,
- *   then opens that show's page and exact season/episode.
- * - Logs `[EPISODE_DIRECT] tmdbId=... season=... episode=... portal=... url=... resolved=...`.
+ * - Uses the SAME punctuation-free query + CloudWorker + direct fallback pipeline as general search.
+ * - Does NOT reject multi-season series hits whose season year (e.g. 2025/2026) differs from premiere year.
+ * - Akwam multi-season picker inspects ALL matching hits for the requested season (numeric + Arabic ordinal)
+ *   and runs one targeted season fallback query if needed.
+ * - Emits full diagnostic `[EPISODE_DIRECT]` logs with `via`, `http`, `raw`, `matched`, `rejected`, `sample`, `reason`.
  */
 object DirectEpisodeResolver {
 
@@ -62,6 +61,19 @@ object DirectEpisodeResolver {
   private const val TMDB_BASE_URL = "https://api.themoviedb.org/3"
   private const val USER_AGENT =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
+
+  private val ARABIC_SEASON_ORDINALS = mapOf(
+    1 to "الاول",
+    2 to "الثاني",
+    3 to "الثالث",
+    4 to "الرابع",
+    5 to "الخامس",
+    6 to "السادس",
+    7 to "السابع",
+    8 to "الثامن",
+    9 to "التاسع",
+    10 to "العاشر"
+  )
 
   private val httpClient: OkHttpClient by lazy {
     OkHttpClient.Builder()
@@ -72,34 +84,45 @@ object DirectEpisodeResolver {
       .build()
   }
 
-  private fun slugify(raw: String): String {
-    return raw.lowercase(Locale.US)
-      .replace(Regex("[^a-z0-9]+"), "-")
-      .trim('-')
-      .ifBlank { "watch" }
+  private fun sanitizeQuery(raw: String): String {
+    return raw
+      .replace(Regex("[:;,.!?'\"()\\[\\]{}\\-–_/\\\\|@#]+"), " ")
+      .replace(Regex("\\s+"), " ")
+      .trim()
   }
 
-  private fun logDirectResult(
-    tmdbId: Int,
-    season: Int,
-    episode: Int,
+  private fun extractSeasonFromText(text: String): Int? {
+    val decoded = runCatching { URLDecoder.decode(text, "UTF-8") }.getOrDefault(text)
+      .replace('-', ' ').replace('_', ' ')
+    SearchAndSubtitlesService.parseArabicOrdinalSeason(decoded)?.let { return it }
+    Regex("(?:الموسم|موسم|season)\\s*(\\d{1,2})", RegexOption.IGNORE_CASE)
+      .find(decoded)?.groupValues?.getOrNull(1)?.toIntOrNull()?.let { return it }
+    Regex("\\bs(\\d{1,2})(?:e\\d{1,3})?\\b", RegexOption.IGNORE_CASE)
+      .find(decoded)?.groupValues?.getOrNull(1)?.toIntOrNull()?.let { return it }
+    return null
+  }
+
+  private fun logDiag(
     portal: StreamingPortal,
-    url: String,
-    resolved: Boolean,
-    reason: String = ""
+    query: String,
+    via: String,
+    http: String,
+    raw: Int,
+    matched: Int,
+    rejected: Int,
+    sample: List<String>,
+    reason: String,
+    url: String = "",
+    resolved: Boolean = matched > 0
   ) {
-    val suffix = if (reason.isNotBlank()) " reason=$reason" else ""
+    val sampleStr = sample.take(3).joinToString(" | ") { it.replace('\'', ' ').take(48) }
     AppDiagnosticsLogger.log(
       "EPISODE_DIRECT",
-      "[EPISODE_DIRECT] tmdbId=$tmdbId season=$season episode=$episode portal=${portal.id} url=$url resolved=$resolved$suffix",
+      "[EPISODE_DIRECT] portal=${portal.id} query='$query' via=$via http=$http raw=$raw matched=$matched rejected=$rejected sample='$sampleStr' url=$url resolved=$resolved reason=$reason",
       isError = !resolved
     )
   }
 
-  /**
-   * Resolves canonical TMDB metadata (id, exact original English title, first_air_date year).
-   * If `tmdbId > 0`, queries `/tv/{tmdbId}` directly. Otherwise resolves once via `/search/tv`.
-   */
   suspend fun resolveTmdbShowMeta(
     tmdbId: Int,
     title: String,
@@ -116,13 +139,8 @@ object DirectEpisodeResolver {
         val exactName = fetched.optString("name", "")
           .ifBlank { fetched.optString("original_name", "") }
           .ifBlank { cleanTitle }
-        val firstAir = fetched.optString("first_air_date", "")
-        val resolvedYear = firstAir.take(4).takeIf { it.length == 4 }.orEmpty().ifBlank { cleanYear }
-        return@withContext TmdbShowMeta(
-          tmdbId = tmdbId,
-          exactTitle = exactName,
-          year = resolvedYear
-        )
+        val resolvedYear = fetched.optString("first_air_date", "").take(4).ifBlank { cleanYear }
+        return@withContext TmdbShowMeta(tmdbId = tmdbId, exactTitle = exactName, year = resolvedYear)
       }
       return@withContext TmdbShowMeta(tmdbId = tmdbId, exactTitle = cleanTitle, year = cleanYear)
     }
@@ -132,10 +150,7 @@ object DirectEpisodeResolver {
     }
 
     val encoded = runCatching { URLEncoder.encode(cleanTitle, "UTF-8") }.getOrElse { cleanTitle }
-    val yearParam = if (cleanYear.length == 4 && cleanYear.all { it.isDigit() }) {
-      "&first_air_date_year=$cleanYear"
-    } else ""
-    val searchJson = fetchJson("$TMDB_BASE_URL/search/tv?api_key=$TMDB_API_KEY&language=en-US&query=$encoded$yearParam")
+    val searchJson = fetchJson("$TMDB_BASE_URL/search/tv?api_key=$TMDB_API_KEY&language=en-US&query=$encoded")
     val results = searchJson?.optJSONArray("results")
     if (results != null && results.length() > 0) {
       val normQuery = StrictTitleMatcher.normalize(cleanTitle)
@@ -144,12 +159,7 @@ object DirectEpisodeResolver {
         val obj = results.optJSONObject(i) ?: continue
         val name = obj.optString("name", "")
         val origName = obj.optString("original_name", "")
-        val airYear = obj.optString("first_air_date", "").take(4)
-        val exactMatch = StrictTitleMatcher.normalize(name) == normQuery ||
-          StrictTitleMatcher.normalize(origName) == normQuery
-        val yearOk = cleanYear.isBlank() || airYear.isBlank() ||
-          abs((airYear.toIntOrNull() ?: 0) - (cleanYear.toIntOrNull() ?: 0)) <= 1
-        if (exactMatch && yearOk) {
+        if (StrictTitleMatcher.normalize(name) == normQuery || StrictTitleMatcher.normalize(origName) == normQuery) {
           chosen = obj
           break
         }
@@ -168,9 +178,6 @@ object DirectEpisodeResolver {
     TmdbShowMeta(tmdbId = 0, exactTitle = cleanTitle, year = cleanYear)
   }
 
-  /**
-   * Resolves all supported portals directly in parallel, returning results as soon as each completes.
-   */
   suspend fun resolveAllPortalsDirect(
     target: DirectEpisodeTarget,
     enabledPortals: List<StreamingPortal>,
@@ -187,14 +194,8 @@ object DirectEpisodeResolver {
           StreamingPortal.EGYBEST -> resolveEgyBestDirect(meta, safeS, safeE)
           StreamingPortal.AKWAM -> resolveAkwamDirect(meta, safeS, safeE)
           else -> {
-            logDirectResult(meta.tmdbId, safeS, safeE, portal, "", false, reason = "unsupported_direct_portal")
-            DirectEpisodePortalResult(
-              portal = portal,
-              item = null,
-              resolvedUrl = "",
-              resolved = false,
-              reason = "unsupported_direct_portal"
-            )
+            logDiag(portal, meta.exactTitle, "none", "ok", 0, 0, 0, emptyList(), "unsupported_direct_portal", resolved = false)
+            DirectEpisodePortalResult(portal, null, "", false, "unsupported_direct_portal")
           }
         }
         onPortalResolved(res)
@@ -204,278 +205,279 @@ object DirectEpisodeResolver {
   }
 
   /**
-   * Resolves a show ONCE on TopCinema by exact TMDB title + year (no spin-offs / fuzzy matches),
-   * returning the show's page URL if and only if an exact match exists.
+   * Resolves a series/episode on TopCinema using CloudWorker first, then direct HTTP fallback.
+   * Does NOT reject multi-season hits because season year differs from premiere year.
    */
-  private fun resolveTopCinemaDirect(
+  private suspend fun resolveTopCinemaDirect(
     meta: TmdbShowMeta,
     season: Int,
     episode: Int
   ): DirectEpisodePortalResult {
-    val cleanTitle = meta.exactTitle.trim()
-    if (cleanTitle.isBlank()) {
-      logDirectResult(meta.tmdbId, season, episode, StreamingPortal.TOP_CINEMA, "", false, reason = "blank_title")
+    val q = sanitizeQuery(meta.exactTitle)
+    if (q.isBlank()) {
+      logDiag(StreamingPortal.TOP_CINEMA, "", "none", "err", 0, 0, 0, emptyList(), "blank_title", resolved = false)
       return DirectEpisodePortalResult(StreamingPortal.TOP_CINEMA, null, "", false, "blank_title")
     }
-    val baseHome = StreamingPortal.TOP_CINEMA.homeUrl
-      .substringBefore("/home")
-      .trimEnd('/')
-      .ifBlank { "https://topcineema.co" }
-    val encoded = runCatching { URLEncoder.encode(cleanTitle, "UTF-8") }.getOrElse { cleanTitle }
-    val lookupUrl = "$baseHome/search/?query=$encoded&type=series"
-    val htmlPair = fetchHtml(lookupUrl, referer = "$baseHome/")
-    if (htmlPair == null || htmlPair.first.isBlank()) {
-      logDirectResult(meta.tmdbId, season, episode, StreamingPortal.TOP_CINEMA, "", false, reason = "http_empty")
-      return DirectEpisodePortalResult(StreamingPortal.TOP_CINEMA, null, "", false, "http_empty")
+    val normQuery = StrictTitleMatcher.normalize(q)
+    var via = "direct"
+    var httpStatus = "ok"
+    val rawCandidates = mutableListOf<SearchResultItem>()
+
+    // 1. Try CloudWorker first (same working pipeline as general search)
+    if (CloudScraperClient.isEnabled) {
+      via = "cloudworker"
+      val cloudHits = runCatching {
+        CloudScraperClient.search(query = q, portals = listOf("topcinema"))?.get(StreamingPortal.TOP_CINEMA).orEmpty()
+      }.getOrDefault(emptyList())
+      rawCandidates.addAll(cloudHits)
     }
 
-    val (html, resolvedPageUrl) = htmlPair
-    val doc = Jsoup.parse(html, resolvedPageUrl)
-    val origin = extractOrigin(resolvedPageUrl, baseHome)
-    val normQuery = StrictTitleMatcher.normalize(cleanTitle)
-    val qYear = meta.year.toIntOrNull()
-
-    val candidates = doc.select("div.Small--Box, article, a.recent--block")
-    var matchedUrl = ""
-    var matchedTitle = ""
-    var matchedYear = ""
-
-    for (el in candidates) {
-      val anchor = if (el.tagName().equals("a", ignoreCase = true)) el else el.selectFirst("a[href]") ?: continue
-      val rawLink = anchor.attr("href").trim()
-      if (rawLink.isBlank() || rawLink.startsWith("#") || rawLink.startsWith("javascript:")) continue
-      if (rawLink.contains("/recent/") || rawLink.contains("/category/") || rawLink.contains("/tag/") || rawLink.contains("/page/")) continue
-      val absUrl = resolveUrl(origin, rawLink)
-      if (!StreamingPortal.isRealTitleUrl(absUrl, StreamingPortal.TOP_CINEMA)) continue
-
-      val rawTitle = el.selectFirst(".title, h3, h2, .Box--Title")?.text()?.trim()
-        .orEmpty()
-        .ifBlank { anchor.attr("title").trim() }
-        .ifBlank { anchor.text().trim() }
-      if (rawTitle.isBlank()) continue
-
-      val candNorm = StrictTitleMatcher.normalize(rawTitle)
-      if (candNorm != normQuery) continue
-
-      val candYear = StrictTitleMatcher.extractYear(rawTitle)
-        ?: StrictTitleMatcher.extractYear(el.text())
-      if (qYear != null && candYear != null && abs(candYear - qYear) > 1) continue
-
-      matchedUrl = absUrl
-      matchedTitle = rawTitle
-      matchedYear = candYear?.toString().orEmpty().ifBlank { meta.year }
-      break
+    // 2. Direct HTTP fallback if CloudWorker returned nothing
+    if (rawCandidates.isEmpty()) {
+      via = "direct"
+      val baseHome = StreamingPortal.TOP_CINEMA.homeUrl
+        .substringBefore("/home")
+        .trimEnd('/')
+        .ifBlank { "https://topcineema.co" }
+      val encoded = runCatching { URLEncoder.encode(q, "UTF-8") }.getOrElse { q }
+      val htmlPair = fetchHtml("$baseHome/search/?query=$encoded&type=series", referer = "$baseHome/")
+      if (htmlPair == null) {
+        httpStatus = "http_error"
+      } else if (htmlPair.first.isBlank()) {
+        httpStatus = "parse_empty"
+      } else {
+        val doc = Jsoup.parse(htmlPair.first, htmlPair.second)
+        val origin = extractOrigin(htmlPair.second, baseHome)
+        for (el in doc.select("div.Small--Box, article, a.recent--block")) {
+          val anchor = if (el.tagName().equals("a", ignoreCase = true)) el else el.selectFirst("a[href]") ?: continue
+          val rawLink = anchor.attr("href").trim()
+          if (rawLink.isBlank() || rawLink.startsWith("#") || rawLink.startsWith("javascript:")) continue
+          val absUrl = resolveUrl(origin, rawLink)
+          if (!StreamingPortal.isRealTitleUrl(absUrl, StreamingPortal.TOP_CINEMA)) continue
+          val rawTitle = el.selectFirst(".title, h3, h2, .Box--Title")?.text()?.trim()
+            .orEmpty()
+            .ifBlank { anchor.attr("title").trim() }
+            .ifBlank { anchor.text().trim() }
+          if (rawTitle.isBlank()) continue
+          rawCandidates.add(
+            SearchResultItem(
+              id = "tc_direct_${absUrl.hashCode()}",
+              title = rawTitle,
+              url = absUrl,
+              portal = StreamingPortal.TOP_CINEMA,
+              type = "مسلسل"
+            )
+          )
+        }
+      }
     }
 
-    if (matchedUrl.isBlank()) {
-      logDirectResult(meta.tmdbId, season, episode, StreamingPortal.TOP_CINEMA, "", false, reason = "no_exact_match")
-      return DirectEpisodePortalResult(StreamingPortal.TOP_CINEMA, null, "", false, "no_exact_match")
+    if (rawCandidates.isEmpty()) {
+      val reason = if (httpStatus == "http_error") "http_error" else "parse_empty"
+      logDiag(StreamingPortal.TOP_CINEMA, q, via, httpStatus, 0, 0, 0, emptyList(), reason, resolved = false)
+      return DirectEpisodePortalResult(StreamingPortal.TOP_CINEMA, null, "", false, reason)
     }
 
-    val item = SearchResultItem(
-      id = "tc_direct_${meta.tmdbId}_${season}_${episode}",
-      title = matchedTitle.ifBlank { meta.exactTitle },
-      url = matchedUrl,
-      portal = StreamingPortal.TOP_CINEMA,
-      type = "مسلسل (TopCinema)",
-      year = matchedYear,
-      quality = "1080p"
-    )
-    logDirectResult(meta.tmdbId, season, episode, StreamingPortal.TOP_CINEMA, matchedUrl, true)
-    return DirectEpisodePortalResult(StreamingPortal.TOP_CINEMA, item, matchedUrl, true)
+    val matched = rawCandidates.filter { cand ->
+      StreamingPortal.isRealTitleUrl(cand.url, StreamingPortal.TOP_CINEMA) &&
+        StrictTitleMatcher.normalize(cand.title) == normQuery
+    }
+    val rejected = rawCandidates.size - matched.size
+    val sample = rawCandidates.take(3).map { it.title }
+
+    if (matched.isEmpty()) {
+      logDiag(StreamingPortal.TOP_CINEMA, q, via, httpStatus, rawCandidates.size, 0, rejected, sample, "matcher_rejected", resolved = false)
+      return DirectEpisodePortalResult(StreamingPortal.TOP_CINEMA, null, "", false, "matcher_rejected")
+    }
+
+    // Prefer exact season match if multiple seasons exist
+    val chosen = matched.firstOrNull { extractSeasonFromText("${it.title} ${it.url}") == season }
+      ?: matched.first()
+    logDiag(StreamingPortal.TOP_CINEMA, q, via, httpStatus, rawCandidates.size, matched.size, rejected, sample, "ok", url = chosen.url, resolved = true)
+    return DirectEpisodePortalResult(StreamingPortal.TOP_CINEMA, chosen, chosen.url, true, "ok")
   }
 
   /**
-   * Resolves a show ONCE on Akwam by exact TMDB title + year (trying the English title and
-   * Arabic TMDB title when available), opens its `/series/<id>/<slug>` page, then picks the
-   * exact season and episode link when present.
+   * Resolves a show on Akwam inspecting ALL matching `/series/<id>/...` hits to pick the exact
+   * requested season (numeric or Arabic ordinal). If not found on base query, tries one targeted
+   * season query (e.g., "<title> الموسم 5").
    */
   private suspend fun resolveAkwamDirect(
     meta: TmdbShowMeta,
     season: Int,
     episode: Int
   ): DirectEpisodePortalResult {
-    val cleanTitle = meta.exactTitle.trim()
+    val cleanTitle = sanitizeQuery(meta.exactTitle)
     if (cleanTitle.isBlank()) {
-      logDirectResult(meta.tmdbId, season, episode, StreamingPortal.AKWAM, "", false, reason = "blank_title")
+      logDiag(StreamingPortal.AKWAM, "", "none", "err", 0, 0, 0, emptyList(), "blank_title", resolved = false)
       return DirectEpisodePortalResult(StreamingPortal.AKWAM, null, "", false, "blank_title")
     }
+
+    val normEn = StrictTitleMatcher.normalize(cleanTitle)
     val base = StreamingPortal.effectiveBaseUrl(StreamingPortal.AKWAM).trimEnd('/').ifBlank { "https://akwam.ss" }
-    val arabicTitle = if (meta.tmdbId > 0) {
-      runCatching { TmdbCatalogClient.getArabicTitle(meta.tmdbId, "tv") }.getOrDefault("").trim()
-    } else {
-      ""
-    }
+    val seriesPathRegex = Regex("/series/\\d+/[^/?#]+", RegexOption.IGNORE_CASE)
+    val ordinal = ARABIC_SEASON_ORDINALS[season]
     val queriesToTry = buildList {
       add(cleanTitle)
-      if (arabicTitle.isNotBlank() && !arabicTitle.equals(cleanTitle, ignoreCase = true)) {
-        add(arabicTitle)
-      }
+      add(if (ordinal != null) "$cleanTitle الموسم $ordinal" else "$cleanTitle الموسم $season")
+      add("$cleanTitle Season $season")
     }
-    val qYear = meta.year.toIntOrNull()
-    val seriesPathRegex = Regex("/series/\\d+/[^/?#]+", RegexOption.IGNORE_CASE)
 
-    var matchedSeriesUrl = ""
-    var matchedTitle = ""
-    var matchedYear = ""
+    val allMatched = mutableListOf<SearchResultItem>()
+    val seenUrls = HashSet<String>()
+    var totalRaw = 0
+    var lastVia = "cloudworker"
+    var lastHttp = "ok"
+    var lastSample = emptyList<String>()
 
     for (q in queriesToTry) {
-      val encoded = runCatching { URLEncoder.encode(q, "UTF-8") }.getOrElse { q }
-      val lookupUrl = "$base/search?q=$encoded"
-      val htmlPair = fetchHtml(lookupUrl, referer = "$base/") ?: continue
-      val (html, resolvedPageUrl) = htmlPair
-      if (html.isBlank()) continue
-
-      val doc = Jsoup.parse(html, resolvedPageUrl)
-      val origin = extractOrigin(resolvedPageUrl, base)
-      val normQuery = StrictTitleMatcher.normalize(q)
-      val normEn = StrictTitleMatcher.normalize(cleanTitle)
-      val normAr = StrictTitleMatcher.normalize(arabicTitle)
-
-      val cards = doc.select(".entry-box, article, div.widget-body a[href], a[href*='/series/']")
-      for (el in cards) {
-        val anchor = if (el.tagName().equals("a", ignoreCase = true)) el else el.selectFirst("a[href]") ?: continue
-        val rawLink = anchor.attr("href").trim()
-        if (rawLink.isBlank() || rawLink.startsWith("#") || rawLink.startsWith("javascript:")) continue
-        val absUrl = resolveUrl(origin, rawLink)
-        if (!seriesPathRegex.containsMatchIn(absUrl)) continue
-
-        val rawTitle = el.selectFirst(".entry-title, h3, h2, .title")?.text()?.trim()
-          .orEmpty()
-          .ifBlank { anchor.attr("title").trim() }
-          .ifBlank { anchor.text().trim() }
-        if (rawTitle.isBlank()) continue
-
-        val candNorm = StrictTitleMatcher.normalize(rawTitle)
-        val isExactMatch = candNorm == normQuery ||
-          (normEn.isNotBlank() && candNorm == normEn) ||
-          (normAr.isNotBlank() && candNorm == normAr)
-        if (!isExactMatch) continue
-
-        val candYear = StrictTitleMatcher.extractYear(rawTitle)
-          ?: StrictTitleMatcher.extractYear(el.text())
-        if (qYear != null && candYear != null && abs(candYear - qYear) > 1) continue
-
-        matchedSeriesUrl = absUrl
-        matchedTitle = rawTitle
-        matchedYear = candYear?.toString().orEmpty().ifBlank { meta.year }
-        break
+      val hits = mutableListOf<SearchResultItem>()
+      if (CloudScraperClient.isEnabled) {
+        lastVia = "cloudworker"
+        hits.addAll(
+          runCatching {
+            CloudScraperClient.search(query = q, portals = listOf("akwam"))?.get(StreamingPortal.AKWAM).orEmpty()
+          }.getOrDefault(emptyList())
+        )
       }
-      if (matchedSeriesUrl.isNotBlank()) break
-    }
-
-    if (matchedSeriesUrl.isBlank()) {
-      logDirectResult(meta.tmdbId, season, episode, StreamingPortal.AKWAM, "", false, reason = "no_exact_match")
-      return DirectEpisodePortalResult(StreamingPortal.AKWAM, null, "", false, "no_exact_match")
-    }
-
-    // Open the /series/<id>/<slug> page and look for the exact season & episode URL if listed
-    var finalUrl = matchedSeriesUrl
-    val seriesHtmlPair = fetchHtml(matchedSeriesUrl, referer = "$base/")
-    if (seriesHtmlPair != null && seriesHtmlPair.first.isNotBlank()) {
-      val (seriesHtml, seriesResolvedUrl) = seriesHtmlPair
-      val seriesDoc = Jsoup.parse(seriesHtml, seriesResolvedUrl)
-      val seriesOrigin = extractOrigin(seriesResolvedUrl, base)
-      val epRegex = Regex("(?:الحلقة|الحلقه|episode|ep)\\s*0*$episode\\b", RegexOption.IGNORE_CASE)
-      val sRegex = Regex("(?:الموسم|season)\\s*0*$season\\b", RegexOption.IGNORE_CASE)
-      for (a in seriesDoc.select("a[href*='/episode/'], a[href*='/watch/']")) {
-        val href = a.attr("href").trim()
-        if (href.isBlank()) continue
-        val text = "${a.text()} ${a.attr("title")}"
-        val decodedHref = runCatching { URLDecoder.decode(href, "UTF-8") }.getOrDefault(href)
-        val combined = "$text $decodedHref"
-        if (epRegex.containsMatchIn(combined) && (season <= 1 || sRegex.containsMatchIn(combined) || !Regex("(?:الموسم|season)\\s*\\d+", RegexOption.IGNORE_CASE).containsMatchIn(combined))) {
-          finalUrl = resolveUrl(seriesOrigin, href)
-          break
+      if (hits.isEmpty()) {
+        lastVia = "direct"
+        val encoded = runCatching { URLEncoder.encode(q, "UTF-8") }.getOrElse { q }
+        val htmlPair = fetchHtml("$base/search?q=$encoded", referer = "$base/")
+        if (htmlPair == null) {
+          lastHttp = "http_error"
+        } else if (htmlPair.first.isNotBlank()) {
+          val doc = Jsoup.parse(htmlPair.first, htmlPair.second)
+          val origin = extractOrigin(htmlPair.second, base)
+          for (el in doc.select(".entry-box, article, div.widget-body a[href], a[href*='/series/']")) {
+            val anchor = if (el.tagName().equals("a", ignoreCase = true)) el else el.selectFirst("a[href]") ?: continue
+            val absUrl = resolveUrl(origin, anchor.attr("href").trim())
+            if (!seriesPathRegex.containsMatchIn(absUrl)) continue
+            val rawTitle = el.selectFirst(".entry-title, h3, h2, .title")?.text()?.trim()
+              .orEmpty()
+              .ifBlank { anchor.attr("title").trim() }
+              .ifBlank { anchor.text().trim() }
+            if (rawTitle.isBlank()) continue
+            hits.add(
+              SearchResultItem(
+                id = "akwam_direct_${absUrl.hashCode()}",
+                title = rawTitle,
+                url = absUrl,
+                portal = StreamingPortal.AKWAM,
+                type = "مسلسل (Akwam)"
+              )
+            )
+          }
         }
       }
+
+      if (hits.isNotEmpty()) {
+        totalRaw += hits.size
+        if (lastSample.isEmpty()) lastSample = hits.take(3).map { it.title }
+        for (h in hits) {
+          if (!seriesPathRegex.containsMatchIn(h.url)) continue
+          if (StrictTitleMatcher.normalize(h.title) != normEn) continue
+          if (seenUrls.add(h.url)) allMatched.add(h)
+        }
+      }
+
+      // Stop as soon as we have an exact season match!
+      val exactSeasonHit = allMatched.firstOrNull { extractSeasonFromText("${it.title} ${it.url}") == season }
+      if (exactSeasonHit != null) {
+        logDiag(StreamingPortal.AKWAM, q, lastVia, lastHttp, totalRaw, allMatched.size, (totalRaw - allMatched.size).coerceAtLeast(0), lastSample, "ok", url = exactSeasonHit.url, resolved = true)
+        return DirectEpisodePortalResult(StreamingPortal.AKWAM, exactSeasonHit, exactSeasonHit.url, true, "ok")
+      }
     }
 
-    val item = SearchResultItem(
-      id = "akwam_direct_${meta.tmdbId}_${season}_${episode}",
-      title = matchedTitle.ifBlank { meta.exactTitle },
-      url = finalUrl,
-      portal = StreamingPortal.AKWAM,
-      type = "مسلسل (Akwam)",
-      year = matchedYear,
-      quality = "1080p"
+    if (allMatched.isEmpty()) {
+      val reason = if (totalRaw == 0) "parse_empty" else "matcher_rejected"
+      logDiag(StreamingPortal.AKWAM, cleanTitle, lastVia, lastHttp, totalRaw, 0, totalRaw, lastSample, reason, resolved = false)
+      return DirectEpisodePortalResult(StreamingPortal.AKWAM, null, "", false, reason)
+    }
+
+    // Wrong season only: do NOT return a wrong season silently!
+    val foundSeasons = allMatched.mapNotNull { extractSeasonFromText("${it.title} ${it.url}") }.distinct()
+    logDiag(
+      StreamingPortal.AKWAM,
+      cleanTitle,
+      lastVia,
+      lastHttp,
+      totalRaw,
+      allMatched.size,
+      (totalRaw - allMatched.size).coerceAtLeast(0),
+      lastSample,
+      "wrong_season(found=$foundSeasons,want=$season)",
+      resolved = false
     )
-    logDirectResult(meta.tmdbId, season, episode, StreamingPortal.AKWAM, finalUrl, true)
-    return DirectEpisodePortalResult(StreamingPortal.AKWAM, item, finalUrl, true)
+    return DirectEpisodePortalResult(
+      StreamingPortal.AKWAM,
+      null,
+      "",
+      false,
+      "الموسم أو الحلقة غير متوفرة على أكوام"
+    )
   }
 
   /**
-   * Resolves a show ONCE on EgyBest by exact TMDB title + year (no spin-offs / fuzzy matches),
-   * then picks the exact season/episode link if present on the show page or lookup results.
+   * Resolves a series/episode on EgyBest using punctuation-free query (no premiere-year rejection).
    */
   private suspend fun resolveEgyBestDirect(
     meta: TmdbShowMeta,
     season: Int,
     episode: Int
   ): DirectEpisodePortalResult {
-    val cleanTitle = meta.exactTitle.trim()
-    if (cleanTitle.isBlank()) {
-      logDirectResult(meta.tmdbId, season, episode, StreamingPortal.EGYBEST, "", false, reason = "blank_title")
+    val q = sanitizeQuery(meta.exactTitle)
+    if (q.isBlank()) {
+      logDiag(StreamingPortal.EGYBEST, "", "none", "err", 0, 0, 0, emptyList(), "blank_title", resolved = false)
       return DirectEpisodePortalResult(StreamingPortal.EGYBEST, null, "", false, "blank_title")
     }
     val base = EgyBestClient.EGYBEST_BASE_URL.trimEnd('/')
-    val encoded = runCatching { URLEncoder.encode(cleanTitle, "UTF-8") }.getOrElse { cleanTitle }
-    val lookupUrl = "$base/?s=$encoded"
-    val htmlPair = fetchHtml(lookupUrl, referer = "$base/")
-    if (htmlPair == null || htmlPair.first.isBlank()) {
-      logDirectResult(meta.tmdbId, season, episode, StreamingPortal.EGYBEST, "", false, reason = "http_empty")
-      return DirectEpisodePortalResult(StreamingPortal.EGYBEST, null, "", false, "http_empty")
+    val encoded = runCatching { URLEncoder.encode(q, "UTF-8") }.getOrElse { q }
+    val htmlPair = fetchHtml("$base/?s=$encoded", referer = "$base/")
+    if (htmlPair == null) {
+      logDiag(StreamingPortal.EGYBEST, q, "direct", "http_error", 0, 0, 0, emptyList(), "http_error", resolved = false)
+      return DirectEpisodePortalResult(StreamingPortal.EGYBEST, null, "", false, "http_error")
+    }
+    if (htmlPair.first.isBlank()) {
+      logDiag(StreamingPortal.EGYBEST, q, "direct", "parse_empty", 0, 0, 0, emptyList(), "parse_empty", resolved = false)
+      return DirectEpisodePortalResult(StreamingPortal.EGYBEST, null, "", false, "parse_empty")
     }
 
-    val (html, resolvedPageUrl) = htmlPair
-    val doc = Jsoup.parse(html, resolvedPageUrl)
-    val normQuery = StrictTitleMatcher.normalize(cleanTitle)
-    val qYear = meta.year.toIntOrNull()
-
-    data class EgyCandidate(val url: String, val title: String, val year: String, val parsedS: Int?, val parsedE: Int?)
-    val exactMatches = mutableListOf<EgyCandidate>()
+    val doc = Jsoup.parse(htmlPair.first, htmlPair.second)
+    val normQuery = StrictTitleMatcher.normalize(q)
+    data class EgyCandidate(val url: String, val title: String, val parsedS: Int?, val parsedE: Int?)
+    val rawList = mutableListOf<EgyCandidate>()
 
     for (a in doc.select("a[href]")) {
       val absUrl = a.absUrl("href").trim().ifBlank { a.attr("href").trim() }
       if (!EgyBestClient.isRealTitleUrl(absUrl)) continue
       val decoded = runCatching { URLDecoder.decode(absUrl, "UTF-8") }.getOrDefault(absUrl)
       if (decoded.contains("فيلم-", ignoreCase = true)) continue
-
       val rawTitle = a.attr("title").trim()
         .ifBlank { a.selectFirst("h3, h2, .title")?.text()?.trim().orEmpty() }
         .ifBlank { a.text().trim() }
       if (rawTitle.isBlank()) continue
-
-      val candNorm = StrictTitleMatcher.normalize(rawTitle)
-      if (candNorm != normQuery) continue
-
-      val candYear = StrictTitleMatcher.extractYear(rawTitle)
-        ?: StrictTitleMatcher.extractYear(decoded)
-      if (qYear != null && candYear != null && abs(candYear - qYear) > 1) continue
-
       val (pS, pE) = EgyBestClient.parseSeasonEpisodeFromUrl(absUrl)
-      exactMatches.add(
-        EgyCandidate(
-          url = absUrl,
-          title = rawTitle,
-          year = candYear?.toString().orEmpty().ifBlank { meta.year },
-          parsedS = pS,
-          parsedE = pE
-        )
-      )
+      rawList.add(EgyCandidate(absUrl, rawTitle, pS, pE))
     }
 
-    if (exactMatches.isEmpty()) {
-      logDirectResult(meta.tmdbId, season, episode, StreamingPortal.EGYBEST, "", false, reason = "no_exact_match")
-      return DirectEpisodePortalResult(StreamingPortal.EGYBEST, null, "", false, "no_exact_match")
+    val sample = rawList.take(3).map { it.title }
+    val matched = rawList.filter { StrictTitleMatcher.normalize(it.title) == normQuery }
+    val rejected = rawList.size - matched.size
+
+    if (matched.isEmpty()) {
+      val reason = if (rawList.isEmpty()) "parse_empty" else "matcher_rejected"
+      logDiag(StreamingPortal.EGYBEST, q, "direct", "ok", rawList.size, 0, rejected, sample, reason, resolved = false)
+      return DirectEpisodePortalResult(StreamingPortal.EGYBEST, null, "", false, reason)
     }
 
-    // Prefer exact season+episode match, otherwise show page (pE == null)
-    val directEpMatch = exactMatches.firstOrNull { (it.parsedS == null || it.parsedS == season) && it.parsedE == episode }
-    val chosen = directEpMatch ?: exactMatches.firstOrNull { it.parsedE == null } ?: exactMatches.first()
+    val directEpMatch = matched.firstOrNull { (it.parsedS == null || it.parsedS == season) && it.parsedE == episode }
+    val chosen = directEpMatch
+      ?: matched.firstOrNull { it.parsedS == season && it.parsedE == null }
+      ?: matched.firstOrNull { it.parsedE == null }
+      ?: matched.first()
+
     var finalUrl = chosen.url
-
-    // If we landed on a show page (not the exact episode yet), inspect its episodes to pick exact S/E
     if (directEpMatch == null && chosen.parsedE == null) {
       val scraped = runCatching { EgyBestClient.scrapeTitlePage(chosen.url) }.getOrNull()
       val epMatch = scraped?.episodes?.firstOrNull {
@@ -492,11 +494,11 @@ object DirectEpisodeResolver {
       url = finalUrl,
       portal = StreamingPortal.EGYBEST,
       type = "مسلسل (EgyBest)",
-      year = chosen.year,
+      year = meta.year,
       quality = "1080p"
     )
-    logDirectResult(meta.tmdbId, season, episode, StreamingPortal.EGYBEST, finalUrl, true)
-    return DirectEpisodePortalResult(StreamingPortal.EGYBEST, item, finalUrl, true)
+    logDiag(StreamingPortal.EGYBEST, q, "direct", "ok", rawList.size, matched.size, rejected, sample, "ok", url = finalUrl, resolved = true)
+    return DirectEpisodePortalResult(StreamingPortal.EGYBEST, item, finalUrl, true, "ok")
   }
 
   private fun fetchJson(url: String): JSONObject? {

@@ -91,4 +91,51 @@ class StrictTitleMatcherTest {
     val raw = "Dexter:;,.!?'\"()[]{}-_/\\|@#   Resurrection"
     assertEquals("dexter resurrection", StrictTitleMatcher.normalize(raw))
   }
+
+  @Test
+  fun onlyMurdersSignalAndSimpsonsSeriesMatchCleanly() {
+    assertTrue(
+      StrictTitleMatcher.match(
+        query = "Only Murders in the Building",
+        candidateTitle = "مسلسل Only Murders in the Building الموسم الخامس الحلقة 9 مترجمة"
+      ).accepted
+    )
+    assertTrue(
+      StrictTitleMatcher.match(
+        query = "Only Murders in the Building",
+        candidateTitle = "Only Murders in the Building الموسم 5"
+      ).accepted
+    )
+    assertTrue(
+      StrictTitleMatcher.match(
+        query = "Signal",
+        candidateTitle = "مسلسل Signal الموسم الثاني الحلقة 7 مترجمة"
+      ).accepted
+    )
+    assertTrue(
+      StrictTitleMatcher.match(
+        query = "The Simpsons",
+        candidateTitle = "مسلسل The Simpsons الموسم 38 الحلقة 12 مترجمة"
+      ).accepted
+    )
+  }
+
+  @Test
+  fun rejectsUnrelatedTitlesForAvengersAnd121212() {
+    assertTrue(
+      !StrictTitleMatcher.match("Avengers: Doomsday", "Avengers: Endgame").accepted
+    )
+    assertTrue(
+      !StrictTitleMatcher.match("Avengers: Doomsday", "The Avengers").accepted
+    )
+    assertTrue(
+      !StrictTitleMatcher.match("Avengers: Doomsday", "Hawkeye").accepted
+    )
+    assertTrue(
+      !StrictTitleMatcher.match("12 12 12", "12 Hour Shift").accepted
+    )
+    assertTrue(
+      !StrictTitleMatcher.match("12 12 12", "122").accepted
+    )
+  }
 }
