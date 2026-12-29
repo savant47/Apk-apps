@@ -37,18 +37,18 @@ fun SplashScreen(
   Box(
     modifier = modifier
       .fillMaxSize()
-      .background(AppColors.Background),
+      .background(androidx.compose.ui.graphics.Color(0xFF0B1220)),
     contentAlignment = Alignment.Center
   ) {
     Column(
       horizontalAlignment = Alignment.CenterHorizontally
     ) {
       Image(
-        painter = painterResource(id = R.drawable.ic_assertv_logo),
+        painter = painterResource(id = R.drawable.ic_asser_tv_logo),
         contentDescription = "Asser TV Logo",
         contentScale = ContentScale.Fit,
         modifier = Modifier
-          .size(120.dp)
+          .size(124.dp)
           .clip(AppRadius.CardShape)
       )
 

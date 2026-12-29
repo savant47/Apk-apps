@@ -238,8 +238,10 @@ fun UnifiedSettingsDialog(
         Column(
           modifier = Modifier
             .fillMaxSize()
-            .verticalScroll(settingsScrollState)
-            .mouseDragScrollVertical(settingsScrollState)
+            .verticalScroll(
+              state = settingsScrollState,
+              flingBehavior = androidx.compose.foundation.gestures.ScrollableDefaults.flingBehavior()
+            )
             .padding(horizontal = 16.dp, vertical = 14.dp),
           verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
@@ -352,64 +354,71 @@ fun UnifiedSettingsDialog(
               TvPreferencesRepository.QUALITY_AUTO -> "الحالي: تلقائي"
               else -> "الحالي: ${currentQuality}p"
             }
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-              AppGroupLabel(text = "العرض", modifier = Modifier.padding(horizontal = 4.dp))
-              AppCardContainer {
-                AppListRow(
-                  icon = if (displayMode == AppDisplayMode.TV) AppIcons.Tv else AppIcons.Smartphone,
-                  title = "وضع العرض",
-                  subtitle = if (displayMode == AppDisplayMode.TV) "شاشة التلفاز (Android TV)" else "الهاتف المحمول",
-                  onClick = {
-                    onDismiss()
-                    onOpenDisplayMode()
-                  },
-                  modifier = Modifier.focusRequester(firstSettingsRowFocusRequester),
-                  testTag = "settings_row_display_mode"
-                )
-                AppListRow(
-                  icon = if (controlMode == ControlMode.VIRTUAL_MOUSE) AppIcons.Mouse else AppIcons.Gamepad,
-                  title = "وضع التحكم بالريموت",
-                  subtitle = if (controlMode == ControlMode.VIRTUAL_MOUSE) "الماوس الافتراضي" else "أسهم التنقل (D-Pad)",
-                  onClick = onToggleControlMode,
-                  testTag = "settings_row_control_mode"
-                )
-                AppListRow(
-                  icon = AppIcons.Sliders,
-                  title = "جودة الفيديو الافتراضية",
-                  subtitle = qualitySubtitle,
-                  onClick = {
-                    val nextQuality = when (currentQuality.lowercase()) {
-                      TvPreferencesRepository.QUALITY_LOWEST -> TvPreferencesRepository.QUALITY_AUTO
-                      TvPreferencesRepository.QUALITY_AUTO -> "720"
-                      "720" -> "1080"
-                      else -> TvPreferencesRepository.QUALITY_LOWEST
-                    }
-                    repository.setPreferredQuality(nextQuality)
-                  },
-                  testTag = "settings_row_video_quality"
-                )
-                AppListRow(
-                  icon = AppIcons.Zap,
-                  title = "وضع خفيف",
-                  subtitle = "إيقاف الانتقالات وتقليل استهلاك الذاكرة للأجهزة القديمة",
-                  checked = isLightweightMode,
-                  onCheckedChange = { enabled ->
-                    repository.setLightweightModeEnabled(enabled)
-                  },
-                  testTag = "settings_row_lightweight_mode"
-                )
-                AppListRow(
-                  icon = AppIcons.Globe,
-                  title = "السكرابنج السحابي (Cloud Worker)",
-                  subtitle = "تسريع البحث وجلب الروابط المباشرة عبر السحابة مع بديل محلي تلقائي",
-                  checked = isCloudWorkerEnabled,
-                  onCheckedChange = { enabled ->
-                    repository.setCloudWorkerEnabled(enabled)
-                  },
-                  showDivider = false,
-                  testTag = "settings_row_cloud_worker"
-                )
-              }
+            // =================================================================
+            // ACCORDION: العرض والتشغيل والترجمة (starts collapsed)
+            // =================================================================
+            var displayExpanded by remember { mutableStateOf(false) }
+            SettingsAccordionCard(
+              title = "العرض والتشغيل والترجمة",
+              subtitle = qualitySubtitle,
+              icon = if (displayMode == AppDisplayMode.TV) AppIcons.Tv else AppIcons.Smartphone,
+              expanded = displayExpanded,
+              onToggle = { displayExpanded = !displayExpanded }
+            ) {
+              AppListRow(
+                icon = if (displayMode == AppDisplayMode.TV) AppIcons.Tv else AppIcons.Smartphone,
+                title = "وضع العرض",
+                subtitle = if (displayMode == AppDisplayMode.TV) "شاشة التلفاز (Android TV)" else "الهاتف المحمول",
+                onClick = {
+                  onDismiss()
+                  onOpenDisplayMode()
+                },
+                modifier = Modifier.focusRequester(firstSettingsRowFocusRequester),
+                testTag = "settings_row_display_mode"
+              )
+              AppListRow(
+                icon = if (controlMode == ControlMode.VIRTUAL_MOUSE) AppIcons.Mouse else AppIcons.Gamepad,
+                title = "وضع التحكم بالريموت",
+                subtitle = if (controlMode == ControlMode.VIRTUAL_MOUSE) "الماوس الافتراضي" else "أسهم التنقل (D-Pad)",
+                onClick = onToggleControlMode,
+                testTag = "settings_row_control_mode"
+              )
+              AppListRow(
+                icon = AppIcons.Sliders,
+                title = "جودة الفيديو الافتراضية",
+                subtitle = qualitySubtitle,
+                onClick = {
+                  val nextQuality = when (currentQuality.lowercase()) {
+                    TvPreferencesRepository.QUALITY_LOWEST -> TvPreferencesRepository.QUALITY_AUTO
+                    TvPreferencesRepository.QUALITY_AUTO -> "720"
+                    "720" -> "1080"
+                    else -> TvPreferencesRepository.QUALITY_LOWEST
+                  }
+                  repository.setPreferredQuality(nextQuality)
+                },
+                testTag = "settings_row_video_quality"
+              )
+              AppListRow(
+                icon = AppIcons.Zap,
+                title = "وضع خفيف",
+                subtitle = "إيقاف الانتقالات وتقليل استهلاك الذاكرة للأجهزة القديمة",
+                checked = isLightweightMode,
+                onCheckedChange = { enabled ->
+                  repository.setLightweightModeEnabled(enabled)
+                },
+                testTag = "settings_row_lightweight_mode"
+              )
+              AppListRow(
+                icon = AppIcons.Globe,
+                title = "السكرابنج السحابي (Cloud Worker)",
+                subtitle = "تسريع البحث وجلب الروابط المباشرة عبر السحابة مع بديل محلي تلقائي",
+                checked = isCloudWorkerEnabled,
+                onCheckedChange = { enabled ->
+                  repository.setCloudWorkerEnabled(enabled)
+                },
+                showDivider = false,
+                testTag = "settings_row_cloud_worker"
+              )
             }
 
             // =================================================================
@@ -605,7 +614,7 @@ fun UnifiedSettingsDialog(
             }
 
             // =================================================================
-            // ACCORDION: مواقيت الصلاة والورد اليومي (اختياري بالكامل)
+            // ACCORDION: مواقيت الصلاة والأذان (اختياري)
             // =================================================================
             val prayerMaster by repository.prayerTimesEnabledFlow.collectAsState()
             val prayerAutoPause by repository.prayerAutoPauseEnabledFlow.collectAsState()
@@ -616,7 +625,7 @@ fun UnifiedSettingsDialog(
             var prayerExpanded by remember { mutableStateOf(false) }
 
             SettingsAccordionCard(
-              title = "مواقيت الصلاة والورد اليومي (اختياري)",
+              title = "مواقيت الصلاة والأذان (اختياري)",
               subtitle = if (prayerMaster) "مفعّل • ${currentCity.nameAr}" else "مغلق بالكامل",
               badgeText = if (prayerMaster) "مفعّل" else "مغلق",
               icon = AppIcons.Bookmark,
@@ -626,7 +635,7 @@ fun UnifiedSettingsDialog(
               AppListRow(
                 icon = AppIcons.Check,
                 title = "تفعيل مواقيت الصلاة والأذان (اختياري)",
-                subtitle = "عند إغلاقه تتعطّل تماماً التنبيهات والإيقاف والعدّاد واختصار الورد",
+                subtitle = "عند إغلاقه تتعطّل تماماً التنبيهات والإيقاف والعدّاد واختصار سورة الكهف",
                 checked = prayerMaster,
                 onCheckedChange = { repository.setPrayerTimesEnabled(it) }
               )
@@ -671,7 +680,7 @@ fun UnifiedSettingsDialog(
                 )
                 AppListRow(
                   icon = AppIcons.Bookmark,
-                  title = "إظهار اختصار سورة الكهف / الورد في الرئيسية",
+                  title = "إظهار اختصار سورة الكهف في تبويب المتصفح",
                   checked = prayerKahfShortcut,
                   onCheckedChange = { repository.setPrayerShowKahfShortcut(it) }
                 )
@@ -707,28 +716,40 @@ fun UnifiedSettingsDialog(
                 "0 MB"
               }
             }
+            // =================================================================
+            // ACCORDION: التحديث والنسخ السابقة (merged into ONE section)
+            // =================================================================
+            var updatesExpanded by remember { mutableStateOf(false) }
+            SettingsAccordionCard(
+              title = "التحديث والنسخ السابقة",
+              subtitle = "الإصدار المثبّت: v${com.example.BuildConfig.VERSION_NAME}",
+              icon = AppIcons.Download,
+              expanded = updatesExpanded,
+              onToggle = { updatesExpanded = !updatesExpanded }
+            ) {
+              AppListRow(
+                icon = AppIcons.Download,
+                title = "التحقق من وجود تحديث",
+                subtitle = "تحديثات التطبيق وتنزيل أحدث إصدار",
+                onClick = {
+                  onDismiss()
+                  onOpenUpdate()
+                },
+                testTag = "settings_row_update"
+              )
+              AppListRow(
+                icon = AppIcons.History,
+                title = "النسخ السابقة (Rollback)",
+                subtitle = "الرجوع إلى إصدار سابق من GitHub",
+                onClick = { showVersionsRollbackDialog = true },
+                showDivider = false,
+                testTag = "settings_row_versions"
+              )
+            }
+
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
               AppGroupLabel(text = "النظام", modifier = Modifier.padding(horizontal = 4.dp))
               AppCardContainer {
-                AppListRow(
-                  icon = AppIcons.Download,
-                  title = "تحديثات التطبيق",
-                  subtitle = "التحقق من وجود إصدار أحدث وتنزيله",
-                  onClick = {
-                    onDismiss()
-                    onOpenUpdate()
-                  },
-                  testTag = "settings_row_update"
-                )
-                AppListRow(
-                  icon = AppIcons.History,
-                  title = "النسخ",
-                  subtitle = "الإصدار المثبّت والرجوع إلى إصدار سابق من GitHub",
-                  onClick = {
-                    showVersionsRollbackDialog = true
-                  },
-                  testTag = "settings_row_versions"
-                )
                 AppListRow(
                   icon = AppIcons.Trash,
                   title = "مسح الكاش الخاص بالتطبيق",

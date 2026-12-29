@@ -8862,6 +8862,7 @@ fun MainScreen(
           showBrowserTab = showBrowserTab,
           showTraktTab = showTraktTab,
           showMatchesTab = showMatchesTab,
+          repository = repository,
           downFocusRequester = when (selectedMainTab) {
             AppMainTab.BROWSER -> browserOmniboxFocusRequester
             AppMainTab.ASSER_TV -> if (isMovieSearchScreenOpen) movieSearchFocusRequester else homeSearchFocusRequester
@@ -8874,6 +8875,10 @@ fun MainScreen(
             BrowserHomeScreen(
               repository = repository,
               onOpenWebUrl = { url, title ->
+                if (url == "asser://surah_kahf") {
+                  showSurahAlKahfScreen = true
+                  return@BrowserHomeScreen
+                }
                 val detectedPortal = StreamingPortal.values().firstOrNull { p ->
                   p.homeUrl.isNotBlank() && url.contains(p.homeUrl.removePrefix("https://").removePrefix("http://").trimEnd('/'))
                 }
@@ -8888,6 +8893,7 @@ fun MainScreen(
               },
               onOpenBookmarks = { showFavoritesDialog = true },
               onOpenHistory = { showHistoryDialog = true },
+              onOpenSurahAlKahf = { showSurahAlKahfScreen = true },
               omniboxFocusRequester = browserOmniboxFocusRequester,
               modifier = Modifier.weight(1f)
             )

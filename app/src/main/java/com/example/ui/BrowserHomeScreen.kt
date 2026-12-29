@@ -85,6 +85,7 @@ fun AppMainTabSwitcherBar(
   onOpenDisplayMode: () -> Unit,
   onOpenBookmarks: () -> Unit,
   onOpenHistory: () -> Unit,
+  onOpenSurahAlKahf: () -> Unit = {},
   onOpenAdBlock: () -> Unit,
   onOpenUpdate: () -> Unit = {},
   onOpenDiagnostics: () -> Unit = {},
@@ -98,47 +99,57 @@ fun AppMainTabSwitcherBar(
   showBrowserTab: Boolean = true,
   showTraktTab: Boolean = true,
   showMatchesTab: Boolean = true,
+  repository: TvPreferencesRepository? = null,
   downFocusRequester: FocusRequester? = null,
   modifier: Modifier = Modifier
 ) {
+  val isWideTopBar = LocalConfiguration.current.screenWidthDp >= 600
   Column(
     modifier = modifier
       .fillMaxWidth()
       .background(AppColors.TopBarBg)
   ) {
-    // 1. Top Bar: Logo on one side; Account, Favourites, History, Settings (+ Sync on Trakt) in 36dp unified capsule buttons on the other
-    Row(
-      modifier = Modifier
-        .fillMaxWidth()
-        .padding(horizontal = 12.dp, vertical = 5.dp),
-      horizontalArrangement = Arrangement.SpaceBetween,
-      verticalAlignment = Alignment.CenterVertically
-    ) {
+    // 1. SINGLE Real Top Bar (Logo + Clock/Weather + Utility actions)
+    if (isWideTopBar) {
       Row(
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp)
+        modifier = Modifier
+          .fillMaxWidth()
+          .padding(horizontal = 24.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically
       ) {
-        Image(
-          painter = painterResource(id = R.drawable.ic_assertv_logo),
-          contentDescription = "Asser TV Logo",
-          modifier = Modifier
-            .size(26.dp)
-            .clip(AppRadius.ButtonShape)
-        )
-        Text(
-          text = "Asser TV",
-          color = AppColors.TextPrimary,
-          fontSize = 16.sp,
-          fontWeight = FontWeight.Bold,
-          maxLines = 1,
-          softWrap = false
-        )
-      }
-
-      Row(
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp)
-      ) {
+        Row(
+          modifier = Modifier.weight(1f),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+          Image(
+            painter = painterResource(id = R.drawable.ic_asser_tv_logo),
+            contentDescription = "Asser TV Logo",
+            modifier = Modifier
+              .size(30.dp)
+              .clip(AppRadius.ButtonShape)
+          )
+          Text(
+            text = "Asser TV",
+            color = AppColors.TextPrimary,
+            fontSize = 17.sp,
+            fontWeight = FontWeight.Bold,
+            maxLines = 1,
+            softWrap = false
+          )
+        }
+        if (repository != null) {
+          ClockWeatherWidget(
+            repository = repository,
+            compact = false,
+            modifier = Modifier.padding(horizontal = 10.dp)
+          )
+        }
+        Row(
+          modifier = Modifier.weight(1f),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.End)
+        ) {
         if (selectedTab == AppMainTab.TRAKT) {
           if (isSyncingTrakt) {
             Box(
@@ -204,6 +215,92 @@ fun AppMainTabSwitcherBar(
           onClick = onOpenSettings,
           testTag = "top_chip_settings_gear"
         )
+      }
+      }
+    } else {
+      Column(
+        modifier = Modifier
+          .fillMaxWidth()
+          .padding(horizontal = 12.dp, vertical = 5.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+      ) {
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.SpaceBetween,
+          verticalAlignment = Alignment.CenterVertically
+        ) {
+          Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+          ) {
+            Image(
+              painter = painterResource(id = R.drawable.ic_asser_tv_logo),
+              contentDescription = "Asser TV Logo",
+              modifier = Modifier
+                .size(28.dp)
+                .clip(AppRadius.ButtonShape)
+            )
+            Text(
+              text = "Asser TV",
+              color = AppColors.TextPrimary,
+              fontSize = 16.sp,
+              fontWeight = FontWeight.Bold,
+              maxLines = 1,
+              softWrap = false
+            )
+          }
+          if (repository != null) {
+            ClockWeatherWidget(repository = repository, compact = true)
+          }
+        }
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+          verticalAlignment = Alignment.CenterVertically
+        ) {
+          if (selectedTab == AppMainTab.TRAKT) {
+            PlayerToolbarCapsuleButton(
+              icon = AppIcons.Refresh,
+              contentDescription = "مزامنة Trakt الآن",
+              onClick = onTraktSyncNow,
+              isActive = isSyncingTrakt,
+              testTag = "top_chip_trakt_sync_m"
+            )
+          }
+          PlayerToolbarCapsuleButton(
+            icon = com.example.cast.CastIcons.Cast,
+            contentDescription = if (isCastConnected) "متصل بالشاشة — فتح الريموت" else "البث إلى الشاشة",
+            onClick = onOpenCast,
+            isActive = isCastConnected,
+            iconTint = if (isCastConnected) AppColors.Success else null,
+            testTag = "top_chip_cast_m"
+          )
+          PlayerToolbarCapsuleButton(
+            icon = AppIcons.User,
+            contentDescription = if (accountDisplayName.isNotBlank()) "حسابي: $accountDisplayName" else "الحساب",
+            onClick = onOpenAccount,
+            isActive = accountDisplayName.isNotBlank(),
+            testTag = "top_chip_account_m"
+          )
+          PlayerToolbarCapsuleButton(
+            icon = AppIcons.Bookmark,
+            contentDescription = "المفضلة",
+            onClick = onOpenBookmarks,
+            testTag = "top_chip_bookmarks_m"
+          )
+          PlayerToolbarCapsuleButton(
+            icon = AppIcons.History,
+            contentDescription = "السجل",
+            onClick = onOpenHistory,
+            testTag = "top_chip_history_m"
+          )
+          PlayerToolbarCapsuleButton(
+            icon = AppIcons.Settings,
+            contentDescription = "الإعدادات",
+            onClick = onOpenSettings,
+            testTag = "top_chip_settings_gear_m"
+          )
+        }
       }
     }
 
@@ -359,6 +456,7 @@ fun BrowserHomeScreen(
   onSwitchToAsserTv: () -> Unit,
   onOpenBookmarks: () -> Unit,
   onOpenHistory: () -> Unit,
+  onOpenSurahAlKahf: () -> Unit = {},
   omniboxFocusRequester: FocusRequester = remember { FocusRequester() },
   modifier: Modifier = Modifier
 ) {
@@ -382,7 +480,8 @@ fun BrowserHomeScreen(
       QuickWebSite("wikipedia", "ويكيبيديا", "Wikipedia", "https://ar.wikipedia.org", 0L),
       QuickWebSite("translate", "ترجمة جوجل", "Google Translate", "https://translate.google.com", 0L),
       QuickWebSite("youm7", "أخبار اليوم", "News Portal", "https://www.youm7.com", 0L),
-      QuickWebSite("facebook", "فيسبوك", "Facebook", "https://www.facebook.com", 0L)
+      QuickWebSite("facebook", "فيسبوك", "Facebook", "https://www.facebook.com", 0L),
+      QuickWebSite("surah_kahf", "سورة الكهف", "Surah Al-Kahf", "asser://surah_kahf", 0L)
     )
   }
 

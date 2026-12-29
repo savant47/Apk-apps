@@ -133,7 +133,7 @@ fun SurahAlKahfScreen(
         .navigationBarsPadding()
     ) {
       AppFullScreenHeader(
-        title = "سورة الكهف — الورد اليومي",
+        title = "سورة الكهف",
         subtitle = "وقت المشي: $walkTimeLabel".toWesternDigits(),
         onBack = onBack,
         backButtonFocusRequester = backFocus
