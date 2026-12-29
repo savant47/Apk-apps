@@ -3,7 +3,6 @@ package com.example.ui
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -31,6 +30,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -52,10 +52,12 @@ import com.example.data.EgyBestClient
 import com.example.data.PlaybackFailoverSession
 import com.example.data.SearchAndSubtitlesService
 import com.example.data.StrictTitleMatcher
-import com.example.model.ScrapedEpisodeItem
+import com.example.model.EpisodeEntry
+import com.example.model.PortalResolution
+import com.example.model.ResolutionStatus
 import com.example.model.ScrapedSeasonItem
-import com.example.model.ScrapedWatchServer
 import com.example.model.SearchResultItem
+import com.example.model.ServerEntry
 import com.example.model.StreamingPortal
 import com.example.model.VideoQualityOption
 import com.example.ui.theme.AppColors
@@ -63,22 +65,20 @@ import com.example.ui.theme.AppRadius
 import com.example.ui.theme.toWesternDigits
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
-
-private enum class PortalProbeStatus {
-  SEARCHING,
-  FOUND,
-  UNAVAILABLE
-}
 
 /**
  * Single pre-play confirmation sheet opened BEFORE any playback on any portal.
- * Contains four cascading sections in exact order:
- *  1) المصدر (portal)
- *  2) السيرفر (server)
- *  3) الحلقة (season & episode)
- *  4) الجودة (quality — real detected qualities for the chosen server, not a fixed list)
- * Nothing plays until the user presses تشغيل. Playback uses ONLY the exact four chosen values.
+ * - Uses immutable per-portal `Map<StreamingPortal, PortalResolution>` state so one portal's
+ *   URL or server list can NEVER leak into another portal.
+ * - Displays real post-scrape availability badges:
+ *   - `جارٍ الفحص` while SEARCHING or SCRAPING
+ *   - `متوفر (N)` strictly when READY && servers.isNotEmpty()
+ *   - `غير متوفر` when EMPTY / FAILED / servers.isEmpty()
+ * - Logs SHEET_OPEN once per sheet open and updates portal states live in place.
+ * - Deduplicates server extraction jobs per (portal, requestId, serverUrl).
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -110,24 +110,32 @@ fun PrePlayConfirmSheet(
 
   val backFocusRequester = remember { FocusRequester() }
   val mediaType = if (isMovie) "movie" else "tv"
-  val enabledPortals = remember { PlaybackFailoverSession.enabledSourceOrder().distinct() }
+  val enabledPortals = remember {
+    PlaybackFailoverSession.enabledSourceOrder().distinct()
+      .ifEmpty { PortalResolution.DEFAULT_FALLBACK_ORDER }
+  }
+  val effectivePreferred = remember(preferredPortal, enabledPortals) {
+    preferredPortal?.takeIf { it in enabledPortals } ?: enabledPortals.first()
+  }
 
-  var isSearchingPortals by remember(tmdbId, searchQuery) { mutableStateOf(true) }
-  var portalStates by remember(tmdbId, searchQuery) {
-    mutableStateOf<Map<StreamingPortal, PortalProbeStatus>>(
-      enabledPortals.associateWith { PortalProbeStatus.SEARCHING }
+  val activeRequestId by remember(tmdbId, searchQuery, initialSeasonNumber, initialEpisodeNumber) {
+    mutableLongStateOf(System.currentTimeMillis())
+  }
+
+  var portalStates by remember(activeRequestId) {
+    mutableStateOf<Map<StreamingPortal, PortalResolution>>(
+      enabledPortals.associateWith { p ->
+        PortalResolution(portal = p, status = ResolutionStatus.SEARCHING, requestId = activeRequestId)
+      }
     )
   }
-  var portalMatches by remember(tmdbId, searchQuery) {
+  var portalMatches by remember(activeRequestId) {
     mutableStateOf<Map<StreamingPortal, SearchResultItem>>(emptyMap())
   }
-  var selectedPortal by remember(tmdbId, searchQuery) { mutableStateOf<StreamingPortal?>(null) }
-
-  var isLoadingPortalData by remember { mutableStateOf(false) }
-  var portalError by remember { mutableStateOf<String?>(null) }
-  var seasons by remember { mutableStateOf<List<ScrapedSeasonItem>>(emptyList()) }
-  var episodes by remember { mutableStateOf<List<ScrapedEpisodeItem>>(emptyList()) }
-  var servers by remember { mutableStateOf<List<ScrapedWatchServer>>(emptyList()) }
+  var portalSeasonsMap by remember(activeRequestId) {
+    mutableStateOf<Map<StreamingPortal, List<ScrapedSeasonItem>>>(emptyMap())
+  }
+  var selectedPortal by remember(activeRequestId) { mutableStateOf<StreamingPortal?>(null) }
 
   var selectedSeason by remember(tmdbId, initialSeasonNumber) {
     mutableIntStateOf(if (isMovie) 0 else initialSeasonNumber.coerceAtLeast(1))
@@ -135,195 +143,301 @@ fun PrePlayConfirmSheet(
   var selectedEpisode by remember(tmdbId, initialEpisodeNumber) {
     mutableIntStateOf(if (isMovie) 0 else initialEpisodeNumber.coerceAtLeast(1))
   }
-  var activeEpisodeUrl by remember { mutableStateOf("") }
-  var selectedServerIndex by remember { mutableIntStateOf(-1) }
+  var activeEpisodeUrl by remember(activeRequestId) { mutableStateOf("") }
+  var selectedServerIndex by remember(activeRequestId) { mutableIntStateOf(-1) }
 
   var isLoadingQualities by remember { mutableStateOf(false) }
   var qualities by remember { mutableStateOf<List<VideoQualityOption>>(emptyList()) }
   var serverError by remember { mutableStateOf<String?>(null) }
   var selectedQualityId by remember { mutableStateOf("") }
+  var activeExtractionKeys by remember(activeRequestId) { mutableStateOf<Set<String>>(emptySet()) }
+  var hasLoggedAutoFallback by remember(activeRequestId) { mutableStateOf(false) }
 
-  // Log [SHEET_OPEN] immediately when the sheet opens
-  LaunchedEffect(tmdbId, searchQuery) {
+  // Log SHEET_OPEN exactly once per sheet open
+  LaunchedEffect(activeRequestId) {
     AppDiagnosticsLogger.log(
       "SHEET_OPEN",
-      "[SHEET_OPEN] portal=${selectedPortal?.id ?: "pending"} title='$title' servers=${servers.size} seasons=${seasons.size}"
+      "[SHEET_OPEN] requestId=$activeRequestId title='$title' tmdbId=$tmdbId S${if (isMovie) 0 else selectedSeason}E${if (isMovie) 0 else selectedEpisode} portals=${enabledPortals.joinToString(",") { it.id }}"
     )
   }
 
-  // Step 1: In direct episode mode (Trakt التالي للمشاهدة / continue-watching specific episode),
-  // resolve directly via TMDB ID without free-text search. Otherwise use the existing portal search unchanged.
-  LaunchedEffect(tmdbId, searchQuery, mediaType, year, directEpisodeMode, initialSeasonNumber, initialEpisodeNumber) {
+  // Helper to update a single portal's immutable PortalResolution cleanly
+  suspend fun scrapeAndPublishPortal(
+    portal: StreamingPortal,
+    match: SearchResultItem,
+    reqId: Long,
+    reqSeason: Int,
+    reqEpisode: Int
+  ) {
+    if (reqId != activeRequestId) return
+    withContext(Dispatchers.Main) {
+      if (reqId != activeRequestId) return@withContext
+      portalMatches = portalMatches + (portal to match)
+      portalStates = portalStates + (
+        portal to PortalResolution(
+          portal = portal,
+          status = ResolutionStatus.SCRAPING,
+          pageUrl = match.url,
+          requestId = reqId
+        )
+      )
+    }
+
+    try {
+      val scraped = withContext(Dispatchers.IO) {
+        searchService.scrapeSeasonsAndEpisodes(
+          pageUrl = match.url,
+          portal = portal,
+          titleHint = searchQuery.ifBlank { title },
+          selectedSeasonNumber = if (isMovie) 0 else reqSeason.coerceAtLeast(1),
+          selectedEpisodeNumber = if (isMovie) 0 else reqEpisode.coerceAtLeast(1)
+        )
+      }
+      if (reqId != activeRequestId) return
+
+      val validatedServers = scraped.watchServers.map { srv ->
+        ServerEntry(
+          id = srv.id,
+          name = srv.name,
+          embedUrl = srv.embedUrl,
+          sourcePortal = portal,
+          requestId = reqId,
+          qualityLabel = srv.qualityLabel,
+          isDirectEmbed = srv.isDirectEmbed,
+          directStreamUrl = srv.directStreamUrl
+        )
+      }.filter { entry ->
+        PortalResolution.validateServerForPortal(entry, portal)
+      }
+
+      val episodeEntries = if (isMovie) {
+        emptyList()
+      } else {
+        scraped.episodes.map { ep ->
+          EpisodeEntry(
+            seasonNumber = ep.seasonNumber,
+            episodeNumber = ep.episodeNumber,
+            title = ep.title,
+            url = ep.url
+          )
+        }
+      }
+
+      val nextStatus = if (validatedServers.isNotEmpty()) ResolutionStatus.READY else ResolutionStatus.EMPTY
+      withContext(Dispatchers.Main) {
+        if (reqId != activeRequestId) return@withContext
+        portalSeasonsMap = portalSeasonsMap + (portal to scraped.seasons)
+        portalStates = portalStates + (
+          portal to PortalResolution(
+            portal = portal,
+            status = nextStatus,
+            pageUrl = match.url,
+            servers = validatedServers,
+            episodes = episodeEntries,
+            requestId = reqId,
+            error = if (nextStatus == ResolutionStatus.EMPTY) "لم يتم العثور على سيرفرات صالحة." else null
+          )
+        )
+        // Auto-select preferred portal as soon as it is READY; otherwise promote first READY portal
+        val currentSel = selectedPortal
+        val currentReady = currentSel?.let { portalStates[it] }?.let {
+          it.status == ResolutionStatus.READY && it.servers.isNotEmpty()
+        } == true
+        if (nextStatus == ResolutionStatus.READY) {
+          if (!currentReady) {
+            selectedPortal = portal
+            selectedServerIndex = 0
+            if (portal != effectivePreferred && !hasLoggedAutoFallback) {
+              val prefState = portalStates[effectivePreferred]?.status
+              if (prefState == ResolutionStatus.EMPTY || prefState == ResolutionStatus.FAILED) {
+                hasLoggedAutoFallback = true
+                AppDiagnosticsLogger.log(
+                  "AUTO_SOURCE_FALLBACK",
+                  "[AUTO_SOURCE_FALLBACK] from=${effectivePreferred.id} to=${portal.id}"
+                )
+              }
+            }
+          } else if (portal == effectivePreferred && currentSel != effectivePreferred) {
+            selectedPortal = portal
+            selectedServerIndex = 0
+          }
+        }
+      }
+    } catch (ce: CancellationException) {
+      throw ce
+    } catch (e: Throwable) {
+      withContext(Dispatchers.Main) {
+        if (reqId != activeRequestId) return@withContext
+        portalStates = portalStates + (
+          portal to PortalResolution(
+            portal = portal,
+            status = ResolutionStatus.FAILED,
+            pageUrl = match.url,
+            requestId = reqId,
+            error = e.message ?: "تعذر تحميل المصدر"
+          )
+        )
+      }
+    }
+  }
+
+  // Step 1: Resolve TopCinema, EgyBest, and Akwam in PARALLEL under activeRequestId
+  LaunchedEffect(activeRequestId) {
+    val reqId = activeRequestId
+    val reqS = initialSeasonNumber.coerceAtLeast(1)
+    val reqE = initialEpisodeNumber.coerceAtLeast(1)
+
     if (enabledPortals.isEmpty() || (searchQuery.isBlank() && tmdbId <= 0)) {
-      portalStates = enabledPortals.associateWith { PortalProbeStatus.UNAVAILABLE }
-      isSearchingPortals = false
+      portalStates = enabledPortals.associateWith { p ->
+        PortalResolution(portal = p, status = ResolutionStatus.EMPTY, requestId = reqId)
+      }
       return@LaunchedEffect
     }
-    portalStates = enabledPortals.associateWith { PortalProbeStatus.SEARCHING }
-    isSearchingPortals = true
-    val foundMap = LinkedHashMap<StreamingPortal, SearchResultItem>()
+
     try {
       if (directEpisodeMode && !isMovie) {
         val target = DirectEpisodeTarget(
           tmdbId = tmdbId,
-          season = initialSeasonNumber.coerceAtLeast(1),
-          episode = initialEpisodeNumber.coerceAtLeast(1),
+          season = reqS,
+          episode = reqE,
           title = searchQuery.ifBlank { title },
           year = year,
-          preferredPortal = preferredPortal
+          preferredPortal = effectivePreferred
         )
         withContext(Dispatchers.IO) {
           DirectEpisodeResolver.resolveAllPortalsDirect(
             target = target,
             enabledPortals = enabledPortals
           ) { res ->
+            if (reqId != activeRequestId) return@resolveAllPortalsDirect
             val matchedItem = res.item
-            withContext(Dispatchers.Main) {
-              if (res.resolved && matchedItem != null) {
-                foundMap[res.portal] = matchedItem
-                portalMatches = foundMap.toMap()
-                portalStates = portalStates + (res.portal to PortalProbeStatus.FOUND)
-                val shouldSelect = when {
-                  selectedPortal == null -> true
-                  preferredPortal != null && res.portal == preferredPortal -> true
-                  selectedPortal != preferredPortal && res.portal == StreamingPortal.WATCH_SERIES -> true
-                  else -> false
-                }
-                if (shouldSelect) {
-                  activeEpisodeUrl = matchedItem.url
-                  selectedPortal = res.portal
-                }
-              } else {
-                portalStates = portalStates + (res.portal to PortalProbeStatus.UNAVAILABLE)
+            if (res.resolved && matchedItem != null) {
+              scrapeAndPublishPortal(res.portal, matchedItem, reqId, reqS, reqE)
+            } else {
+              withContext(Dispatchers.Main) {
+                if (reqId != activeRequestId) return@withContext
+                portalStates = portalStates + (
+                  res.portal to PortalResolution(
+                    portal = res.portal,
+                    status = ResolutionStatus.EMPTY,
+                    requestId = reqId,
+                    error = res.reason.ifBlank { "غير متوفر" }
+                  )
+                )
               }
             }
           }
         }
       } else {
-        if (searchQuery.isBlank()) {
-          portalStates = enabledPortals.associateWith { PortalProbeStatus.UNAVAILABLE }
-          isSearchingPortals = false
-          return@LaunchedEffect
-        }
-        withContext(Dispatchers.IO) {
-          searchService.searchAllPortalsProgressive(
-            query = searchQuery,
-            mediaType = mediaType,
-            targetSeason = if (isMovie) 0 else initialSeasonNumber.coerceAtLeast(1),
-            targetEpisode = if (isMovie) 0 else initialEpisodeNumber.coerceAtLeast(1),
-            targetYear = year,
-            targetTmdbId = tmdbId
-          ) { portal, items ->
-            if (!enabledPortals.contains(portal)) return@searchAllPortalsProgressive
-            val validCandidates = items.filter { cand ->
-              if (!StreamingPortal.isRealTitleUrl(cand.url, portal)) return@filter false
-              if (SearchAndSubtitlesService.isSyntheticFallbackResult(cand)) return@filter false
-              StrictTitleMatcher.match(
-                query = searchQuery,
-                candidateTitle = cand.title,
-                queryYear = year,
-                candidateYear = cand.year
-              ).accepted
-            }
-            val chosen = if (!isMovie && portal == StreamingPortal.EGYBEST) {
-              val reqS = initialSeasonNumber.coerceAtLeast(1)
-              val reqE = initialEpisodeNumber.coerceAtLeast(1)
-              validCandidates.firstOrNull { cand ->
-                val (s, e) = EgyBestClient.parseSeasonEpisodeFromUrl(cand.url)
-                (s == null || s == reqS) && e == reqE
-              } ?: validCandidates.firstOrNull { cand ->
-                val (_, e) = EgyBestClient.parseSeasonEpisodeFromUrl(cand.url)
-                e == null
-              }
-            } else {
-              validCandidates.firstOrNull()
-            }
-            AppDiagnosticsLogger.log(
-              "SEARCH_MERGE",
-              "[SEARCH_MERGE] portal=${portal.id} count=${items.size} shown=${if (chosen != null) 1 else 0}"
-            )
-            withContext(Dispatchers.Main) {
-              if (chosen != null) {
-                foundMap[portal] = chosen
-                portalMatches = foundMap.toMap()
-                portalStates = portalStates + (portal to PortalProbeStatus.FOUND)
-                if (selectedPortal == null) {
-                  selectedPortal = portal
+        coroutineScope {
+          val jobs = mutableListOf<kotlinx.coroutines.Job>()
+          withContext(Dispatchers.IO) {
+            searchService.searchAllPortalsProgressive(
+              query = searchQuery.ifBlank { title },
+              mediaType = mediaType,
+              targetSeason = if (isMovie) 0 else reqS,
+              targetEpisode = if (isMovie) 0 else reqE,
+              targetYear = year,
+              targetTmdbId = tmdbId
+            ) { portal, items ->
+              if (reqId != activeRequestId || !enabledPortals.contains(portal)) return@searchAllPortalsProgressive
+              val validCandidates = items.filter { cand ->
+                if (!StreamingPortal.isRealTitleUrl(cand.url, portal)) return@filter false
+                if (SearchAndSubtitlesService.isSyntheticFallbackResult(cand)) return@filter false
+                StrictTitleMatcher.match(
+                  query = searchQuery.ifBlank { title },
+                  candidateTitle = cand.title,
+                  queryYear = year,
+                  candidateYear = cand.year
+                ).accepted
+              }.take(10)
+              val chosen = if (!isMovie && portal == StreamingPortal.EGYBEST) {
+                validCandidates.firstOrNull { cand ->
+                  val (s, e) = EgyBestClient.parseSeasonEpisodeFromUrl(cand.url)
+                  (s == null || s == reqS) && e == reqE
+                } ?: validCandidates.firstOrNull { cand ->
+                  val (_, e) = EgyBestClient.parseSeasonEpisodeFromUrl(cand.url)
+                  e == null
                 }
               } else {
-                portalStates = portalStates + (portal to PortalProbeStatus.UNAVAILABLE)
+                validCandidates.firstOrNull()
+              }
+              AppDiagnosticsLogger.log(
+                "SEARCH_MERGE",
+                "[SEARCH_MERGE] portal=${portal.id} count=${items.size} shown=${validCandidates.size}"
+              )
+              if (chosen != null) {
+                jobs.add(async {
+                  scrapeAndPublishPortal(portal, chosen, reqId, reqS, reqE)
+                })
+              } else {
+                withContext(Dispatchers.Main) {
+                  if (reqId != activeRequestId) return@withContext
+                  portalStates = portalStates + (
+                    portal to PortalResolution(
+                      portal = portal,
+                      status = ResolutionStatus.EMPTY,
+                      requestId = reqId,
+                      error = "غير متوفر"
+                    )
+                  )
+                }
               }
             }
           }
+          jobs.forEach { it.join() }
         }
       }
     } catch (ce: CancellationException) {
       throw ce
     } catch (_: Throwable) {
     } finally {
-      portalStates = portalStates.mapValues { (_, st) ->
-        if (st == PortalProbeStatus.SEARCHING) PortalProbeStatus.UNAVAILABLE else st
+      withContext(Dispatchers.Main) {
+        if (reqId != activeRequestId) return@withContext
+        portalStates = portalStates.mapValues { (_, st) ->
+          if (st.status == ResolutionStatus.SEARCHING || st.status == ResolutionStatus.SCRAPING) {
+            st.copy(status = ResolutionStatus.EMPTY)
+          } else st
+        }
+        // Final fallback check if selectedPortal still isn't READY
+        val selReady = selectedPortal?.let { portalStates[it] }?.let {
+          it.status == ResolutionStatus.READY && it.servers.isNotEmpty()
+        } == true
+        if (!selReady) {
+          val fallback = PortalResolution.DEFAULT_FALLBACK_ORDER.firstOrNull { p ->
+            val st = portalStates[p]
+            st != null && st.status == ResolutionStatus.READY && st.servers.isNotEmpty()
+          }
+          if (fallback != null) {
+            if (fallback != effectivePreferred && !hasLoggedAutoFallback) {
+              hasLoggedAutoFallback = true
+              AppDiagnosticsLogger.log(
+                "AUTO_SOURCE_FALLBACK",
+                "[AUTO_SOURCE_FALLBACK] from=${effectivePreferred.id} to=${fallback.id}"
+              )
+            }
+            selectedPortal = fallback
+            selectedServerIndex = 0
+          }
+        }
       }
-      isSearchingPortals = false
     }
   }
 
-  // Step 2: Choosing a portal (or episode URL) loads that portal's servers, seasons, and episodes
   val activePortal = selectedPortal
+  val activeResolution = activePortal?.let { portalStates[it] }
   val activeMatch = activePortal?.let { portalMatches[it] }
-  val targetScrapeUrl = activeEpisodeUrl.ifBlank { activeMatch?.url.orEmpty() }
-
-  LaunchedEffect(activePortal, targetScrapeUrl, selectedSeason, selectedEpisode) {
-    servers = emptyList()
-    qualities = emptyList()
-    selectedServerIndex = -1
-    selectedQualityId = ""
-    serverError = null
-    portalError = null
-
-    if (activePortal == null || activeMatch == null || targetScrapeUrl.isBlank()) {
-      isLoadingPortalData = false
-      if (!isSearchingPortals && activePortal != null && activeMatch == null) {
-        portalError = "لا يوجد تطابق لهذا العمل في ${activePortal.displayNameArabic}. اختر مصدراً آخر."
-      }
-      return@LaunchedEffect
-    }
-
-    isLoadingPortalData = true
-    try {
-      val scraped = withContext(Dispatchers.IO) {
-        searchService.scrapeSeasonsAndEpisodes(
-          pageUrl = targetScrapeUrl,
-          portal = activePortal,
-          titleHint = searchQuery,
-          selectedSeasonNumber = if (isMovie) 0 else selectedSeason.coerceAtLeast(1),
-          selectedEpisodeNumber = if (isMovie) 0 else selectedEpisode.coerceAtLeast(1)
-        )
-      }
-      seasons = scraped.seasons
-      episodes = scraped.episodes
-      servers = scraped.watchServers
-      if (scraped.watchServers.isNotEmpty()) {
-        selectedServerIndex = 0
-      } else {
-        portalError = "لم يتم العثور على سيرفرات لهذا العمل في ${activePortal.displayNameArabic}. اختر مصدراً آخر."
-      }
-      AppDiagnosticsLogger.log(
-        "SHEET_OPEN",
-        "[SHEET_OPEN] portal=${activePortal.id} title='$title' servers=${scraped.watchServers.size} seasons=${scraped.seasons.size}"
-      )
-    } catch (ce: CancellationException) {
-      throw ce
-    } catch (e: Throwable) {
-      portalError = "تعذر تحميل بيانات ${activePortal.displayNameArabic}. اختر مصدراً آخر."
-    } finally {
-      isLoadingPortalData = false
-    }
+  val seasons = activePortal?.let { portalSeasonsMap[it] }.orEmpty()
+  val episodes = activeResolution?.episodes.orEmpty()
+  val servers = activeResolution?.servers.orEmpty()
+  val targetScrapeUrl = activeEpisodeUrl.ifBlank { activeResolution?.pageUrl ?: activeMatch?.url.orEmpty() }
+  val selectedServer = servers.getOrNull(selectedServerIndex)
+  val isAnyPortalBusy = portalStates.values.any {
+    it.status == ResolutionStatus.SEARCHING || it.status == ResolutionStatus.SCRAPING
   }
 
-  // Step 3: Choosing a server probes that server's REAL detected qualities (no fixed list)
-  val selectedServer = servers.getOrNull(selectedServerIndex)
-  LaunchedEffect(activePortal, selectedServer?.embedUrl, targetScrapeUrl) {
+  // Step 2: Choosing a server probes that server's REAL detected qualities with (portal, requestId, serverUrl) deduplication
+  LaunchedEffect(activePortal, selectedServer?.embedUrl, targetScrapeUrl, activeRequestId) {
     qualities = emptyList()
     selectedQualityId = ""
     serverError = null
@@ -332,6 +446,18 @@ fun PrePlayConfirmSheet(
       isLoadingQualities = false
       return@LaunchedEffect
     }
+    if (!PortalResolution.validateServerForPortal(selectedServer, activePortal)) {
+      serverError = "تم رفض سيرفر غير مطابق للمصدر."
+      isLoadingQualities = false
+      return@LaunchedEffect
+    }
+
+    val dedupeKey = "${activePortal.id}|$activeRequestId|${selectedServer.embedUrl.trim().lowercase()}"
+    if (activeExtractionKeys.contains(dedupeKey)) {
+      isLoadingQualities = false
+      return@LaunchedEffect
+    }
+    activeExtractionKeys = activeExtractionKeys + dedupeKey
 
     isLoadingQualities = true
     try {
@@ -348,22 +474,23 @@ fun PrePlayConfirmSheet(
         qualities = detected
         selectedQualityId = detected.firstOrNull { !it.isAuto }?.id
           ?: detected.firstOrNull()?.id
-          ?: "auto"
+          ?: "lowest"
       }
     } catch (ce: CancellationException) {
       throw ce
     } catch (_: Throwable) {
       serverError = "تعذر الاتصال بالسيرفر (${selectedServer.name}). يرجى اختيار سيرفر أو مصدر آخر."
     } finally {
+      activeExtractionKeys = activeExtractionKeys - dedupeKey
       isLoadingQualities = false
     }
   }
 
   val canPlay = activePortal != null &&
     activeMatch != null &&
+    activeResolution?.status == ResolutionStatus.READY &&
     selectedServer != null &&
     serverError == null &&
-    !isLoadingPortalData &&
     !isLoadingQualities
 
   val sheetListState = rememberLazyListState()
@@ -405,7 +532,7 @@ fun PrePlayConfirmSheet(
           contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
           verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-          // 1) المصدر (Portal)
+          // 1) المصدر (Portal — real post-scrape availability badges)
           item(key = "section_portal") {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
               Row(
@@ -414,7 +541,7 @@ fun PrePlayConfirmSheet(
                 verticalAlignment = Alignment.CenterVertically
               ) {
                 AppGroupLabel(text = "1. المصدر")
-                if (isSearchingPortals) {
+                if (isAnyPortalBusy) {
                   CircularProgressIndicator(
                     color = AppColors.Accent,
                     strokeWidth = 2.dp,
@@ -427,28 +554,35 @@ fun PrePlayConfirmSheet(
                 verticalArrangement = Arrangement.spacedBy(8.dp)
               ) {
                 enabledPortals.forEach { portal ->
-                  val status = portalStates[portal] ?: PortalProbeStatus.SEARCHING
-                  val label = when (status) {
-                    PortalProbeStatus.SEARCHING -> "${portal.displayNameArabic} (جارٍ البحث)"
-                    PortalProbeStatus.FOUND -> "${portal.displayNameArabic} (متوفر)"
-                    PortalProbeStatus.UNAVAILABLE -> "${portal.displayNameArabic} (غير متوفر)"
+                  val st = portalStates[portal]
+                  val status = st?.status ?: ResolutionStatus.SEARCHING
+                  val srvCount = st?.servers?.size ?: 0
+                  val isReady = status == ResolutionStatus.READY && srvCount > 0
+                  val label = when {
+                    status == ResolutionStatus.SEARCHING || status == ResolutionStatus.SCRAPING ->
+                      "${portal.displayNameArabic} (جارٍ الفحص)"
+                    isReady ->
+                      "${portal.displayNameArabic} (متوفر $srvCount)".toWesternDigits()
+                    else ->
+                      "${portal.displayNameArabic} (غير متوفر)"
                   }
                   SheetChoiceChip(
                     label = label,
                     selected = selectedPortal == portal,
-                    enabled = status == PortalProbeStatus.FOUND,
+                    enabled = isReady,
                     onClick = {
-                      if (selectedPortal != portal && status == PortalProbeStatus.FOUND) {
+                      if (selectedPortal != portal && isReady) {
                         activeEpisodeUrl = ""
                         selectedPortal = portal
+                        selectedServerIndex = 0
                       }
                     }
                   )
                 }
               }
-              if (portalStates.values.none { it == PortalProbeStatus.SEARCHING } && portalMatches.isEmpty()) {
+              if (!isAnyPortalBusy && portalStates.values.none { it.status == ResolutionStatus.READY && it.servers.isNotEmpty() }) {
                 Text(
-                  text = "لم يتم العثور على هذا العمل مطابقاً تماماً في أي مصدر.",
+                  text = "لم يتم العثور على سيرفرات صالحة لهذا العمل في أي مصدر.",
                   color = AppColors.Danger,
                   fontSize = 13.sp
                 )
@@ -456,7 +590,7 @@ fun PrePlayConfirmSheet(
             }
           }
 
-          // 2) السيرفر (Server)
+          // 2) السيرفر (Server — strictly from portalStates[activePortal])
           item(key = "section_server") {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
               Row(
@@ -465,7 +599,7 @@ fun PrePlayConfirmSheet(
                 verticalAlignment = Alignment.CenterVertically
               ) {
                 AppGroupLabel(text = "2. السيرفر (${servers.size})".toWesternDigits())
-                if (isLoadingPortalData) {
+                if (activeResolution?.status == ResolutionStatus.SCRAPING) {
                   CircularProgressIndicator(
                     color = AppColors.Accent,
                     strokeWidth = 2.dp,
@@ -474,17 +608,17 @@ fun PrePlayConfirmSheet(
                 }
               }
               when {
-                portalError != null -> Text(
-                  text = portalError!!,
+                activeResolution?.error != null && servers.isEmpty() -> Text(
+                  text = activeResolution.error,
                   color = AppColors.Danger,
                   fontSize = 13.sp
                 )
-                servers.isEmpty() && !isLoadingPortalData -> Text(
-                  text = "اختر مصدراً متاحاً لتحميل السيرفرات.",
+                servers.isEmpty() -> Text(
+                  text = if (isAnyPortalBusy) "جارٍ تجهيز المصادر..." else "اختر مصدراً متاحاً لتحميل السيرفرات.",
                   color = AppColors.TextSecondary,
                   fontSize = 13.sp
                 )
-                servers.isNotEmpty() -> FlowRow(
+                else -> FlowRow(
                   horizontalArrangement = Arrangement.spacedBy(8.dp),
                   verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
@@ -596,9 +730,9 @@ fun PrePlayConfirmSheet(
                   }
                 }
                 selectedServer != null && serverError == null -> SheetChoiceChip(
-                  label = "تلقائي (المصدر)",
+                  label = "أقل جودة (توفير الباقة)",
                   selected = true,
-                  onClick = { selectedQualityId = "auto" }
+                  onClick = { selectedQualityId = "lowest" }
                 )
                 else -> Text(
                   text = "اختر سيرفراً لعرض الجودات المتاحة.",
@@ -610,7 +744,7 @@ fun PrePlayConfirmSheet(
           }
         }
 
-        // Fixed confirmation button: plays ONLY the exact four values shown above
+        // Fixed confirmation button
         Surface(
           color = AppColors.Surface,
           modifier = Modifier
@@ -625,7 +759,7 @@ fun PrePlayConfirmSheet(
               val p = activePortal ?: return@AppPrimaryButton
               val m = activeMatch ?: return@AppPrimaryButton
               val srv = selectedServer ?: return@AppPrimaryButton
-              val qId = selectedQualityId.ifBlank { "auto" }
+              val qId = selectedQualityId.ifBlank { "lowest" }
               val playItem = if (activeEpisodeUrl.isNotBlank()) m.copy(url = activeEpisodeUrl) else m
               val playS = if (isMovie) 0 else selectedSeason.coerceAtLeast(1)
               val playE = if (isMovie) 0 else selectedEpisode.coerceAtLeast(1)

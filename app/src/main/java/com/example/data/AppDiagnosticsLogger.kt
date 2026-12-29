@@ -190,13 +190,13 @@ object AppDiagnosticsLogger {
     if (isError) {
       lastPlayerError = "[$now] $tag: $safeMessage"
     }
-    val updated = (_logsFlow.value + entry).takeLast(60)
+    val updated = (_logsFlow.value + entry).takeLast(100)
     _logsFlow.value = updated
   }
 
   @Synchronized
-  fun trimInMemoryLogs(maxEntries: Int = 30) {
-    val safeLimit = maxEntries.coerceIn(10, 60)
+  fun trimInMemoryLogs(maxEntries: Int = 100) {
+    val safeLimit = maxEntries.coerceIn(10, 100)
     val current = _logsFlow.value
     if (current.size > safeLimit) {
       _logsFlow.value = current.takeLast(safeLimit)
@@ -654,7 +654,7 @@ object AppDiagnosticsLogger {
     sb.appendLine(PlaybackForensicsTracker.buildPlaybackHealthBlock())
     sb.appendLine("-----------------------------------------")
     sb.appendLine("=== App Events Log (${_logsFlow.value.size} entries) ===")
-    for (entry in _logsFlow.value.takeLast(80)) {
+    for (entry in _logsFlow.value.takeLast(100)) {
       val prefix = if (entry.isError) "❌ [ERR]" else "ℹ️ [LOG]"
       sb.appendLine("${entry.timestamp} $prefix [${entry.tag}] ${entry.message}")
     }

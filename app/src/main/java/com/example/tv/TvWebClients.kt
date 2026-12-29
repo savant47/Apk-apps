@@ -196,7 +196,7 @@ class TvWebViewClient(
 
   fun getAndResetBlockedCount(): Int = blockedRequestsCounter.getAndSet(0)
 
-  // Known malicious ad / popunder / redirect / heavy tracker domains (including WatchSeries & embed popups)
+  // Known malicious ad / popunder / redirect / heavy tracker domains (including embed popups)
   private val adHostKeywords = listOf(
     "luugy", "popads", "propellerads", "propellerclick", "adsterra", "exoclick", "exosrv",
     "bet365", "1xbet", "trafficjunky", "trafficfactory", "ad-delivery", "admaven", "ad-maven",
@@ -282,7 +282,7 @@ class TvWebViewClient(
       return true
     }
 
-    // 3. Block top-level search/ad hijack redirects (e.g., WatchSeries -> google.com / bing.com)
+    // 3. Block top-level search/ad hijack redirects (e.g., -> google.com / bing.com)
     //    when NOT in General Browser mode, while still allowing embedded captcha verification iframes.
     val lower = url.lowercase()
     val targetHost = try {
@@ -338,7 +338,6 @@ class TvWebViewClient(
     if (isForMainFrame && isAdBlockEnabled() && !isGeneralBrowserMode()) {
       val currentPageUrl = (view?.url ?: "").lowercase()
       val isCurrentlyOnStreamingPortal = currentPageUrl.contains("topcinema") ||
-        currentPageUrl.contains("watchseries") ||
         currentPageUrl.contains("laroza") ||
         currentPageUrl.contains("spacepowerfan") ||
         currentPageUrl.contains("flixer") ||
@@ -386,8 +385,7 @@ class TvWebViewClient(
 
   private fun isStreamingOrCdnHost(host: String): Boolean {
     val clean = host.lowercase()
-    return clean.contains("watchseries") ||
-      clean.contains("topcinema") ||
+    return clean.contains("topcinema") ||
       clean.contains("fmovie") ||
       clean.contains("spacepowerfan") ||
       clean.contains("flixer") ||
@@ -1032,7 +1030,6 @@ class TvWebViewClient(
                     var parsedHost = '';
                     try { parsedHost = new URL(href, window.location.href).hostname.toLowerCase(); } catch(eu) {}
                     if (parsedHost && parsedHost !== currentHost &&
-                        parsedHost.indexOf('watchseries') === -1 &&
                         parsedHost.indexOf('topcinema') === -1 &&
                         parsedHost.indexOf('laroza') === -1 &&
                         parsedHost.indexOf('spacepowerfan') === -1 &&
@@ -1713,7 +1710,7 @@ class TvWebViewClient(
                 el.remove();
               }
             });
-            // Neutralize "Please Disable Sandbox" false warning overlays & transparent WatchSeries click-hijack layers
+            // Neutralize "Please Disable Sandbox" false warning overlays & transparent click-hijack layers
             var overlays = document.querySelectorAll('div[style*="position: fixed"], div[style*="position:absolute"], a[target="_blank"], [id*="ad-overlay"], [class*="ad-overlay"], [class*="click-overlay"], [class*="sandbox"]');
             overlays.forEach(function(el) {
               if (!isCaptchaOrVerificationElement(el) && !el.querySelector('iframe') && !el.closest('#player') && !el.closest('#movie-player') && !el.closest('.movie-player-wrap') && !el.closest('iframe') && !el.closest('video') && !el.closest('.servers')) {

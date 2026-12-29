@@ -70,7 +70,7 @@ class ServerFailoverTest {
     assertFalse(
       ServerFailoverSelector.shouldAttemptDirectExtractionOnInitialLoad(
         serverUrl = "https://bingeapi.st/embed/movie/550",
-        portalId = "watchseries",
+        portalId = "topcinema",
         hasDirectStreamAlready = false,
         preferredServerDiffersFromDirect = false,
         isDirectEmbed = true
@@ -120,7 +120,7 @@ class ServerFailoverTest {
       currentServerUrl = "https://bingeapi.st/embed/movie/550",
       currentServerName = "BingeAPI",
       isCurrentDirectEmbed = true,
-      portalId = "watchseries",
+      portalId = "topcinema",
       allServers = servers,
       failedServerUrls = emptySet(),
       failedServerNames = emptySet()
@@ -129,19 +129,14 @@ class ServerFailoverTest {
   }
 
   @Test
-  fun protectedDirectEmbed_neverProtectsVidTubeOnTopCinemaButKeepsWatchSeriesProtected() {
-    // Non-protected portal embed hosts MUST always have directEmbed=false
+  fun protectedDirectEmbed_neverProtectsVidTubeOnTopCinema() {
+    // Non-protected portal embed hosts return false
     assertFalse(ServerFailoverSelector.isProtectedDirectEmbed("topcinema", "https://down.vidtube.one/embed-d3mb6x3ikijm.html"))
     assertFalse(ServerFailoverSelector.isProtectedDirectEmbed("topcinema", "https://okstream.cc/e/123"))
     assertFalse(ServerFailoverSelector.isProtectedDirectEmbed("topcinema", "https://updown.cam/e/456"))
     assertFalse(ServerFailoverSelector.isProtectedDirectEmbed("arabseed", "https://dood.watch/e/789"))
     assertFalse(ServerFailoverSelector.isProtectedDirectEmbed("topcinema", "https://byse.sx/e/abc"))
     assertFalse(ServerFailoverSelector.isProtectedDirectEmbed("akwam", "https://down.vidtube.one/embed-1.html"))
-
-    // True WatchSeries protected embeds MUST remain protected
-    assertTrue(ServerFailoverSelector.isProtectedDirectEmbed("watchseries", "https://bingeapi.st/embed/movie/550"))
-    assertTrue(ServerFailoverSelector.isProtectedDirectEmbed("watchseries", "https://vidfast.pro/movie/550"))
-    assertTrue(ServerFailoverSelector.shouldBlockWebViewStreamHijack(true, "watchseries", "https://bingeapi.st/embed/movie/550"))
     assertFalse(ServerFailoverSelector.shouldBlockWebViewStreamHijack(true, "topcinema", "https://down.vidtube.one/embed-d3mb6x3ikijm.html"))
   }
 }

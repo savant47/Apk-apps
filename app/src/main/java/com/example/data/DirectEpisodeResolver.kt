@@ -52,8 +52,7 @@ data class TmdbShowMeta(
  *
  * - Never opens the search screen.
  * - Never modifies or replaces existing search behavior.
- * - WatchSeries: builds `/tv/<slug>/<tmdbId>/<season>/<episode>` directly from TMDB ID.
- * - TopCinema & EgyBest: resolves the show ONCE by exact title + year from TMDB,
+ * - TopCinema, EgyBest & Akwam: resolves the show ONCE by exact title + year from TMDB,
  *   then opens that show's page and exact season/episode.
  * - Logs `[EPISODE_DIRECT] tmdbId=... season=... episode=... portal=... url=... resolved=...`.
  */
@@ -78,24 +77,6 @@ object DirectEpisodeResolver {
       .replace(Regex("[^a-z0-9]+"), "-")
       .trim('-')
       .ifBlank { "watch" }
-  }
-
-  /**
-   * Builds the direct WatchSeries episode URL from TMDB id:
-   * `<base>/tv/<slug>/<tmdbId>/<season>/<episode>`.
-   */
-  fun buildWatchSeriesEpisodeUrl(
-    baseUrl: String,
-    title: String,
-    tmdbId: Int,
-    season: Int,
-    episode: Int
-  ): String {
-    val cleanBase = baseUrl.trimEnd('/').ifBlank { "https://watchseries.bar" }
-    val slug = slugify(title)
-    val safeS = season.coerceAtLeast(1)
-    val safeE = episode.coerceAtLeast(1)
-    return "$cleanBase/tv/$slug/$tmdbId/$safeS/$safeE"
   }
 
   private fun logDirectResult(
@@ -202,10 +183,9 @@ object DirectEpisodeResolver {
     val jobs = enabledPortals.distinct().map { portal ->
       async {
         val res = when (portal) {
-          StreamingPortal.WATCH_SERIES -> resolveWatchSeriesDirect(meta, safeS, safeE)
           StreamingPortal.TOP_CINEMA -> resolveTopCinemaDirect(meta, safeS, safeE)
-          StreamingPortal.AKWAM -> resolveAkwamDirect(meta, safeS, safeE)
           StreamingPortal.EGYBEST -> resolveEgyBestDirect(meta, safeS, safeE)
+          StreamingPortal.AKWAM -> resolveAkwamDirect(meta, safeS, safeE)
           else -> {
             logDirectResult(meta.tmdbId, safeS, safeE, portal, "", false, reason = "unsupported_direct_portal")
             DirectEpisodePortalResult(
@@ -221,47 +201,6 @@ object DirectEpisodeResolver {
       }
     }
     jobs.forEach { it.await() }
-  }
-
-  private fun resolveWatchSeriesDirect(
-    meta: TmdbShowMeta,
-    season: Int,
-    episode: Int
-  ): DirectEpisodePortalResult {
-    if (meta.tmdbId <= 0) {
-      logDirectResult(meta.tmdbId, season, episode, StreamingPortal.WATCH_SERIES, "", false, reason = "missing_tmdb_id")
-      return DirectEpisodePortalResult(
-        portal = StreamingPortal.WATCH_SERIES,
-        item = null,
-        resolvedUrl = "",
-        resolved = false,
-        reason = "missing_tmdb_id"
-      )
-    }
-    val base = StreamingPortal.effectiveBaseUrl(StreamingPortal.WATCH_SERIES)
-    val url = buildWatchSeriesEpisodeUrl(
-      baseUrl = base,
-      title = meta.exactTitle,
-      tmdbId = meta.tmdbId,
-      season = season,
-      episode = episode
-    )
-    val item = SearchResultItem(
-      id = "ws_direct_${meta.tmdbId}_${season}_${episode}",
-      title = if (meta.year.isNotBlank()) "${meta.exactTitle} (${meta.year})" else meta.exactTitle,
-      url = url,
-      portal = StreamingPortal.WATCH_SERIES,
-      type = "مسلسل (WatchSeries)",
-      year = meta.year,
-      quality = "1080p"
-    )
-    logDirectResult(meta.tmdbId, season, episode, StreamingPortal.WATCH_SERIES, url, true)
-    return DirectEpisodePortalResult(
-      portal = StreamingPortal.WATCH_SERIES,
-      item = item,
-      resolvedUrl = url,
-      resolved = true
-    )
   }
 
   /**

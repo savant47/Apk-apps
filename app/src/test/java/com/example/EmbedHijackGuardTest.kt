@@ -8,28 +8,14 @@ import org.junit.Test
 class EmbedHijackGuardTest {
 
   @Test
-  fun bingeApiAndVidFast_disableWebViewStreamHijacking() {
-    assertTrue(
-      ServerFailoverSelector.shouldBlockWebViewStreamHijack(
-        isDirectEmbed = true,
-        portalId = "watchseries",
-        activeEmbedUrl = "https://bingeapi.st/embed/tv/107113/1/1"
-      )
-    )
-    assertTrue(
-      ServerFailoverSelector.shouldBlockWebViewStreamHijack(
-        isDirectEmbed = true,
-        portalId = "watchseries",
-        activeEmbedUrl = "https://vidfast.pro/movie/550"
-      )
-    )
-    assertTrue(
-      ServerFailoverSelector.shouldBlockWebViewStreamHijack(
-        isDirectEmbed = false,
-        portalId = "topcinema",
-        activeEmbedUrl = "https://bingeapi.st/embed/movie/550"
-      )
-    )
+  fun deadThirdPartyHosts_areRejectedByPortalResolution() {
+    assertTrue(com.example.model.PortalResolution.isDeadThirdPartyHost("https://bingeapi.st/embed/tv/107113/1/1"))
+    assertTrue(com.example.model.PortalResolution.isDeadThirdPartyHost("https://vidfast.pro/movie/550"))
+    assertTrue(com.example.model.PortalResolution.isDeadThirdPartyHost("https://vidlink.pro/movie/550"))
+    assertTrue(com.example.model.PortalResolution.isDeadThirdPartyHost("https://flixer.gd/watch/movie/550"))
+    assertTrue(com.example.model.PortalResolution.isDeadThirdPartyHost("https://www.2embed.cc/embed/550"))
+    assertTrue(com.example.model.PortalResolution.isDeadThirdPartyHost("https://multiembed.mov/?video_id=550"))
+    assertFalse(com.example.model.PortalResolution.isDeadThirdPartyHost("https://down.vidtube.one/embed-123.html"))
   }
 
   @Test

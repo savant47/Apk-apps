@@ -787,7 +787,7 @@ class SearchAndSubtitlesService {
   }
 
   // ============================================================================
-  // 2. MULTI-SOURCE SEARCH SCRAPER (TOP CINEMA, AKWAM, WATCHSERIES, LAROZA)
+  // 2. MULTI-SOURCE SEARCH SCRAPER (TOP CINEMA, EGYBEST, AKWAM, LAROZA)
   // ============================================================================
 
   suspend fun searchSinglePortal(
@@ -910,16 +910,6 @@ class SearchAndSubtitlesService {
           )
         } catch (_: Exception) { emptyList() }
       }
-      StreamingPortal.WATCH_SERIES -> {
-        try {
-          StrictTitleMatcher.filterAndLog(
-            portalId = portal.id,
-            query = cleanQuery,
-            queryYear = targetYear,
-            items = searchWatchSeries(cleanQuery, normalizedMediaType)
-          )
-        } catch (_: Exception) { emptyList() }
-      }
       StreamingPortal.LAROZA, StreamingPortal.PORTAL_5 -> emptyList()
     }
   }
@@ -949,9 +939,6 @@ class SearchAndSubtitlesService {
         StreamingPortal.EGYBEST -> {
           try { EgyBestClient.search(cleanQuery) } catch (_: Exception) { emptyList() }
         }
-        StreamingPortal.WATCH_SERIES -> {
-          try { searchWatchSeries(cleanQuery, normalizedMediaType) } catch (_: Exception) { emptyList() }
-        }
         StreamingPortal.LAROZA, StreamingPortal.PORTAL_5 -> emptyList()
       }
     }
@@ -965,7 +952,7 @@ class SearchAndSubtitlesService {
 
   /**
    * Loads the next pagination page for TopCinema or Akwam in the "عرض الكل" (Show All) view.
-   * Leaves WatchSeries / BingeAPI completely untouched.
+   * Leaves English search input untouched.
    */
   suspend fun searchPortalNextPage(
     portal: StreamingPortal,
@@ -1107,20 +1094,13 @@ class SearchAndSubtitlesService {
     }
     val resultStore = java.util.concurrent.ConcurrentHashMap<StreamingPortal, List<SearchResultItem>>()
 
-    // Cloud-first search for Arabic portals (topcinema, akwam, arabseed) in parallel with WatchSeries;
+    // Cloud-first search for Arabic portals (topcinema, akwam, arabseed) in parallel;
     // falls back seamlessly per portal to local scraper on timeout/failure/empty.
     val cloudEligible = activePortals.filter {
       it == StreamingPortal.TOP_CINEMA || it == StreamingPortal.AKWAM || it == StreamingPortal.PORTAL_5
     }
-    // Part 2: For Akwam (Arabic catalogue), fetch the Arabic title from TMDB translations (ar)
-    // and fall back to the original title when TMDB has none.
-    val akwamArabicTitleDef = if (activePortals.contains(StreamingPortal.AKWAM) && targetTmdbId > 0) {
-      async(Dispatchers.IO) {
-        runCatching { TmdbCatalogClient.getArabicTitle(targetTmdbId, normalizedMediaType) }.getOrDefault("")
-      }
-    } else {
-      null
-    }
+    // Fix 6: Akwam is queried with the Latin original title FIRST;
+    // only if the Latin query returns zero matched results do we fall back to the TMDB Arabic title.
     val cloudResultsDef = if (CloudScraperClient.isEnabled && cloudEligible.isNotEmpty()) {
       async(Dispatchers.IO) {
         CloudScraperClient.search(
@@ -1134,23 +1114,12 @@ class SearchAndSubtitlesService {
 
     val jobs = activePortals.map { portal ->
       launch(Dispatchers.IO) {
-        val akwamQuery = if (portal == StreamingPortal.AKWAM) {
-          akwamArabicTitleDef?.await()?.trim()?.takeIf { it.isNotBlank() } ?: cleanQuery
-        } else {
-          cleanQuery
-        }
-        val portalQuery = if (portal == StreamingPortal.AKWAM) akwamQuery else cleanQuery
-
         var rawItems = if (portal in cloudEligible && cloudResultsDef != null) {
-          val cloudItems = if (portal == StreamingPortal.AKWAM && akwamQuery != cleanQuery) {
-            CloudScraperClient.search(query = akwamQuery, portals = listOf("akwam"))?.get(portal).orEmpty()
-          } else {
-            cloudResultsDef.await()?.get(portal).orEmpty()
-          }
+          val cloudItems = cloudResultsDef.await()?.get(portal).orEmpty()
           if (cloudItems.isNotEmpty()) {
             StrictTitleMatcher.filterAndLog(
               portalId = portal.id,
-              query = portalQuery,
+              query = cleanQuery,
               queryYear = targetYear,
               items = cloudItems
             )
@@ -1158,7 +1127,7 @@ class SearchAndSubtitlesService {
             val res = kotlinx.coroutines.withTimeoutOrNull(12_000L) {
               searchSinglePortal(
                 portal = portal,
-                query = portalQuery,
+                query = cleanQuery,
                 mediaType = normalizedMediaType,
                 targetSeason = targetSeason,
                 targetEpisode = targetEpisode,
@@ -1166,7 +1135,7 @@ class SearchAndSubtitlesService {
               )
             }
             if (res == null) {
-              AppDiagnosticsLogger.log("PORTAL_TIMEOUT", "[PORTAL_TIMEOUT] portal=${portal.id} timeoutMs=12000 query=$portalQuery", isError = true)
+              AppDiagnosticsLogger.log("PORTAL_TIMEOUT", "[PORTAL_TIMEOUT] portal=${portal.id} timeoutMs=12000 query=$cleanQuery", isError = true)
               emptyList()
             } else {
               res
@@ -1176,7 +1145,7 @@ class SearchAndSubtitlesService {
           val res = kotlinx.coroutines.withTimeoutOrNull(12_000L) {
             searchSinglePortal(
               portal = portal,
-              query = portalQuery,
+              query = cleanQuery,
               mediaType = normalizedMediaType,
               targetSeason = targetSeason,
               targetEpisode = targetEpisode,
@@ -1184,41 +1153,36 @@ class SearchAndSubtitlesService {
             )
           }
           if (res == null) {
-            AppDiagnosticsLogger.log("PORTAL_TIMEOUT", "[PORTAL_TIMEOUT] portal=${portal.id} timeoutMs=12000 query=$portalQuery", isError = true)
+            AppDiagnosticsLogger.log("PORTAL_TIMEOUT", "[PORTAL_TIMEOUT] portal=${portal.id} timeoutMs=12000 query=$cleanQuery", isError = true)
             emptyList()
           } else {
             res
           }
         }
 
-        // Part 3: AI title resolver runs ONLY when strict matcher accepted zero results for this portal.
-        if (rawItems.isEmpty() && portal != StreamingPortal.WATCH_SERIES) {
-          val aiOutcome = AiTitleResolver.resolve(
-            title = cleanQuery,
-            year = targetYear,
-            tmdbId = targetTmdbId,
-            portal = portal
-          )
-          val aiQuery = aiOutcome.query.trim()
-          if (aiQuery.isNotBlank() && !aiQuery.equals(portalQuery, ignoreCase = true) && !aiQuery.equals(cleanQuery, ignoreCase = true)) {
-            val aiCloudItems = if (portal in cloudEligible && CloudScraperClient.isEnabled) {
-              val workerId = CloudScraperClient.portalToWorkerId(portal)
-              CloudScraperClient.search(query = aiQuery, portals = listOf(workerId))?.get(portal).orEmpty()
+        // Fix 6: Only if Akwam Latin query returned zero matched results, try Arabic TMDB title once, merge & dedupe by URL.
+        if (portal == StreamingPortal.AKWAM && rawItems.isEmpty() && targetTmdbId > 0) {
+          val arabicTitle = runCatching {
+            TmdbCatalogClient.getArabicTitle(targetTmdbId, normalizedMediaType)
+          }.getOrDefault("").trim()
+          if (arabicTitle.isNotBlank() && !arabicTitle.equals(cleanQuery, ignoreCase = true)) {
+            val arCloudItems = if (CloudScraperClient.isEnabled) {
+              CloudScraperClient.search(query = arabicTitle, portals = listOf("akwam"))?.get(portal).orEmpty()
             } else {
               emptyList()
             }
-            val aiMatched = if (aiCloudItems.isNotEmpty()) {
+            val arMatched = if (arCloudItems.isNotEmpty()) {
               StrictTitleMatcher.filterAndLog(
                 portalId = portal.id,
-                query = aiQuery,
+                query = arabicTitle,
                 queryYear = targetYear,
-                items = aiCloudItems
+                items = arCloudItems
               )
             } else {
               val res = kotlinx.coroutines.withTimeoutOrNull(12_000L) {
                 searchSinglePortal(
                   portal = portal,
-                  query = aiQuery,
+                  query = arabicTitle,
                   mediaType = normalizedMediaType,
                   targetSeason = targetSeason,
                   targetEpisode = targetEpisode,
@@ -1227,17 +1191,24 @@ class SearchAndSubtitlesService {
               }
               res.orEmpty()
             }
-            if (aiMatched.isNotEmpty()) {
-              val seenUrls = rawItems.mapTo(HashSet()) { it.url }
-              rawItems = rawItems + aiMatched.filter { seenUrls.add(it.url) }
+            if (arMatched.isNotEmpty()) {
+              val seenUrls = HashSet<String>()
+              rawItems = (rawItems + arMatched).filter { seenUrls.add(it.url) }
             }
           }
         }
 
+        // Fix 7: Dedupe by normalized title + year and allow up to 10 matched results per portal.
+        val dedupedKeys = HashSet<String>()
+        val cappedItems = rawItems.filter { cand ->
+          val normKey = "${StrictTitleMatcher.normalize(cand.title)}|${StrictTitleMatcher.extractYear(cand.year) ?: StrictTitleMatcher.extractYear(cand.title) ?: ""}"
+          dedupedKeys.add(normKey)
+        }.take(10)
+
         val items = if (targetYear.isNotBlank()) {
-          EgyptianCatalogCache.boostResultsByYear(rawItems, targetYear)
+          EgyptianCatalogCache.boostResultsByYear(cappedItems, targetYear)
         } else {
-          rawItems
+          cappedItems
         }
         resultStore[portal] = items
         onPortalCompleted(portal, items)
@@ -1521,152 +1492,6 @@ class SearchAndSubtitlesService {
       else -> results.sortedByDescending { it.url.contains("/series/", ignoreCase = true) }
     }
     SearchPageResult(items = filtered, hasNextPage = hasNextPage)
-  }
-
-  private suspend fun searchWatchSeries(query: String, mediaType: String? = null): List<SearchResultItem> = withContext(Dispatchers.IO) {
-    val results = mutableListOf<SearchResultItem>()
-    val seenIds = mutableSetOf<Int>()
-    val wantsSeriesOnly = mediaType.equals("tv", ignoreCase = true) || mediaType.equals("series", ignoreCase = true)
-    val wantsMovieOnly = mediaType.equals("movie", ignoreCase = true)
-
-    val queriesToTry = mutableListOf(query)
-    val separatedQuery = query.replace("([a-z])([A-Z])".toRegex(), "$1 $2").trim()
-    if (separatedQuery.isNotBlank() && separatedQuery != query) {
-      queriesToTry.add(separatedQuery)
-    }
-    if (!query.contains(" ") && query.length >= 6 && query.startsWith("mob", ignoreCase = true)) {
-      queriesToTry.add(query.substring(0, 3) + " " + query.substring(3))
-    }
-
-    for (q in queriesToTry.distinct()) {
-      try {
-        val encoded = URLEncoder.encode(q, "UTF-8")
-        val apiUrl = "https://api.themoviedb.org/3/search/multi?api_key=$tmdbKey&query=$encoded&include_adult=false&language=en-US"
-
-        val request = Request.Builder()
-          .url(apiUrl)
-          .header("User-Agent", desktopUserAgent)
-          .header("Accept", "application/json")
-          .build()
-
-        val response = httpClient.newCall(request).execute()
-        val jsonStr = response.body?.string() ?: continue
-        val jsonObj = JSONObject(jsonStr)
-        val itemsArray = jsonObj.optJSONArray("results") ?: continue
-
-        for (i in 0 until itemsArray.length()) {
-          val item = itemsArray.getJSONObject(i)
-          val itemMediaType = item.optString("media_type")
-          if (itemMediaType != "movie" && itemMediaType != "tv") continue
-          if (wantsSeriesOnly && itemMediaType != "tv") continue
-          if (wantsMovieOnly && itemMediaType != "movie") continue
-
-          val id = item.optInt("id", 0)
-          if (id <= 0 || seenIds.contains(id)) continue
-          seenIds.add(id)
-
-          val rawTitle = if (itemMediaType == "movie") {
-            item.optString("title", item.optString("original_title", "Movie"))
-          } else {
-            item.optString("name", item.optString("original_name", "TV Series"))
-          }
-          if (rawTitle.isBlank()) continue
-
-          val posterPath = item.optString("poster_path")
-          val posterUrl = if (posterPath.isNotBlank() && posterPath != "null") {
-            "https://image.tmdb.org/t/p/w500$posterPath"
-          } else {
-            "https://images.unsplash.com/photo-1574375927938-d5a98e8ffe85?w=400&q=80"
-          }
-
-          val releaseDate = item.optString("release_date", item.optString("first_air_date", ""))
-          val year = if (releaseDate.length >= 4) releaseDate.substring(0, 4) else "2024"
-          val vote = item.optDouble("vote_average", 0.0)
-          val ratingStr = if (vote > 0.0 && item.optInt("vote_count", 0) >= 15) {
-            String.format(java.util.Locale.US, "%.1f", vote)
-          } else ""
-
-          val safeSlug = rawTitle.lowercase()
-            .replace("[^a-z0-9]+".toRegex(), "-")
-            .trim('-')
-            .ifBlank { "watch" }
-
-          val targetUrl = if (itemMediaType == "movie") {
-            "https://watchseries.bar/movie/$safeSlug/$id"
-          } else {
-            "https://watchseries.bar/tv/$safeSlug/$id"
-          }
-
-          val isSeries = itemMediaType == "tv"
-          val displayTitle = if (year.isNotBlank()) "$rawTitle ($year)" else rawTitle
-
-          results.add(
-            SearchResultItem(
-              id = "ws_$id",
-              title = displayTitle,
-              url = targetUrl,
-              portal = StreamingPortal.WATCH_SERIES,
-              posterUrl = posterUrl,
-              type = if (isSeries) "مسلسل (WatchSeries)" else "فيلم (WatchSeries)",
-              quality = if (ratingStr.isBlank()) "1080p" else "⭐ $ratingStr | 1080p",
-              year = year,
-              rating = ratingStr
-            )
-          )
-
-          if (results.size >= 16) break
-        }
-      } catch (_: Exception) {}
-
-      if (results.isNotEmpty()) break
-    }
-
-    results
-  }
-
-  private fun fallbackTopCinemaResults(query: String): List<SearchResultItem> {
-    val searchUrl = StreamingPortal.TOP_CINEMA.buildSearchUrl(query)
-    return listOf(
-      SearchResultItem(
-        id = "tc_direct_1",
-        title = "$query - مشاهدة مباشرة وسيرفرات سريعة",
-        url = searchUrl,
-        portal = StreamingPortal.TOP_CINEMA,
-        posterUrl = "https://images.unsplash.com/photo-1489599849927-2ee91cede3ba?w=400&q=80",
-        type = "توب سينما (TopCinema)",
-        quality = "1080p Full HD",
-        year = "2025",
-        rating = ""
-      ),
-      SearchResultItem(
-        id = "tc_direct_2",
-        title = "جميع مواسم وحلقات: $query",
-        url = searchUrl,
-        portal = StreamingPortal.TOP_CINEMA,
-        posterUrl = "https://images.unsplash.com/photo-1517604931442-7e0c8ed2963c?w=400&q=80",
-        type = "مسلسل / حلقات",
-        quality = "720p / 480p",
-        year = "2025",
-        rating = ""
-      )
-    )
-  }
-
-  private fun fallbackWatchSeriesResults(query: String): List<SearchResultItem> {
-    val searchUrl = StreamingPortal.WATCH_SERIES.buildSearchUrl(query)
-    return listOf(
-      SearchResultItem(
-        id = "ws_direct_1",
-        title = "$query (All Seasons & Episodes)",
-        url = searchUrl,
-        portal = StreamingPortal.WATCH_SERIES,
-        posterUrl = "https://images.unsplash.com/photo-1574375927938-d5a98e8ffe85?w=400&q=80",
-        type = "ووتش سيريز (WatchSeries)",
-        quality = "HD 1080p",
-        year = "2025",
-        rating = ""
-      )
-    )
   }
 
   // ============================================================================
@@ -3137,10 +2962,7 @@ class SearchAndSubtitlesService {
 
     try {
       // Case A: Fast OkHttp + Jsoup HTML Fetch First (8s hard callTimeout) before any WebView fallback
-      // Skip static HTML scraping on WatchSeries SPA routes because watchseries.bar static HTML defaults to "Details: Lost"
-      if (normalizedWatchUrl.startsWith("http") &&
-        portal != StreamingPortal.WATCH_SERIES
-      ) {
+      if (normalizedWatchUrl.startsWith("http")) {
         var watchOrigin = extractOrigin(normalizedWatchUrl, portal.homeUrl)
         var (html, resolvedHttpUrl) = fetchHtmlWithResolvedUrl(normalizedWatchUrl)
         if (resolvedHttpUrl.startsWith("http")) {
@@ -3200,10 +3022,7 @@ class SearchAndSubtitlesService {
             }
           }
 
-          if (portal != StreamingPortal.WATCH_SERIES) {
-            // For WatchSeries, do not scrape raw watchseries.bar iframes ahead of BingeAPI / VidFast / VidLink Pro
-            extractServersFromDocument(doc, watchOrigin)
-          }
+          extractServersFromDocument(doc, watchOrigin)
 
           val seenEpNums = mutableSetOf<Int>()
           if (isArabicPortal) {
@@ -3355,7 +3174,7 @@ class SearchAndSubtitlesService {
               )
             }
           } else {
-            // Non-Arabic portals (WatchSeries): keep fast existing anchor pass
+            // Non-Arabic portals: keep fast existing anchor pass
             val seenSeasonNums = mutableSetOf<Int>()
             for (anchor in doc.select("a[href]")) {
               val rawHref = anchor.attr("href").trim()
@@ -3461,12 +3280,9 @@ class SearchAndSubtitlesService {
         decodedInitialUrl.contains("الحلقة")
 
       val hasPortalDirectServer = watchServers.any { it.isDirectEmbed }
-      // Always allow TMDB lookup for WatchSeries, or when a TV page returned 0 seasons/episodes
+      // Allow TMDB metadata fallback only when a TV page returned 0 seasons/episodes
       // (TMDB api.themoviedb.org works even when a portal's HTML was blocked by Cloudflare).
-      val isWatchSeriesTvPage = portal == StreamingPortal.WATCH_SERIES &&
-        (normalizedWatchUrl.contains("/tv/", ignoreCase = true) || isExpectedTv)
-      val shouldQueryTmdb = portal == StreamingPortal.WATCH_SERIES ||
-        (isExpectedTv && (seasons.isEmpty() || episodes.isEmpty())) ||
+      val shouldQueryTmdb = (isExpectedTv && (seasons.isEmpty() || episodes.isEmpty())) ||
         (!okHttpBlockedByCloudflare && !hasPortalDirectServer)
 
       if (shouldQueryTmdb) {
@@ -3475,7 +3291,7 @@ class SearchAndSubtitlesService {
         val tmdbIdMatch = Regex("/(?:tv|movie)/[^/]*/?([0-9]{2,8})|/(?:tv|movie)/([0-9]{2,8})|/(?:tv|movie)/[^/?#]*?-([0-9]{2,8})(?=/|$|\\?)").find(normalizedWatchUrl)
         var extractedTmdbId = flixerTmdbId
           ?: tmdbIdMatch?.groupValues?.drop(1)?.firstOrNull { it.isNotBlank() }?.toIntOrNull()
-        var resolvedMediaType = if (normalizedWatchUrl.contains("/movie/", ignoreCase = true) && !isWatchSeriesTvPage) {
+        var resolvedMediaType = if (normalizedWatchUrl.contains("/movie/", ignoreCase = true)) {
           "movie"
         } else if (normalizedWatchUrl.contains("/tv/", ignoreCase = true) || isExpectedTv) {
           "tv"
@@ -3498,7 +3314,7 @@ class SearchAndSubtitlesService {
           for (q in candidateQueries) {
             try {
               val encoded = URLEncoder.encode(q, "UTF-8")
-              val endpoint = if (isExpectedTv || isWatchSeriesTvPage) "tv" else "multi"
+              val endpoint = if (isExpectedTv) "tv" else "multi"
               val searchUrl = "https://api.themoviedb.org/3/search/$endpoint?api_key=$tmdbKey&query=$encoded&include_adult=false&language=en-US"
               val req = Request.Builder().url(searchUrl).header("User-Agent", desktopUserAgent).build()
               val body = fastScraperClient.newCall(req).execute().use { it.body?.string().orEmpty() }
@@ -3545,110 +3361,8 @@ class SearchAndSubtitlesService {
           ?: episodeNumberRegex.find(titleHint)?.groupValues?.get(1)?.toIntOrNull()
           ?: 1
 
-        if (extractedTmdbId != null) {
-          // Default order for WATCH_SERIES:
-          // 1) BingeAPI (index 0 default primary server - reliable 360p data-saver quality)
-          // 2) VidFast 3) Flixer Direct 4) VidLink Pro 5) 2Embed 6) SuperEmbed LAST 7) site's native watch page
-          val preExistingServers = if (portal == StreamingPortal.WATCH_SERIES && watchServers.isNotEmpty()) {
-            val copy = watchServers.toList()
-            watchServers.clear()
-            seenEmbedUrls.clear()
-            copy
-          } else {
-            emptyList()
-          }
-          if (resolvedMediaType == "movie") {
-            val tmdbId = extractedTmdbId!!
-            addServerIfValid("BingeAPI", "https://bingeapi.st/embed/movie/$tmdbId", "360p / 720p / 1080p", true)
-            addServerIfValid("VidFast", "https://vidfast.pro/movie/$tmdbId", "Fast HD 1080p", true)
-            addServerIfValid("Flixer Direct", "https://flixer.gd/watch/movie/$tmdbId", "HD 1080p", true)
-            addServerIfValid("VidLink Pro", "https://vidlink.pro/movie/$tmdbId?primaryColor=E50914&autoplay=true", "1080p / 720p / 360p", true)
-            addServerIfValid("2Embed", "https://www.2embed.cc/embed/$tmdbId", "Multi-Server HD", true)
-            addServerIfValid("SuperEmbed", "https://multiembed.mov/?video_id=$tmdbId&tmdb=1", "Full HD / SD", true)
-          } else {
-            var activeTmdbId = extractedTmdbId!!
-            var numSeasonsOnTmdb = resolvedSeasonNum.coerceAtLeast(1)
-            var slug = "series"
-            // Step 2: If the watchseries /tv/ page returns 0 seasons/episodes, build seasons and episodes from the TMDB API
-            if (seasons.isEmpty() || episodes.isEmpty()) {
-              try {
-                var tvUrl = "https://api.themoviedb.org/3/tv/$activeTmdbId?api_key=$tmdbKey&language=en-US"
-                var tvJsonStr = fastScraperClient.newCall(Request.Builder().url(tvUrl).header("User-Agent", desktopUserAgent).build())
-                  .execute().use { resp -> if (resp.isSuccessful) resp.body?.string().orEmpty() else "" }
-                if (tvJsonStr.isBlank()) {
-                  val (fallbackId, _) = lookupTmdbIdByTitleOrUrl()
-                  if (fallbackId != null && fallbackId != activeTmdbId) {
-                    activeTmdbId = fallbackId
-                    extractedTmdbId = fallbackId
-                    tvUrl = "https://api.themoviedb.org/3/tv/$activeTmdbId?api_key=$tmdbKey&language=en-US"
-                    tvJsonStr = fastScraperClient.newCall(Request.Builder().url(tvUrl).header("User-Agent", desktopUserAgent).build())
-                      .execute().use { resp -> if (resp.isSuccessful) resp.body?.string().orEmpty() else "" }
-                  }
-                }
-                if (tvJsonStr.isNotBlank()) {
-                  val tvJson = JSONObject(tvJsonStr)
-                  numSeasonsOnTmdb = tvJson.optInt("number_of_seasons", 1).coerceAtLeast(1)
-                  slug = tvJson.optString("name", titleHint).lowercase().replace("[^a-z0-9]+".toRegex(), "-").trim('-').ifBlank { "series" }
-
-                  if (seasons.isEmpty()) {
-                    for (sIdx in 1..maxOf(numSeasonsOnTmdb, resolvedSeasonNum)) {
-                      val sUrl = "https://watchseries.bar/tv/$slug/$activeTmdbId/$sIdx/1"
-                      seasons.add(ScrapedSeasonItem(seasonNumber = sIdx, title = "الموسم $sIdx", url = sUrl))
-                    }
-                  }
-
-                  if (episodes.isEmpty()) {
-                    val targetSeason = resolvedSeasonNum.coerceIn(1, numSeasonsOnTmdb)
-                    effectiveSeasonNumber = targetSeason
-                    val seasonApiUrl = "https://api.themoviedb.org/3/tv/$activeTmdbId/season/$targetSeason?api_key=$tmdbKey&language=en-US"
-                    val sJsonStr = fastScraperClient.newCall(Request.Builder().url(seasonApiUrl).header("User-Agent", desktopUserAgent).build())
-                      .execute().use { it.body?.string().orEmpty() }
-                    if (sJsonStr.isNotBlank()) {
-                      val epArray = JSONObject(sJsonStr).optJSONArray("episodes")
-                      if (epArray != null) {
-                        for (eIdx in 0 until epArray.length()) {
-                          val epObj = epArray.getJSONObject(eIdx)
-                          val epNum = epObj.optInt("episode_number", eIdx + 1)
-                          val epName = epObj.optString("name", "Episode $epNum")
-                          val epUrl = "https://watchseries.bar/tv/$slug/$activeTmdbId/$targetSeason/$epNum"
-                          episodes.add(
-                            ScrapedEpisodeItem(
-                              episodeNumber = epNum,
-                              title = "الحلقة $epNum: $epName",
-                              url = epUrl,
-                              seasonNumber = targetSeason
-                            )
-                          )
-                        }
-                      }
-                    }
-                  }
-                }
-              } catch (_: Exception) {}
-            }
-
-            val s = resolvedSeasonNum.coerceIn(1, maxOf(1, numSeasonsOnTmdb))
-            val maxAvailableEp = if (episodes.isNotEmpty()) episodes.maxOf { it.episodeNumber }.coerceAtLeast(1) else 100
-            val e = rawEpNum.coerceIn(1, maxAvailableEp)
-            addServerIfValid("BingeAPI (S${s}E${e})", "https://bingeapi.st/embed/tv/$activeTmdbId/$s/$e", "360p / 720p / 1080p", true)
-            addServerIfValid("VidFast (S${s}E${e})", "https://vidfast.pro/tv/$activeTmdbId/$s/$e", "Fast HD 1080p", true)
-            addServerIfValid("Flixer Direct (S${s}E${e})", "https://flixer.gd/watch/tv/$activeTmdbId/$s/$e", "HD 1080p", true)
-            addServerIfValid("VidLink Pro (S${s}E${e})", "https://vidlink.pro/tv/$activeTmdbId/$s/$e?primaryColor=E50914&autoplay=true", "1080p / 720p / 360p", true)
-            addServerIfValid("2Embed (S${s}E${e})", "https://www.2embed.cc/embedtv/$activeTmdbId&s=$s&e=$e", "Multi-Server HD", true)
-            addServerIfValid("SuperEmbed (S${s}E${e})", "https://multiembed.mov/?video_id=$activeTmdbId&tmdb=1&s=$s&e=$e", "Full HD / SD", true)
-          }
-          for (srv in preExistingServers) {
-            val lowerSrvUrl = srv.embedUrl.lowercase()
-            val isSearchUrl = lowerSrvUrl.contains("/search") || lowerSrvUrl.contains("?q=") || lowerSrvUrl.contains("?s=")
-            if (!isSearchUrl &&
-                !lowerSrvUrl.contains("vidsrc.xyz") &&
-                watchServers.none { it.embedUrl == srv.embedUrl } &&
-                seenEmbedUrls.add(srv.embedUrl)
-            ) {
-              watchServers.add(srv.copy(id = "srv_${watchServers.size + 1}"))
-            }
-          }
-        }
+        // Never inject dead third-party iframe hosts (bingeapi, vidfast, vidlink, flixer, 2embed, superembed).
+        // TMDB is used strictly for metadata (seasons/episodes structure when missing).
       }
     } catch (e: Exception) {
       AppDiagnosticsLogger.log("Scraper", "Fast scrape exception on $normalizedWatchUrl: ${e.message}")
@@ -4343,8 +4057,8 @@ class SearchAndSubtitlesService {
           resolvedEmbedUrl.contains("ak.sv", ignoreCase = true) ||
           refererUrl.contains("akwam", ignoreCase = true) ||
           StreamingPortal.belongsToPortalDomain(resolvedEmbedUrl, StreamingPortal.AKWAM) -> StreamingPortal.AKWAM
-        refererUrl.contains("watchseries", ignoreCase = true) ||
-          StreamingPortal.belongsToPortalDomain(refererUrl, StreamingPortal.WATCH_SERIES) -> StreamingPortal.WATCH_SERIES
+        refererUrl.contains("egybest", ignoreCase = true) ||
+          StreamingPortal.belongsToPortalDomain(refererUrl, StreamingPortal.EGYBEST) -> StreamingPortal.EGYBEST
         refererUrl.contains("arabseed", ignoreCase = true) -> StreamingPortal.PORTAL_5
         else -> StreamingPortal.TOP_CINEMA
       }
@@ -5051,9 +4765,9 @@ class SearchAndSubtitlesService {
       val bytes = try {
         Base64.decode(encoded, Base64.DEFAULT)
       } catch (_: Throwable) {
-        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
-          java.util.Base64.getDecoder().decode(encoded)
-        } else {
+        try {
+          Base64.decode(encoded, Base64.URL_SAFE or Base64.NO_WRAP)
+        } catch (_: Throwable) {
           ByteArray(0)
         }
       }
@@ -6395,7 +6109,7 @@ class SearchAndSubtitlesService {
             " "
           )
           .replace(
-            Regex("\\b(?:HD|FHD|UHD|4K|1080p|720p|480p|360p|WEB-DL|WEBRip|BluRay|HDRip|TopCinema|WatchSeries|FaselHD|Fasel\\s*hd|Fasel|Akwam|Asser\\s*TV|EgyDead|LaRoza|SpacePowerFan)\\b", RegexOption.IGNORE_CASE),
+            Regex("\\b(?:HD|FHD|UHD|4K|1080p|720p|480p|360p|WEB-DL|WEBRip|BluRay|HDRip|TopCinema|FaselHD|Fasel\\s*hd|Fasel|Akwam|Asser\\s*TV|EgyDead|LaRoza|SpacePowerFan)\\b", RegexOption.IGNORE_CASE),
             " "
           )
           .replace(Regex("[()\\[\\]]"), " ")
@@ -6490,12 +6204,8 @@ class SearchAndSubtitlesService {
       mediaType: String? = null,
       preferArabicPortals: Boolean = false
     ): List<StreamingPortal> {
-      // Single source of truth: PlaybackFailoverSession.CROSS_PORTAL_FAILOVER_ORDER
-      val ordered = PlaybackFailoverSession.enabledSourceOrder()
-      if (preferArabicPortals) {
-        return ordered.filter { it != StreamingPortal.WATCH_SERIES }
-      }
-      return ordered
+      // Single source of truth: PlaybackFailoverSession.CROSS_PORTAL_FAILOVER_ORDER (TopCinema -> EgyBest -> Akwam)
+      return PlaybackFailoverSession.enabledSourceOrder()
     }
 
     fun isSyntheticFallbackResult(item: SearchResultItem): Boolean {

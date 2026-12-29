@@ -15,10 +15,7 @@ object ServerFailoverSelector {
   private val PERMANENT_HTTP_CODES = setOf(403, 404, 410)
 
   private val VISIBLE_PLAYBACK_TOKENS = listOf(
-    "bingeapi.",
-    "watchseries",
-    "vidfast.",
-    "vidlink.",
+    "vidtube.",
     "flixer.",
     "autoembed.",
     "2embed.",
@@ -137,8 +134,7 @@ object ServerFailoverSelector {
   }
 
   /**
-   * Returns true if a URL is a known visible-playback direct embed provider
-   * (e.g., bingeapi.st, vidfast.pro, WatchSeries embeds).
+   * Returns true if a URL is a known visible-playback direct embed provider.
    */
   fun isVisiblePlaybackEmbedUrl(url: String): Boolean {
     val l = url.trim().lowercase(Locale.US)
@@ -164,10 +160,8 @@ object ServerFailoverSelector {
   )
 
   /**
-   * Returns true ONLY for true protected visible-playback direct embed hosts
-   * (e.g. WatchSeries portal, bingeapi.st, vidfast.pro).
-   * TopCinema / Akwam / ArabSeed embed servers (down.vidtube.one, okstream, updown,
-   * doodstream, byse, etc.) MUST ALWAYS return false so WebView stream capture and
+   * Returns true ONLY for true protected visible-playback direct embed hosts.
+   * TopCinema / Akwam / EgyBest embed servers MUST ALWAYS return false so WebView stream capture and
    * EMBED_NO_VIDEO auto-failover remain active.
    */
   fun isProtectedDirectEmbed(portalId: String, activeEmbedUrl: String): Boolean {
@@ -176,7 +170,7 @@ object ServerFailoverSelector {
       return false
     }
     if (isVisiblePlaybackEmbedUrl(l)) return true
-    return portalId.trim().equals("watchseries", ignoreCase = true)
+    return false
   }
 
   /**
@@ -227,8 +221,7 @@ object ServerFailoverSelector {
 
   /**
    * Selects the next distinct-host server to auto-failover to when WebView hits EMBED_NO_VIDEO.
-   * Returns null for protected directEmbed providers (e.g. WatchSeries/BingeAPI/VidFast) or
-   * when no untried servers remain, allowing fallback to interactive PAGE_MODE.
+   * Returns null when no untried servers remain, allowing fallback to interactive PAGE_MODE.
    */
   fun selectNextServerOnEmbedNoVideo(
     currentServerUrl: String,

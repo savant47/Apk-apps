@@ -240,7 +240,20 @@ class TvCinemaApplication : Application(), ImageLoaderFactory {
    * - Caps `memoryCache` to 12MB (`12 * 1024 * 1024`) in Low-RAM mode
    * - Disables hardware bitmaps on Low-RAM / Android 9 (SDK <= 28) and disables `crossfade(false)`
    */
+  @Volatile
+  private var singletonImageLoader: ImageLoader? = null
+
   override fun newImageLoader(): ImageLoader {
+    singletonImageLoader?.let { return it }
+    synchronized(this) {
+      singletonImageLoader?.let { return it }
+      val built = buildSingletonImageLoader()
+      singletonImageLoader = built
+      return built
+    }
+  }
+
+  private fun buildSingletonImageLoader(): ImageLoader {
     val isLowRamMode = AppRuntimeMemoryGuard.isLowRamDevice(this)
     val isSdk25OrLower = Build.VERSION.SDK_INT <= Build.VERSION_CODES.N_MR1
     val isAndroid9OrLower = Build.VERSION.SDK_INT <= Build.VERSION_CODES.P

@@ -158,34 +158,60 @@ fun Phase2HomeScreen(
 
   suspend fun loadClassicCatalogIfNeeded(force: Boolean = false) {
     if (classicBundleRequested && !force) return
+    if (!force &&
+      !HomeCatalogMemoryCache.top10ForeignMovies.isNullOrEmpty() &&
+      !HomeCatalogMemoryCache.top10ForeignTv.isNullOrEmpty() &&
+      !HomeCatalogMemoryCache.top10ArabicMovies.isNullOrEmpty() &&
+      !HomeCatalogMemoryCache.top10ArabicTv.isNullOrEmpty()
+    ) {
+      top10Movies = HomeCatalogMemoryCache.top10ForeignMovies
+      top10TvSeries = HomeCatalogMemoryCache.top10ForeignTv
+      egyptianMovies = HomeCatalogMemoryCache.top10ArabicMovies
+      egyptianTvSeries = HomeCatalogMemoryCache.top10ArabicTv
+      classicBundleRequested = true
+      classicCatalogLoading = false
+      return
+    }
     classicBundleRequested = true
     classicCatalogLoading = true
     classicCatalogFailed = false
+    val startMs = System.currentTimeMillis()
     try {
-      val cachedEg = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-        EgyptianCatalogCache.loadFresh(context)
-      }
-      if (cachedEg != null) {
-        val egM = cachedEg.movies.map { it.toWorkSummary() }.take(10)
-        val egT = cachedEg.tvSeries.map { it.toWorkSummary() }.take(10)
-        egyptianMovies = egM
-        egyptianTvSeries = egT
-        HomeCatalogMemoryCache.top10ArabicMovies = egM
-        HomeCatalogMemoryCache.top10ArabicTv = egT
-      }
-      val bundle = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-        catalogService.fetchHomeCatalogBundle(forceRefresh = force, context = context)
-      }
-      val glM = bundle.top10Movies.map { it.toWorkSummary() }.take(10)
-      val glT = bundle.top10TvSeries.map { it.toWorkSummary() }.take(10)
-      val egM = bundle.top10EgyptianMovies.map { it.toWorkSummary() }.take(10)
-      val egT = bundle.top10EgyptianTvSeries.map { it.toWorkSummary() }.take(10)
-      if (glM.isNotEmpty()) { top10Movies = glM; HomeCatalogMemoryCache.top10ForeignMovies = glM }
-      if (glT.isNotEmpty()) { top10TvSeries = glT; HomeCatalogMemoryCache.top10ForeignTv = glT }
-      if (egM.isNotEmpty()) { egyptianMovies = egM; HomeCatalogMemoryCache.top10ArabicMovies = egM }
-      if (egT.isNotEmpty()) { egyptianTvSeries = egT; HomeCatalogMemoryCache.top10ArabicTv = egT }
-      if (top10Movies.isNullOrEmpty() && top10TvSeries.isNullOrEmpty()) {
-        classicCatalogFailed = true
+      kotlinx.coroutines.coroutineScope {
+        val arabicCacheDeferred = kotlinx.coroutines.async(kotlinx.coroutines.Dispatchers.IO) {
+          EgyptianCatalogCache.loadFresh(context)
+        }
+        val bundleDeferred = kotlinx.coroutines.async(kotlinx.coroutines.Dispatchers.IO) {
+          catalogService.fetchHomeCatalogBundle(forceRefresh = force, context = context)
+        }
+        val cachedEg = arabicCacheDeferred.await()
+        if (cachedEg != null) {
+          val egM = cachedEg.movies.map { it.toWorkSummary() }.take(10)
+          val egT = cachedEg.tvSeries.map { it.toWorkSummary() }.take(10)
+          if (egM.isNotEmpty()) { egyptianMovies = egM; HomeCatalogMemoryCache.top10ArabicMovies = egM }
+          if (egT.isNotEmpty()) { egyptianTvSeries = egT; HomeCatalogMemoryCache.top10ArabicTv = egT }
+        }
+        val bundle = bundleDeferred.await()
+        val elapsedMs = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
+        val glM = bundle.top10Movies.map { it.toWorkSummary() }.take(10)
+        val glT = bundle.top10TvSeries.map { it.toWorkSummary() }.take(10)
+        val egM = bundle.top10EgyptianMovies.map { it.toWorkSummary() }.take(10)
+        val egT = bundle.top10EgyptianTvSeries.map { it.toWorkSummary() }.take(10)
+        if (glM.isNotEmpty()) { top10Movies = glM; HomeCatalogMemoryCache.top10ForeignMovies = glM }
+        if (glT.isNotEmpty()) { top10TvSeries = glT; HomeCatalogMemoryCache.top10ForeignTv = glT }
+        if (egM.isNotEmpty()) { egyptianMovies = egM; HomeCatalogMemoryCache.top10ArabicMovies = egM }
+        if (egT.isNotEmpty()) { egyptianTvSeries = egT; HomeCatalogMemoryCache.top10ArabicTv = egT }
+        com.example.data.AppDiagnosticsLogger.log(
+          "TOP10",
+          "[TOP10] row=foreign loaded=${glM.size + glT.size} ms=$elapsedMs"
+        )
+        com.example.data.AppDiagnosticsLogger.log(
+          "TOP10",
+          "[TOP10] row=arabic loaded=${egM.size + egT.size} ms=$elapsedMs"
+        )
+        if (top10Movies.isNullOrEmpty() && top10TvSeries.isNullOrEmpty()) {
+          classicCatalogFailed = true
+        }
       }
     } catch (_: Throwable) {
       classicCatalogFailed = true
@@ -202,6 +228,7 @@ fun Phase2HomeScreen(
   LaunchedEffect(Unit) {
     LocalLibraryStore.ensureLoaded(context)
     RemoteSiteFlags.refreshIfNeeded(context)
+    loadClassicCatalogIfNeeded()
   }
 
   val displayedUpNext = remember(upNextQueue, traktConnected) {

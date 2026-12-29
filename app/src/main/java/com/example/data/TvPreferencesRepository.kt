@@ -1324,7 +1324,7 @@ class TvPreferencesRepository(context: Context) {
     showTitle: String,
     seasonNumber: Int,
     episodeNumber: Int,
-    preferredPortal: StreamingPortal = StreamingPortal.WATCH_SERIES,
+    preferredPortal: StreamingPortal = StreamingPortal.TOP_CINEMA,
     nextEpisodeWatchUrl: String = "",
     autoEnqueueNext: Boolean = true
   ) {
@@ -1815,7 +1815,7 @@ class TvPreferencesRepository(context: Context) {
             traktEpisodeUrl = obj.optString("traktEpisodeUrl", ""),
             traktEpisodeId = obj.optString("traktEpisodeId", ""),
             fromTrakt = true,
-            preferredPortal = StreamingPortal.fromId(obj.optString("preferredPortal", StreamingPortal.WATCH_SERIES.id)),
+            preferredPortal = StreamingPortal.fromId(obj.optString("preferredPortal", StreamingPortal.TOP_CINEMA.id)),
             watchUrl = obj.optString("watchUrl", ""),
             updatedAtMs = obj.optLong("updatedAtMs", System.currentTimeMillis())
           )
@@ -2808,8 +2808,6 @@ class TvPreferencesRepository(context: Context) {
         "akwam",
         "اكوام",
         "أكوام",
-        "watchseries",
-        "watch series",
         "ووتش سيريز",
         "laroza",
         "لاروزا",
@@ -2917,7 +2915,7 @@ class TvPreferencesRepository(context: Context) {
 
     /**
      * Builds a portal-independent, server-independent normalized content key so playback
-     * progress seamlessly carries across TopCinema, WatchSeries, LaRoza, EgyDead, and all servers.
+     * progress seamlessly carries across TopCinema, EgyBest, Akwam, LaRoza, and all servers.
      * Examples:
      *   - "مسلسل VisionQuest الموسم الأول الحلقة 1 مترجم" -> "series:visionquest:s1:e1"
      *   - "VisionQuest - S1E1" -> "series:visionquest:s1:e1"
@@ -2948,7 +2946,7 @@ class TvPreferencesRepository(context: Context) {
         .replace(Regex("\\b(?:19|20)\\d{2}\\b"), " ")
         // Strip Arabic/English boilerplate streaming words
         .replace(
-          Regex("(?:^|\\s)(?:مشاهده|تحميل|فيلم|مسلسل|مترجم|مترجمه|مدبلج|مدبلجه|اون|لاين|اونلاين|كامل|كامله|والاخيره|الاخيره|بجوده|عاليه|توب|سينما|لاروزا|اكوام|أكوام|watch|online|free|hd|fhd|uhd|4k|1080p|720p|480p|web-dl|webrip|bluray|topcinema|watchseries|laroza|akwam)(?=\\s|$)"),
+          Regex("(?:^|\\s)(?:مشاهده|تحميل|فيلم|مسلسل|مترجم|مترجمه|مدبلج|مدبلجه|اون|لاين|اونلاين|كامل|كامله|والاخيره|الاخيره|بجوده|عاليه|توب|سينما|لاروزا|اكوام|أكوام|watch|online|free|hd|fhd|uhd|4k|1080p|720p|480p|web-dl|webrip|bluray|topcinema|laroza|akwam)(?=\\s|$)"),
           " "
         )
         // Keep only letters (Latin & Arabic), digits, and spaces

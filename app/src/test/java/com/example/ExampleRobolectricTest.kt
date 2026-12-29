@@ -45,10 +45,10 @@ class ExampleRobolectricTest {
     val topCinemaSearchUrl = StreamingPortal.TOP_CINEMA.buildSearchUrl("Silo")
     assertEquals("https://topcinema.io/search/?query=Silo&type=all", topCinemaSearchUrl)
 
-    // WatchSeries search URL for Z Nation
-    val watchSeriesSearchUrl = StreamingPortal.WATCH_SERIES.buildSearchUrl("Z Nation")
-    assertTrue("Search URL should format keyword correctly", watchSeriesSearchUrl.startsWith("https://watchseries.bar/search"))
-    assertTrue("Search URL should contain keyword", watchSeriesSearchUrl.contains("Nation"))
+    // EgyBest search URL for Z Nation
+    val egyBestSearchUrl = StreamingPortal.EGYBEST.buildSearchUrl("Z Nation")
+    assertTrue("Search URL should format keyword correctly", egyBestSearchUrl.startsWith("https://egybesttv.net/?s="))
+    assertTrue("Search URL should contain keyword", egyBestSearchUrl.contains("Nation"))
 
     // Query with spaces and Arabic characters
     val arabicSearch = StreamingPortal.TOP_CINEMA.buildSearchUrl("سايلو")
@@ -68,8 +68,8 @@ class ExampleRobolectricTest {
     val duplicate = repository.addBookmark("Silo Series", "https://topcinema.site/series/silo", StreamingPortal.TOP_CINEMA)
     assertFalse("Duplicate bookmark should not be added", duplicate)
 
-    repository.addHistory("Z Nation Season 1", "https://watchseries.bar/series/z-nation", StreamingPortal.WATCH_SERIES)
-    assertTrue("History should contain entry", repository.historyFlow.value.any { it.url == "https://watchseries.bar/series/z-nation" })
+    repository.addHistory("Z Nation Season 1", "https://akwam.ss/series/z-nation", StreamingPortal.AKWAM)
+    assertTrue("History should contain entry", repository.historyFlow.value.any { it.url == "https://akwam.ss/series/z-nation" })
 
     // Clean up
     repository.clearHistory()
@@ -97,24 +97,13 @@ class ExampleRobolectricTest {
   }
 
   @Test
-  fun `verify WatchSeries multi-season series and movie URL generation`() {
-    // Multi-season TV Series (e.g. Breaking Bad, Game of Thrones, Silo)
-    val seriesQuery = "Breaking Bad"
-    val seriesSearchUrl = StreamingPortal.WATCH_SERIES.buildSearchUrl(seriesQuery)
-    assertTrue("Search URL should point to WatchSeries search", seriesSearchUrl.contains("watchseries.bar/search"))
-    assertTrue("Search URL should contain encoded title", seriesSearchUrl.contains("Breaking"))
-
-    // Direct multi-season series path pattern
-    val seriesSlug = "breaking-bad"
-    val seriesId = 1396
-    val seriesUrl = "https://watchseries.bar/tv/$seriesSlug/$seriesId"
-    assertTrue("TV Series URL should use /tv/ schema for season selection", seriesUrl.contains("/tv/breaking-bad/1396"))
-
-    // Movie path pattern
-    val movieSlug = "inception"
-    val movieId = 27205
-    val movieUrl = "https://watchseries.bar/movie/$movieSlug/$movieId"
-    assertTrue("Movie URL should use /movie/ schema", movieUrl.contains("/movie/inception/27205"))
+  fun `verify built-in portals are TopCinema, EgyBest, and Akwam`() {
+    val ordered = com.example.data.PlaybackFailoverSession.CROSS_PORTAL_FAILOVER_ORDER
+    assertEquals(
+      listOf(StreamingPortal.TOP_CINEMA, StreamingPortal.EGYBEST, StreamingPortal.AKWAM),
+      ordered
+    )
+    assertEquals(StreamingPortal.TOP_CINEMA, StreamingPortal.fromId("watchseries"))
   }
 
   @Test
@@ -145,12 +134,12 @@ class ExampleRobolectricTest {
     // Search for a multi-season show (Silo)
     val siloMap = service.searchAllPortals("Silo")
     val topCinemaSilo = siloMap[StreamingPortal.TOP_CINEMA].orEmpty()
-    val watchSeriesSilo = siloMap[StreamingPortal.WATCH_SERIES].orEmpty()
+    val akwamSilo = siloMap[StreamingPortal.AKWAM].orEmpty()
     if (topCinemaSilo.isNotEmpty()) {
       assertEquals(StreamingPortal.TOP_CINEMA, topCinemaSilo.first().portal)
     }
-    if (watchSeriesSilo.isNotEmpty()) {
-      assertEquals(StreamingPortal.WATCH_SERIES, watchSeriesSilo.first().portal)
+    if (akwamSilo.isNotEmpty()) {
+      assertEquals(StreamingPortal.AKWAM, akwamSilo.first().portal)
     }
 
     // Search for movie (Inception)

@@ -163,11 +163,11 @@ class AsserTvEnhancementsUnitTest {
         androidSdkInt = 34
       )
     )
-    // Android 7.1.2 (SDK 25) + WatchSeries series URL -> reject so live resolver picks direct-stream portal
+    // Legacy WatchSeries URL -> migrates to TOP_CINEMA and is not a usable TopCinema domain URL
     assertFalse(
       ContinueWatchingHelper.isDirectlyUsableWatchUrl(
-        "https://watchseries.bar/tv/silo/12345/1/2",
-        StreamingPortal.WATCH_SERIES,
+        "https://example.invalid/tv/silo/12345/1/2",
+        StreamingPortal.TOP_CINEMA,
         isSeries = true,
         androidSdkInt = 25
       )

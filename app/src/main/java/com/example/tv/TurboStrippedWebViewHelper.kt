@@ -9,7 +9,7 @@ import java.util.Locale
 /**
  * Turbo Stripped WebView optimization with strict Mode A / Mode B separation:
  * - Mode A (Hidden Stream-Capture): strips images, fonts, CSS, and ad/tracker scripts for 1GB RAM speed.
- * - Mode B (Visible Playback, e.g. WatchSeries / bingeapi.st): blocks ads, popups, redirects, and trackers
+ * - Mode B (Visible Playback): blocks ads, popups, redirects, and trackers
  *   while allowing .css, .svg, fonts, and player UI icons so controls render cleanly.
  */
 object TurboStrippedWebViewHelper {
@@ -86,10 +86,8 @@ object TurboStrippedWebViewHelper {
   fun isVisiblePlaybackEmbedUrl(url: String): Boolean {
     val l = url.trim().lowercase(Locale.US)
     if (l.isBlank()) return false
-    return l.contains("bingeapi.") ||
-      l.contains("watchseries") ||
-      l.contains("vidfast.") ||
-      l.contains("vidlink.") ||
+    return l.contains("vidtube.") ||
+      l.contains("vidmoly.") ||
       l.contains("flixer.") ||
       l.contains("autoembed.") ||
       l.contains("2embed.") ||

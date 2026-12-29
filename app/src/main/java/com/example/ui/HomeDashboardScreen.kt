@@ -1175,7 +1175,7 @@ fun MovieSearchScreen(
                   }
                 }
 
-                // Routed media type filter pills: All / Movies (TopCinema + Akwam) / Series (TopCinema + Akwam + WatchSeries)
+                // Routed media type filter pills: All / Movies (TopCinema + EgyBest + Akwam) / Series (TopCinema + EgyBest + Akwam)
                 Row(
                   modifier = Modifier.fillMaxWidth(),
                   horizontalArrangement = Arrangement.spacedBy(8.dp),

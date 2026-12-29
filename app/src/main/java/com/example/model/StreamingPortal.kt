@@ -22,15 +22,6 @@ enum class StreamingPortal(
     searchBaseUrl = "https://topcineema.co/search/?query=",
     description = "أفلام، مسلسلات، عروض، وأنيمي بجودة عالية وسيرفرات سريعة"
   ),
-  AKWAM(
-    id = "akwam",
-    displayNameArabic = "أكوام",
-    displayNameEnglish = "Akwam",
-    homeUrl = AKWAM_BASE_URL,
-    searchBaseUrl = "$AKWAM_BASE_URL/search?q=",
-    description = "مكتبة أكوام للأفلام والمسلسلات العربية والأجنبية بروابط مباشرة سريعة",
-    isEnabled = true
-  ),
   EGYBEST(
     id = "egbest",
     displayNameArabic = "إيجي بست",
@@ -40,13 +31,14 @@ enum class StreamingPortal(
     description = "أفلام ومسلسلات إيجي بست بقراءة HTTP مباشرة بدون WebView",
     isEnabled = true
   ),
-  WATCH_SERIES(
-    id = "watchseries",
-    displayNameArabic = "ووتش سيريز",
-    displayNameEnglish = "WatchSeries",
-    homeUrl = "https://watchseries.bar/home",
-    searchBaseUrl = "https://watchseries.bar/search",
-    description = "أحدث المسلسلات التلفزيونية العالمية والحلقات كاملة بجميع المواسم"
+  AKWAM(
+    id = "akwam",
+    displayNameArabic = "أكوام",
+    displayNameEnglish = "Akwam",
+    homeUrl = AKWAM_BASE_URL,
+    searchBaseUrl = "$AKWAM_BASE_URL/search?q=",
+    description = "مكتبة أكوام للأفلام والمسلسلات العربية والأجنبية بروابط مباشرة سريعة",
+    isEnabled = true
   ),
   LAROZA(
     id = "laroza",
@@ -92,10 +84,6 @@ enum class StreamingPortal(
         val base = homeUrl.trimEnd('/').ifBlank { "https://egybesttv.net" }
         "$base/?s=$encoded"
       }
-      WATCH_SERIES -> {
-        val base = homeUrl.substringBefore("/home")
-        "$base/search/$encoded?q=$encoded"
-      }
       LAROZA -> {
         "${homeUrl.substringBefore("/home")}/search.php?keywords=$encoded"
       }
@@ -117,7 +105,6 @@ enum class StreamingPortal(
         TOP_CINEMA -> "https://topcineema.co"
         AKWAM -> AKWAM_BASE_URL
         EGYBEST -> "https://egybesttv.net"
-        WATCH_SERIES -> "https://watchseries.bar"
         LAROZA -> "https://llaroza.boats"
         PORTAL_5 -> ""
       }
@@ -138,8 +125,7 @@ enum class StreamingPortal(
 
     fun fromIdOrNull(id: String): StreamingPortal? {
       return when (id.trim().lowercase()) {
-        "topcinema", "top_cinema", "top-cinema" -> TOP_CINEMA
-        "watchseries", "fmovies", "flixer", "spacepowerfan" -> WATCH_SERIES
+        "topcinema", "top_cinema", "top-cinema", "watchseries", "fmovies", "flixer", "spacepowerfan" -> TOP_CINEMA
         "laroza" -> LAROZA
         "akwam", "akwam.ss", "ak.sv" -> AKWAM
         "egbest", "egybest", "egybesttv.net" -> EGYBEST
@@ -184,10 +170,6 @@ enum class StreamingPortal(
           portal.homeUrl = if (hasCustomPath) normalized else "$origin/home/"
           portal.searchBaseUrl = cleanSearchOverride.ifBlank { "$origin/home/?q=" }
         }
-        WATCH_SERIES -> {
-          portal.homeUrl = if (hasCustomPath) normalized else "$origin/home"
-          portal.searchBaseUrl = cleanSearchOverride.ifBlank { "$origin/search" }
-        }
         LAROZA -> {
           portal.homeUrl = if (hasCustomPath) normalized else "$origin/home.24"
           portal.searchBaseUrl = cleanSearchOverride.ifBlank { "$origin/search.php?keywords=" }
@@ -216,9 +198,7 @@ enum class StreamingPortal(
           }
         }
       }
-      return if (lower.contains("watchseries") || lower.contains("fmovie") || lower.contains("spacepowerfan") || lower.contains("flixer")) {
-        WATCH_SERIES
-      } else if (lower.contains("laroza") || lower.contains("llaroza") || lower.contains("roza")) {
+      return if (lower.contains("laroza") || lower.contains("llaroza") || lower.contains("roza")) {
         LAROZA
       } else if (lower.contains("akwam") || lower.contains("ak.sv")) {
         AKWAM
@@ -352,7 +332,6 @@ enum class StreamingPortal(
         TOP_CINEMA -> host.contains("topcinema") || host.contains("topcineema")
         AKWAM -> host.contains("akwam") || host.contains("ak.sv")
         EGYBEST -> host.contains("egbest") || host.contains("egybest")
-        WATCH_SERIES -> host.contains("watchseries")
         LAROZA -> host.contains("laroza") || host.contains("llaroza") || host.contains("larooza")
         PORTAL_5 -> {
           val customHost = portal.homeUrl.substringAfter("://").substringBefore("/").lowercase()
@@ -427,7 +406,10 @@ data class HistoryEntry(
   val fromTraktSync: Boolean = false,
   val traktPlaybackId: Long = 0L,
   val traktProgressPercent: Float = 0f,
-  val traktRuntimeMinutes: Int = 0
+  val traktRuntimeMinutes: Int = 0,
+  val tmdbId: Int = 0,
+  val originalTitle: String = "",
+  val year: String = ""
 ) {
   val portalId: String get() = portal.id
   val watchUrl: String get() = url

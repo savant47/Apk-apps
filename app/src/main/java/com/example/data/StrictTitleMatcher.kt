@@ -4,8 +4,8 @@ import com.example.model.SearchResultItem
 import kotlin.math.abs
 
 /**
- * Single shared strict title matcher used across EVERY portal (TopCinema, Akwam, EgyBest,
- * WatchSeries), cloud search results, season-boosted results, and WorkDetailSourceSheet.
+ * Single shared strict title matcher used across EVERY portal (TopCinema, EgyBest, Akwam),
+ * cloud search results, season-boosted results, and WorkDetailSourceSheet.
  *
  * Rules (no substring matching, no partial-word matching, no fuzzy scoring):
  *  a) exact: normalised candidate == normalised query
@@ -53,7 +53,7 @@ object StrictTitleMatcher {
   )
 
   private val QUALITY_AND_LANG_REGEX = Regex(
-    "(?:^|\\s)(?:مشاهده|مشاهدة|تحميل|فيلم|مسلسل|برنامج|انمي|أنمي|انيمي|أنيمي|anime|movie|series|مترجم|مترجمه|مترجمة|مدبلج|مدبلجه|مدبلجة|اون|لاين|اونلاين|كامل|كامله|والاخيره|الاخيره|بجوده|عاليه|اكوام|أكوام|توب\\s*سينما|ايجي\\s*بست|watch|online|free|hd|fhd|uhd|4k|1080p|720p|480p|360p|web-dl|webdl|webrip|bluray|brrip|hdtv|x264|x265|hevc|aac|sub|dub|eng|arabic|akwam|topcinema|egybest)(?=\\s|$)",
+    "(?:^|\\s)(?:مشاهده|مشاهدة|تحميل|فيلم|مسلسل|برنامج|انمي|أنمي|انيمي|أنيمي|anime|movie|series|مترجم|مترجمه|مترجمة|مدبلج|مدبلجه|مدبلجة|اون\\s+لاين|اون|لاين|اونلاين|كامل|كامله|الموسم|موسم|الحلقه|حلقه|الحلقة|حلقة|والاخيره|الاخيره|بجوده|عاليه|اكوام|أكوام|توب\\s*سينما|ايجي\\s*بست|watch|online|free|hd|fhd|uhd|4k|1080p|720p|480p|360p|web-dl|webdl|webrip|bluray|brrip|hdtv|x264|x265|hevc|aac|sub|dub|eng|arabic|akwam|topcinema|egybest)(?=\\s|$)",
     RegexOption.IGNORE_CASE
   )
 
@@ -180,7 +180,8 @@ object StrictTitleMatcher {
       )
       return emptyList()
     }
-    val kept = ArrayList<SearchResultItem>(items.size)
+    val exactMatches = ArrayList<SearchResultItem>()
+    val prefixMatches = ArrayList<SearchResultItem>()
     var rejectedCount = 0
     for (item in items) {
       val res = match(
@@ -195,11 +196,19 @@ object StrictTitleMatcher {
           "[TITLE_MATCH] portal=$portalId query='$query' candidate='${item.title}' rule=${res.rule} ${if (res.accepted) "accepted" else "rejected"}"
         )
       }
-      if (res.accepted) {
-        kept.add(item)
-      } else {
-        rejectedCount++
+      when {
+        res.accepted && res.rule == "exact" -> exactMatches.add(item)
+        res.accepted -> prefixMatches.add(item)
+        else -> rejectedCount++
       }
+    }
+    // Exact normalized match ranks first; reject candidates with extra unrelated words
+    // (e.g., The Simpsons must NOT match The Simpsons Quiz Show) when exact matches exist.
+    val kept = if (exactMatches.isNotEmpty()) {
+      rejectedCount += prefixMatches.size
+      exactMatches
+    } else {
+      prefixMatches
     }
     AppDiagnosticsLogger.log(
       "SEARCH_COUNT",

@@ -848,7 +848,7 @@ class TraktSyncService {
               traktEpisodeUrl = if (raw.slug.isNotBlank()) "https://trakt.tv/shows/${raw.slug}/seasons/${raw.seasonNumber}/episodes/${raw.episodeNumber}" else "",
               traktEpisodeId = raw.epTraktId,
               fromTrakt = true,
-              preferredPortal = StreamingPortal.WATCH_SERIES,
+              preferredPortal = StreamingPortal.TOP_CINEMA,
               updatedAtMs = baseNowMs - (idx * 1000L)
             )
           }

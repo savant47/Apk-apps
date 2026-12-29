@@ -210,7 +210,7 @@ fun TraktPortalScreen(
   val traktLastSyncError by repository.traktLastSyncErrorFlow.collectAsState()
   val traktKeysVersion by repository.traktKeysVersionFlow.collectAsState()
 
-  val selectedLaunchPortal = StreamingPortal.WATCH_SERIES
+  val selectedLaunchPortal = StreamingPortal.TOP_CINEMA
   var markingItemId by remember { mutableStateOf<String?>(null) }
   var showExcludedSheet by remember { mutableStateOf(false) }
 

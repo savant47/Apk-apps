@@ -1377,10 +1377,10 @@ fun MainScreen(
   val activeEpisodeForSubKey = (standardizedMediaInfo.episodeNumber ?: seriesStructure.currentEpisodeNumber).coerceAtLeast(0)
   val episodeSubKey = "${activePortal.id}|$currentWatchUrlForSubKey|S${activeSeasonForSubKey}E$activeEpisodeForSubKey"
 
-  // Automatic Arabic Subtitle Loader exclusively for WatchSeries (on new movie/episode, Continue Watching resume, or Auto-Next)
+  // Automatic Arabic Subtitle Loader (on new movie/episode, Continue Watching resume, or Auto-Next)
   LaunchedEffect(episodeSubKey, activePortal, isHomeActive, isGeneralBrowserSession) {
     if (isHomeActive || isGeneralBrowserSession) return@LaunchedEffect
-    if (activePortal == StreamingPortal.WATCH_SERIES &&
+    if (false &&
       currentWatchUrlForSubKey.startsWith("http", ignoreCase = true) &&
       !currentWatchUrlForSubKey.contains("/search", ignoreCase = true) &&
       !currentWatchUrlForSubKey.contains("?s=", ignoreCase = true) &&
@@ -1540,8 +1540,6 @@ fun MainScreen(
     val needsNativeAndroidUa = isGeneral ||
       mode == AppDisplayMode.MOBILE ||
       isWebPageMode ||
-      lower.contains("bingeapi") ||
-      lower.contains("watchseries") ||
       lower.contains("vidfast") ||
       lower.contains("vidlink") ||
       lower.contains("flixer") ||
@@ -3321,15 +3319,14 @@ fun MainScreen(
     }
 
     // Bug #1 Safety Net: If a WebView-captured stream fails in ExoPlayer with HTTP 403 at pos < 5000ms
-    // on WatchSeries / direct embed server, fall back to visible Turbo Stripped WebView instead of
+    // on a direct embed server, fall back to visible Turbo Stripped WebView instead of
     // failing over to another portal.
     val embedFallbackCandidate = activeEmbedRefererUrl.ifBlank { currentServer?.embedUrl.orEmpty() }
-    val isEmbedOrWatchSeries = activePortal == StreamingPortal.WATCH_SERIES ||
-      isCurrentUrlDirectEmbed ||
+    val isDirectEmbedServer = isCurrentUrlDirectEmbed ||
       com.example.tv.TurboStrippedWebViewHelper.isVisiblePlaybackEmbedUrl(embedFallbackCandidate)
     if (httpStatusCode == 403 &&
       capturedPosMs < 5_000L &&
-      isEmbedOrWatchSeries &&
+      isDirectEmbedServer &&
       activePortal != StreamingPortal.AKWAM &&
       embedFallbackCandidate.startsWith("http", ignoreCase = true)
     ) {
@@ -3843,7 +3840,7 @@ fun MainScreen(
         return@launch
       }
 
-      // Stage 3: Strictly sequential Cross-Portal Failover (TopCinema -> Akwam -> WatchSeries, Page 1 only)
+      // Stage 3: Strictly sequential Cross-Portal Failover (TopCinema -> EgyBest -> Akwam, Page 1 only)
       val searchQueryForPortalFailover = SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix(
         standardizedMediaInfo.cleanTitle.ifBlank {
           seriesStructure.seriesTitle.ifBlank { pageTitle.ifBlank { lastSearchQuery } }
@@ -4861,7 +4858,7 @@ fun MainScreen(
         scraped.watchServers[idx]
       }
 
-      val shouldShowPrePlaySheet = req.showPrePlayQualitySheet && req.portal != StreamingPortal.WATCH_SERIES
+      val shouldShowPrePlaySheet = req.showPrePlayQualitySheet
       val preferredServerDiffersFromDirect = preferredMemoryServer != null &&
         scraped.bestCleanPlayerUrl.isNotBlank() &&
         !preferredMemoryServer.embedUrl.equals(scraped.bestCleanPlayerUrl, ignoreCase = true) &&
@@ -6524,9 +6521,7 @@ fun MainScreen(
                   ) return true
                   val activeLower = webViewActiveUrlRef.get().lowercase()
                   val combined = "$host $activeLower"
-                  return combined.contains("bingeapi") ||
-                    combined.contains("watchseries") ||
-                    combined.contains("vidfast") ||
+                  return combined.contains("vidfast") ||
                     combined.contains("vidlink") ||
                     combined.contains("flixer") ||
                     combined.contains("2embed") ||
@@ -6572,8 +6567,6 @@ fun MainScreen(
                   }
                   val urlLower = url.orEmpty().lowercase()
                   val isStyledOrPageInteraction = webViewPageModeRef.get() ||
-                    urlLower.contains("bingeapi") ||
-                    urlLower.contains("watchseries") ||
                     urlLower.contains("vidfast") ||
                     urlLower.contains("vidlink") ||
                     urlLower.contains("flixer") ||
@@ -8829,12 +8822,6 @@ fun MainScreen(
                   val targetEpisode = if (usePendingTarget && !targetIsMovie) pendingSourcePickEpisode else 0
                   val targetResumeMs = if (usePendingTarget) pendingSourcePickResumeMs else 0L
                   var targetUrl = url
-                  if (!targetIsMovie && targetEpisode > 0 && portal == StreamingPortal.WATCH_SERIES && targetUrl.contains("/tv/", ignoreCase = true)) {
-                    val wsMatch = Regex("""(https?://[^/]+/tv/[^/]+/\d+)(?:/\d+/\d+)?""", RegexOption.IGNORE_CASE).find(targetUrl)
-                    if (wsMatch != null) {
-                      targetUrl = "${wsMatch.groupValues[1]}/$targetSeason/$targetEpisode"
-                    }
-                  }
                   val epSuffix = if (!targetIsMovie && targetEpisode > 0) {
                     " S${targetSeason.toString().padStart(2, '0')}E${targetEpisode.toString().padStart(2, '0')}"
                   } else {
@@ -8880,7 +8867,7 @@ fun MainScreen(
                       selectedEpisodeNum = targetEpisode,
                       isMovieHint = targetIsMovie,
                       resumeSeekMs = targetResumeMs,
-                      showPrePlayQualitySheet = (portal != StreamingPortal.WATCH_SERIES)
+                      showPrePlayQualitySheet = true
                     )
                   }
                 },
@@ -9045,7 +9032,7 @@ fun MainScreen(
                     selectedSeasonNum = logSeason,
                     selectedEpisodeNum = logEpisode,
                     isMovieHint = isMovie,
-                    showPrePlayQualitySheet = (item.portal != StreamingPortal.WATCH_SERIES)
+                    showPrePlayQualitySheet = true
                   )
                 },
                 modifier = Modifier.weight(1f)

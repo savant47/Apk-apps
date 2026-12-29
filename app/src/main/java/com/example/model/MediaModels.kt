@@ -157,7 +157,7 @@ data class UpNextItem(
   val traktEpisodeUrl: String = "",
   val traktEpisodeId: String = "",
   val fromTrakt: Boolean = true,
-  val preferredPortal: StreamingPortal = StreamingPortal.WATCH_SERIES,
+  val preferredPortal: StreamingPortal = StreamingPortal.TOP_CINEMA,
   val watchUrl: String = "",
   val updatedAtMs: Long = System.currentTimeMillis()
 )

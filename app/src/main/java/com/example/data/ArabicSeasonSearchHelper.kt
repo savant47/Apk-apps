@@ -10,7 +10,6 @@ data class SearchPageResult(
 
 /**
  * Pure helper for Arabic season-targeted search queries and ranking on TopCinema & Akwam.
- * Leaves English search input untouched so WatchSeries / BingeAPI continue working identically.
  */
 object ArabicSeasonSearchHelper {
 

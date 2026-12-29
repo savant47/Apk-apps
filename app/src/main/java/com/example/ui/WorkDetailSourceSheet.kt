@@ -45,7 +45,7 @@ import kotlinx.coroutines.withContext
 
 /**
  * Direct source sheet opened when pressing Play on a movie or episode in WorkDetailScreen.
- * Shows ONLY the three built-in portals (TopCinema, Akwam, WatchSeries), strictly deduplicated
+ * Shows ONLY the three built-in portals (TopCinema, EgyBest, Akwam), strictly deduplicated
  * so no portal ever appears twice, resolving them lazily in the background.
  * Filters out portal home/search/synthetic fallback URLs so a server tap plays the actual title.
  */
@@ -67,7 +67,7 @@ fun WorkDetailSourceSheet(
   val backFocusRequester = remember { FocusRequester() }
   val mediaType = if (isMovie) "movie" else "tv"
 
-  // Single source of truth: TopCinema -> Akwam -> EgyBest -> WatchSeries (enabled & deduplicated).
+  // Single source of truth: TopCinema -> EgyBest -> Akwam (enabled & deduplicated).
   val enabledPortals = remember {
     com.example.data.PlaybackFailoverSession.enabledSourceOrder().distinct()
   }
