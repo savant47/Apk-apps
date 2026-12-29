@@ -10569,7 +10569,6 @@ fun MainScreen(
           val triggerId = "${dayKey}_${match.id}"
           if (!triggeredPrayerKeys.value.contains(triggerId)) {
             triggeredPrayerKeys.value = triggeredPrayerKeys.value + triggerId
-            isExternalPauseRequested = true
             activePrayerPauseName = match.nameAr
           }
         }
@@ -10587,11 +10586,9 @@ fun MainScreen(
       pauseDurationMinutes = repository.prayerPauseMinutesFlow.value,
       onResume = {
         activePrayerPauseName = null
-        isExternalPauseRequested = false
       },
       onSkip = {
         activePrayerPauseName = null
-        isExternalPauseRequested = false
       }
     )
   }

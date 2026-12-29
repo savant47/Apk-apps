@@ -619,7 +619,7 @@ fun UnifiedSettingsDialog(
               title = "مواقيت الصلاة والورد اليومي (اختياري)",
               subtitle = if (prayerMaster) "مفعّل • ${currentCity.nameAr}" else "مغلق بالكامل",
               badgeText = if (prayerMaster) "مفعّل" else "مغلق",
-              icon = AppIcons.Star,
+              icon = AppIcons.Bookmark,
               expanded = prayerExpanded,
               onToggle = { prayerExpanded = !prayerExpanded }
             ) {
@@ -632,7 +632,7 @@ fun UnifiedSettingsDialog(
               )
               if (prayerMaster) {
                 AppListRow(
-                  icon = AppIcons.Pause,
+                  icon = AppIcons.History,
                   title = "الإيقاف المؤقت التلقائي وقت الصلاة",
                   checked = prayerAutoPause,
                   onCheckedChange = { repository.setPrayerAutoPauseEnabled(it) }
