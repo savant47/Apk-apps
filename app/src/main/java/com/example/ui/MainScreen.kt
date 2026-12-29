@@ -1079,6 +1079,9 @@ fun MainScreen(
   var movieSearchRequestNonce by remember { mutableIntStateOf(0) }
   var activePhase2Work by remember { mutableStateOf<com.example.data.TmdbWorkSummary?>(null) }
   var activeDirectEpisodeTarget by remember { mutableStateOf<com.example.data.DirectEpisodeTarget?>(null) }
+  var activePortalRequestId by remember { mutableLongStateOf(0L) }
+  var portalStatesMap by remember { mutableStateOf<Map<StreamingPortal, com.example.model.PortalResolution>>(emptyMap()) }
+  var portalSwitchLoadingMessage by remember { mutableStateOf<String?>(null) }
   var activeTmdbId by remember { mutableIntStateOf(0) }
   var activeTmdbIsMovie by remember { mutableStateOf(true) }
   var activeTmdbSeason by remember { mutableIntStateOf(1) }
@@ -3507,7 +3510,8 @@ fun MainScreen(
 
           if (!isActive || isHomeActive || "$episodeSubKey#$episodeRecoveryGeneration" != expectedEpisodeKey) return@launch
 
-          if (freshDirectUrl.isNotBlank() && freshDirectUrl != failedUrl && !isSameFailedRendition(freshDirectUrl)) {
+          val isStallWithoutHttpError = httpStatusCode == 0 && freshDirectUrl.isNotBlank() && activePortal == StreamingPortal.AKWAM
+          if (freshDirectUrl.isNotBlank() && ((freshDirectUrl != failedUrl && !isSameFailedRendition(freshDirectUrl)) || isStallWithoutHttpError)) {
             serverExtractionFailCounts.remove(currentServerKey)
             PlaybackForensicsTracker.recordRelink(oldUrlAgeSec, freshDirectUrl)
             val nextAttemptId = ++recoveryAttemptCounter
@@ -3520,7 +3524,11 @@ fun MainScreen(
             failoverSession = session
             activeEmbedRefererUrl = freshReferer
             detectedVideoUrl = freshDirectUrl
-            detectedVideoHeaders = buildSourceBoundHeaders(freshReferer, desktopChromeUa, explicitOrigin = freshOrigin)
+            // On cross-origin Akwam MP4 downloads, omit Origin header; on retry after stall, drop Referer.
+            val isDirectMp4 = freshDirectUrl.contains(".mp4", ignoreCase = true) && !freshDirectUrl.contains(".m3u8", ignoreCase = true)
+            val cleanOriginForMp4 = if (isDirectMp4 && activePortal == StreamingPortal.AKWAM) "" else freshOrigin
+            val retryReferer = if (isStallWithoutHttpError && isDirectMp4 && freshDirectUrl == failedUrl) "" else freshReferer
+            detectedVideoHeaders = buildSourceBoundHeaders(retryReferer, desktopChromeUa, explicitOrigin = cleanOriginForMp4)
             if (isLikelySingleVariantChildPlaylistUrl(freshDirectUrl)) {
               detectedVideoQualities = emptyList()
             } else if (freshQualities.isNotEmpty()) {
@@ -3872,23 +3880,47 @@ fun MainScreen(
           )
           SafeToast.show(context, "جاري تجربة مصدر بديل: ${nextPortal.displayNameArabic}...")
 
-          val pageOneResults = runCatching {
-            searchService.searchSinglePortalPageOneForFailover(
-              portal = nextPortal!!,
-              query = searchQueryForPortalFailover,
-              mediaType = mediaTypeFailover
+          // Fix 2: FIRST check cached portalStatesMap[nextPortal] before issuing a new search query.
+          val cachedPortalRes = portalStatesMap[nextPortal]
+          val cachedPageUrl = cachedPortalRes?.pageUrl?.trim().orEmpty()
+          val bestPortalHit: SearchResultItem? = if (cachedPageUrl.startsWith("http", ignoreCase = true)) {
+            AppDiagnosticsLogger.log(
+              "FAILOVER_REASON",
+              "[FAILOVER_REASON] portal=${nextPortal!!.id} reason=reusing_cached_pageUrl url=$cachedPageUrl"
             )
-          }.getOrDefault(emptyList())
-            .filterNot { SearchAndSubtitlesService.isSyntheticFallbackResult(it) }
+            SearchResultItem(
+              id = "cached_${nextPortal!!.id}",
+              title = searchQueryForPortalFailover,
+              url = cachedPageUrl,
+              portal = nextPortal!!
+            )
+          } else {
+            val pageOneResults = runCatching {
+              searchService.searchSinglePortalPageOneForFailover(
+                portal = nextPortal!!,
+                query = searchQueryForPortalFailover,
+                mediaType = mediaTypeFailover
+              )
+            }.getOrDefault(emptyList())
+              .filterNot { SearchAndSubtitlesService.isSyntheticFallbackResult(it) }
 
-          val bestPortalHit = pageOneResults.firstOrNull { item ->
-            val itemUrl = item.url.lowercase()
-            if (isSeriesFailover) {
-              !itemUrl.contains("/movie/") && !itemUrl.contains("/film/")
-            } else {
-              !itemUrl.contains("/series/")
+            val picked = pageOneResults.firstOrNull { item ->
+              val itemUrl = item.url.lowercase()
+              if (isSeriesFailover) {
+                !itemUrl.contains("/movie/") && !itemUrl.contains("/film/")
+              } else {
+                !itemUrl.contains("/series/")
+              }
+            } ?: pageOneResults.firstOrNull()
+            if (picked == null) {
+              AppDiagnosticsLogger.log(
+                "FAILOVER_REASON",
+                "[FAILOVER_REASON] portal=${nextPortal!!.id} reason=search_returned_empty query='$searchQueryForPortalFailover'",
+                isError = true
+              )
             }
-          } ?: pageOneResults.firstOrNull()
+            picked
+          }
 
           if (bestPortalHit != null && bestPortalHit.url.startsWith("http", ignoreCase = true)) {
             val scrapedPortal = runCatching {
@@ -5877,58 +5909,125 @@ fun MainScreen(
   }
 
   fun switchPortalFromPlayer(portal: StreamingPortal) {
+    val switchReqId = activePortalRequestId + 1L
+    activePortalRequestId = switchReqId
+    cancelAllPlaybackJobsAndTearDownWebView("Manual portal switch to ${portal.id} (req=$switchReqId)")
+
+    // Immediately clear displayed servers and read exclusively from portalStatesMap[portal]
+    seriesStructure = seriesStructure.copy(watchServers = emptyList())
+    portalSwitchLoadingMessage = "جارٍ التحويل إلى ${portal.displayNameArabic}..."
+
     val cleanShow = SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix(
       standardizedMediaInfo.cleanTitle.ifBlank { seriesStructure.seriesTitle.ifBlank { lastSearchQuery } }
     ).ifBlank { lastSearchQuery }
     val targetSeason = (standardizedMediaInfo.seasonNumber ?: seriesStructure.selectedSeasonNumber).coerceAtLeast(1)
     val targetEpisode = (standardizedMediaInfo.episodeNumber ?: seriesStructure.currentEpisodeNumber).coerceAtLeast(0)
-    val existingRealHit = lastSearchPortalResults[portal]
-      .orEmpty()
-      .filterNot { SearchAndSubtitlesService.isSyntheticFallbackResult(it) }
-      .filter { StreamingPortal.isRealTitleUrl(it.url, portal) }
-      .firstOrNull { cand ->
-        cleanShow.isBlank() || com.example.data.StrictTitleMatcher.match(
-          query = cleanShow,
-          candidateTitle = cand.title,
-          queryYear = "",
-          candidateYear = cand.year
-        ).accepted
-      }
-    if (existingRealHit == null) {
-      AppDiagnosticsLogger.log(
-        "NAV_GUARD",
-        "[PORTAL_SWITCH_BLOCKED] portal=${portal.id} query='$cleanShow' reason=no_real_title_url_for_portal"
-      )
-      SafeToast.show(context, "لم يتم العثور على هذا العمل في ${portal.displayNameArabic}")
-      return
-    }
-    cancelAllPlaybackJobsAndTearDownWebView("Manual portal switch from Unified Gear")
-    val targetUrl = existingRealHit.url
+    val isSeriesSwitch = seriesStructure.isSeries || targetEpisode > 0
+
+    val cachedRes = portalStatesMap[portal]
+    val cachedReadyServer = cachedRes?.takeIf {
+      it.status == com.example.model.ResolutionStatus.READY && it.servers.isNotEmpty()
+    }?.servers?.firstOrNull { com.example.model.PortalResolution.validateServerForPortal(it, portal) }
+
+    val cachedPageUrl = cachedRes?.pageUrl?.trim().takeIf { !it.isNullOrBlank() && StreamingPortal.isRealTitleUrl(it, portal) }
+      ?: lastSearchPortalResults[portal]
+        .orEmpty()
+        .filterNot { SearchAndSubtitlesService.isSyntheticFallbackResult(it) }
+        .filter { StreamingPortal.isRealTitleUrl(it.url, portal) }
+        .firstOrNull { cand ->
+          cleanShow.isBlank() || com.example.data.StrictTitleMatcher.match(
+            query = cleanShow,
+            candidateTitle = cand.title,
+            queryYear = "",
+            candidateYear = cand.year
+          ).accepted
+        }?.url
+
     val navTitle = when {
       cleanShow.isNotBlank() && targetEpisode > 0 -> buildCleanEpisodeNavTitle(targetSeason, targetEpisode, cleanShow)
       cleanShow.isNotBlank() -> cleanShow
       else -> portal.displayNameArabic
     }
-    repository.updateHistoryPlaybackMemory(
-      watchUrl = existingRealHit.url,
-      portal = portal,
-      title = cleanShow.ifBlank { existingRealHit.title },
-      seasonNumber = if (seriesStructure.isSeries || targetEpisode > 0) targetSeason else 0,
-      episodeNumber = targetEpisode,
-      isSeries = seriesStructure.isSeries || targetEpisode > 0,
-      serverName = "",
-      serverIndex = -1,
-      serverEmbedUrl = ""
-    )
-    navigateTo(
-      url = targetUrl,
-      portal = portal,
-      title = navTitle,
-      isGeneralBrowser = false,
-      autoScrapeAndLoadEmbed = cleanShow.isNotBlank() || existingRealHit != null,
-      selectedSeasonNum = targetSeason,
-      selectedEpisodeNum = targetEpisode
-    )
+
+    if (cachedReadyServer != null && !cachedPageUrl.isNullOrBlank()) {
+      portalSwitchLoadingMessage = null
+      navigateTo(
+        url = cachedPageUrl,
+        portal = portal,
+        title = navTitle,
+        isGeneralBrowser = false,
+        autoScrapeAndLoadEmbed = true,
+        selectedSeasonNum = targetSeason,
+        selectedEpisodeNum = targetEpisode,
+        preferredServerName = cachedReadyServer.name,
+        preferredServerIndex = 0,
+        preferredServerEmbedUrl = cachedReadyServer.embedUrl,
+        showPrePlayQualitySheet = false
+      )
+      return
+    }
+
+    if (!cachedPageUrl.isNullOrBlank()) {
+      portalSwitchLoadingMessage = null
+      repository.updateHistoryPlaybackMemory(
+        watchUrl = cachedPageUrl,
+        portal = portal,
+        title = cleanShow.ifBlank { navTitle },
+        seasonNumber = if (isSeriesSwitch) targetSeason else 0,
+        episodeNumber = targetEpisode,
+        isSeries = isSeriesSwitch,
+        serverName = "",
+        serverIndex = -1,
+        serverEmbedUrl = ""
+      )
+      navigateTo(
+        url = cachedPageUrl,
+        portal = portal,
+        title = navTitle,
+        isGeneralBrowser = false,
+        autoScrapeAndLoadEmbed = true,
+        selectedSeasonNum = targetSeason,
+        selectedEpisodeNum = targetEpisode,
+        showPrePlayQualitySheet = false
+      )
+      return
+    }
+
+    // No cached pageUrl: search once off main thread under switchReqId guard
+    scope.launch(Dispatchers.IO) {
+      val hits = runCatching {
+        searchService.searchSinglePortalPageOneForFailover(
+          portal = portal,
+          query = cleanShow,
+          mediaType = if (isSeriesSwitch) "tv" else "movie"
+        )
+      }.getOrDefault(emptyList())
+        .filterNot { SearchAndSubtitlesService.isSyntheticFallbackResult(it) }
+        .filter { StreamingPortal.isRealTitleUrl(it.url, portal) }
+      val foundUrl = hits.firstOrNull()?.url.orEmpty()
+      withContext(Dispatchers.Main) {
+        if (switchReqId != activePortalRequestId) return@withContext
+        portalSwitchLoadingMessage = null
+        if (foundUrl.isBlank()) {
+          AppDiagnosticsLogger.log(
+            "NAV_GUARD",
+            "[PORTAL_SWITCH_BLOCKED] portal=${portal.id} query='$cleanShow' reason=no_real_title_url_for_portal"
+          )
+          SafeToast.show(context, "لم يتم العثور على هذا العمل في ${portal.displayNameArabic}")
+          return@withContext
+        }
+        navigateTo(
+          url = foundUrl,
+          portal = portal,
+          title = navTitle,
+          isGeneralBrowser = false,
+          autoScrapeAndLoadEmbed = true,
+          selectedSeasonNum = targetSeason,
+          selectedEpisodeNum = targetEpisode,
+          showPrePlayQualitySheet = false
+        )
+      }
+    }
   }
 
   @Composable
@@ -10298,6 +10397,7 @@ fun MainScreen(
       searchService = searchService,
       directEpisodeMode = true,
       preferredPortal = directTarget.preferredPortal,
+      onPortalStatesUpdated = { states -> portalStatesMap = states },
       onConfirmPlay = { item, isMovie, season, episode, tmdbId, srvName, srvIdx, srvEmbed, qId ->
         activeDirectEpisodeTarget = null
         val targetUrl = item.url.trim()
@@ -10345,6 +10445,28 @@ fun MainScreen(
       },
       onDismiss = { activeDirectEpisodeTarget = null }
     )
+  }
+
+  if (!portalSwitchLoadingMessage.isNullOrBlank()) {
+    Box(
+      modifier = Modifier
+        .fillMaxSize()
+        .background(Color.Black.copy(alpha = 0.72f)),
+      contentAlignment = Alignment.Center
+    ) {
+      Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+      ) {
+        CircularProgressIndicator(color = AppColors.Accent)
+        Text(
+          text = portalSwitchLoadingMessage.orEmpty(),
+          color = Color.White,
+          fontSize = 16.sp,
+          fontWeight = FontWeight.Bold
+        )
+      }
+    }
   }
 
   if (showSettingsDialog) {

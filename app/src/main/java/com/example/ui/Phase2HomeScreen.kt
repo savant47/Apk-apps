@@ -131,14 +131,10 @@ fun Phase2HomeScreen(
   var seriesItems by remember { mutableStateOf(HomeCatalogMemoryCache.series) }
   var top10Movies by remember { mutableStateOf(HomeCatalogMemoryCache.top10ForeignMovies) }
   var top10TvSeries by remember { mutableStateOf(HomeCatalogMemoryCache.top10ForeignTv) }
-  var egyptianMovies by remember { mutableStateOf(HomeCatalogMemoryCache.top10ArabicMovies) }
-  var egyptianTvSeries by remember { mutableStateOf(HomeCatalogMemoryCache.top10ArabicTv) }
   var classicBundleRequested by remember {
     mutableStateOf(
       !HomeCatalogMemoryCache.top10ForeignMovies.isNullOrEmpty() &&
-        !HomeCatalogMemoryCache.top10ArabicMovies.isNullOrEmpty() &&
-        !HomeCatalogMemoryCache.top10ForeignTv.isNullOrEmpty() &&
-        !HomeCatalogMemoryCache.top10ArabicTv.isNullOrEmpty()
+        !HomeCatalogMemoryCache.top10ForeignTv.isNullOrEmpty()
     )
   }
   var classicCatalogLoading by remember { mutableStateOf(false) }
@@ -156,6 +152,7 @@ fun Phase2HomeScreen(
     posterUrl = posterUrl,
     backdropUrl = backdropUrl,
     rating = rating,
+    voteAverage = rating.replace(Regex("[^0-9.]"), "").toDoubleOrNull() ?: 0.0,
     overview = overview
   )
 
@@ -163,14 +160,10 @@ fun Phase2HomeScreen(
     if (classicBundleRequested && !force) return
     if (!force &&
       !HomeCatalogMemoryCache.top10ForeignMovies.isNullOrEmpty() &&
-      !HomeCatalogMemoryCache.top10ForeignTv.isNullOrEmpty() &&
-      !HomeCatalogMemoryCache.top10ArabicMovies.isNullOrEmpty() &&
-      !HomeCatalogMemoryCache.top10ArabicTv.isNullOrEmpty()
+      !HomeCatalogMemoryCache.top10ForeignTv.isNullOrEmpty()
     ) {
       top10Movies = HomeCatalogMemoryCache.top10ForeignMovies
       top10TvSeries = HomeCatalogMemoryCache.top10ForeignTv
-      egyptianMovies = HomeCatalogMemoryCache.top10ArabicMovies
-      egyptianTvSeries = HomeCatalogMemoryCache.top10ArabicTv
       classicBundleRequested = true
       classicCatalogLoading = false
       return
@@ -180,41 +173,24 @@ fun Phase2HomeScreen(
     classicCatalogFailed = false
     val startMs = System.currentTimeMillis()
     try {
-      coroutineScope {
-        val arabicCacheDeferred = async(Dispatchers.IO) {
-          EgyptianCatalogCache.loadFresh(context)
-        }
-        val bundleDeferred = async(Dispatchers.IO) {
-          catalogService.fetchHomeCatalogBundle(forceRefresh = force, context = context)
-        }
-        val cachedEg = arabicCacheDeferred.await()
-        if (cachedEg != null) {
-          val egM = cachedEg.movies.map { it.toWorkSummary() }.take(10)
-          val egT = cachedEg.tvSeries.map { it.toWorkSummary() }.take(10)
-          if (egM.isNotEmpty()) { egyptianMovies = egM; HomeCatalogMemoryCache.top10ArabicMovies = egM }
-          if (egT.isNotEmpty()) { egyptianTvSeries = egT; HomeCatalogMemoryCache.top10ArabicTv = egT }
-        }
-        val bundle = bundleDeferred.await()
-        val elapsedMs = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
-        val glM = bundle.top10Movies.map { it.toWorkSummary() }.take(10)
-        val glT = bundle.top10TvSeries.map { it.toWorkSummary() }.take(10)
-        val egM = bundle.top10EgyptianMovies.map { it.toWorkSummary() }.take(10)
-        val egT = bundle.top10EgyptianTvSeries.map { it.toWorkSummary() }.take(10)
-        if (glM.isNotEmpty()) { top10Movies = glM; HomeCatalogMemoryCache.top10ForeignMovies = glM }
-        if (glT.isNotEmpty()) { top10TvSeries = glT; HomeCatalogMemoryCache.top10ForeignTv = glT }
-        if (egM.isNotEmpty()) { egyptianMovies = egM; HomeCatalogMemoryCache.top10ArabicMovies = egM }
-        if (egT.isNotEmpty()) { egyptianTvSeries = egT; HomeCatalogMemoryCache.top10ArabicTv = egT }
-        com.example.data.AppDiagnosticsLogger.log(
-          "TOP10",
-          "[TOP10] row=foreign loaded=${glM.size + glT.size} ms=$elapsedMs"
-        )
-        com.example.data.AppDiagnosticsLogger.log(
-          "TOP10",
-          "[TOP10] row=arabic loaded=${egM.size + egT.size} ms=$elapsedMs"
-        )
-        if (top10Movies.isNullOrEmpty() && top10TvSeries.isNullOrEmpty()) {
-          classicCatalogFailed = true
-        }
+      val bundle = kotlinx.coroutines.withContext(Dispatchers.IO) {
+        catalogService.fetchHomeCatalogBundle(forceRefresh = force, context = context)
+      }
+      val elapsedMs = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
+      val glM = bundle.top10Movies.map { it.toWorkSummary() }.take(10)
+      val glT = bundle.top10TvSeries.map { it.toWorkSummary() }.take(10)
+      if (glM.isNotEmpty()) { top10Movies = glM; HomeCatalogMemoryCache.top10ForeignMovies = glM }
+      if (glT.isNotEmpty()) { top10TvSeries = glT; HomeCatalogMemoryCache.top10ForeignTv = glT }
+      com.example.data.AppDiagnosticsLogger.log(
+        "TOP10",
+        "[TOP10] row=foreign_movies loaded=${glM.size} ms=$elapsedMs"
+      )
+      com.example.data.AppDiagnosticsLogger.log(
+        "TOP10",
+        "[TOP10] row=foreign_tv loaded=${glT.size} ms=$elapsedMs"
+      )
+      if (top10Movies.isNullOrEmpty() && top10TvSeries.isNullOrEmpty()) {
+        classicCatalogFailed = true
       }
     } catch (_: Throwable) {
       classicCatalogFailed = true
@@ -436,9 +412,9 @@ fun Phase2HomeScreen(
                   }
                   loadClassicCatalogIfNeeded()
                 }
-                val mixedTrending = remember(trendingItems, egyptianMovies, egyptianTvSeries) {
+                val mixedTrending = remember(trendingItems) {
                   val seen = HashSet<Int>()
-                  (trendingItems.orEmpty() + egyptianMovies.orEmpty().take(5) + egyptianTvSeries.orEmpty().take(5))
+                  trendingItems.orEmpty()
                     .filter { it.tmdbId <= 0 || seen.add(it.tmdbId) }
                 }
                 LazyPosterFeedRow(
@@ -448,16 +424,14 @@ fun Phase2HomeScreen(
                 )
               }
 
-              // 2. Top 10 movies: ONE section header, TWO stacked rows (foreign on top, Arabic underneath)
-              item(key = "row_home_top10_movies_mixed") {
+              // 2. Foreign Top 10 Movies ONLY (Arabic Top 10 removed)
+              item(key = "row_home_top10_movies_foreign") {
                 LaunchedEffect(classicRetryNonce) { loadClassicCatalogIfNeeded(force = classicRetryNonce > 0) }
                 val foreignMovies = remember(top10Movies) { top10Movies.orEmpty().take(10) }
-                val arabicMovies = remember(egyptianMovies) { egyptianMovies.orEmpty().take(10) }
-                Top10DualRowSection(
-                  title = "أفضل 10 أفلام",
-                  foreignItems = foreignMovies,
-                  arabicItems = arabicMovies,
-                  isLoading = classicCatalogLoading && foreignMovies.isEmpty() && arabicMovies.isEmpty(),
+                Top10ForeignRowSection(
+                  title = "أفضل 10 أفلام أجنبي",
+                  items = foreignMovies,
+                  isLoading = classicCatalogLoading && foreignMovies.isEmpty(),
                   onOpenWork = onOpenWork,
                   onRetry = {
                     classicBundleRequested = false
@@ -466,16 +440,14 @@ fun Phase2HomeScreen(
                 )
               }
 
-              // 3. Top 10 TV series: ONE section header, TWO stacked rows (foreign on top, Arabic underneath)
-              item(key = "row_home_top10_tv_mixed") {
+              // 3. Foreign Top 10 TV Series ONLY (Arabic Top 10 removed)
+              item(key = "row_home_top10_tv_foreign") {
                 LaunchedEffect(classicRetryNonce) { loadClassicCatalogIfNeeded(force = classicRetryNonce > 0) }
                 val foreignTv = remember(top10TvSeries) { top10TvSeries.orEmpty().take(10) }
-                val arabicTv = remember(egyptianTvSeries) { egyptianTvSeries.orEmpty().take(10) }
-                Top10DualRowSection(
-                  title = "أفضل 10 مسلسلات",
-                  foreignItems = foreignTv,
-                  arabicItems = arabicTv,
-                  isLoading = classicCatalogLoading && foreignTv.isEmpty() && arabicTv.isEmpty(),
+                Top10ForeignRowSection(
+                  title = "أفضل 10 مسلسلات أجنبي",
+                  items = foreignTv,
+                  isLoading = classicCatalogLoading && foreignTv.isEmpty(),
                   onOpenWork = onOpenWork,
                   onRetry = {
                     classicBundleRequested = false
@@ -768,16 +740,14 @@ private fun TvSectionHeaderWithArrows(
 }
 
 @Composable
-private fun Top10DualRowSection(
+private fun Top10ForeignRowSection(
   title: String,
-  foreignItems: List<TmdbWorkSummary>,
-  arabicItems: List<TmdbWorkSummary>,
+  items: List<TmdbWorkSummary>,
   isLoading: Boolean,
   onOpenWork: (TmdbWorkSummary) -> Unit,
   onRetry: () -> Unit
 ) {
-  val foreignState = rememberLazyListState()
-  val arabicState = rememberLazyListState()
+  val listState = rememberLazyListState()
   val scope = rememberCoroutineScope()
   Column(
     modifier = Modifier.fillMaxWidth(),
@@ -785,19 +755,9 @@ private fun Top10DualRowSection(
   ) {
     TvSectionHeaderWithArrows(
       title = title,
-      listState = foreignState,
-      onScrollLeft = {
-        scope.launch {
-          foreignState.dispatchRawDelta(560f)
-          arabicState.dispatchRawDelta(560f)
-        }
-      },
-      onScrollRight = {
-        scope.launch {
-          foreignState.dispatchRawDelta(-560f)
-          arabicState.dispatchRawDelta(-560f)
-        }
-      }
+      listState = listState,
+      onScrollLeft = { scope.launch { listState.dispatchRawDelta(560f) } },
+      onScrollRight = { scope.launch { listState.dispatchRawDelta(-560f) } }
     )
     when {
       isLoading -> {
@@ -814,7 +774,7 @@ private fun Top10DualRowSection(
           )
         }
       }
-      foreignItems.isEmpty() && arabicItems.isEmpty() -> {
+      items.isEmpty() -> {
         Row(
           modifier = Modifier
             .fillMaxWidth()
@@ -834,40 +794,131 @@ private fun Top10DualRowSection(
         }
       }
       else -> {
-        if (foreignItems.isNotEmpty()) {
-          LazyRow(
-            state = foreignState,
-            modifier = Modifier.pointerInput(foreignState) {
-              detectHorizontalDragGestures { _, dragAmount ->
-                scope.launch { foreignState.dispatchRawDelta(-dragAmount) }
-              }
-            },
-            contentPadding = PaddingValues(horizontal = 16.dp),
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
-          ) {
-            items(foreignItems, key = { "${title}_f_${it.tmdbId}" }) { work ->
-              CompactTmdbPosterCard(work = work, onClick = { onOpenWork(work) })
+        LazyRow(
+          state = listState,
+          modifier = Modifier.pointerInput(listState) {
+            detectHorizontalDragGestures { _, dragAmount ->
+              scope.launch { listState.dispatchRawDelta(-dragAmount) }
             }
-          }
-        }
-        if (arabicItems.isNotEmpty()) {
-          LazyRow(
-            state = arabicState,
-            modifier = Modifier.pointerInput(arabicState) {
-              detectHorizontalDragGestures { _, dragAmount ->
-                scope.launch { arabicState.dispatchRawDelta(-dragAmount) }
-              }
-            },
-            contentPadding = PaddingValues(horizontal = 16.dp),
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
-          ) {
-            items(arabicItems, key = { "${title}_a_${it.tmdbId}" }) { work ->
-              CompactTmdbPosterCard(work = work, onClick = { onOpenWork(work) })
-            }
+          },
+          contentPadding = PaddingValues(horizontal = 16.dp),
+          horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+          items(items.size, key = { idx -> "${title}_f_${items[idx].tmdbId}_$idx" }) { idx ->
+            Top10RankedPosterCard(
+              work = items[idx],
+              rank = idx + 1,
+              onClick = { onOpenWork(items[idx]) }
+            )
           }
         }
       }
     }
+  }
+}
+
+@Composable
+private fun Top10RankedPosterCard(
+  work: TmdbWorkSummary,
+  rank: Int,
+  onClick: () -> Unit
+) {
+  val context = LocalContext.current
+  val interactionSource = remember { MutableInteractionSource() }
+  val isFocused by interactionSource.collectIsFocusedAsState()
+  val ratingVal = if (work.voteAverage > 0.0) {
+    work.voteAverage
+  } else {
+    work.rating.replace(Regex("[^0-9.]"), "").toDoubleOrNull() ?: 0.0
+  }
+  val ratingLabel = if (ratingVal > 0.0) {
+    String.format(java.util.Locale.US, "★ %.1f/10", ratingVal)
+  } else {
+    ""
+  }
+
+  Column(
+    modifier = Modifier
+      .width(124.dp)
+      .clip(AppRadius.CardShape)
+      .background(AppColors.Surface)
+      .border(
+        width = if (isFocused) 2.dp else 1.dp,
+        color = if (isFocused) AppColors.AccentFocus else AppColors.Border,
+        shape = AppRadius.CardShape
+      )
+      .focusable(interactionSource = interactionSource)
+      .clickable(
+        interactionSource = interactionSource,
+        indication = null,
+        onClick = onClick
+      )
+  ) {
+    Box(
+      modifier = Modifier
+        .fillMaxWidth()
+        .aspectRatio(2f / 3f)
+        .background(AppColors.SurfaceAlt)
+    ) {
+      if (work.posterUrl.isNotBlank()) {
+        AsyncImage(
+          model = ImageRequest.Builder(context)
+            .data(work.posterUrl)
+            .crossfade(false)
+            .build(),
+          contentDescription = work.title,
+          contentScale = ContentScale.Fit,
+          modifier = Modifier.fillMaxSize()
+        )
+      }
+      // Rank badge (1..10) on top-start corner
+      Surface(
+        color = AppColors.Background.copy(alpha = 0.88f),
+        shape = AppRadius.ChipShape,
+        border = BorderStroke(1.dp, AppColors.Accent.copy(alpha = 0.7f)),
+        modifier = Modifier
+          .align(Alignment.TopStart)
+          .padding(4.dp)
+      ) {
+        Text(
+          text = "$rank".toWesternDigits(),
+          color = AppColors.Accent,
+          fontSize = 11.sp,
+          fontWeight = FontWeight.ExtraBold,
+          modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
+        )
+      }
+      // LTR-safe TMDB rating badge (★ X.Y/10) on bottom-end corner
+      if (ratingLabel.isNotBlank()) {
+        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+          Surface(
+            color = AppColors.ChipSurface,
+            shape = AppRadius.ChipShape,
+            modifier = Modifier
+              .align(Alignment.BottomEnd)
+              .padding(4.dp)
+          ) {
+            Text(
+              text = ratingLabel,
+              color = AppColors.RatingAmber,
+              fontSize = 10.sp,
+              fontWeight = FontWeight.Bold,
+              maxLines = 1,
+              modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+            )
+          }
+        }
+      }
+    }
+    Text(
+      text = work.title,
+      color = AppColors.TextPrimary,
+      fontSize = 12.sp,
+      fontWeight = FontWeight.Medium,
+      maxLines = 2,
+      overflow = TextOverflow.Ellipsis,
+      modifier = Modifier.padding(6.dp)
+    )
   }
 }
 

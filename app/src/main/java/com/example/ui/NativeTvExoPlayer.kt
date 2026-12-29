@@ -2858,7 +2858,29 @@ fun NativeTvExoPlayer(
         mediaItemPreparedForUrl = true
         player.playWhenReady = !showResumePrompt && !latestExternalPause
         firstFrameWatchdogJob = playerScope.launch {
-          delay(7_000L)
+          val isProgressiveMp4 = watchdogUrl.contains(".mp4", ignoreCase = true) &&
+            !watchdogUrl.contains(".m3u8", ignoreCase = true)
+          val stallTimeoutMs = if (isProgressiveMp4) {
+            // Probe progressive MP4 off main thread to confirm HTTP 200/206 video/mp4 before waiting 12s.
+            val probeResult = com.example.data.AkwamStreamProbe.probe(
+              url = watchdogUrl,
+              referer = activePortal.homeUrl,
+              userAgent = latestHttpHeaders["User-Agent"].orEmpty(),
+              cookies = latestHttpHeaders["Cookie"].orEmpty(),
+              headersMode = if (latestHttpHeaders.containsKey("Referer")) "referer" else "none"
+            )
+            if (!probeResult.isAliveVideo) {
+              // Fail over immediately on 4xx/5xx/timeout/HTML instead of waiting 12s.
+              0L
+            } else {
+              12_000L
+            }
+          } else {
+            7_000L
+          }
+          if (stallTimeoutMs > 0L) {
+            delay(stallTimeoutMs)
+          }
           if (isPlayerReleased ||
             watchdogGen != serverGeneration ||
             watchdogSessionKey != latestRecoveryEpisodeKey ||
@@ -2879,12 +2901,12 @@ fun NativeTvExoPlayer(
           val seekPos = maxOf(curPos, lastKnownGoodPositionMs, activeRecoverySeekMs, currentPlaybackPosMs)
           AppDiagnosticsLogger.log(
             "FAILOVER_NEXT_SERVER",
-            "[FAILOVER_NEXT_SERVER] portal=${activePortal.id} from=#$latestActiveServerIndex($latestActiveServerName) reason=stall_before_ready_7s pos=${seekPos}ms",
+            "[FAILOVER_NEXT_SERVER] portal=${activePortal.id} from=#$latestActiveServerIndex($latestActiveServerName) reason=stall_before_ready_${stallTimeoutMs / 1000}s pos=${seekPos}ms",
             isError = true
           )
           AppDiagnosticsLogger.log(
             "ExoPlayerRecovery",
-            "[ExoPlayerRecovery] STALL_BEFORE_READY_FAILOVER after 7000ms attempt=$latestRecoveryAttemptId server=#$latestActiveServerIndex($latestActiveServerName) host=${extractHostForRecoveryLog(watchdogUrl)} pos=${seekPos}ms",
+            "[ExoPlayerRecovery] STALL_BEFORE_READY_FAILOVER after ${stallTimeoutMs}ms attempt=$latestRecoveryAttemptId server=#$latestActiveServerIndex($latestActiveServerName) host=${extractHostForRecoveryLog(watchdogUrl)} pos=${seekPos}ms",
             isError = true
           )
           if (latestOnCdnHttpRecoveryRequested != null) {

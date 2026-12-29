@@ -93,6 +93,7 @@ fun PrePlayConfirmSheet(
   searchService: SearchAndSubtitlesService,
   directEpisodeMode: Boolean = false,
   preferredPortal: StreamingPortal? = null,
+  onPortalStatesUpdated: ((Map<StreamingPortal, PortalResolution>) -> Unit)? = null,
   onConfirmPlay: (
     item: SearchResultItem,
     isMovie: Boolean,
@@ -151,7 +152,14 @@ fun PrePlayConfirmSheet(
   var serverError by remember { mutableStateOf<String?>(null) }
   var selectedQualityId by remember { mutableStateOf("") }
   var activeExtractionKeys by remember(activeRequestId) { mutableStateOf<Set<String>>(emptySet()) }
+  val inFlightScrapes = remember(activeRequestId) {
+    java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.Deferred<com.example.model.ScrapedSeriesStructure>>()
+  }
   var hasLoggedAutoFallback by remember(activeRequestId) { mutableStateOf(false) }
+
+  LaunchedEffect(portalStates) {
+    onPortalStatesUpdated?.invoke(portalStates)
+  }
 
   // Log SHEET_OPEN exactly once per sheet open
   LaunchedEffect(activeRequestId) {
@@ -184,14 +192,25 @@ fun PrePlayConfirmSheet(
     }
 
     try {
-      val scraped = withContext(Dispatchers.IO) {
-        searchService.scrapeSeasonsAndEpisodes(
-          pageUrl = match.url,
-          portal = portal,
-          titleHint = searchQuery.ifBlank { title },
-          selectedSeasonNumber = if (isMovie) 0 else reqSeason.coerceAtLeast(1),
-          selectedEpisodeNumber = if (isMovie) 0 else reqEpisode.coerceAtLeast(1)
-        )
+      // Fix 4: Deduplicate in-flight scrapes per (requestId, portal, pageUrl)
+      val scrapeKey = "$reqId|${portal.id}|${match.url.trim().lowercase()}"
+      val scraped = coroutineScope {
+        val existing = inFlightScrapes[scrapeKey]
+        val deferred = existing ?: async(Dispatchers.IO) {
+          searchService.scrapeSeasonsAndEpisodes(
+            pageUrl = match.url,
+            portal = portal,
+            titleHint = searchQuery.ifBlank { title },
+            selectedSeasonNumber = if (isMovie) 0 else reqSeason.coerceAtLeast(1),
+            selectedEpisodeNumber = if (isMovie) 0 else reqEpisode.coerceAtLeast(1)
+          )
+        }.also { created ->
+          val prev = inFlightScrapes.putIfAbsent(scrapeKey, created)
+          if (prev != null) {
+            created.cancel()
+          }
+        }
+        (inFlightScrapes[scrapeKey] ?: deferred).await()
       }
       if (reqId != activeRequestId) return
 
