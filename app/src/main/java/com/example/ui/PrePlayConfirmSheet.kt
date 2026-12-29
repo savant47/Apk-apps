@@ -65,6 +65,12 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
+private enum class PortalProbeStatus {
+  SEARCHING,
+  FOUND,
+  UNAVAILABLE
+}
+
 /**
  * Single pre-play confirmation sheet opened BEFORE any playback on any portal.
  * Contains four cascading sections in exact order:
@@ -107,6 +113,11 @@ fun PrePlayConfirmSheet(
   val enabledPortals = remember { PlaybackFailoverSession.enabledSourceOrder().distinct() }
 
   var isSearchingPortals by remember(tmdbId, searchQuery) { mutableStateOf(true) }
+  var portalStates by remember(tmdbId, searchQuery) {
+    mutableStateOf<Map<StreamingPortal, PortalProbeStatus>>(
+      enabledPortals.associateWith { PortalProbeStatus.SEARCHING }
+    )
+  }
   var portalMatches by remember(tmdbId, searchQuery) {
     mutableStateOf<Map<StreamingPortal, SearchResultItem>>(emptyMap())
   }
@@ -144,9 +155,11 @@ fun PrePlayConfirmSheet(
   // resolve directly via TMDB ID without free-text search. Otherwise use the existing portal search unchanged.
   LaunchedEffect(tmdbId, searchQuery, mediaType, year, directEpisodeMode, initialSeasonNumber, initialEpisodeNumber) {
     if (enabledPortals.isEmpty() || (searchQuery.isBlank() && tmdbId <= 0)) {
+      portalStates = enabledPortals.associateWith { PortalProbeStatus.UNAVAILABLE }
       isSearchingPortals = false
       return@LaunchedEffect
     }
+    portalStates = enabledPortals.associateWith { PortalProbeStatus.SEARCHING }
     isSearchingPortals = true
     val foundMap = LinkedHashMap<StreamingPortal, SearchResultItem>()
     try {
@@ -165,10 +178,11 @@ fun PrePlayConfirmSheet(
             enabledPortals = enabledPortals
           ) { res ->
             val matchedItem = res.item
-            if (res.resolved && matchedItem != null) {
-              withContext(Dispatchers.Main) {
+            withContext(Dispatchers.Main) {
+              if (res.resolved && matchedItem != null) {
                 foundMap[res.portal] = matchedItem
                 portalMatches = foundMap.toMap()
+                portalStates = portalStates + (res.portal to PortalProbeStatus.FOUND)
                 val shouldSelect = when {
                   selectedPortal == null -> true
                   preferredPortal != null && res.portal == preferredPortal -> true
@@ -179,12 +193,15 @@ fun PrePlayConfirmSheet(
                   activeEpisodeUrl = matchedItem.url
                   selectedPortal = res.portal
                 }
+              } else {
+                portalStates = portalStates + (res.portal to PortalProbeStatus.UNAVAILABLE)
               }
             }
           }
         }
       } else {
         if (searchQuery.isBlank()) {
+          portalStates = enabledPortals.associateWith { PortalProbeStatus.UNAVAILABLE }
           isSearchingPortals = false
           return@LaunchedEffect
         }
@@ -225,13 +242,16 @@ fun PrePlayConfirmSheet(
               "SEARCH_MERGE",
               "[SEARCH_MERGE] portal=${portal.id} count=${items.size} shown=${if (chosen != null) 1 else 0}"
             )
-            if (chosen != null) {
-              withContext(Dispatchers.Main) {
+            withContext(Dispatchers.Main) {
+              if (chosen != null) {
                 foundMap[portal] = chosen
                 portalMatches = foundMap.toMap()
+                portalStates = portalStates + (portal to PortalProbeStatus.FOUND)
                 if (selectedPortal == null) {
                   selectedPortal = portal
                 }
+              } else {
+                portalStates = portalStates + (portal to PortalProbeStatus.UNAVAILABLE)
               }
             }
           }
@@ -241,6 +261,9 @@ fun PrePlayConfirmSheet(
       throw ce
     } catch (_: Throwable) {
     } finally {
+      portalStates = portalStates.mapValues { (_, st) ->
+        if (st == PortalProbeStatus.SEARCHING) PortalProbeStatus.UNAVAILABLE else st
+      }
       isSearchingPortals = false
     }
   }
@@ -404,14 +427,18 @@ fun PrePlayConfirmSheet(
                 verticalArrangement = Arrangement.spacedBy(8.dp)
               ) {
                 enabledPortals.forEach { portal ->
-                  val hasMatch = portalMatches.containsKey(portal)
-                  val label = if (hasMatch) portal.displayNameArabic else "${portal.displayNameArabic} (غير متوفر)"
+                  val status = portalStates[portal] ?: PortalProbeStatus.SEARCHING
+                  val label = when (status) {
+                    PortalProbeStatus.SEARCHING -> "${portal.displayNameArabic} (جارٍ البحث)"
+                    PortalProbeStatus.FOUND -> "${portal.displayNameArabic} (متوفر)"
+                    PortalProbeStatus.UNAVAILABLE -> "${portal.displayNameArabic} (غير متوفر)"
+                  }
                   SheetChoiceChip(
                     label = label,
                     selected = selectedPortal == portal,
-                    enabled = hasMatch || isSearchingPortals,
+                    enabled = status == PortalProbeStatus.FOUND,
                     onClick = {
-                      if (selectedPortal != portal) {
+                      if (selectedPortal != portal && status == PortalProbeStatus.FOUND) {
                         activeEpisodeUrl = ""
                         selectedPortal = portal
                       }
@@ -419,7 +446,7 @@ fun PrePlayConfirmSheet(
                   )
                 }
               }
-              if (!isSearchingPortals && portalMatches.isEmpty()) {
+              if (portalStates.values.none { it == PortalProbeStatus.SEARCHING } && portalMatches.isEmpty()) {
                 Text(
                   text = "لم يتم العثور على هذا العمل مطابقاً تماماً في أي مصدر.",
                   color = AppColors.Danger,

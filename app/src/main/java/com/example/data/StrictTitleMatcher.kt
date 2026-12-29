@@ -57,6 +57,7 @@ object StrictTitleMatcher {
     RegexOption.IGNORE_CASE
   )
 
+  private val PUNCTUATION_REGEX = Regex("[:;,.!?'\"()\\[\\]{}\\-_/\\\\|@#]+")
   private val ENGLISH_ARTICLES_REGEX = Regex("(?:^|\\s)(?:the|a|an)(?=\\s|$)", RegexOption.IGNORE_CASE)
   private val NON_ALNUM_REGEX = Regex("[^a-z0-9\\u0621-\\u064A]+")
   private val MULTI_SPACE_REGEX = Regex("\\s+")
@@ -76,8 +77,8 @@ object StrictTitleMatcher {
       .replace('آ', 'ا')
       .replace('ة', 'ه')
       .replace('ى', 'ي')
-      .replace('_', ' ')
-      .replace('-', ' ')
+      .replace(PUNCTUATION_REGEX, " ")
+      .replace(MULTI_SPACE_REGEX, " ")
       .trim()
 
     // Strip leading type words (مسلسل / فيلم / انمي / انيمي / anime / movie / series)

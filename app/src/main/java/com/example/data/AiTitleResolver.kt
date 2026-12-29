@@ -144,19 +144,26 @@ object AiTitleResolver {
     val elapsedMs = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
 
     if (resolvedPair != null && resolvedPair.first.isNotBlank()) {
-      val out = ResolveOutcome(
-        query = resolvedPair.first,
-        confidence = resolvedPair.second,
-        cached = false,
-        elapsedMs = elapsedMs
-      )
-      memoryCache[key] = out
-      writeDiskCache(key, out.query, out.confidence)
-      logResolve(portal, cleanTitle, out.query, cached = false, elapsedMs = elapsedMs)
-      return@withContext out
+      val candidate = resolvedPair.first.trim()
+      val isEcho = candidate.equals(cleanTitle, ignoreCase = true) ||
+        (StrictTitleMatcher.normalize(candidate).isNotBlank() &&
+          StrictTitleMatcher.normalize(candidate) == StrictTitleMatcher.normalize(cleanTitle))
+      if (!isEcho) {
+        val out = ResolveOutcome(
+          query = candidate,
+          confidence = resolvedPair.second,
+          cached = false,
+          elapsedMs = elapsedMs
+        )
+        memoryCache[key] = out
+        writeDiskCache(key, out.query, out.confidence)
+        logResolve(portal, cleanTitle, out.query, cached = false, elapsedMs = elapsedMs)
+        return@withContext out
+      }
     }
 
-    logResolve(portal, cleanTitle, cleanTitle, cached = false, elapsedMs = elapsedMs)
-    ResolveOutcome(query = cleanTitle, confidence = 0.0, cached = false, elapsedMs = elapsedMs)
+    // Echoed, empty, or failed response: log resolved=none and cache nothing.
+    logResolve(portal, cleanTitle, "none", cached = false, elapsedMs = elapsedMs)
+    ResolveOutcome(query = "", confidence = 0.0, cached = false, elapsedMs = elapsedMs)
   }
 }

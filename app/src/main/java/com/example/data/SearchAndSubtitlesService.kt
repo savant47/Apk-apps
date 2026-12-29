@@ -1191,15 +1191,8 @@ class SearchAndSubtitlesService {
           }
         }
 
-        // Part 3: AI title resolver runs ONLY when strict matcher accepted nothing for this portal,
-        // or when two candidates are equally close (same normalized title & year).
-        val hasEquallyCloseTie = rawItems.size >= 2 && run {
-          val topKeys = rawItems.map { cand ->
-            StrictTitleMatcher.normalize(cand.title) to (StrictTitleMatcher.extractYear(cand.year) ?: StrictTitleMatcher.extractYear(cand.title))
-          }
-          topKeys.groupBy { it }.values.any { it.size >= 2 }
-        }
-        if ((rawItems.isEmpty() || hasEquallyCloseTie) && portal != StreamingPortal.WATCH_SERIES) {
+        // Part 3: AI title resolver runs ONLY when strict matcher accepted zero results for this portal.
+        if (rawItems.isEmpty() && portal != StreamingPortal.WATCH_SERIES) {
           val aiOutcome = AiTitleResolver.resolve(
             title = cleanQuery,
             year = targetYear,
@@ -1207,7 +1200,7 @@ class SearchAndSubtitlesService {
             portal = portal
           )
           val aiQuery = aiOutcome.query.trim()
-          if (aiQuery.isNotBlank() && !aiQuery.equals(portalQuery, ignoreCase = true)) {
+          if (aiQuery.isNotBlank() && !aiQuery.equals(portalQuery, ignoreCase = true) && !aiQuery.equals(cleanQuery, ignoreCase = true)) {
             val aiCloudItems = if (portal in cloudEligible && CloudScraperClient.isEnabled) {
               val workerId = CloudScraperClient.portalToWorkerId(portal)
               CloudScraperClient.search(query = aiQuery, portals = listOf(workerId))?.get(portal).orEmpty()
