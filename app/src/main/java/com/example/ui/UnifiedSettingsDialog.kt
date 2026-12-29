@@ -233,10 +233,12 @@ fun UnifiedSettingsDialog(
           testTag = "settings_header"
         )
 
+        val settingsScrollState = rememberScrollState()
         Column(
           modifier = Modifier
             .fillMaxSize()
-            .verticalScroll(rememberScrollState())
+            .verticalScroll(settingsScrollState)
+            .mouseDragScrollVertical(settingsScrollState)
             .padding(horizontal = 16.dp, vertical = 14.dp),
           verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {

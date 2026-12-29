@@ -119,11 +119,13 @@ fun WatchSidePanel(
     modifier = modifier,
     testTag = "watch_unified_bottom_sheet"
   ) {
+    val episodesSheetScrollState = rememberScrollState()
     Column(
       modifier = Modifier
         .fillMaxWidth()
         .heightIn(max = 520.dp)
-        .verticalScroll(rememberScrollState()),
+        .verticalScroll(episodesSheetScrollState)
+        .mouseDragScrollVertical(episodesSheetScrollState),
       verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
       // =====================================================================

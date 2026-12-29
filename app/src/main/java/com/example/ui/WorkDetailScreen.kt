@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -47,6 +48,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
@@ -265,20 +267,25 @@ fun WorkDetailScreen(
         testTag = "work_detail_header"
       )
 
+      val detailListState = rememberLazyListState()
+      val screenHeightDp = LocalConfiguration.current.screenHeightDp
+      val heroBannerHeight = (screenHeightDp * 0.30f).dp.coerceIn(130.dp, 220.dp)
       LazyColumn(
+        state = detailListState,
         modifier = Modifier
           .weight(1f)
-          .fillMaxWidth(),
+          .fillMaxWidth()
+          .mouseDragScrollVertical(detailListState),
         contentPadding = PaddingValues(bottom = 28.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
+        verticalArrangement = Arrangement.spacedBy(12.dp)
       ) {
-        // Hero Backdrop
+        // Compact Hero Banner (~1/3 screen height so title, year, rating, play button and seasons fit)
         item(key = "work_hero") {
           val heroUrl = activeDetail.backdropUrl.ifBlank { activeDetail.posterUrl }
           Box(
             modifier = Modifier
               .fillMaxWidth()
-              .aspectRatio(16f / 7f)
+              .height(heroBannerHeight)
               .background(AppColors.Surface)
           ) {
             if (heroUrl.isNotBlank()) {

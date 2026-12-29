@@ -320,10 +320,12 @@ fun PlayerGearSettingsSheet(
           HorizontalDivider(color = AppColors.Border, thickness = 1.dp)
           Spacer(modifier = Modifier.height(8.dp))
 
+          val gearScrollState = rememberScrollState()
           Column(
             modifier = Modifier
               .weight(1f)
-              .verticalScroll(rememberScrollState()),
+              .verticalScroll(gearScrollState)
+              .mouseDragScrollVertical(gearScrollState),
             verticalArrangement = Arrangement.spacedBy(8.dp)
           ) {
             when (activeCategory) {
@@ -650,10 +652,12 @@ fun PlayerGearSettingsSheet(
                     )
                   }
                 }
+                val chipScrollState = rememberScrollState()
                 Row(
                   modifier = Modifier
                     .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
+                    .horizontalScroll(chipScrollState)
+                    .mouseDragScrollHorizontal(chipScrollState),
                   horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                   val quickColors = listOf(

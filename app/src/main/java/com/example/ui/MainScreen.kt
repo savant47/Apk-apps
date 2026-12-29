@@ -4104,7 +4104,23 @@ fun MainScreen(
         cleanUrl.contains("/film/", ignoreCase = true) ||
         cleanUrl.contains("فيلم") ||
         (title ?: "").contains("فيلم")
-      seriesStructure = if (isSwitchingPortal || urlOrTitleIsMovie || selectedEpisodeNum <= 0) {
+      val incomingSeriesTitle = SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix(
+        title.orEmpty().ifBlank { pageTitle }
+      ).trim()
+      val existingSeriesTitle = SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix(
+        seriesStructure.seriesTitle
+      ).trim()
+      val isSameSeries = !isSwitchingPortal &&
+        !urlOrTitleIsMovie &&
+        selectedEpisodeNum > 0 &&
+        existingSeriesTitle.isNotBlank() &&
+        incomingSeriesTitle.isNotBlank() &&
+        (
+          existingSeriesTitle.equals(incomingSeriesTitle, ignoreCase = true) ||
+            (cleanUrl.isNotBlank() && activeWatchPageUrl.isNotBlank() &&
+              cleanUrl.substringBefore("?").equals(activeWatchPageUrl.substringBefore("?"), ignoreCase = true))
+        )
+      seriesStructure = if (!isSameSeries) {
         val resetAsSeries = !urlOrTitleIsMovie && selectedEpisodeNum > 0
         ScrapedSeriesStructure(
           isSeries = resetAsSeries,
@@ -4644,6 +4660,11 @@ fun MainScreen(
         nextEpisode = mergedNextEpisode
       )
       isScrapingSeries = false
+
+      AppDiagnosticsLogger.log(
+        "TITLE_BIND",
+        "[TITLE_BIND] title=${scraped.seriesTitle.ifBlank { req.titleHint.ifBlank { pageTitle } }} tmdbId=$activeTmdbId url=${req.targetUrl}"
+      )
 
       AppDiagnosticsLogger.recordBreadcrumb(
         context,
@@ -8847,6 +8868,21 @@ fun MainScreen(
                     "TITLE_SOURCE",
                     "[TITLE_SOURCE] source=tmdb title=${selectedWork.originalTitle.ifBlank { selectedWork.title }}"
                   )
+                  // Clear previous title's episodes, servers, and player state BEFORE binding the new title.
+                  seriesStructure = ScrapedSeriesStructure()
+                  activeServerName = ""
+                  AppDiagnosticsLogger.activeServerName = ""
+                  activeEmbedRefererUrl = ""
+                  detectedVideoUrl = null
+                  playNativeVideoUrl = null
+                  detectedVideoHeaders = emptyMap()
+                  detectedVideoQualities = emptyList()
+                  AppDiagnosticsLogger.extractedStreamUrl = ""
+                  val boundTitle = selectedWork.originalTitle.ifBlank { item.title }
+                  AppDiagnosticsLogger.log(
+                    "TITLE_BIND",
+                    "[TITLE_BIND] title=$boundTitle tmdbId=$tmdbId url=$targetUrl"
+                  )
                   // Keep activePhase2Work set so Back from player returns to the card, then back to results/home.
                   // For EgyBest, show the server sheet first so all servers arrive & user picks one before quality + play.
                   isWatchSidePanelOpen = (item.portal == StreamingPortal.EGYBEST)
@@ -8857,7 +8893,7 @@ fun MainScreen(
                   navigateTo(
                     url = targetUrl,
                     portal = item.portal,
-                    title = selectedWork.originalTitle.ifBlank { item.title },
+                    title = boundTitle,
                     isGeneralBrowser = false,
                     autoScrapeAndLoadEmbed = (item.portal != StreamingPortal.EGYBEST),
                     selectedSeasonNum = logSeason,

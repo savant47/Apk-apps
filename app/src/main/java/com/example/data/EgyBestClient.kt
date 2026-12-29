@@ -154,8 +154,8 @@ object EgyBestClient {
   }
 
   /**
-   * Strict allowlist: accepts a URL as an EgyBestTV title ONLY when its path starts with
-   * فيلم- / مسلسل- / انمي- (plain or percent-encoded). Rejects /trends/, /contact-us/, /category/, etc.
+   * Strict allowlist: accepts a URL as an EgyBestTV title ONLY when its decoded path starts with
+   * فيلم- / مسلسل- / انمي- / أنمي- (or contains them as a segment). Rejects /trends/, /contact-us/, /category/, etc.
    */
   fun isRealTitleUrl(rawUrl: String): Boolean {
     val clean = rawUrl.trim()
@@ -164,11 +164,28 @@ object EgyBestClient {
     }
     val lower = clean.lowercase(Locale.US)
     if (!lower.contains("egybesttv.net")) return false
-    val path = lower.substringAfter("egybesttv.net", "")
+    val rawPath = clean.substringAfter("://", "")
+      .substringAfter("/", "")
       .substringBefore('?')
       .substringBefore('#')
       .trimStart('/')
-    return TITLE_PATH_PREFIXES.any { path.startsWith(it.lowercase(Locale.US)) }
+    val decodedPath = try {
+      URLDecoder.decode(rawPath, "UTF-8")
+    } catch (_: Throwable) {
+      rawPath
+    }.trimStart('/').lowercase(Locale.US)
+    if (decodedPath.isBlank()) return false
+    return decodedPath.startsWith("فيلم-") ||
+      decodedPath.startsWith("مسلسل-") ||
+      decodedPath.startsWith("انمي-") ||
+      decodedPath.startsWith("أنمي-") ||
+      decodedPath.startsWith("movie/") ||
+      decodedPath.startsWith("series/") ||
+      decodedPath.startsWith("anime/") ||
+      decodedPath.contains("/فيلم-") ||
+      decodedPath.contains("/مسلسل-") ||
+      decodedPath.contains("/انمي-") ||
+      decodedPath.contains("/أنمي-")
   }
 
   private fun parseSearchHtml(html: String, baseUrl: String): List<SearchResultItem> {

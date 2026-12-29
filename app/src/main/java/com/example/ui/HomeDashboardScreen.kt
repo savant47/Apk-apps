@@ -1044,7 +1044,8 @@ fun MovieSearchScreen(
           modifier = Modifier
             .weight(1f)
             .fillMaxWidth()
-            .focusGroup(),
+            .focusGroup()
+            .mouseDragScrollVertical(resultsListState),
           contentPadding = PaddingValues(
             horizontal = if (isCompactMobile) 14.dp else 20.dp,
             vertical = 16.dp

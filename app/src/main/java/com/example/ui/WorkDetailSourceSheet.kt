@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -133,9 +134,10 @@ fun WorkDetailSourceSheet(
               portalResults = accumulated.toList()
             }
           } else {
+            val sampleUrls = items.take(3).joinToString(" | ") { it.url }
             AppDiagnosticsLogger.log(
               "PortalSourceSheet",
-              "[PORTAL_SOURCE_SKIPPED] portal=${portal.id} totalItems=${items.size} reason=no_real_title_url"
+              "[PORTAL_SOURCE_SKIPPED] portal=${portal.id} totalItems=${items.size} reason=no_real_title_url sample=[$sampleUrls]"
             )
           }
         }
@@ -182,10 +184,13 @@ fun WorkDetailSourceSheet(
           testTag = "work_source_sheet_header"
         )
 
+        val sheetListState = rememberLazyListState()
         LazyColumn(
+          state = sheetListState,
           modifier = Modifier
             .weight(1f)
-            .fillMaxWidth(),
+            .fillMaxWidth()
+            .mouseDragScrollVertical(sheetListState),
           contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
           verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {

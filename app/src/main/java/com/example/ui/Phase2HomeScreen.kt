@@ -28,6 +28,7 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.CircularProgressIndicator
@@ -518,60 +519,7 @@ fun Phase2HomeScreen(
         }
       }
 
-      // Bottom Navigation Bar: الرئيسية, ترشيحات, الأفلام, المسلسلات, مكتبتي
-      HorizontalDivider(color = AppColors.Border, thickness = 1.dp)
-      Row(
-        modifier = Modifier
-          .fillMaxWidth()
-          .background(AppColors.Surface)
-          .padding(horizontal = 4.dp, vertical = 6.dp)
-          .focusGroup()
-          .testTag("phase2_bottom_nav"),
-        horizontalArrangement = Arrangement.SpaceEvenly,
-        verticalAlignment = Alignment.CenterVertically
-      ) {
-        tabs.forEachIndexed { idx, tab ->
-          val selected = idx == selectedTab
-          val interactionSource = remember { MutableInteractionSource() }
-          val isFocused by interactionSource.collectIsFocusedAsState()
-          Column(
-            modifier = Modifier
-              .weight(1f)
-              .clip(AppRadius.ButtonShape)
-              .background(if (isFocused) AppColors.AccentSubtle else AppColors.Surface)
-              .border(
-                width = if (isFocused) 2.dp else 0.dp,
-                color = if (isFocused) AppColors.AccentFocus else AppColors.Surface,
-                shape = AppRadius.ButtonShape
-              )
-              .focusable(interactionSource = interactionSource)
-              .clickable(
-                interactionSource = interactionSource,
-                indication = null,
-                onClick = { selectedTab = idx }
-              )
-              .padding(vertical = 6.dp)
-              .testTag("phase2_nav_${tab.name.lowercase()}"),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(2.dp)
-          ) {
-            Icon(
-              imageVector = tab.icon,
-              contentDescription = tab.labelAr,
-              tint = if (selected || isFocused) AppColors.Accent else AppColors.TextSecondary,
-              modifier = Modifier.size(20.dp)
-            )
-            Text(
-              text = tab.labelAr,
-              color = if (selected || isFocused) AppColors.Accent else AppColors.TextSecondary,
-              fontSize = 11.sp,
-              fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-              maxLines = 1,
-              softWrap = false
-            )
-          }
-        }
-      }
+      // Bottom navigation bar removed per requirement (do not replace with anything).
     }
 
     if (showSearchHistoryModal) {
@@ -900,13 +848,17 @@ private fun LazyPosterFeedRow(
   onOpenWork: (TmdbWorkSummary) -> Unit,
   onRetry: (() -> Unit)? = null
 ) {
+  val rowState = rememberLazyListState()
+  val scope = rememberCoroutineScope()
   Column(
     modifier = Modifier.fillMaxWidth(),
     verticalArrangement = Arrangement.spacedBy(8.dp)
   ) {
-    AppGroupLabel(
-      text = title,
-      modifier = Modifier.padding(horizontal = 16.dp)
+    TvSectionHeaderWithArrows(
+      title = title,
+      listState = rowState,
+      onScrollLeft = { scope.launch { rowState.dispatchRawDelta(560f) } },
+      onScrollRight = { scope.launch { rowState.dispatchRawDelta(-560f) } }
     )
     when {
       items == null -> {
@@ -944,6 +896,8 @@ private fun LazyPosterFeedRow(
       }
       items.isNotEmpty() -> {
         LazyRow(
+          state = rowState,
+          modifier = Modifier.mouseDragScrollHorizontal(rowState),
           contentPadding = PaddingValues(horizontal = 16.dp),
           horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
@@ -998,9 +952,13 @@ private fun Phase2FeedGridTab(
         }
       }
       else -> {
+        val gridState = rememberLazyGridState()
         LazyVerticalGrid(
+          state = gridState,
           columns = GridCells.Fixed(3),
-          modifier = Modifier.fillMaxSize(),
+          modifier = Modifier
+            .fillMaxSize()
+            .mouseDragScrollVertical(gridState),
           contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
           horizontalArrangement = Arrangement.spacedBy(10.dp),
           verticalArrangement = Arrangement.spacedBy(12.dp)
@@ -1229,10 +1187,6 @@ private fun UpNextCompactCard(
   val interactionSource = remember { MutableInteractionSource() }
   val isFocused by interactionSource.collectIsFocusedAsState()
   val shortTag = "S${item.seasonNumber.toString().padStart(2, '0')}E${item.episodeNumber.toString().padStart(2, '0')}".toWesternDigits()
-  val episodeLine = buildString {
-    append("الموسم ${item.seasonNumber} • الحلقة ${item.episodeNumber}")
-    if (item.episodeTitle.isNotBlank()) append(" • ${item.episodeTitle}")
-  }.toWesternDigits()
 
   Column(
     modifier = Modifier
@@ -1292,21 +1246,13 @@ private fun UpNextCompactCard(
     }
     Column(
       modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-      verticalArrangement = Arrangement.spacedBy(4.dp)
+      verticalArrangement = Arrangement.spacedBy(2.dp)
     ) {
       Text(
         text = item.showTitle.toWesternDigits(),
         color = AppColors.TextPrimary,
         fontSize = 15.sp,
         fontWeight = FontWeight.Bold,
-        maxLines = 1,
-        overflow = TextOverflow.Ellipsis
-      )
-      Text(
-        text = episodeLine,
-        color = AppColors.Accent,
-        fontSize = 13.sp,
-        fontWeight = FontWeight.Medium,
         maxLines = 1,
         overflow = TextOverflow.Ellipsis
       )

@@ -28,6 +28,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.CircularProgressIndicator
@@ -443,9 +444,13 @@ fun UnifiedSearchScreen(
               }
             }
             tmdbResults.isNotEmpty() -> {
+              val tmdbGridState = rememberLazyGridState()
               LazyVerticalGrid(
+                state = tmdbGridState,
                 columns = GridCells.Fixed(columns),
-                modifier = Modifier.fillMaxSize(),
+                modifier = Modifier
+                  .fillMaxSize()
+                  .mouseDragScrollVertical(tmdbGridState),
                 contentPadding = PaddingValues(
                   horizontal = if (isCompactMobile) 14.dp else 20.dp,
                   vertical = 8.dp

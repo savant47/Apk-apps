@@ -157,6 +157,104 @@ object ArabicSeasonSearchHelper {
     }
   }
 
+  private val STRICT_NOISE_WORDS_REGEX = Regex(
+    "(?:^|\\s)(?:مشاهده|مشاهدة|تحميل|فيلم|مسلسل|برنامج|انمي|أنمي|مترجم|مترجمه|مدبلج|مدبلجه|اون|لاين|اونلاين|كامل|كامله|والاخيره|الاخيره|بجوده|عاليه|اكوام|أكوام|موسم|الموسم|حلقه|الحلقه|حلقة|الحلقة|watch|online|free|hd|fhd|uhd|4k|1080p|720p|480p|360p|web-dl|webrip|bluray|akwam|season|episode|ep)(?=\\s|$)"
+  )
+
+  private val ENGLISH_ARTICLES_REGEX = Regex("(?:^|\\s)(?:the|a|an)(?=\\s|$)")
+
+  private val ARABIC_SEASON_WORDS_STRIP_REGEX by lazy {
+    val allOrdinals = ARABIC_ORDINAL_REGEX_PART.values.joinToString("|")
+    Regex("(?:الموسم|موسم)\\s*(?:$allOrdinals|\\d{1,2})")
+  }
+
+  /**
+   * Normalises a title or query for strict Akwam title matching:
+   * strips Arabic diacritics, normalises hamza/ta-marbuta/alif-maqsura, removes season words
+   * (e.g. الموسم الاول / Season 1), years, noise words, English articles (the/a/an),
+   * and Arabic definite article (ال) prefixes.
+   */
+  fun normalizeTitleForStrictMatch(raw: String): String {
+    if (raw.isBlank()) return ""
+    val step1 = raw
+      .lowercase()
+      .replace(Regex("[\u064B-\u065F\u0670]"), "")
+      .replace('أ', 'ا')
+      .replace('إ', 'ا')
+      .replace('آ', 'ا')
+      .replace('ة', 'ه')
+      .replace('ى', 'ي')
+      .replace('_', ' ')
+      .replace('-', ' ')
+    val step2 = step1
+      .replace(Regex("\\b(?:s\\d{1,2}\\s*e\\d{1,3}|s\\d{1,2}|e\\d{1,3}|ep\\s*\\d{1,3}|season\\s*\\d{1,2}|episode\\s*\\d{1,3})\\b"), " ")
+      .replace(ARABIC_SEASON_WORDS_STRIP_REGEX, " ")
+      .replace(Regex("(?:الحلقه|حلقه)\\s*\\d{1,3}"), " ")
+      .replace(Regex("\\b(19\\d{2}|20\\d{2})\\b"), " ")
+      .replace(Regex("[^a-z0-9\\u0621-\\u064A]+"), " ")
+      .replace(STRICT_NOISE_WORDS_REGEX, " ")
+      .replace(ENGLISH_ARTICLES_REGEX, " ")
+      .replace(Regex("\\s+"), " ")
+      .trim()
+    if (step2.isBlank()) return ""
+    // Strip Arabic definite article ال at start of each word (when word has >= 4 chars)
+    return step2
+      .split(" ")
+      .filter { it.isNotBlank() }
+      .joinToString(" ") { tok ->
+        if (tok.startsWith("ال") && tok.length >= 4) tok.substring(2) else tok
+      }
+      .trim()
+  }
+
+  /**
+   * Computes a strict 0..100 match score between [rawQuery] and [candidateTitle].
+   * Score >= 60 indicates a real title match. Unrelated titles score 0.
+   */
+  fun computeStrictTitleMatchScore(rawQuery: String, candidateTitle: String): Int {
+    val normQuery = normalizeTitleForStrictMatch(rawQuery)
+    val normCandidate = normalizeTitleForStrictMatch(candidateTitle)
+    if (normQuery.isBlank() || normCandidate.isBlank()) return 0
+
+    if (normCandidate == normQuery) return 100
+
+    val queryTokens = normQuery.split(" ").filter { it.isNotBlank() }
+    val candTokens = normCandidate.split(" ").filter { it.isNotBlank() }
+    if (queryTokens.isEmpty() || candTokens.isEmpty()) return 0
+
+    // Exact phrase contained at word boundaries
+    if (normCandidate.startsWith("$normQuery ") || normCandidate.endsWith(" $normQuery") ||
+      normCandidate.contains(" $normQuery ")
+    ) {
+      val extra = (candTokens.size - queryTokens.size).coerceAtLeast(0)
+      return (92 - extra * 4).coerceIn(72, 92)
+    }
+
+    // All query tokens match exact tokens in candidate
+    val allExact = queryTokens.all { q -> candTokens.any { it == q } }
+    if (allExact) {
+      val extra = (candTokens.size - queryTokens.size).coerceAtLeast(0)
+      return (88 - extra * 5).coerceIn(68, 88)
+    }
+
+    // Single-token or purely numeric query must match exactly (prevents '12 12 12' matching 'Secret Jewel')
+    val allNumeric = queryTokens.all { it.all { ch -> ch.isDigit() } }
+    if (queryTokens.size == 1 || allNumeric) {
+      return 0
+    }
+
+    // Multi-token partial exact match: require >= 60% of query tokens to match exact candidate tokens
+    val matchedExact = queryTokens.count { q -> candTokens.any { it == q } }
+    val ratio = matchedExact.toFloat() / queryTokens.size.toFloat()
+    return if (ratio >= 0.6f) {
+      (ratio * 70f).toInt().coerceIn(60, 70)
+    } else {
+      0
+    }
+  }
+
+  const val STRICT_TITLE_MATCH_THRESHOLD = 60
+
   fun canonicalUrlKey(rawUrl: String): String =
     rawUrl.trim().trimEnd('/').lowercase()
 

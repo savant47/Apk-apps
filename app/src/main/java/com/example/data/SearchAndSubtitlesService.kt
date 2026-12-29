@@ -860,15 +860,24 @@ class SearchAndSubtitlesService {
               }
               val primaryItems = primaryDef.await()
               val targetedItems = targetedDefs.flatMap { it.await() }
-              val merged = ArabicSeasonSearchHelper.mergeRankAndDedupe(
+              val mergedRaw = ArabicSeasonSearchHelper.mergeRankAndDedupe(
                 primaryItems = primaryItems,
                 targetedItems = targetedItems,
                 targetSeason = targetSeason,
                 targetEpisode = targetEpisode
               )
+              val merged = mergedRaw.filter { cand ->
+                val score = ArabicSeasonSearchHelper.computeStrictTitleMatchScore(baseAkwamQuery, cand.title)
+                val accepted = score >= ArabicSeasonSearchHelper.STRICT_TITLE_MATCH_THRESHOLD
+                AppDiagnosticsLogger.log(
+                  "AkwamMatch",
+                  "[AKWAM_MATCH] query='$baseAkwamQuery' candidate='${cand.title}' score=$score ${if (accepted) "accepted" else "rejected"}"
+                )
+                accepted
+              }
               AppDiagnosticsLogger.log(
                 "Search",
-                "[AKWAM_SEASON_BOOST] query='$cleanQuery' S${targetSeason}E${targetEpisode} targeted=${targetedQueries.size} primary=${primaryItems.size} extra=${targetedItems.size} merged=${merged.size} top='${merged.firstOrNull()?.title ?: "none"}'"
+                "[AKWAM_SEASON_BOOST] query='$cleanQuery' S${targetSeason}E${targetEpisode} targeted=${targetedQueries.size} primary=${primaryItems.size} extra=${targetedItems.size} merged=${merged.size} rawMerged=${mergedRaw.size} top='${merged.firstOrNull()?.title ?: "none"}'"
               )
               merged
             }
@@ -1845,14 +1854,23 @@ class SearchAndSubtitlesService {
     }
 
     fun rankCombinedResults(items: List<SearchResultItem>): List<SearchResultItem> {
+      val baseQueryForMatch = stripEpisodeAndSeasonSuffix(cleanQuery).ifBlank { cleanQuery }.trim()
       return items
         .distinctBy { it.url.trim().trimEnd('/').lowercase() }
         .mapIndexed { index, item ->
+          val strictScore = ArabicSeasonSearchHelper.computeStrictTitleMatchScore(baseQueryForMatch, item.title)
+          val accepted = strictScore >= ArabicSeasonSearchHelper.STRICT_TITLE_MATCH_THRESHOLD
+          AppDiagnosticsLogger.log(
+            "AkwamMatch",
+            "[AKWAM_MATCH] query='$baseQueryForMatch' candidate='${item.title}' score=$strictScore ${if (accepted) "accepted" else "rejected"}"
+          )
           val relevance = computeAkwamTitleRelevanceScore(item.title, cleanQuery)
-          Triple(item, relevance, index)
+          Triple(item, strictScore to relevance, index)
         }
+        .filter { it.second.first >= ArabicSeasonSearchHelper.STRICT_TITLE_MATCH_THRESHOLD }
         .sortedWith(
-          compareByDescending<Triple<SearchResultItem, Int, Int>> { it.second }
+          compareByDescending<Triple<SearchResultItem, Pair<Int, Int>, Int>> { it.second.first }
+            .thenByDescending { it.second.second }
             .thenBy { it.third } // Newest-first appearance on site as stable tiebreaker
         )
         .map { it.first }

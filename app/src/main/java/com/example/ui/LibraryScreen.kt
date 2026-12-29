@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -102,10 +103,13 @@ fun LibraryScreen(
         testTag = "library_header"
       )
 
+      val libListState = rememberLazyListState()
       LazyColumn(
+        state = libListState,
         modifier = Modifier
           .weight(1f)
-          .fillMaxWidth(),
+          .fillMaxWidth()
+          .mouseDragScrollVertical(libListState),
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
         verticalArrangement = Arrangement.spacedBy(18.dp)
       ) {
@@ -123,7 +127,12 @@ fun LibraryScreen(
           }
         } else {
           item(key = "lib_saved_row") {
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            val savedRowState = rememberLazyListState()
+            LazyRow(
+              state = savedRowState,
+              modifier = Modifier.mouseDragScrollHorizontal(savedRowState),
+              horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
               items(bookmarks, key = { "saved_${it.tmdbId}" }) { work ->
                 LibraryPosterCard(work = work, onClick = { onOpenWork(work) })
               }
