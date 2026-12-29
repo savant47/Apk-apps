@@ -97,10 +97,23 @@ fun WorkDetailSourceSheet(
           targetTmdbId = tmdbId
         ) { portal, items ->
           if (!enabledPortals.contains(portal)) return@searchAllPortalsProgressive
-          // Never accept portal home/search pages, synthetic fallback entries, or wrong episodes.
+          // Never accept portal home/search pages, synthetic fallback entries, wrong titles, or wrong episodes.
           val validCandidates = items.filter { cand ->
             val u = cand.url.trim().lowercase()
             if (portal == StreamingPortal.EGYBEST && !com.example.data.EgyBestClient.isRealTitleUrl(cand.url)) {
+              return@filter false
+            }
+            val titleMatch = com.example.data.StrictTitleMatcher.match(
+              query = searchQuery,
+              candidateTitle = cand.title,
+              queryYear = year,
+              candidateYear = cand.year
+            )
+            if (!titleMatch.accepted) {
+              AppDiagnosticsLogger.log(
+                "TITLE_MATCH",
+                "[TITLE_MATCH] portal=${portal.id} query='$searchQuery' candidate='${cand.title}' rule=${titleMatch.rule} rejected"
+              )
               return@filter false
             }
             !SearchAndSubtitlesService.isSyntheticFallbackResult(cand) &&

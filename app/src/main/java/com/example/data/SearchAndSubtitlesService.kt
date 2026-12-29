@@ -795,7 +795,8 @@ class SearchAndSubtitlesService {
     query: String,
     mediaType: String? = null,
     targetSeason: Int = 0,
-    targetEpisode: Int = 0
+    targetEpisode: Int = 0,
+    targetYear: String = ""
   ): List<SearchResultItem> = withContext(Dispatchers.IO) {
     val cleanQuery = query.trim()
     if (cleanQuery.isBlank()) return@withContext emptyList()
@@ -818,20 +819,31 @@ class SearchAndSubtitlesService {
               }
               val primaryItems = primaryDef.await()
               val targetedItems = targetedDefs.flatMap { it.await() }
-              val merged = ArabicSeasonSearchHelper.mergeRankAndDedupe(
+              val mergedRaw = ArabicSeasonSearchHelper.mergeRankAndDedupe(
                 primaryItems = primaryItems,
                 targetedItems = targetedItems,
                 targetSeason = targetSeason,
                 targetEpisode = targetEpisode
               )
+              val merged = StrictTitleMatcher.filterAndLog(
+                portalId = portal.id,
+                query = cleanQuery,
+                queryYear = targetYear,
+                items = mergedRaw
+              )
               AppDiagnosticsLogger.log(
                 "Search",
-                "[TOP_CINEMA_SEASON_BOOST] query='$cleanQuery' S${targetSeason}E${targetEpisode} targeted=${targetedQueries.size} primary=${primaryItems.size} extra=${targetedItems.size} merged=${merged.size} top='${merged.firstOrNull()?.title ?: "none"}'"
+                "[TOP_CINEMA_SEASON_BOOST] query='$cleanQuery' S${targetSeason}E${targetEpisode} targeted=${targetedQueries.size} primary=${primaryItems.size} extra=${targetedItems.size} merged=${merged.size} rawMerged=${mergedRaw.size} top='${merged.firstOrNull()?.title ?: "none"}'"
               )
               merged
             }
           } else {
-            searchTopCinema(cleanQuery, normalizedMediaType)
+            StrictTitleMatcher.filterAndLog(
+              portalId = portal.id,
+              query = cleanQuery,
+              queryYear = targetYear,
+              items = searchTopCinema(cleanQuery, normalizedMediaType)
+            )
           }
         } catch (_: Exception) { emptyList() }
       }
@@ -866,15 +878,12 @@ class SearchAndSubtitlesService {
                 targetSeason = targetSeason,
                 targetEpisode = targetEpisode
               )
-              val merged = mergedRaw.filter { cand ->
-                val score = ArabicSeasonSearchHelper.computeStrictTitleMatchScore(baseAkwamQuery, cand.title)
-                val accepted = score >= ArabicSeasonSearchHelper.STRICT_TITLE_MATCH_THRESHOLD
-                AppDiagnosticsLogger.log(
-                  "AkwamMatch",
-                  "[AKWAM_MATCH] query='$baseAkwamQuery' candidate='${cand.title}' score=$score ${if (accepted) "accepted" else "rejected"}"
-                )
-                accepted
-              }
+              val merged = StrictTitleMatcher.filterAndLog(
+                portalId = portal.id,
+                query = baseAkwamQuery,
+                queryYear = targetYear,
+                items = mergedRaw
+              )
               AppDiagnosticsLogger.log(
                 "Search",
                 "[AKWAM_SEASON_BOOST] query='$cleanQuery' S${targetSeason}E${targetEpisode} targeted=${targetedQueries.size} primary=${primaryItems.size} extra=${targetedItems.size} merged=${merged.size} rawMerged=${mergedRaw.size} top='${merged.firstOrNull()?.title ?: "none"}'"
@@ -882,15 +891,34 @@ class SearchAndSubtitlesService {
               merged
             }
           } else {
-            searchAkwam(cleanQuery, normalizedMediaType) { !isActive }
+            StrictTitleMatcher.filterAndLog(
+              portalId = portal.id,
+              query = cleanQuery,
+              queryYear = targetYear,
+              items = searchAkwam(cleanQuery, normalizedMediaType) { !isActive }
+            )
           }
         } catch (_: Exception) { emptyList() }
       }
       StreamingPortal.EGYBEST -> {
-        try { EgyBestClient.search(cleanQuery) } catch (_: Exception) { emptyList() }
+        try {
+          StrictTitleMatcher.filterAndLog(
+            portalId = portal.id,
+            query = cleanQuery,
+            queryYear = targetYear,
+            items = EgyBestClient.search(cleanQuery)
+          )
+        } catch (_: Exception) { emptyList() }
       }
       StreamingPortal.WATCH_SERIES -> {
-        try { searchWatchSeries(cleanQuery, normalizedMediaType) } catch (_: Exception) { emptyList() }
+        try {
+          StrictTitleMatcher.filterAndLog(
+            portalId = portal.id,
+            query = cleanQuery,
+            queryYear = targetYear,
+            items = searchWatchSeries(cleanQuery, normalizedMediaType)
+          )
+        } catch (_: Exception) { emptyList() }
       }
       StreamingPortal.LAROZA, StreamingPortal.PORTAL_5 -> emptyList()
     }
@@ -1101,7 +1129,12 @@ class SearchAndSubtitlesService {
           val cloudMap = cloudResultsDef.await()
           val cloudItems = cloudMap?.get(portal).orEmpty()
           if (cloudItems.isNotEmpty()) {
-            cloudItems
+            StrictTitleMatcher.filterAndLog(
+              portalId = portal.id,
+              query = cleanQuery,
+              queryYear = targetYear,
+              items = cloudItems
+            )
           } else {
             val res = kotlinx.coroutines.withTimeoutOrNull(12_000L) {
               searchSinglePortal(
@@ -1109,7 +1142,8 @@ class SearchAndSubtitlesService {
                 query = cleanQuery,
                 mediaType = normalizedMediaType,
                 targetSeason = targetSeason,
-                targetEpisode = targetEpisode
+                targetEpisode = targetEpisode,
+                targetYear = targetYear
               )
             }
             if (res == null) {
@@ -1126,7 +1160,8 @@ class SearchAndSubtitlesService {
               query = cleanQuery,
               mediaType = normalizedMediaType,
               targetSeason = targetSeason,
-              targetEpisode = targetEpisode
+              targetEpisode = targetEpisode,
+              targetYear = targetYear
             )
           }
           if (res == null) {
@@ -1855,22 +1890,19 @@ class SearchAndSubtitlesService {
 
     fun rankCombinedResults(items: List<SearchResultItem>): List<SearchResultItem> {
       val baseQueryForMatch = stripEpisodeAndSeasonSuffix(cleanQuery).ifBlank { cleanQuery }.trim()
-      return items
-        .distinctBy { it.url.trim().trimEnd('/').lowercase() }
+      val matched = StrictTitleMatcher.filterAndLog(
+        portalId = StreamingPortal.AKWAM.id,
+        query = baseQueryForMatch,
+        queryYear = "",
+        items = items.distinctBy { it.url.trim().trimEnd('/').lowercase() }
+      )
+      return matched
         .mapIndexed { index, item ->
-          val strictScore = ArabicSeasonSearchHelper.computeStrictTitleMatchScore(baseQueryForMatch, item.title)
-          val accepted = strictScore >= ArabicSeasonSearchHelper.STRICT_TITLE_MATCH_THRESHOLD
-          AppDiagnosticsLogger.log(
-            "AkwamMatch",
-            "[AKWAM_MATCH] query='$baseQueryForMatch' candidate='${item.title}' score=$strictScore ${if (accepted) "accepted" else "rejected"}"
-          )
           val relevance = computeAkwamTitleRelevanceScore(item.title, cleanQuery)
-          Triple(item, strictScore to relevance, index)
+          Triple(item, relevance, index)
         }
-        .filter { it.second.first >= ArabicSeasonSearchHelper.STRICT_TITLE_MATCH_THRESHOLD }
         .sortedWith(
-          compareByDescending<Triple<SearchResultItem, Pair<Int, Int>, Int>> { it.second.first }
-            .thenByDescending { it.second.second }
+          compareByDescending<Triple<SearchResultItem, Int, Int>> { it.second }
             .thenBy { it.third } // Newest-first appearance on site as stable tiebreaker
         )
         .map { it.first }
