@@ -69,7 +69,8 @@ data class PortalResolution(
       "vidlink",
       "flixer",
       "2embed",
-      "superembed"
+      "superembed",
+      "multiembed"
     )
 
     fun extractHost(url: String): String {

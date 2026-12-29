@@ -14,19 +14,7 @@ object ServerFailoverSelector {
   private val TRANSIENT_HTTP_CODES = setOf(502, 503, 504, 429)
   private val PERMANENT_HTTP_CODES = setOf(403, 404, 410)
 
-  private val VISIBLE_PLAYBACK_TOKENS = listOf(
-    "vidtube.",
-    "flixer.",
-    "autoembed.",
-    "2embed.",
-    "multiembed.",
-    "superembed.",
-    "videasy.",
-    "vidsrc.",
-    "vidrock.",
-    "smashystream.",
-    "mapple."
-  )
+  private val VISIBLE_PLAYBACK_TOKENS = listOf("bingeapi.")
 
   fun isTransientHttpCode(statusCode: Int): Boolean = statusCode in TRANSIENT_HTTP_CODES
 
