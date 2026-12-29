@@ -77,6 +77,9 @@ import com.example.model.UpNextItem
 import com.example.ui.theme.AppColors
 import com.example.ui.theme.AppRadius
 import com.example.ui.theme.toWesternDigits
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 
 enum class Phase2BottomTab(val labelAr: String, val icon: ImageVector) {
   HOME("الرئيسية", AppIcons.Tv),
@@ -177,11 +180,11 @@ fun Phase2HomeScreen(
     classicCatalogFailed = false
     val startMs = System.currentTimeMillis()
     try {
-      kotlinx.coroutines.coroutineScope {
-        val arabicCacheDeferred = kotlinx.coroutines.async(kotlinx.coroutines.Dispatchers.IO) {
+      coroutineScope {
+        val arabicCacheDeferred = async(Dispatchers.IO) {
           EgyptianCatalogCache.loadFresh(context)
         }
-        val bundleDeferred = kotlinx.coroutines.async(kotlinx.coroutines.Dispatchers.IO) {
+        val bundleDeferred = async(Dispatchers.IO) {
           catalogService.fetchHomeCatalogBundle(forceRefresh = force, context = context)
         }
         val cachedEg = arabicCacheDeferred.await()
