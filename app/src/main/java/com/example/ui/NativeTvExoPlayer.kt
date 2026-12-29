@@ -2864,10 +2864,10 @@ fun NativeTvExoPlayer(
             // Probe progressive MP4 off main thread to confirm HTTP 200/206 video/mp4 before waiting 12s.
             val probeResult = com.example.data.AkwamStreamProbe.probe(
               url = watchdogUrl,
-              referer = activePortal.homeUrl,
-              userAgent = latestHttpHeaders["User-Agent"].orEmpty(),
-              cookies = latestHttpHeaders["Cookie"].orEmpty(),
-              headersMode = if (latestHttpHeaders.containsKey("Referer")) "referer" else "none"
+              referer = effectiveReferer,
+              userAgent = headersMap["User-Agent"].orEmpty(),
+              cookies = headersMap["Cookie"].orEmpty(),
+              headersMode = if (headersMap.containsKey("Referer")) "referer" else "none"
             )
             if (!probeResult.isAliveVideo) {
               // Fail over immediately on 4xx/5xx/timeout/HTML instead of waiting 12s.

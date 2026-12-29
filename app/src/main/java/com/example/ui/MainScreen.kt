@@ -5994,7 +5994,7 @@ fun MainScreen(
     }
 
     // No cached pageUrl: search once off main thread under switchReqId guard
-    scope.launch(Dispatchers.IO) {
+    scope.launch(kotlinx.coroutines.Dispatchers.IO) {
       val hits = runCatching {
         searchService.searchSinglePortalPageOneForFailover(
           portal = portal,
@@ -6005,7 +6005,7 @@ fun MainScreen(
         .filterNot { SearchAndSubtitlesService.isSyntheticFallbackResult(it) }
         .filter { StreamingPortal.isRealTitleUrl(it.url, portal) }
       val foundUrl = hits.firstOrNull()?.url.orEmpty()
-      withContext(Dispatchers.Main) {
+      kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
         if (switchReqId != activePortalRequestId) return@withContext
         portalSwitchLoadingMessage = null
         if (foundUrl.isBlank()) {
