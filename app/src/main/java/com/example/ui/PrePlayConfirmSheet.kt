@@ -446,7 +446,7 @@ fun PrePlayConfirmSheet(
                   ) {
                     seasons.forEach { s ->
                       SheetChoiceChip(
-                        label = s.name.ifBlank { "الموسم ${s.seasonNumber}" }.toWesternDigits(),
+                        label = s.title.ifBlank { "الموسم ${s.seasonNumber}" }.toWesternDigits(),
                         selected = selectedSeason == s.seasonNumber,
                         onClick = {
                           if (selectedSeason != s.seasonNumber) {
