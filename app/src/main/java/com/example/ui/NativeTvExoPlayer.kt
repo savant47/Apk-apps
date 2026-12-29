@@ -2480,7 +2480,7 @@ fun NativeTvExoPlayer(
         try {
           coil.Coil.imageLoader(context).memoryCache?.clear()
         } catch (_: Throwable) {}
-        AppDiagnosticsLogger.trimInMemoryLogs(30)
+        AppDiagnosticsLogger.trimInMemoryLogs(100)
         AppDiagnosticsLogger.log("LowRamGuard", "[PERIODIC_RAM_TRIM] 10m")
       }
     }
@@ -3983,7 +3983,7 @@ fun NativeTvExoPlayer(
     // SINGLE UNIFIED GEAR SETTINGS MENU (SHARED ACROSS EXOPLAYER & WEBVIEW)
     // =========================================================================
     if (showGearSettingsMenu) {
-      PlayerGearSettingsSheet(
+      PlayerGearPanel(
         activePortal = activePortal,
         activeServerName = activeServerName,
         activeSourceLabel = activeSourceLabel,

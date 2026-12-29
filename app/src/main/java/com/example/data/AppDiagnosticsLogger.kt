@@ -196,7 +196,7 @@ object AppDiagnosticsLogger {
 
   @Synchronized
   fun trimInMemoryLogs(maxEntries: Int = 100) {
-    val safeLimit = maxEntries.coerceIn(10, 100)
+    val safeLimit = maxEntries.coerceIn(100, 100)
     val current = _logsFlow.value
     if (current.size > safeLimit) {
       _logsFlow.value = current.takeLast(safeLimit)

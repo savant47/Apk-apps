@@ -865,7 +865,8 @@ fun MainScreen(
           accessToken = creds.second,
           action = action,
           movieTitle = cleanTitle,
-          progressPercent = progressPercent
+          progressPercent = progressPercent,
+          tmdbId = activeTmdbId.toLong().coerceAtLeast(0L)
         )
       }
       if (!ok) {
@@ -2462,7 +2463,7 @@ fun MainScreen(
         coil.Coil.imageLoader(context).memoryCache?.clear()
       } catch (_: Throwable) {}
     }
-    AppDiagnosticsLogger.trimInMemoryLogs(30)
+    AppDiagnosticsLogger.trimInMemoryLogs(100)
     if (triggerMseTrim && !isHomeActive && playNativeVideoUrl == null) {
       try {
         webViewRef?.evaluateJavascript(
@@ -2483,7 +2484,7 @@ fun MainScreen(
             coil.Coil.imageLoader(context).memoryCache?.clear()
           } catch (_: Throwable) {}
         }
-        AppDiagnosticsLogger.trimInMemoryLogs(30)
+        AppDiagnosticsLogger.trimInMemoryLogs(100)
 
         if (isHomeActive || trimLevel >= android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
           activeServerSelectionJob?.cancel()
@@ -2526,7 +2527,7 @@ fun MainScreen(
             coil.Coil.imageLoader(context).memoryCache?.clear()
           } catch (_: Throwable) {}
         }
-        AppDiagnosticsLogger.trimInMemoryLogs(30)
+        AppDiagnosticsLogger.trimInMemoryLogs(100)
         AppDiagnosticsLogger.log("LowRamGuard", "[PERIODIC_RAM_TRIM] 10m")
       }
     }
@@ -3307,10 +3308,16 @@ fun MainScreen(
       markRenditionOnlyFailed(failedUrl)
     }
 
-    val currentSrvIdx = seriesStructure.watchServers.indexOfFirst { srv ->
+    val rawSrvIdx = seriesStructure.watchServers.indexOfFirst { srv ->
       (activeServerName.isNotBlank() && srv.name.equals(activeServerName, ignoreCase = true)) ||
         (activeEmbedRefererUrl.isNotBlank() && srv.embedUrl.equals(activeEmbedRefererUrl, ignoreCase = true)) ||
         (currentUrl.isNotBlank() && srv.embedUrl.equals(currentUrl, ignoreCase = true))
+    }
+    // Fix 2: Never let server index become -1 when watchServers is non-empty (prevents skipping uqload.vc).
+    val currentSrvIdx = when {
+      rawSrvIdx >= 0 -> rawSrvIdx
+      seriesStructure.watchServers.isNotEmpty() -> 0
+      else -> -1
     }
     val currentServer = if (currentSrvIdx >= 0) seriesStructure.watchServers[currentSrvIdx] else null
     val currentServerLabel = activeServerName.ifBlank { currentServer?.name.orEmpty() }
@@ -3896,14 +3903,34 @@ fun MainScreen(
               portal = nextPortal!!
             )
           } else {
-            val pageOneResults = runCatching {
-              searchService.searchSinglePortalPageOneForFailover(
-                portal = nextPortal!!,
-                query = searchQueryForPortalFailover,
-                mediaType = mediaTypeFailover
+            // Fix 3: Sanitize punctuation (colons, etc.) and try CloudWorker first, matching confirm sheet pipeline.
+            val sanitizedFailoverQuery = com.example.data.StrictTitleMatcher.normalize(searchQueryForPortalFailover)
+              .ifBlank { searchQueryForPortalFailover }
+            val cloudFailoverHits = if (com.example.data.CloudScraperClient.isEnabled) {
+              runCatching {
+                val workerPortalId = com.example.data.CloudScraperClient.portalToWorkerId(nextPortal!!)
+                com.example.data.CloudScraperClient.search(
+                  query = sanitizedFailoverQuery,
+                  portals = listOf(workerPortalId)
+                )?.get(nextPortal!!).orEmpty()
+              }.getOrDefault(emptyList())
+            } else emptyList()
+            val pageOneResults = if (cloudFailoverHits.isNotEmpty()) {
+              com.example.data.StrictTitleMatcher.filterAndLog(
+                portalId = nextPortal!!.id,
+                query = sanitizedFailoverQuery,
+                queryYear = "",
+                items = cloudFailoverHits
               )
-            }.getOrDefault(emptyList())
-              .filterNot { SearchAndSubtitlesService.isSyntheticFallbackResult(it) }
+            } else {
+              runCatching {
+                searchService.searchSinglePortalPageOneForFailover(
+                  portal = nextPortal!!,
+                  query = sanitizedFailoverQuery,
+                  mediaType = mediaTypeFailover
+                )
+              }.getOrDefault(emptyList())
+            }.filterNot { SearchAndSubtitlesService.isSyntheticFallbackResult(it) }
 
             val picked = pageOneResults.firstOrNull { item ->
               val itemUrl = item.url.lowercase()
@@ -5912,6 +5939,15 @@ fun MainScreen(
   fun switchPortalFromPlayer(portal: StreamingPortal) {
     val switchReqId = activePortalRequestId + 1L
     activePortalRequestId = switchReqId
+    // Fix 1: Immediately bump recovery generation & cancel all stale failover/scrape/extraction jobs
+    // so a stale watchdog or failover from the previous portal can NEVER kill this manual switch.
+    episodeRecoveryGeneration += 1
+    activeFailoverJob?.cancel()
+    activeFailoverJob = null
+    activeScrapeJob?.cancel()
+    activeScrapeJob = null
+    activeServerSelectionJob?.cancel()
+    activeServerSelectionJob = null
     cancelAllPlaybackJobsAndTearDownWebView("Manual portal switch to ${portal.id} (req=$switchReqId)")
 
     // Immediately clear displayed servers and read exclusively from portalStatesMap[portal]
@@ -5994,16 +6030,31 @@ fun MainScreen(
       return
     }
 
-    // No cached pageUrl: search once off main thread under switchReqId guard
+    // No cached pageUrl: search once off main thread via sanitized query + CloudWorker (same pipeline as confirm sheet)
     scope.launch(kotlinx.coroutines.Dispatchers.IO) {
-      val hits = runCatching {
-        searchService.searchSinglePortalPageOneForFailover(
-          portal = portal,
-          query = cleanShow,
-          mediaType = if (isSeriesSwitch) "tv" else "movie"
+      val sanitizedQuery = com.example.data.StrictTitleMatcher.normalize(cleanShow).ifBlank { cleanShow }
+      val cloudHits = if (com.example.data.CloudScraperClient.isEnabled) {
+        runCatching {
+          val workerId = com.example.data.CloudScraperClient.portalToWorkerId(portal)
+          com.example.data.CloudScraperClient.search(query = sanitizedQuery, portals = listOf(workerId))?.get(portal).orEmpty()
+        }.getOrDefault(emptyList())
+      } else emptyList()
+      val hits = if (cloudHits.isNotEmpty()) {
+        com.example.data.StrictTitleMatcher.filterAndLog(
+          portalId = portal.id,
+          query = sanitizedQuery,
+          queryYear = "",
+          items = cloudHits
         )
-      }.getOrDefault(emptyList())
-        .filterNot { SearchAndSubtitlesService.isSyntheticFallbackResult(it) }
+      } else {
+        runCatching {
+          searchService.searchSinglePortalPageOneForFailover(
+            portal = portal,
+            query = sanitizedQuery,
+            mediaType = if (isSeriesSwitch) "tv" else "movie"
+          )
+        }.getOrDefault(emptyList())
+      }.filterNot { SearchAndSubtitlesService.isSyntheticFallbackResult(it) }
         .filter { StreamingPortal.isRealTitleUrl(it.url, portal) }
       val foundUrl = hits.firstOrNull()?.url.orEmpty()
       kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {

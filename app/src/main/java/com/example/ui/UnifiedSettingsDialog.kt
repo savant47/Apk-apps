@@ -588,7 +588,7 @@ fun UnifiedSettingsDialog(
                           deleteDirContents(context.cacheDir)
                           deleteDirContents(context.externalCacheDir)
                         }
-                        runCatching { com.example.data.AppDiagnosticsLogger.trimInMemoryLogs(30) }
+                        runCatching { com.example.data.AppDiagnosticsLogger.trimInMemoryLogs(100) }
                         runCatching { com.example.AppRuntimeMemoryGuard.getEstimatedAppCacheBytes(context) }.getOrDefault(0L)
                       }
                       val freedBytes = (beforeBytes - afterBytes).coerceAtLeast(0L)

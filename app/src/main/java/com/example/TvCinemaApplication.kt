@@ -156,7 +156,7 @@ object AppRuntimeMemoryGuard {
     } catch (_: Throwable) {}
 
     try {
-      AppDiagnosticsLogger.trimInMemoryLogs(30)
+      AppDiagnosticsLogger.trimInMemoryLogs(100)
     } catch (_: Throwable) {}
 
     val afterBytes = getEstimatedAppCacheBytes(context)

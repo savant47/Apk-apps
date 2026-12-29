@@ -238,9 +238,54 @@ object EgyBestClient {
           year = year
         )
       )
-      if (out.size >= 24) break
+      if (out.size >= 40) break
     }
-    return out
+    return collapseSeriesEpisodes(out).take(24)
+  }
+
+  /**
+   * Collapses multiple individual episode hits of the SAME series into ONE series card
+   * while preserving genuinely different movies/series (never caps distinct works to 1).
+   */
+  private fun collapseSeriesEpisodes(items: List<SearchResultItem>): List<SearchResultItem> {
+    val result = ArrayList<SearchResultItem>(items.size)
+    val seriesIndexByKey = HashMap<String, Int>()
+    val episodeMarkerRegex = Regex(
+      "(?:(?:الموسم|موسم)\\s*\\S+|(?:الحلقه|حلقه|الحلقة|حلقة)\\s*\\d+|والاخيره|الاخيره|\\b(?:s\\d{1,2}\\s*e\\d{1,3}|e\\d{1,3}|episode\\s*\\d+|ep\\s*\\d+)\\b)",
+      RegexOption.IGNORE_CASE
+    )
+    for (item in items) {
+      val (parsedS, parsedE) = parseSeasonEpisodeFromUrl(item.url)
+      val looksLikeEpisode = item.type == "مسلسل" && (parsedE != null || episodeMarkerRegex.containsMatchIn(item.title))
+      if (!looksLikeEpisode) {
+        result.add(item)
+        continue
+      }
+      val strippedTitle = item.title
+        .replace(episodeMarkerRegex, " ")
+        .replace(Regex("\\s+\\d+$"), " ")
+        .trim()
+      val groupKey = StrictTitleMatcher.normalize(strippedTitle).ifBlank {
+        StrictTitleMatcher.normalize(item.title)
+      }
+      if (groupKey.isBlank()) {
+        result.add(item)
+        continue
+      }
+      val existingIdx = seriesIndexByKey[groupKey]
+      if (existingIdx == null) {
+        seriesIndexByKey[groupKey] = result.size
+        result.add(item)
+      } else {
+        // Prefer a series landing page (no episode number) over an individual episode URL
+        val existing = result[existingIdx]
+        val (_, existingE) = parseSeasonEpisodeFromUrl(existing.url)
+        if (existingE != null && parsedE == null) {
+          result[existingIdx] = item
+        }
+      }
+    }
+    return result
   }
 
   suspend fun search(query: String): List<SearchResultItem> = withContext(Dispatchers.IO) {
