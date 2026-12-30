@@ -28,6 +28,8 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.MenuBook
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -47,6 +49,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
@@ -474,7 +477,7 @@ fun BrowserHomeScreen(
 
   val quickWebSites = remember {
     listOf(
-      QuickWebSite("google", "بحث جوجل", "Google Search", "https://www.google.com", 0L),
+      QuickWebSite("surah_kahf", "سورة الكهف", "Surah Al-Kahf", "asser://surah_kahf", 0L),
       QuickWebSite("youtube", "يوتيوب", "YouTube", "https://www.youtube.com", 0L),
       QuickWebSite("kooora", "كووورة", "Kooora Sports", "https://www.kooora.com", 0L),
       QuickWebSite("yallakora", "يلا كورة", "YallaKora", "https://www.yallakora.com", 0L),
@@ -482,7 +485,7 @@ fun BrowserHomeScreen(
       QuickWebSite("translate", "ترجمة جوجل", "Google Translate", "https://translate.google.com", 0L),
       QuickWebSite("youm7", "أخبار اليوم", "News Portal", "https://www.youm7.com", 0L),
       QuickWebSite("facebook", "فيسبوك", "Facebook", "https://www.facebook.com", 0L),
-      QuickWebSite("surah_kahf", "سورة الكهف", "Surah Al-Kahf", "asser://surah_kahf", 0L)
+      QuickWebSite("google", "بحث جوجل", "Google Search", "https://www.google.com", 0L)
     )
   }
 
@@ -871,9 +874,15 @@ private fun QuickWebTileCard(
   val isFocused by interactionSource.collectIsFocusedAsState()
 
   val icon = when (site.id) {
+    "surah_kahf" -> Icons.Rounded.MenuBook
     "google" -> AppIcons.Search
     "youtube" -> AppIcons.Play
     else -> AppIcons.Globe
+  }
+  val iconTint = when {
+    isFocused -> AppColors.Accent
+    site.id == "surah_kahf" -> Color(0xFF22D3EE)
+    else -> AppColors.TextSecondary
   }
 
   Surface(
@@ -900,7 +909,7 @@ private fun QuickWebTileCard(
       Icon(
         imageVector = icon,
         contentDescription = site.titleArabic,
-        tint = if (isFocused) AppColors.Accent else AppColors.TextSecondary,
+        tint = iconTint,
         modifier = Modifier.size(20.dp)
       )
       Column(
