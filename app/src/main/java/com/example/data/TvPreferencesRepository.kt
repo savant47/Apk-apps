@@ -216,6 +216,40 @@ class TvPreferencesRepository(context: Context) {
     prefs.edit().putBoolean(KEY_PRAYER_SHOW_COUNTDOWN, enabled).apply()
   }
 
+  private val _newsTickerModeFlow = MutableStateFlow(NEWS_MODE_OFF)
+  val newsTickerModeFlow: StateFlow<String> = _newsTickerModeFlow.asStateFlow()
+
+  private val _newsTickerDailyDigestEnabledFlow = MutableStateFlow(true)
+  val newsTickerDailyDigestEnabledFlow: StateFlow<Boolean> = _newsTickerDailyDigestEnabledFlow.asStateFlow()
+
+  private val _newsTickerSpeedFlow = MutableStateFlow(NEWS_SPEED_MEDIUM)
+  val newsTickerSpeedFlow: StateFlow<String> = _newsTickerSpeedFlow.asStateFlow()
+
+  fun setNewsTickerMode(mode: String) {
+    val clean = when (mode.uppercase()) {
+      NEWS_MODE_HOME_ONLY -> NEWS_MODE_HOME_ONLY
+      NEWS_MODE_HOME_AND_PLAYER -> NEWS_MODE_HOME_AND_PLAYER
+      else -> NEWS_MODE_OFF
+    }
+    _newsTickerModeFlow.value = clean
+    prefs.edit().putString(KEY_NEWS_TICKER_MODE, clean).apply()
+  }
+
+  fun setNewsTickerDailyDigestEnabled(enabled: Boolean) {
+    _newsTickerDailyDigestEnabledFlow.value = enabled
+    prefs.edit().putBoolean(KEY_NEWS_TICKER_DAILY_DIGEST, enabled).apply()
+  }
+
+  fun setNewsTickerSpeed(speed: String) {
+    val clean = when (speed.uppercase()) {
+      NEWS_SPEED_SLOW -> NEWS_SPEED_SLOW
+      NEWS_SPEED_FAST -> NEWS_SPEED_FAST
+      else -> NEWS_SPEED_MEDIUM
+    }
+    _newsTickerSpeedFlow.value = clean
+    prefs.edit().putString(KEY_NEWS_TICKER_SPEED, clean).apply()
+  }
+
   fun setPrayerShowKahfShortcut(enabled: Boolean) {
     _prayerShowKahfShortcutFlow.value = enabled
     prefs.edit().putBoolean(KEY_PRAYER_SHOW_KAHF_SHORTCUT, enabled).apply()
@@ -327,6 +361,17 @@ class TvPreferencesRepository(context: Context) {
     _prayerSoundEnabledFlow.value = prefs.getBoolean(KEY_PRAYER_SOUND_ENABLED, true)
     _prayerShowCountdownFlow.value = prefs.getBoolean(KEY_PRAYER_SHOW_COUNTDOWN, true)
     _prayerShowKahfShortcutFlow.value = prefs.getBoolean(KEY_PRAYER_SHOW_KAHF_SHORTCUT, true)
+    _newsTickerModeFlow.value = when (prefs.getString(KEY_NEWS_TICKER_MODE, NEWS_MODE_OFF)?.uppercase()) {
+      NEWS_MODE_HOME_ONLY -> NEWS_MODE_HOME_ONLY
+      NEWS_MODE_HOME_AND_PLAYER -> NEWS_MODE_HOME_AND_PLAYER
+      else -> NEWS_MODE_OFF
+    }
+    _newsTickerDailyDigestEnabledFlow.value = prefs.getBoolean(KEY_NEWS_TICKER_DAILY_DIGEST, true)
+    _newsTickerSpeedFlow.value = when (prefs.getString(KEY_NEWS_TICKER_SPEED, NEWS_SPEED_MEDIUM)?.uppercase()) {
+      NEWS_SPEED_SLOW -> NEWS_SPEED_SLOW
+      NEWS_SPEED_FAST -> NEWS_SPEED_FAST
+      else -> NEWS_SPEED_MEDIUM
+    }
     AppDiagnosticsLogger.log(
       "Prefs",
       "Loaded prefs: quality=${_preferredQualityFlow.value}, resize=${_videoResizeModeFlow.value}, audioBoost=${_audioBoostPercentFlow.value}%, subSize=${_subtitleStyleFlow.value.fontSizeSp.toInt()}sp, sportsSources=${_sportsSourcesFlow.value.size}"
@@ -2891,6 +2936,15 @@ class TvPreferencesRepository(context: Context) {
     private const val KEY_PRAYER_SOUND_ENABLED = "prayer_sound_enabled_v1"
     private const val KEY_PRAYER_SHOW_COUNTDOWN = "prayer_show_countdown_v1"
     private const val KEY_PRAYER_SHOW_KAHF_SHORTCUT = "prayer_show_kahf_shortcut_v1"
+    private const val KEY_NEWS_TICKER_MODE = "news_ticker_mode_v1"
+    private const val KEY_NEWS_TICKER_DAILY_DIGEST = "news_ticker_daily_digest_v1"
+    private const val KEY_NEWS_TICKER_SPEED = "news_ticker_speed_v1"
+    const val NEWS_MODE_OFF = "OFF"
+    const val NEWS_MODE_HOME_ONLY = "HOME_ONLY"
+    const val NEWS_MODE_HOME_AND_PLAYER = "HOME_AND_PLAYER"
+    const val NEWS_SPEED_SLOW = "SLOW"
+    const val NEWS_SPEED_MEDIUM = "MEDIUM"
+    const val NEWS_SPEED_FAST = "FAST"
     const val QUALITY_LOWEST = "lowest"
     const val QUALITY_AUTO = "auto"
     const val RESIZE_MODE_FILL = "fill"

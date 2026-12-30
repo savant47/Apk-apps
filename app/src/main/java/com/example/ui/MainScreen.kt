@@ -5343,19 +5343,16 @@ fun MainScreen(
       }
     }
 
-    // 3. Fallback to first episode of next season if available
+    // 3. Cross-season fallback (e.g., S05E10 -> S06E01) using shared pure helper
     if (seriesStructure.seasons.isNotEmpty()) {
-      val nextSeason = seriesStructure.seasons.firstOrNull { it.seasonNumber == currentSeason + 1 }
-      val maxEpInSeason = sortedEpisodes.maxOfOrNull { it.episodeNumber }
-      val isAtEndOfCurrentSeason = maxEpInSeason == null ||
-        (currentEpNum != null && currentEpNum >= maxEpInSeason)
-      if (nextSeason != null && isAtEndOfCurrentSeason && nextSeason.url.isNotBlank()) {
-        return ScrapedEpisodeItem(
-          episodeNumber = 1,
-          title = "الموسم ${nextSeason.seasonNumber} - الحلقة 1",
-          url = nextSeason.url,
-          seasonNumber = nextSeason.seasonNumber
-        )
+      val crossTarget = com.example.data.SeasonHydrationHelper.resolveCrossSeasonNextTarget(
+        currentSeason = currentSeason,
+        currentEpisode = currentEpNum ?: 0,
+        currentSeasonEpisodes = sortedEpisodes,
+        seasons = seriesStructure.seasons
+      )
+      if (crossTarget != null && crossTarget.isCrossSeason) {
+        return crossTarget.episode
       }
     }
 
@@ -5405,6 +5402,40 @@ fun MainScreen(
     }
 
     return null
+  }
+
+  // Non-blocking full seasons hydration on Dispatchers.IO (0ms impact on FIRST_FRAME_MS)
+  LaunchedEffect(activeWatchPageUrl, activePortal, seriesStructure.isSeries, seriesStructure.seasons.size) {
+    val watchUrl = activeWatchPageUrl.ifBlank { currentUrl }
+    if (isGeneralBrowserSession || watchUrl.isBlank()) return@LaunchedEffect
+    if (activePortal != StreamingPortal.TOP_CINEMA &&
+      activePortal != StreamingPortal.AKWAM &&
+      activePortal != StreamingPortal.EGYBEST
+    ) return@LaunchedEffect
+    val looksLikeSeries = seriesStructure.isSeries ||
+      seriesStructure.episodes.isNotEmpty() ||
+      standardizedMediaInfo.isSeries ||
+      (standardizedMediaInfo.episodeNumber ?: 0) > 0
+    if (!looksLikeSeries) return@LaunchedEffect
+    if (seriesStructure.seasons.size > 2) return@LaunchedEffect
+    val titleHint = standardizedMediaInfo.cleanTitle
+      .ifBlank { seriesStructure.seriesTitle }
+      .ifBlank { lastSearchQuery }
+      .ifBlank { pageTitle }
+    val activeSeasonNum = (standardizedMediaInfo.seasonNumber ?: seriesStructure.selectedSeasonNumber).coerceAtLeast(1)
+    val hydrated = searchService.hydrateSeasonsInBackground(
+      pageUrl = watchUrl,
+      portal = activePortal,
+      titleHint = titleHint,
+      activeSeasonNumber = activeSeasonNum,
+      existingSeasons = seriesStructure.seasons
+    )
+    if (hydrated.size > seriesStructure.seasons.size) {
+      seriesStructure = seriesStructure.copy(
+        isSeries = true,
+        seasons = hydrated
+      )
+    }
   }
 
   // Backed by derivedStateOf so movablePlayerBox (movableContentOf) ALWAYS receives the live next episode!
@@ -5513,10 +5544,20 @@ fun MainScreen(
     pendingWebResumeSeekMs = 0L
     com.example.cast.CastPlaybackBridge.clearLocalPlayback()
     val nextTitle = buildCleanEpisodeNavTitle(nextEp.seasonNumber, nextEp.episodeNumber, nextEp.title)
-    AppDiagnosticsLogger.log(
-      "AutoNext",
-      "تشغيل الحلقة التالية: $nextTitle | URL=${nextEp.url} | S${nextEp.seasonNumber}E${nextEp.episodeNumber}"
-    )
+    val curSeasonForLog = (standardizedMediaInfo.seasonNumber ?: seriesStructure.selectedSeasonNumber).coerceAtLeast(1)
+    val curEpForLog = (standardizedMediaInfo.episodeNumber ?: seriesStructure.currentEpisodeNumber).coerceAtLeast(1)
+    if (nextEp.seasonNumber > curSeasonForLog) {
+      val targetEpPad = nextEp.episodeNumber.coerceAtLeast(1).toString().padStart(2, '0')
+      AppDiagnosticsLogger.log(
+        "AutoNext",
+        "[AutoNext] cross_season portal=${activePortal.id} from=S${curSeasonForLog}E${curEpForLog} to=S${nextEp.seasonNumber}E${targetEpPad} url=${nextEp.url}"
+      )
+    } else {
+      AppDiagnosticsLogger.log(
+        "AutoNext",
+        "تشغيل الحلقة التالية: $nextTitle | URL=${nextEp.url} | S${nextEp.seasonNumber}E${nextEp.episodeNumber}"
+      )
+    }
     SafeToast.show(
       context,
       "جاري تشغيل الحلقة التالية: $nextTitle"
@@ -8284,6 +8325,7 @@ fun MainScreen(
           userAgent = desktopChromeUa,
           selectedQuality = currentVideoQuality,
           userSelectedServerManually = userSelectedServerManually,
+          newsTickerRepository = repository,
           selectedResizeMode = currentVideoResizeMode,
           onSelectResizeMode = { mode ->
             repository.setVideoResizeMode(mode)

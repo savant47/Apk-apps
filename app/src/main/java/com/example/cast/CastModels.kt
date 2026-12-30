@@ -58,6 +58,12 @@ data class CastPlaybackStatus(
   val recoveryStatusMessage: String = ""
 )
 
+data class CastSeasonSummary(
+  val seasonNumber: Int = 1,
+  val title: String = "",
+  val url: String = ""
+)
+
 data class CastAlternativeServer(
   val name: String = "",
   val embedUrl: String = "",

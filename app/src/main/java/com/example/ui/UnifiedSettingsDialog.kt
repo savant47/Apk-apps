@@ -148,6 +148,7 @@ fun UnifiedSettingsDialog(
   var castExpanded by remember { mutableStateOf(false) }
   var clockWeatherExpanded by remember { mutableStateOf(false) }
   var prayerExpanded by remember { mutableStateOf(false) }
+  var newsTickerExpanded by remember { mutableStateOf(false) }
   var updatesExpanded by remember { mutableStateOf(false) }
   var privacyCacheExpanded by remember { mutableStateOf(false) }
   var diagnosticsExpanded by remember { mutableStateOf(false) }
@@ -289,6 +290,10 @@ fun UnifiedSettingsDialog(
         val prayerSound by repository.prayerSoundEnabledFlow.collectAsState()
         val prayerCountdown by repository.prayerShowCountdownFlow.collectAsState()
         val prayerKahfShortcut by repository.prayerShowKahfShortcutFlow.collectAsState()
+        val newsTickerMode by repository.newsTickerModeFlow.collectAsState()
+        val newsTickerDigest by repository.newsTickerDailyDigestEnabledFlow.collectAsState()
+        val newsTickerSpeed by repository.newsTickerSpeedFlow.collectAsState()
+        val newsState by com.example.data.ArabicNewsRepository.stateFlow.collectAsState()
 
         val cacheScope = rememberCoroutineScope()
         var estimatedCacheBytes by remember { mutableStateOf(0L) }
@@ -724,6 +729,97 @@ fun UnifiedSettingsDialog(
                 )
               }
             }
+            }
+
+            // =================================================================
+            // 5b. ACCORDION 10: شريط الأخبار العربي (اختياري)
+            // =================================================================
+            item(key = "acc_arabic_news", contentType = "accordion") {
+              val newsBadge = when (newsTickerMode) {
+                TvPreferencesRepository.NEWS_MODE_HOME_ONLY -> "الرئيسية"
+                TvPreferencesRepository.NEWS_MODE_HOME_AND_PLAYER -> "الرئيسية + المشغّل"
+                else -> "مغلق"
+              }
+              SettingsAccordionCard(
+                title = "شريط الأخبار العربي (اختياري)",
+                subtitle = "أخبار مصر والعالم والاقتصاد والسياسة والحوادث — بدون رياضة",
+                badgeText = newsBadge,
+                icon = AppIcons.ListEpisodes,
+                expanded = newsTickerExpanded,
+                onToggle = { newsTickerExpanded = !newsTickerExpanded }
+              ) {
+                val modes = listOf(
+                  TvPreferencesRepository.NEWS_MODE_OFF to "إيقاف",
+                  TvPreferencesRepository.NEWS_MODE_HOME_ONLY to "الشاشة الرئيسية فقط",
+                  TvPreferencesRepository.NEWS_MODE_HOME_AND_PLAYER to "الرئيسية + نشرة رأس الساعة في المشغّل"
+                )
+                modes.forEach { (mVal, mLabel) ->
+                  AppListRow(
+                    icon = if (newsTickerMode == mVal) AppIcons.Check else AppIcons.ListEpisodes,
+                    title = mLabel,
+                    isActive = newsTickerMode == mVal,
+                    onClick = {
+                      repository.setNewsTickerMode(mVal)
+                      if (mVal != TvPreferencesRepository.NEWS_MODE_OFF) {
+                        cacheScope.launch {
+                          com.example.data.ArabicNewsRepository.refreshIfStale(context, minIntervalMs = 5 * 60_000L)
+                        }
+                      }
+                    }
+                  )
+                }
+
+                AppListRow(
+                  icon = AppIcons.History,
+                  title = "ملخص أخبار اليوم (10 مساءً – 12 صباحاً)",
+                  subtitle = "يعرض أهم أخبار اليوم مجمّعة في نهاية اليوم",
+                  checked = newsTickerDigest,
+                  onCheckedChange = { repository.setNewsTickerDailyDigestEnabled(it) }
+                )
+
+                Row(
+                  modifier = Modifier.fillMaxWidth(),
+                  horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                  listOf(
+                    TvPreferencesRepository.NEWS_SPEED_SLOW to "بطيء",
+                    TvPreferencesRepository.NEWS_SPEED_MEDIUM to "متوسط",
+                    TvPreferencesRepository.NEWS_SPEED_FAST to "سريع"
+                  ).forEach { (sVal, sLabel) ->
+                    if (newsTickerSpeed == sVal) {
+                      AppPrimaryButton(
+                        text = sLabel,
+                        onClick = { repository.setNewsTickerSpeed(sVal) },
+                        modifier = Modifier.weight(1f)
+                      )
+                    } else {
+                      AppOutlineButton(
+                        text = sLabel,
+                        onClick = { repository.setNewsTickerSpeed(sVal) },
+                        modifier = Modifier.weight(1f)
+                      )
+                    }
+                  }
+                }
+
+                val lastInfo = if (newsState.lastUpdatedLabel.isNotBlank()) {
+                  "آخر تحديث: ${newsState.lastUpdatedLabel} • ${newsState.liveHeadlines.size} خبر"
+                } else {
+                  "أخبار مصر والعالم والاقتصاد والسياسة والحوادث — بدون رياضة"
+                }
+                AppListRow(
+                  icon = AppIcons.Refresh,
+                  title = if (newsState.isLoading) "جاري تحديث الأخبار..." else "تحديث الأخبار الآن",
+                  subtitle = lastInfo,
+                  showDivider = false,
+                  onClick = {
+                    cacheScope.launch {
+                      com.example.data.ArabicNewsRepository.refreshNow(context)
+                    }
+                  },
+                  testTag = "settings_btn_refresh_news"
+                )
+              }
             }
 
             // =================================================================

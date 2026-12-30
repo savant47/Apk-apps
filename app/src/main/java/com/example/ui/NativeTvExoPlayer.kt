@@ -362,6 +362,7 @@ fun NativeTvExoPlayer(
   isOfflineErrorVisible: Boolean = false,
   onRetryOfflinePlayback: (() -> Unit)? = null,
   userSelectedServerManually: Boolean = false,
+  newsTickerRepository: com.example.data.TvPreferencesRepository? = null,
   onFallbackToWebPlayer: () -> Unit = onDismiss
 ) {
   val context = LocalContext.current
@@ -3530,6 +3531,16 @@ fun NativeTvExoPlayer(
         isControllerVisible = areControlsVisible,
         modifier = Modifier.align(Alignment.BottomCenter)
       )
+
+      // Isolated TOP-EDGE Top-of-Hour Arabic News Bulletin (NEVER bottom, NEVER blocks subtitles, focusable = false)
+      if (newsTickerRepository != null) {
+        PlayerHourlyNewsBulletin(
+          repository = newsTickerRepository,
+          isTvMode = isTvMode,
+          areControlsVisible = areControlsVisible,
+          modifier = Modifier.align(Alignment.TopCenter)
+        )
+      }
 
       // =========================================================================
       // AUTO-PLAY NEXT EPISODE COUNTDOWN BANNER (Bottom-End, D-Pad & Touch Ready)

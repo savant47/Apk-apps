@@ -5723,6 +5723,153 @@ class SearchAndSubtitlesService {
     val subtitleQuery: String
   )
 
+  /**
+   * Background full-season hydration across TopCinema, Akwam, and EgyBest.
+   * Runs strictly on Dispatchers.IO with session caching so it adds **0ms** to FIRST_FRAME_MS.
+   * Works identically for Direct Play, Resume, and Cast LINK_HANDOVER.
+   */
+  suspend fun hydrateSeasonsInBackground(
+    pageUrl: String,
+    portal: StreamingPortal,
+    titleHint: String,
+    activeSeasonNumber: Int,
+    existingSeasons: List<ScrapedSeasonItem>
+  ): List<ScrapedSeasonItem> = withContext(Dispatchers.IO) {
+    val cleanUrl = pageUrl.trim()
+    val safeActiveSeason = activeSeasonNumber.coerceAtLeast(1)
+    val beforeCount = existingSeasons.size
+    if (cleanUrl.isBlank() || !cleanUrl.startsWith("http", ignoreCase = true)) {
+      return@withContext existingSeasons
+    }
+
+    val cleanTitle = stripEpisodeAndSeasonSuffix(titleHint).ifBlank { titleHint.trim() }
+    val normalizedTitle = StrictTitleMatcher.normalize(cleanTitle)
+    val showTokens = extractNormalizedShowTokens(cleanTitle.ifBlank { cleanUrl })
+
+    try {
+      when (portal) {
+        StreamingPortal.TOP_CINEMA -> {
+          val isAlreadySeries = cleanUrl.contains("/series/", ignoreCase = true)
+          var parentSeriesUrl: String? = if (isAlreadySeries) cleanUrl else null
+          val cachedDirect = parentSeriesUrl?.let { SeasonHydrationHelper.getTopCinemaCached(it) }
+          if (!cachedDirect.isNullOrEmpty()) {
+            val merged = SeasonHydrationHelper.mergeSeasons(existingSeasons, cachedDirect, safeActiveSeason, cleanUrl)
+            SeasonHydrationHelper.logHydrated(portal, beforeCount, merged.size, "parent_url")
+            return@withContext merged
+          }
+
+          if (parentSeriesUrl == null) {
+            val fetchUrl = if (cleanUrl.contains("/watch", ignoreCase = true)) {
+              cleanUrl.substringBefore("/watch").trimEnd('/') + "/"
+            } else {
+              cleanUrl
+            }
+            val (epHtml, epFinalUrl) = fetchHtmlWithResolvedUrl(fetchUrl)
+            if (epHtml.isNotBlank()) {
+              val epDoc = Jsoup.parse(epHtml, epFinalUrl)
+              parentSeriesUrl = findParentOverviewLink(epDoc, epFinalUrl, listOf("/series/"), showTokens)
+                ?: epDoc.select("a[href*='/series/']")
+                  .map { resolveRelativeUrl(epFinalUrl, it.attr("href")) }
+                  .firstOrNull { it.contains("/series/", ignoreCase = true) && !it.contains("/watch/", ignoreCase = true) }
+            }
+          }
+
+          if (parentSeriesUrl.isNullOrBlank()) {
+            return@withContext existingSeasons
+          }
+
+          val cachedParent = SeasonHydrationHelper.getTopCinemaCached(parentSeriesUrl)
+          if (!cachedParent.isNullOrEmpty()) {
+            val merged = SeasonHydrationHelper.mergeSeasons(existingSeasons, cachedParent, safeActiveSeason, cleanUrl)
+            SeasonHydrationHelper.logHydrated(portal, beforeCount, merged.size, "parent_url")
+            return@withContext merged
+          }
+
+          val (pHtml, pFinalUrl) = fetchHtmlWithResolvedUrl(parentSeriesUrl)
+          if (pHtml.isBlank()) return@withContext existingSeasons
+          val pDoc = Jsoup.parse(pHtml, pFinalUrl)
+          val map = linkedMapOf<Int, String>()
+          collectArabicPortalSeasonsFromDoc(pDoc, pFinalUrl, portal, showTokens, map)
+          val discovered = map.entries.sortedBy { it.key }.map { (sNum, sUrl) ->
+            ScrapedSeasonItem(seasonNumber = sNum, title = "الموسم $sNum", url = sUrl)
+          }
+          SeasonHydrationHelper.putTopCinemaCached(parentSeriesUrl, discovered)
+          val merged = SeasonHydrationHelper.mergeSeasons(existingSeasons, discovered, safeActiveSeason, cleanUrl)
+          SeasonHydrationHelper.logHydrated(portal, beforeCount, merged.size, "parent_url")
+          return@withContext merged
+        }
+
+        StreamingPortal.AKWAM -> {
+          if (existingSeasons.size > 1) return@withContext existingSeasons
+          if (normalizedTitle.isBlank()) return@withContext existingSeasons
+          val cached = SeasonHydrationHelper.getAkwamCached(normalizedTitle)
+          if (!cached.isNullOrEmpty()) {
+            val merged = SeasonHydrationHelper.mergeSeasons(existingSeasons, cached, safeActiveSeason, cleanUrl)
+            SeasonHydrationHelper.logHydrated(portal, beforeCount, merged.size, "search_cache")
+            return@withContext merged
+          }
+
+          val hits = searchAkwam(cleanTitle, "series")
+          val discovered = ArrayList<ScrapedSeasonItem>()
+          for (hit in hits) {
+            if (!hit.url.contains("/series/", ignoreCase = true)) continue
+            val m = StrictTitleMatcher.match(cleanTitle, hit.title)
+            if (!m.accepted) continue
+            val sNum = SeasonHydrationHelper.extractSeasonNumber(hit.title, hit.url) ?: 1
+            discovered.add(ScrapedSeasonItem(seasonNumber = sNum, title = "الموسم $sNum", url = hit.url))
+          }
+          if (discovered.isNotEmpty()) {
+            SeasonHydrationHelper.putAkwamCached(normalizedTitle, discovered)
+          }
+          val merged = SeasonHydrationHelper.mergeSeasons(existingSeasons, discovered, safeActiveSeason, cleanUrl)
+          SeasonHydrationHelper.logHydrated(portal, beforeCount, merged.size, "search_cache")
+          return@withContext merged
+        }
+
+        StreamingPortal.EGYBEST -> {
+          if (existingSeasons.size > 1) return@withContext existingSeasons
+          if (normalizedTitle.isBlank()) return@withContext existingSeasons
+          val cached = SeasonHydrationHelper.getEgyBestCached(normalizedTitle)
+          if (!cached.isNullOrEmpty()) {
+            val merged = SeasonHydrationHelper.mergeSeasons(existingSeasons, cached, safeActiveSeason, cleanUrl)
+            SeasonHydrationHelper.logHydrated(portal, beforeCount, merged.size, "search_cache")
+            return@withContext merged
+          }
+
+          var hits = EgyBestClient.search(cleanTitle)
+          if (hits.isEmpty()) {
+            val singleToken = cleanTitle.split(Regex("\\s+")).firstOrNull { it.length >= 3 }.orEmpty()
+            if (singleToken.isNotBlank() && singleToken != cleanTitle) {
+              hits = EgyBestClient.search(singleToken)
+            }
+          }
+          val bySeason = LinkedHashMap<Int, ScrapedSeasonItem>()
+          for (hit in hits) {
+            val m = StrictTitleMatcher.match(cleanTitle, hit.title)
+            if (!m.accepted) continue
+            val (parsedS, _) = EgyBestClient.parseSeasonEpisodeFromUrl(hit.url)
+            val sNum = parsedS ?: SeasonHydrationHelper.extractSeasonNumber(hit.title, hit.url) ?: 1
+            if (!bySeason.containsKey(sNum)) {
+              bySeason[sNum] = ScrapedSeasonItem(seasonNumber = sNum, title = "الموسم $sNum", url = hit.url)
+            }
+          }
+          val discovered = bySeason.values.sortedBy { it.seasonNumber }
+          if (discovered.isNotEmpty()) {
+            SeasonHydrationHelper.putEgyBestCached(normalizedTitle, discovered)
+          }
+          val merged = SeasonHydrationHelper.mergeSeasons(existingSeasons, discovered, safeActiveSeason, cleanUrl)
+          SeasonHydrationHelper.logHydrated(portal, beforeCount, merged.size, "search_cache")
+          return@withContext merged
+        }
+
+        else -> return@withContext existingSeasons
+      }
+    } catch (t: Throwable) {
+      AppDiagnosticsLogger.log("SEASONS_HYDRATE", "[SEASONS_HYDRATE] portal=${portal.id} skipped err=${t.message}")
+      return@withContext existingSeasons
+    }
+  }
+
   companion object {
     const val REMOTE_WORKER_BASE_URL = "https://assertv.savant47.workers.dev"
 

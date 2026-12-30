@@ -35,6 +35,7 @@ data class CastTvPlaybackSession(
   val seasonNumber: Int = 0,
   val episodeNumber: Int = 0,
   val episodes: List<CastEpisodeSummary> = emptyList(),
+  val seasons: List<CastSeasonSummary> = emptyList(),
   val nextEpisodeUrl: String = "",
   val nextEpisodeTitle: String = "",
   val hasHydratedEpisodesInBackground: Boolean = false,
@@ -288,6 +289,20 @@ object CastTvPlaybackCoordinator {
         (scraped.isSeries && !session.mediaType.equals("movie", ignoreCase = true) && !session.watchPageUrl.contains("/movie/", ignoreCase = true))
       val resolvedSeason = if (resolvedIsSeries) (if (session.seasonNumber > 0) session.seasonNumber else scraped.selectedSeasonNumber.coerceAtLeast(1)) else 0
       val resolvedEpisode = if (resolvedIsSeries) (if (session.episodeNumber > 0) session.episodeNumber else scraped.currentEpisodeNumber.coerceAtLeast(0)) else 0
+      val hydratedSeasons = if (resolvedIsSeries) {
+        val fullSeasons = if (scraped.seasons.size <= 1) {
+          searchService.hydrateSeasonsInBackground(
+            pageUrl = session.watchPageUrl,
+            portal = portal,
+            titleHint = session.normalizedShowTitle.ifBlank { session.title },
+            activeSeasonNumber = resolvedSeason,
+            existingSeasons = scraped.seasons
+          )
+        } else scraped.seasons
+        fullSeasons.map { CastSeasonSummary(seasonNumber = it.seasonNumber, title = it.title, url = it.url) }
+      } else {
+        session.seasons
+      }
       val resolvedTitle = when {
         session.title.isNotBlank() && !session.title.equals("Asser TV Cast", ignoreCase = true) -> session.title
         resolvedIsSeries && resolvedEpisode > 0 -> buildEpisodeDisplayTitle(scraped.seriesTitle.ifBlank { session.normalizedShowTitle }, resolvedSeason, resolvedEpisode, scraped.seriesTitle)
@@ -305,6 +320,7 @@ object CastTvPlaybackCoordinator {
         seasonNumber = resolvedSeason,
         episodeNumber = resolvedEpisode,
         episodes = hydratedEps.ifEmpty { session.episodes },
+        seasons = if (hydratedSeasons.size >= session.seasons.size) hydratedSeasons else session.seasons,
         alternativeServers = hydratedAlts.ifEmpty { session.alternativeServers },
         nextEpisodeUrl = session.nextEpisodeUrl.ifBlank { resolvedNext?.url.orEmpty() },
         nextEpisodeTitle = session.nextEpisodeTitle.ifBlank {
@@ -702,6 +718,42 @@ object CastTvPlaybackCoordinator {
         seasonNumber = nextSeason
       )
     }
+    // Cross-season fallback (e.g., S05E10 -> S06E01)
+    if (session.seasons.isNotEmpty()) {
+      val cross = com.example.data.SeasonHydrationHelper.resolveCrossSeasonNextTarget(
+        currentSeason = session.seasonNumber.coerceAtLeast(1),
+        currentEpisode = curEp,
+        currentSeasonEpisodes = session.episodes.map {
+          com.example.model.ScrapedEpisodeItem(
+            episodeNumber = it.number,
+            title = it.title,
+            url = it.url,
+            seasonNumber = if (it.seasonNumber > 0) it.seasonNumber else session.seasonNumber.coerceAtLeast(1)
+          )
+        },
+        seasons = session.seasons.map {
+          com.example.model.ScrapedSeasonItem(
+            seasonNumber = it.seasonNumber,
+            title = it.title,
+            url = it.url
+          )
+        }
+      )
+      if (cross != null && cross.isCrossSeason) {
+        val nextTitle = buildEpisodeDisplayTitle(
+          session.normalizedShowTitle,
+          cross.episode.seasonNumber,
+          1,
+          cross.episode.title
+        )
+        return CastEpisodeSummary(
+          number = 1,
+          title = nextTitle,
+          url = cross.episode.url,
+          seasonNumber = cross.episode.seasonNumber
+        )
+      }
+    }
     return null
   }
 
@@ -753,15 +805,28 @@ object CastTvPlaybackCoordinator {
       )
     }
     val resolvedNextEp = scraped.nextEpisode
+    val fullSeasons = if (scraped.seasons.size <= 1) {
+      searchService.hydrateSeasonsInBackground(
+        pageUrl = session.watchPageUrl,
+        portal = portal,
+        titleHint = session.normalizedShowTitle.ifBlank { session.title },
+        activeSeasonNumber = session.seasonNumber.coerceAtLeast(1),
+        existingSeasons = scraped.seasons
+      )
+    } else scraped.seasons
+    val hydratedSeasons = fullSeasons.map {
+      CastSeasonSummary(seasonNumber = it.seasonNumber, title = it.title, url = it.url)
+    }
     AppDiagnosticsLogger.log(
       "CastAutonomous",
-      "[CastHydrate] S${session.seasonNumber}E${session.episodeNumber} hydrated eps=${hydratedEps.size} servers=${hydratedAlts.size} next=${resolvedNextEp?.episodeNumber ?: "none"}"
+      "[CastHydrate] S${session.seasonNumber}E${session.episodeNumber} hydrated eps=${hydratedEps.size} seasons=${hydratedSeasons.size} servers=${hydratedAlts.size} next=${resolvedNextEp?.episodeNumber ?: "none"}"
     )
     session.copy(
       seriesTitle = session.seriesTitle.ifBlank { scraped.seriesTitle },
       seasonNumber = if (session.seasonNumber > 0) session.seasonNumber else scraped.selectedSeasonNumber.coerceAtLeast(1),
       episodeNumber = if (session.episodeNumber > 0) session.episodeNumber else scraped.currentEpisodeNumber.coerceAtLeast(0),
       episodes = if (hydratedEps.size > session.episodes.size) hydratedEps else session.episodes,
+      seasons = if (hydratedSeasons.size >= session.seasons.size) hydratedSeasons else session.seasons,
       alternativeServers = if (hydratedAlts.size > session.alternativeServers.size) hydratedAlts else session.alternativeServers,
       nextEpisodeUrl = session.nextEpisodeUrl.ifBlank { resolvedNextEp?.url.orEmpty() },
       nextEpisodeTitle = session.nextEpisodeTitle.ifBlank {

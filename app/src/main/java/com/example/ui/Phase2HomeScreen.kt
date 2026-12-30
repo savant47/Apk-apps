@@ -505,6 +505,16 @@ fun Phase2HomeScreen(
         }
       }
 
+      // Isolated bottom footer Arabic News Ticker (zero impact on cards or scroll)
+      val tickerIsTvMode = remember(context) {
+        context.packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_LEANBACK)
+      }
+      ArabicNewsHomeTickerBar(
+        repository = repository,
+        isTvMode = tickerIsTvMode,
+        modifier = Modifier.fillMaxWidth()
+      )
+
       // Bottom navigation bar removed per requirement (do not replace with anything).
     }
 
