@@ -25,7 +25,8 @@ object NewsHeadlineFilter {
     val source: String,
     val link: String,
     val pubTimeMs: Long,
-    val score: Int
+    val score: Int,
+    val description: String = ""
   )
 
   private val DIACRITICS_REGEX = Regex("[\u064B-\u065F\u0670\u0640]")
@@ -210,7 +211,8 @@ object NewsHeadlineFilter {
         source = item.source.trim(),
         link = item.link.trim(),
         pubTimeMs = item.pubTimeMs,
-        score = score
+        score = score,
+        description = item.description.trim()
       )
     }.sortedWith(
       compareByDescending<RankedNewsItem> { it.score }

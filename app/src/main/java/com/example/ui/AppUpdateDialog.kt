@@ -380,18 +380,43 @@ fun AppUpdateDialog(
               }
 
               if (info.releaseNotes.isNotBlank()) {
+                val formattedNotes = remember(info.releaseNotes) {
+                  com.example.data.ReleaseNotesFormatter.format(info.releaseNotes)
+                }
                 Surface(
                   shape = AppRadius.ButtonShape,
                   color = AppColors.Background,
                   border = BorderStroke(1.dp, AppColors.Border),
                   modifier = Modifier.fillMaxWidth()
                 ) {
-                  Text(
-                    text = info.releaseNotes,
-                    color = AppColors.TextSecondary,
-                    fontSize = 13.sp,
-                    modifier = Modifier.padding(10.dp)
-                  )
+                  Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                  ) {
+                    Text(
+                      text = formattedNotes.highlightsTitle,
+                      color = AppColors.Accent,
+                      fontSize = 13.5.sp,
+                      fontWeight = FontWeight.Bold
+                    )
+                    if (formattedNotes.bullets.isNotEmpty()) {
+                      formattedNotes.bullets.forEach { bullet ->
+                        Text(
+                          text = "• $bullet",
+                          color = AppColors.TextPrimary,
+                          fontSize = 12.5.sp,
+                          lineHeight = 18.sp
+                        )
+                      }
+                    } else {
+                      Text(
+                        text = formattedNotes.cleanFallbackText,
+                        color = AppColors.TextSecondary,
+                        fontSize = 12.5.sp,
+                        lineHeight = 18.sp
+                      )
+                    }
+                  }
                 }
               }
 

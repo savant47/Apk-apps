@@ -3415,6 +3415,49 @@ class SearchAndSubtitlesService {
       seasons.add(ScrapedSeasonItem(seasonNumber = effectiveSeasonNumber, title = "$fallbackSeasonPrefix $effectiveSeasonNumber", url = normalizedWatchUrl))
     }
 
+    // TopCinema transient timeout guard: if fast-scrape returned only the synthetic raw watch page
+    // (servers <= 1 && direct == false), perform ONE quick complementary retry (<= 6s) before fallback!
+    if (portal == StreamingPortal.TOP_CINEMA &&
+      !isSearchWatchUrl &&
+      !okHttpBlockedByCloudflare &&
+      watchServers.none { it.isDirectEmbed }
+    ) {
+      val retryClient = fastScraperClient.newBuilder()
+        .connectTimeout(4, TimeUnit.SECONDS)
+        .readTimeout(6, TimeUnit.SECONDS)
+        .build()
+      val retryTarget = if (normalizedWatchUrl.contains("/watch", ignoreCase = true)) {
+        normalizedWatchUrl
+      } else {
+        "${normalizedWatchUrl.trimEnd('/')}/watch/"
+      }
+      val retryOrigin = extractOrigin(retryTarget, portal.homeUrl)
+      val retryCookies = safeGetWebViewCookie(retryTarget)
+      try {
+        val retryReq = Request.Builder()
+          .url(retryTarget)
+          .header("User-Agent", desktopUserAgent)
+          .header("Referer", "$retryOrigin/")
+          .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+          .header("Accept-Language", "ar,en-US;q=0.9,en;q=0.8")
+          .apply { if (retryCookies.isNotBlank()) header("Cookie", retryCookies) }
+          .build()
+        retryClient.newCall(retryReq).execute().use { rResp ->
+          val rFinal = rResp.request.url.toString().ifBlank { retryTarget }
+          val rBody = rResp.body?.string().orEmpty()
+          if (rResp.isSuccessful && rBody.isNotBlank() && !isCloudflareOrBlockedHtml(rResp.code, rBody)) {
+            val rDoc = Jsoup.parse(rBody, rFinal)
+            extractServersFromDocument(rDoc, retryOrigin)
+          }
+        }
+      } catch (_: Throwable) {
+      }
+      AppDiagnosticsLogger.log(
+        "SCRAPE_RETRY",
+        "[SCRAPE_RETRY] portal=topcinema reason=fallback_only_1_server retryVia=direct servers=${watchServers.size}"
+      )
+    }
+
     val allDirectCandidates = watchServers.filter {
       it.isDirectEmbed && !it.embedUrl.startsWith("topcinema-ajax://")
     }
@@ -3447,7 +3490,11 @@ class SearchAndSubtitlesService {
     }
     if (!okHttpBlockedByCloudflare) {
       val orderedCandidates = mutableListOf<ScrapedWatchServer>()
-      if (matchedPreferredServer != null) {
+      if (matchedPreferredServer != null &&
+        !(portal == StreamingPortal.TOP_CINEMA &&
+          !matchedPreferredServer.isDirectEmbed &&
+          matchedPreferredServer.embedUrl.trimEnd('/').equals(normalizedWatchUrl.trimEnd('/'), ignoreCase = true))
+      ) {
         orderedCandidates.add(matchedPreferredServer)
       }
       orderedCandidates.addAll(directCandidateServers.filter { it.id != matchedPreferredServer?.id }.take(3))

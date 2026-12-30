@@ -12,6 +12,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import org.jsoup.Jsoup
 import org.xmlpull.v1.XmlPullParser
 import java.io.StringReader
 import java.net.HttpURLConnection
@@ -20,12 +21,15 @@ import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 
 data class ArabicNewsHeadline(
   val title: String,
   val source: String,
   val link: String = "",
-  val pubTimeMs: Long = 0L
+  val pubTimeMs: Long = 0L,
+  val summary: String = "",
+  val publishedAt: String = ""
 )
 
 data class ArabicNewsState(
@@ -56,6 +60,9 @@ object ArabicNewsRepository {
   private const val MAX_DIGEST_HEADLINES = 35
   private const val FEED_CONNECT_TIMEOUT_MS = 4000
   private const val FEED_READ_TIMEOUT_MS = 4500
+  private const val EXCERPT_TIMEOUT_MS = 3800
+
+  private val excerptCache = ConcurrentHashMap<String, String>()
 
   private data class NewsFeedSource(val label: String, val url: String)
 
@@ -87,6 +94,76 @@ object ArabicNewsRepository {
   private fun formatTimeLabel(ms: Long): String {
     if (ms <= 0L) return ""
     return SimpleDateFormat("HH:mm", Locale.US).format(Date(ms))
+  }
+
+  /**
+   * Lightweight in-app article excerpt fetcher (Dispatchers.IO, <= 4s, OkHttp/HttpURLConnection + Jsoup, NO WebView).
+   * Returns rich RSS summary immediately if >= 180 chars and distinct from title.
+   */
+  suspend fun fetchArticleExcerpt(item: ArabicNewsHeadline): String = withContext(Dispatchers.IO) {
+    val cleanSummary = item.summary.trim()
+    val normTitle = NewsHeadlineFilter.normalizeForFilter(item.title)
+    val normSummary = NewsHeadlineFilter.normalizeForFilter(cleanSummary)
+    val summaryIsRich = cleanSummary.length >= 180 && normSummary != normTitle && !normSummary.startsWith(normTitle)
+    if (summaryIsRich) return@withContext cleanSummary
+
+    val url = item.link.trim()
+    if (!url.startsWith("http", ignoreCase = true)) {
+      return@withContext cleanSummary.ifBlank { "${item.title}\n\nالمصدر: ${item.source}" }
+    }
+
+    excerptCache[url]?.let { if (it.isNotBlank()) return@withContext it }
+
+    var conn: HttpURLConnection? = null
+    val extracted = try {
+      conn = (URL(url).openConnection() as HttpURLConnection).apply {
+        requestMethod = "GET"
+        connectTimeout = EXCERPT_TIMEOUT_MS
+        readTimeout = EXCERPT_TIMEOUT_MS
+        instanceFollowRedirects = true
+        setRequestProperty("User-Agent", "Mozilla/5.0 (compatible; AsserTV/1.0)")
+        setRequestProperty("Accept", "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8")
+        setRequestProperty("Accept-Language", "ar,en;q=0.5")
+      }
+      if (conn.responseCode !in 200..299) {
+        ""
+      } else {
+        val html = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText().take(200_000) }
+        val doc = Jsoup.parse(html, url)
+        val paragraphs = doc.select("article p, main p")
+          .map { it.text().replace(Regex("\\s+"), " ").trim() }
+          .filter { p ->
+            p.length >= 45 &&
+              !p.contains("جميع الحقوق محفوظة") &&
+              !p.contains("سياسة الخصوصية") &&
+              !p.contains("ملفات تعريف الارتباط") &&
+              !p.contains("اشترك")
+          }
+          .distinct()
+          .take(4)
+        val joined = paragraphs.joinToString("\n\n").take(650)
+        if (joined.length >= 80) {
+          joined
+        } else {
+          doc.selectFirst("meta[property=og:description]")?.attr("content")?.trim().orEmpty().take(650)
+        }
+      }
+    } catch (_: Throwable) {
+      ""
+    } finally {
+      try {
+        conn?.disconnect()
+      } catch (_: Throwable) {
+      }
+    }
+
+    val finalText = when {
+      extracted.length >= 60 -> extracted
+      cleanSummary.isNotBlank() -> cleanSummary
+      else -> "${item.title}\n\nالمصدر: ${item.source}"
+    }
+    excerptCache[url] = finalText
+    finalText
   }
 
   fun ensureCacheLoaded(context: Context) {
@@ -172,7 +249,9 @@ object ArabicNewsRepository {
           title = it.title,
           source = it.source,
           link = it.link,
-          pubTimeMs = it.pubTimeMs
+          pubTimeMs = it.pubTimeMs,
+          summary = it.description.take(650),
+          publishedAt = formatTimeLabel(it.pubTimeMs)
         )
       }
 
@@ -356,6 +435,8 @@ object ArabicNewsRepository {
       obj.put("s", item.source)
       obj.put("l", item.link)
       obj.put("p", item.pubTimeMs)
+      obj.put("d", item.summary)
+      obj.put("a", item.publishedAt)
       arr.put(obj)
     }
     return arr.toString()
@@ -376,7 +457,9 @@ object ArabicNewsRepository {
             title = title,
             source = obj.optString("s").trim(),
             link = obj.optString("l").trim(),
-            pubTimeMs = obj.optLong("p", 0L)
+            pubTimeMs = obj.optLong("p", 0L),
+            summary = obj.optString("d").trim(),
+            publishedAt = obj.optString("a").trim()
           )
         )
       }
