@@ -118,7 +118,7 @@ fun ServerSpeedSheet(
           }
           val titleColor = when (item.status) {
             ServerSpeedStatus.FAILED -> Color(0xFF6B7280)
-            ServerSpeedStatus.NOT_PROBED -> Color(0xFFCBD5E1)
+            ServerSpeedStatus.UNREACHABLE, ServerSpeedStatus.NOT_PROBED -> Color(0xFFCBD5E1)
             else -> Color.White
           }
 
@@ -191,6 +191,16 @@ fun ServerSpeedSheet(
                     .padding(horizontal = 6.dp, vertical = 2.dp)
                 )
               }
+              ServerSpeedStatus.UNREACHABLE -> {
+                Text(
+                  text = "تعذر الاستخراج",
+                  color = Color(0xFF94A3B8),
+                  fontSize = 11.sp,
+                  modifier = Modifier
+                    .background(Color(0xFF252C38), RoundedCornerShape(4.dp))
+                    .padding(horizontal = 6.dp, vertical = 2.dp)
+                )
+              }
               ServerSpeedStatus.NOT_PROBED -> {
                 Text(
                   text = "لم يُفحص",
@@ -217,8 +227,8 @@ fun ServerSpeedSheet(
               }
               ServerSpeedStatus.PENDING -> {
                 Text(
-                  text = "لم يُفحص",
-                  color = Color(0xFF94A3B8),
+                  text = "جارٍ الاستخراج",
+                  color = Color(0xFFF5B942),
                   fontSize = 11.sp
                 )
               }

@@ -6495,10 +6495,20 @@ fun MainScreen(
                 isWebViewMounted = false
                 return@AndroidView rootLayout
               }.apply {
-              layoutParams = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
-              )
+              val isHiddenCaptureInit = !isGeneralBrowserSession && preferNativePlayer && playNativeVideoUrl == null
+              layoutParams = if (isHiddenCaptureInit) {
+                FrameLayout.LayoutParams(1, 1)
+              } else {
+                FrameLayout.LayoutParams(
+                  ViewGroup.LayoutParams.MATCH_PARENT,
+                  ViewGroup.LayoutParams.MATCH_PARENT
+                )
+              }
+              if (isHiddenCaptureInit) {
+                alpha = 0f
+                visibility = View.INVISIBLE
+                AppDiagnosticsLogger.log("WEBVIEW_VISIBILITY", "[WEBVIEW_VISIBILITY] hidden=true")
+              }
 
               setBackgroundColor(android.graphics.Color.BLACK)
               setLayerType(View.LAYER_TYPE_NONE, null)
@@ -7620,7 +7630,8 @@ fun MainScreen(
         val canShowNextEpisodeButton = isSeriesContentForNext && nextEpisodeItem != null
         var webPlaybackSpeed by remember(currentUrl) { mutableFloatStateOf(1.0f) }
 
-        val isWatchPageModeNow = isWebPageMode && showEmbedNoVideoBar
+        val isHiddenStreamCaptureNow = !isGeneralBrowserSession && preferNativePlayer && playNativeVideoUrl == null
+        val isWatchPageModeNow = !isHiddenStreamCaptureNow && isWebPageMode && showEmbedNoVideoBar
         var isPageModeBarDismissed by remember(currentUrl, activeServerName) { mutableStateOf(false) }
         var isPageModeBarAutoHidden by remember(currentUrl, activeServerName) { mutableStateOf(false) }
         var pageModeBarShowNonce by remember { mutableIntStateOf(0) }
@@ -10840,6 +10851,28 @@ fun MainScreen(
       },
       onDismiss = { activeDirectEpisodeTarget = null }
     )
+  }
+
+  if (!isHomeActive && !isGeneralBrowserSession && preferNativePlayer && playNativeVideoUrl == null && isWebViewMounted) {
+    Box(
+      modifier = Modifier
+        .fillMaxSize()
+        .background(Color.Black),
+      contentAlignment = Alignment.Center
+    ) {
+      Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+      ) {
+        CircularProgressIndicator(color = AppColors.Accent)
+        Text(
+          text = "جارٍ تجهيز البث...",
+          color = Color.White,
+          fontSize = 15.sp,
+          fontWeight = FontWeight.Medium
+        )
+      }
+    }
   }
 
   if (serverSpeedState.visible) {

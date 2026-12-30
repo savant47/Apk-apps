@@ -123,10 +123,14 @@ object ArabSeedClient {
       cleanQuery.replace(" ", "+")
     }
     val searchUrl = "${baseUrl()}/find/?word=$encoded"
-    val html = fetchHtml(searchUrl) ?: return@withContext emptyList()
+    val html = fetchHtml(searchUrl) ?: run {
+      AppDiagnosticsLogger.log("ARABSEED_EMPTY", "[ARABSEED_EMPTY] query=$cleanQuery")
+      return@withContext emptyList()
+    }
     val doc = Jsoup.parse(html, baseUrl())
     val cards = doc.select("a.movie__block")
     if (cards.isEmpty()) {
+      AppDiagnosticsLogger.log("ARABSEED_EMPTY", "[ARABSEED_EMPTY] query=$cleanQuery")
       logRawIfEmpty("search:$cleanQuery", html)
       return@withContext emptyList()
     }
@@ -166,6 +170,7 @@ object ArabSeedClient {
       )
     }
     if (results.isEmpty()) {
+      AppDiagnosticsLogger.log("ARABSEED_EMPTY", "[ARABSEED_EMPTY] query=$cleanQuery")
       logRawIfEmpty("search_parsed_empty:$cleanQuery", html)
     }
     results

@@ -1110,7 +1110,10 @@ class SearchAndSubtitlesService {
     // Cloud-first search for Arabic portals (topcinema, akwam, arabseed) in parallel;
     // falls back seamlessly per portal to local scraper on timeout/failure/empty.
     val cloudEligible = activePortals.filter {
-      it == StreamingPortal.TOP_CINEMA || it == StreamingPortal.AKWAM || it == StreamingPortal.PORTAL_5
+      it == StreamingPortal.TOP_CINEMA ||
+        it == StreamingPortal.AKWAM ||
+        it == StreamingPortal.ARABSEED ||
+        it == StreamingPortal.PORTAL_5
     }
     // Fix 6: Akwam is queried with the Latin original title FIRST;
     // only if the Latin query returns zero matched results do we fall back to the TMDB Arabic title.
