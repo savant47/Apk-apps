@@ -6,6 +6,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.SurfaceView
 import android.view.View
 import android.view.ViewGroup
@@ -156,6 +157,13 @@ class MainActivity : ComponentActivity(), KeyEventProvider {
       return true
     }
     return super.dispatchKeyEvent(event)
+  }
+
+  override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean {
+    if (super.dispatchGenericMotionEvent(ev)) {
+      return true
+    }
+    return com.example.ui.UniversalMotionEventBridge.dispatchGenericMotionEvent(ev)
   }
 
   override fun finish() {

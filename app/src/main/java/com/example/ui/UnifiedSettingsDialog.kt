@@ -14,6 +14,7 @@ import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -25,10 +26,10 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.HorizontalDivider
@@ -139,10 +140,47 @@ fun UnifiedSettingsDialog(
   }
   var showTraktSecret by remember { mutableStateOf(false) }
   var showVersionsRollbackDialog by remember { mutableStateOf(false) }
+  var showCityPickerDialog by remember { mutableStateOf(false) }
+
+  // Hoisted accordion expansion states (all 9 start collapsed)
+  var displayExpanded by remember { mutableStateOf(false) }
+  var tabsExpanded by remember { mutableStateOf(false) }
+  var castExpanded by remember { mutableStateOf(false) }
+  var clockWeatherExpanded by remember { mutableStateOf(false) }
+  var prayerExpanded by remember { mutableStateOf(false) }
+  var updatesExpanded by remember { mutableStateOf(false) }
+  var privacyCacheExpanded by remember { mutableStateOf(false) }
+  var diagnosticsExpanded by remember { mutableStateOf(false) }
+  var adminAccordionExpanded by remember { mutableStateOf(false) }
 
   if (showVersionsRollbackDialog) {
     VersionsRollbackDialog(onDismiss = { showVersionsRollbackDialog = false })
     return
+  }
+
+  val selectedCityId by repository.selectedCityIdFlow.collectAsState()
+  val weatherUseF by repository.weatherUseFahrenheitFlow.collectAsState()
+  val weatherScope = rememberCoroutineScope()
+  var weatherStatusText by remember { mutableStateOf("") }
+  val currentCity = remember(selectedCityId) { com.example.data.WeatherClient.findCity(selectedCityId) }
+
+  if (showCityPickerDialog) {
+    CityPickerDialog(
+      selectedCityId = currentCity.id,
+      onSelectCity = { city ->
+        repository.setSelectedCityId(city.id)
+        SafeToast.show(context, "تم اختيار المدينة: ${city.nameAr}")
+        weatherScope.launch {
+          val snap = com.example.data.WeatherClient.fetchIfNeeded(context, city.id, forceRefresh = true)
+          weatherStatusText = if (snap != null) {
+            "تم التحديث: ${snap.formatTemp(weatherUseF)}"
+          } else {
+            "تم الحفظ (${city.nameAr})"
+          }
+        }
+      },
+      onDismiss = { showCityPickerDialog = false }
+    )
   }
 
   val hasBuiltInSecrets = remember(traktKeysVersion) { repository.hasBuiltInTraktSecrets() }
@@ -204,10 +242,11 @@ fun UnifiedSettingsDialog(
 
   val backFocusRequester = remember { FocusRequester() }
   val firstSettingsRowFocusRequester = remember { FocusRequester() }
+  val settingsListState = rememberLazyListState()
 
   CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
     TvOverlayFocusTrap(
-      initialFocusRequester = if (selectedPortalForEdit == null) firstSettingsRowFocusRequester else backFocusRequester,
+      initialFocusRequester = backFocusRequester,
       fallbackFocusRequester = backFocusRequester,
       modifier = Modifier
         .fillMaxSize()
@@ -234,18 +273,52 @@ fun UnifiedSettingsDialog(
           testTag = "settings_header"
         )
 
-        val settingsScrollState = rememberScrollState()
-        Column(
+        val currentQuality by repository.preferredQualityFlow.collectAsState()
+        val qualitySubtitle = when (currentQuality.lowercase()) {
+          TvPreferencesRepository.QUALITY_LOWEST -> "الحالي: توفير الباقة (أقل جودة متاحة)"
+          TvPreferencesRepository.QUALITY_AUTO -> "الحالي: تلقائي"
+          else -> "الحالي: ${currentQuality}p"
+        }
+        val sleepOption by com.example.data.SleepTimerManager.optionFlow.collectAsState()
+        val showClock by repository.showClockFlow.collectAsState()
+        val clockUse24 by repository.clockUse24HourFlow.collectAsState()
+        val showWeather by repository.showWeatherFlow.collectAsState()
+        val prayerMaster by repository.prayerTimesEnabledFlow.collectAsState()
+        val prayerAutoPause by repository.prayerAutoPauseEnabledFlow.collectAsState()
+        val prayerPauseMin by repository.prayerPauseMinutesFlow.collectAsState()
+        val prayerSound by repository.prayerSoundEnabledFlow.collectAsState()
+        val prayerCountdown by repository.prayerShowCountdownFlow.collectAsState()
+        val prayerKahfShortcut by repository.prayerShowKahfShortcutFlow.collectAsState()
+
+        val cacheScope = rememberCoroutineScope()
+        var estimatedCacheBytes by remember { mutableStateOf(0L) }
+        LaunchedEffect(Unit) {
+          estimatedCacheBytes = withContext(Dispatchers.IO) {
+            runCatching { com.example.AppRuntimeMemoryGuard.getEstimatedAppCacheBytes(context) }.getOrDefault(0L)
+          }
+        }
+        val formattedCacheSize = remember(estimatedCacheBytes) {
+          val mb = estimatedCacheBytes.toDouble() / (1024.0 * 1024.0)
+          if (mb >= 1.0) {
+            String.format(java.util.Locale.ENGLISH, "%.1f MB", mb)
+          } else if (estimatedCacheBytes > 0L) {
+            val kb = estimatedCacheBytes.toDouble() / 1024.0
+            String.format(java.util.Locale.ENGLISH, "%.0f KB", kb)
+          } else {
+            "0 MB"
+          }
+        }
+
+        LazyColumn(
+          state = settingsListState,
           modifier = Modifier
             .fillMaxSize()
-            .verticalScroll(
-              state = settingsScrollState,
-              flingBehavior = androidx.compose.foundation.gestures.ScrollableDefaults.flingBehavior()
-            )
-            .padding(horizontal = 16.dp, vertical = 14.dp),
+            .universalVerticalMouseScroll(settingsListState),
+          contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
           verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
           if (selectedPortalForEdit != null) {
+            item(key = "portal_editor", contentType = "portal_editor") {
             // =================================================================
             // PORTAL LINK EDITOR SUB-VIEW
             // =================================================================
@@ -344,21 +417,12 @@ fun UnifiedSettingsDialog(
                 }
               }
             }
-          } else {
-            // =================================================================
-            // GROUP 1: العرض
-            // =================================================================
-            val currentQuality by repository.preferredQualityFlow.collectAsState()
-            val qualitySubtitle = when (currentQuality.lowercase()) {
-              TvPreferencesRepository.QUALITY_LOWEST -> "الحالي: توفير الباقة (أقل جودة متاحة)"
-              TvPreferencesRepository.QUALITY_AUTO -> "الحالي: تلقائي"
-              else -> "الحالي: ${currentQuality}p"
             }
+          } else {
             // =================================================================
             // 1. ACCORDION: العرض والتشغيل ومؤقّت النوم (starts collapsed)
             // =================================================================
-            val sleepOption by com.example.data.SleepTimerManager.optionFlow.collectAsState()
-            var displayExpanded by remember { mutableStateOf(false) }
+            item(key = "acc_display", contentType = "accordion") {
             SettingsAccordionCard(
               title = "العرض والتشغيل ومؤقّت النوم",
               subtitle = "$qualitySubtitle • النوم: ${sleepOption.labelAr}",
@@ -436,11 +500,12 @@ fun UnifiedSettingsDialog(
                 )
               }
             }
+            }
 
             // =================================================================
             // 2. ACCORDION: التبويبات الرئيسية (starts collapsed)
             // =================================================================
-            var tabsExpanded by remember { mutableStateOf(false) }
+            item(key = "acc_tabs", contentType = "accordion") {
             SettingsAccordionCard(
               title = "التبويبات الرئيسية",
               subtitle = "إظهار أو إخفاء المتصفح وTrakt والمباريات",
@@ -489,11 +554,12 @@ fun UnifiedSettingsDialog(
                 testTag = "settings_row_tab_matches"
               )
             }
+            }
 
             // =================================================================
             // 3. ACCORDION: البث والريموت عبر الواي فاي (starts collapsed)
             // =================================================================
-            var castExpanded by remember { mutableStateOf(false) }
+            item(key = "acc_cast", contentType = "accordion") {
             SettingsAccordionCard(
               title = "البث والريموت عبر الواي فاي",
               subtitle = "ربط الأجهزة واستقبال التشغيل بدون Google",
@@ -513,20 +579,12 @@ fun UnifiedSettingsDialog(
                 }
               )
             }
+            }
 
             // =================================================================
-            // ACCORDION: الساعة والطقس والمدينة
+            // 4. ACCORDION: الساعة والطقس والمدينة
             // =================================================================
-            val showClock by repository.showClockFlow.collectAsState()
-            val clockUse24 by repository.clockUse24HourFlow.collectAsState()
-            val showWeather by repository.showWeatherFlow.collectAsState()
-            val weatherUseF by repository.weatherUseFahrenheitFlow.collectAsState()
-            val selectedCityId by repository.selectedCityIdFlow.collectAsState()
-            val weatherScope = rememberCoroutineScope()
-            var clockWeatherExpanded by remember { mutableStateOf(false) }
-            var weatherStatusText by remember { mutableStateOf("") }
-            val currentCity = remember(selectedCityId) { com.example.data.WeatherClient.findCity(selectedCityId) }
-
+            item(key = "acc_clock_weather", contentType = "accordion") {
             SettingsAccordionCard(
               title = "الساعة والطقس والمدينة",
               subtitle = "المدينة: ${currentCity.nameAr}",
@@ -579,33 +637,23 @@ fun UnifiedSettingsDialog(
                   fontSize = 12.sp
                 )
               }
-              Text(
-                text = "اختر المدينة:",
-                color = AppColors.TextSecondary,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Bold
+              AppListRow(
+                icon = AppIcons.Globe,
+                title = "اختر المدينة",
+                subtitle = "المدينة الحالية: ${currentCity.nameAr} (اضغط لفتح قائمة المدن)",
+                badgeText = currentCity.nameAr,
+                isActive = true,
+                showDivider = false,
+                onClick = { showCityPickerDialog = true },
+                testTag = "settings_row_open_city_picker"
               )
-              com.example.data.WeatherClient.EGYPTIAN_CITIES.forEach { city ->
-                AppListRow(
-                  icon = if (city.id == currentCity.id) AppIcons.Check else AppIcons.ChevronLeft,
-                  title = city.nameAr,
-                  isActive = city.id == currentCity.id,
-                  onClick = { repository.setSelectedCityId(city.id) }
-                )
-              }
+            }
             }
 
             // =================================================================
-            // ACCORDION: مواقيت الصلاة والأذان (اختياري)
+            // 5. ACCORDION: مواقيت الصلاة والأذان (اختياري)
             // =================================================================
-            val prayerMaster by repository.prayerTimesEnabledFlow.collectAsState()
-            val prayerAutoPause by repository.prayerAutoPauseEnabledFlow.collectAsState()
-            val prayerPauseMin by repository.prayerPauseMinutesFlow.collectAsState()
-            val prayerSound by repository.prayerSoundEnabledFlow.collectAsState()
-            val prayerCountdown by repository.prayerShowCountdownFlow.collectAsState()
-            val prayerKahfShortcut by repository.prayerShowKahfShortcutFlow.collectAsState()
-            var prayerExpanded by remember { mutableStateOf(false) }
-
+            item(key = "acc_prayer", contentType = "accordion") {
             SettingsAccordionCard(
               title = "مواقيت الصلاة والأذان (اختياري)",
               subtitle = if (prayerMaster) "مفعّل • ${currentCity.nameAr}" else "مغلق بالكامل",
@@ -676,32 +724,12 @@ fun UnifiedSettingsDialog(
                 )
               }
             }
+            }
 
             // =================================================================
-            // GROUP 3: النظام
+            // 6. ACCORDION: التحديث والنسخ السابقة (merged into ONE section)
             // =================================================================
-            val cacheScope = rememberCoroutineScope()
-            var estimatedCacheBytes by remember { mutableStateOf(0L) }
-            LaunchedEffect(Unit) {
-              estimatedCacheBytes = withContext(Dispatchers.IO) {
-                runCatching { com.example.AppRuntimeMemoryGuard.getEstimatedAppCacheBytes(context) }.getOrDefault(0L)
-              }
-            }
-            val formattedCacheSize = remember(estimatedCacheBytes) {
-              val mb = estimatedCacheBytes.toDouble() / (1024.0 * 1024.0)
-              if (mb >= 1.0) {
-                String.format(java.util.Locale.ENGLISH, "%.1f MB", mb)
-              } else if (estimatedCacheBytes > 0L) {
-                val kb = estimatedCacheBytes.toDouble() / 1024.0
-                String.format(java.util.Locale.ENGLISH, "%.0f KB", kb)
-              } else {
-                "0 MB"
-              }
-            }
-            // =================================================================
-            // ACCORDION: التحديث والنسخ السابقة (merged into ONE section)
-            // =================================================================
-            var updatesExpanded by remember { mutableStateOf(false) }
+            item(key = "acc_updates", contentType = "accordion") {
             SettingsAccordionCard(
               title = "التحديث والنسخ السابقة",
               subtitle = "الإصدار المثبّت: v${com.example.BuildConfig.VERSION_NAME}",
@@ -728,11 +756,12 @@ fun UnifiedSettingsDialog(
                 testTag = "settings_row_versions"
               )
             }
+            }
 
             // =================================================================
-            // 6. ACCORDION: الحماية والبيانات والكاش (starts collapsed)
+            // 7. ACCORDION: الحماية والبيانات والكاش (starts collapsed)
             // =================================================================
-            var privacyCacheExpanded by remember { mutableStateOf(false) }
+            item(key = "acc_privacy_cache", contentType = "accordion") {
             SettingsAccordionCard(
               title = "الحماية والبيانات والكاش",
               subtitle = "مانع الإعلانات • الكاش: $formattedCacheSize".toWesternDigits(),
@@ -822,11 +851,12 @@ fun UnifiedSettingsDialog(
                   testTag = "settings_row_clear_cache"
                 )
             }
+            }
 
             // =================================================================
             // 8. ACCORDION: التشخيص والسجلات (starts collapsed)
             // =================================================================
-            var diagnosticsExpanded by remember { mutableStateOf(false) }
+            item(key = "acc_diagnostics", contentType = "accordion") {
             SettingsAccordionCard(
               title = "التشخيص والسجلات",
               subtitle = "سجل الأعطال والتقارير (100 سطر)",
@@ -846,11 +876,12 @@ fun UnifiedSettingsDialog(
                 testTag = "settings_row_diagnostics"
               )
             }
+            }
 
             // =================================================================
             // 9. ACCORDION: إعدادات المسؤول (Locked Admin Group — Last)
             // =================================================================
-            var adminAccordionExpanded by remember { mutableStateOf(false) }
+            item(key = "acc_admin", contentType = "accordion") {
             SettingsAccordionCard(
               title = "إعدادات المسؤول",
               subtitle = if (isAdminUnlocked) "مفتوح — تعديل روابط البوابات ومفاتيح Trakt" else "محمية بكلمة مرور المسؤول",
@@ -1390,8 +1421,11 @@ fun UnifiedSettingsDialog(
                   }
                 }
               }
+            }
 
-            Spacer(modifier = Modifier.height(12.dp))
+            item(key = "settings_bottom_spacer", contentType = "spacer") {
+              Spacer(modifier = Modifier.height(12.dp))
+            }
           }
         }
       }

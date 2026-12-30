@@ -8,8 +8,6 @@ import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
-import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -47,7 +45,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.input.pointer.pointerInput
 import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -312,16 +309,11 @@ fun Phase2HomeScreen(
         when (tabs[selectedTab]) {
           Phase2BottomTab.HOME -> {
             val homeColumnState = rememberLazyListState()
-            val homeDragScope = rememberCoroutineScope()
             LazyColumn(
               state = homeColumnState,
               modifier = Modifier
                 .fillMaxSize()
-                .pointerInput(homeColumnState) {
-                  detectVerticalDragGestures { _, dragAmount ->
-                    homeDragScope.launch { homeColumnState.dispatchRawDelta(-dragAmount) }
-                  }
-                },
+                .universalVerticalMouseScroll(homeColumnState),
               contentPadding = PaddingValues(top = 12.dp, bottom = 20.dp),
               verticalArrangement = Arrangement.spacedBy(20.dp)
             ) {
@@ -342,11 +334,7 @@ fun Phase2HomeScreen(
                     )
                     LazyRow(
                       state = cwRowState,
-                      modifier = Modifier.pointerInput(cwRowState) {
-                        detectHorizontalDragGestures { _, dragAmount ->
-                          cwScope.launch { cwRowState.dispatchRawDelta(-dragAmount) }
-                        }
-                      },
+                      modifier = Modifier.universalHorizontalMouseScroll(cwRowState),
                       contentPadding = PaddingValues(horizontal = 16.dp),
                       horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
@@ -385,11 +373,7 @@ fun Phase2HomeScreen(
                     )
                     LazyRow(
                       state = upNextRowState,
-                      modifier = Modifier.pointerInput(upNextRowState) {
-                        detectHorizontalDragGestures { _, dragAmount ->
-                          upNextScope.launch { upNextRowState.dispatchRawDelta(-dragAmount) }
-                        }
-                      },
+                      modifier = Modifier.universalHorizontalMouseScroll(upNextRowState),
                       contentPadding = PaddingValues(horizontal = 16.dp),
                       horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
@@ -796,11 +780,7 @@ private fun Top10ForeignRowSection(
       else -> {
         LazyRow(
           state = listState,
-          modifier = Modifier.pointerInput(listState) {
-            detectHorizontalDragGestures { _, dragAmount ->
-              scope.launch { listState.dispatchRawDelta(-dragAmount) }
-            }
-          },
+          modifier = Modifier.universalHorizontalMouseScroll(listState),
           contentPadding = PaddingValues(horizontal = 16.dp),
           horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {

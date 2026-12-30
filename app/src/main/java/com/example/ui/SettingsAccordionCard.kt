@@ -30,6 +30,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.ui.theme.AppColors
@@ -98,13 +99,17 @@ fun SettingsAccordionCard(
             text = title,
             color = AppColors.TextPrimary,
             fontSize = 15.sp,
-            fontWeight = FontWeight.Bold
+            fontWeight = FontWeight.Bold,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis
           )
           if (!subtitle.isNullOrBlank()) {
             Text(
               text = subtitle,
               color = AppColors.TextSecondary,
-              fontSize = 12.sp
+              fontSize = 12.sp,
+              maxLines = 2,
+              overflow = TextOverflow.Ellipsis
             )
           }
         }

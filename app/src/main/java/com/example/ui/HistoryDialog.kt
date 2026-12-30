@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.runtime.Composable
@@ -113,8 +114,12 @@ fun HistoryDialog(
             )
           }
         } else {
+          val historyListState = rememberLazyListState()
           LazyColumn(
-            modifier = Modifier.fillMaxSize(),
+            state = historyListState,
+            modifier = Modifier
+              .fillMaxSize()
+              .universalVerticalMouseScroll(historyListState),
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
           ) {
@@ -231,8 +236,12 @@ fun SearchHistoryDialog(
             )
           }
         } else {
+          val searchHistoryListState = rememberLazyListState()
           LazyColumn(
-            modifier = Modifier.fillMaxSize(),
+            state = searchHistoryListState,
+            modifier = Modifier
+              .fillMaxSize()
+              .universalVerticalMouseScroll(searchHistoryListState),
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
           ) {

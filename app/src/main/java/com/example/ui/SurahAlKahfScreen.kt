@@ -31,7 +31,9 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
@@ -71,6 +73,7 @@ fun SurahAlKahfScreen(
   val context = LocalContext.current
   val backFocus = remember { FocusRequester() }
   val listState = rememberLazyListState()
+  val readerScope = rememberCoroutineScope()
 
   var ayahs by remember { mutableStateOf<List<String>>(emptyList()) }
   var isLoading by remember { mutableStateOf(true) }
@@ -163,6 +166,14 @@ fun SurahAlKahfScreen(
           text = speedLabels[scrollSpeedIndex],
           onClick = { scrollSpeedIndex = (scrollSpeedIndex + 1) % speedLabels.size }
         )
+        AppOutlineButton(
+          text = "▲",
+          onClick = { readerScope.launch { runCatching { listState.scrollBy(-320f) } } }
+        )
+        AppOutlineButton(
+          text = "▼",
+          onClick = { readerScope.launch { runCatching { listState.scrollBy(320f) } } }
+        )
       }
 
       when {
@@ -184,7 +195,9 @@ fun SurahAlKahfScreen(
           state = listState,
           contentPadding = PaddingValues(horizontal = 20.dp, vertical = 16.dp),
           verticalArrangement = Arrangement.spacedBy(18.dp),
-          modifier = Modifier.fillMaxSize()
+          modifier = Modifier
+            .fillMaxSize()
+            .universalVerticalMouseScroll(listState)
         ) {
           item(key = "bismillah") {
             Text(

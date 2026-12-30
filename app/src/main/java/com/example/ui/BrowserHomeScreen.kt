@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.CircularProgressIndicator
@@ -514,10 +515,13 @@ fun BrowserHomeScreen(
     onOpenWebUrl(targetUrl, label)
   }
 
+  val browserListState = rememberLazyListState()
   LazyColumn(
+    state = browserListState,
     modifier = modifier
       .fillMaxSize()
       .background(AppColors.Background)
+      .universalVerticalMouseScroll(browserListState)
       .testTag("asser_browser_home_screen"),
     contentPadding = PaddingValues(horizontal = if (isMobileLayout) 12.dp else 20.dp, vertical = 14.dp),
     verticalArrangement = Arrangement.spacedBy(20.dp)
@@ -626,8 +630,12 @@ fun BrowserHomeScreen(
           )
         }
 
+        val chipsRowState = rememberLazyListState()
         LazyRow(
-          modifier = Modifier.fillMaxWidth(),
+          state = chipsRowState,
+          modifier = Modifier
+            .fillMaxWidth()
+            .universalHorizontalMouseScroll(chipsRowState),
           horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
           items(googleQuickChips, key = { it }) { chip ->
@@ -747,9 +755,13 @@ fun BrowserHomeScreen(
           )
         }
 
+        val portalsRowState = rememberLazyListState()
         LazyRow(
+          state = portalsRowState,
           horizontalArrangement = Arrangement.spacedBy(8.dp),
-          modifier = Modifier.fillMaxWidth()
+          modifier = Modifier
+            .fillMaxWidth()
+            .universalHorizontalMouseScroll(portalsRowState)
         ) {
           items(StreamingPortal.values().filter { it.isEnabled }, key = { it.id }) { portal ->
             val interactionSource = remember { MutableInteractionSource() }

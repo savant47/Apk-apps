@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
@@ -83,8 +84,12 @@ fun FavoritesDialog(
             )
           }
         } else {
+          val favoritesListState = rememberLazyListState()
           LazyColumn(
-            modifier = Modifier.fillMaxSize(),
+            state = favoritesListState,
+            modifier = Modifier
+              .fillMaxSize()
+              .universalVerticalMouseScroll(favoritesListState),
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
           ) {

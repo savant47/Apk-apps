@@ -342,6 +342,7 @@ fun DiagnosticsLogDialog(
           modifier = Modifier
             .weight(1f)
             .fillMaxWidth()
+            .universalVerticalMouseScroll(mainListState)
             .focusGroup(),
           contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
           verticalArrangement = Arrangement.spacedBy(10.dp)

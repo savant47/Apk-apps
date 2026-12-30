@@ -328,7 +328,8 @@ fun PlayerGearSettingsSheet(
               .verticalScroll(
                 state = gearScrollState,
                 flingBehavior = ScrollableDefaults.flingBehavior()
-              ),
+              )
+              .universalVerticalMouseScroll(gearScrollState),
             verticalArrangement = Arrangement.spacedBy(8.dp)
           ) {
             when (activeCategory) {
@@ -660,7 +661,7 @@ fun PlayerGearSettingsSheet(
                   modifier = Modifier
                     .fillMaxWidth()
                     .horizontalScroll(chipScrollState)
-                    .mouseDragScrollHorizontal(chipScrollState),
+                    .universalHorizontalMouseScroll(chipScrollState),
                   horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                   val quickColors = listOf(
