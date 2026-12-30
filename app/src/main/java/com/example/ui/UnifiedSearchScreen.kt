@@ -554,105 +554,23 @@ private fun TmdbSearchWorkCard(
   item: TmdbWorkSummary,
   onClick: () -> Unit
 ) {
-  val context = LocalContext.current
-  val interactionSource = remember { MutableInteractionSource() }
-  val isFocused by interactionSource.collectIsFocusedAsState()
-
-  Column(
-    modifier = Modifier
-      .fillMaxWidth()
-      .clip(AppRadius.CardShape)
-      .background(AppColors.Surface)
-      .border(
-        width = if (isFocused) 2.dp else 1.dp,
-        color = if (isFocused) AppColors.AccentFocus else AppColors.Border,
-        shape = AppRadius.CardShape
-      )
-      .focusable(interactionSource = interactionSource)
-      .clickable(
-        interactionSource = interactionSource,
-        indication = null,
-        onClick = onClick
-      )
-      .testTag("tmdb_card_${item.tmdbId}")
-  ) {
-    Box(
-      modifier = Modifier
-        .fillMaxWidth()
-        .aspectRatio(2f / 3f)
-        .background(AppColors.SurfaceAlt)
-    ) {
-      if (item.posterUrl.isNotBlank()) {
-        AsyncImage(
-          model = ImageRequest.Builder(context)
-            .data(item.posterUrl)
-            .crossfade(false)
-            .build(),
-          contentDescription = item.title,
-          contentScale = ContentScale.Crop,
-          modifier = Modifier.fillMaxSize()
-        )
-      }
-      // فيلم / مسلسل badge
-      Surface(
-        color = AppColors.ChipSurface,
-        shape = AppRadius.ChipShape,
-        border = BorderStroke(1.dp, AppColors.Border),
-        modifier = Modifier
-          .align(Alignment.TopStart)
-          .padding(6.dp)
-      ) {
-        Text(
-          text = item.typeBadgeAr,
-          color = AppColors.Accent,
-          fontSize = 10.sp,
-          fontWeight = FontWeight.Bold,
-          modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-        )
-      }
-      // Rating badge
-      if (item.rating.isNotBlank()) {
-        Surface(
-          color = AppColors.ChipSurface,
-          shape = AppRadius.ChipShape,
-          border = BorderStroke(1.dp, AppColors.RatingAmber.copy(alpha = 0.5f)),
-          modifier = Modifier
-            .align(Alignment.BottomEnd)
-            .padding(6.dp)
-        ) {
-          Text(
-            text = "★ ${item.rating}".toWesternDigits(),
-            color = AppColors.RatingAmber,
-            fontSize = 10.sp,
-            fontWeight = FontWeight.Bold,
-            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-          )
-        }
-      }
-    }
-
-    Column(
-      modifier = Modifier
-        .fillMaxWidth()
-        .padding(horizontal = 8.dp, vertical = 8.dp),
-      verticalArrangement = Arrangement.spacedBy(2.dp)
-    ) {
-      Text(
-        text = item.title,
-        color = AppColors.TextPrimary,
-        fontSize = 13.sp,
-        fontWeight = FontWeight.Bold,
-        maxLines = 2,
-        overflow = TextOverflow.Ellipsis
-      )
-      if (item.year.isNotBlank()) {
-        Text(
-          text = item.year.toWesternDigits(),
-          color = AppColors.TextSecondary,
-          fontSize = 11.sp,
-          maxLines = 1
-        )
-      }
-    }
+  val ratingLabel = remember(item.voteAverage, item.rating) {
+    formatCompactRatingBadge(item.voteAverage, item.rating)
   }
+  val metaText = remember(item.year, item.typeBadgeAr) {
+    item.year.trim().ifBlank { item.typeBadgeAr }
+  }
+  UniformPortraitMediaCard(
+    title = item.title,
+    posterUrl = item.posterUrl,
+    ratingLabel = ratingLabel,
+    metaLine = metaText,
+    metaColor = AppColors.TextSecondary,
+    isMetaLtr = item.year.isNotBlank(),
+    topStartBadgeText = item.typeBadgeAr,
+    topStartBadgeBorder = AppColors.Border,
+    fillWidth = true,
+    testTag = "tmdb_card_${item.tmdbId}",
+    onClick = onClick
+  )
 }

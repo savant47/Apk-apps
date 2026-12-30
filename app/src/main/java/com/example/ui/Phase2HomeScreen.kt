@@ -335,8 +335,8 @@ fun Phase2HomeScreen(
                     LazyRow(
                       state = cwRowState,
                       modifier = Modifier.universalHorizontalMouseScroll(cwRowState),
-                      contentPadding = PaddingValues(horizontal = 16.dp),
-                      horizontalArrangement = Arrangement.spacedBy(10.dp)
+                      contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
+                      horizontalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
                       items(continueWatching, key = { "cw_${it.id}" }) { entry ->
                         val fallbackPoster = remember(entry.title, upNextQueue) {
@@ -374,8 +374,8 @@ fun Phase2HomeScreen(
                     LazyRow(
                       state = upNextRowState,
                       modifier = Modifier.universalHorizontalMouseScroll(upNextRowState),
-                      contentPadding = PaddingValues(horizontal = 16.dp),
-                      horizontalArrangement = Arrangement.spacedBy(10.dp)
+                      contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
+                      horizontalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
                       items(displayedUpNext.take(20), key = { "upnext_${it.id}" }) { item ->
                         UpNextCompactCard(
@@ -781,8 +781,8 @@ private fun Top10ForeignRowSection(
         LazyRow(
           state = listState,
           modifier = Modifier.universalHorizontalMouseScroll(listState),
-          contentPadding = PaddingValues(horizontal = 16.dp),
-          horizontalArrangement = Arrangement.spacedBy(10.dp)
+          contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
+          horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
           items(items.size, key = { idx -> "${title}_f_${items[idx].tmdbId}_$idx" }) { idx ->
             Top10RankedPosterCard(
@@ -803,103 +803,22 @@ private fun Top10RankedPosterCard(
   rank: Int,
   onClick: () -> Unit
 ) {
-  val context = LocalContext.current
-  val interactionSource = remember { MutableInteractionSource() }
-  val isFocused by interactionSource.collectIsFocusedAsState()
-  val ratingVal = if (work.voteAverage > 0.0) {
-    work.voteAverage
-  } else {
-    work.rating.replace(Regex("[^0-9.]"), "").toDoubleOrNull() ?: 0.0
+  val ratingLabel = remember(work.voteAverage, work.rating) {
+    formatCompactRatingBadge(work.voteAverage, work.rating)
   }
-  val ratingLabel = if (ratingVal > 0.0) {
-    String.format(java.util.Locale.US, "★ %.1f/10", ratingVal)
-  } else {
-    ""
+  val metaText = remember(work.year, work.typeBadgeAr) {
+    work.year.trim().ifBlank { work.typeBadgeAr }
   }
-
-  Column(
-    modifier = Modifier
-      .width(124.dp)
-      .clip(AppRadius.CardShape)
-      .background(AppColors.Surface)
-      .border(
-        width = if (isFocused) 2.dp else 1.dp,
-        color = if (isFocused) AppColors.AccentFocus else AppColors.Border,
-        shape = AppRadius.CardShape
-      )
-      .focusable(interactionSource = interactionSource)
-      .clickable(
-        interactionSource = interactionSource,
-        indication = null,
-        onClick = onClick
-      )
-  ) {
-    Box(
-      modifier = Modifier
-        .fillMaxWidth()
-        .aspectRatio(2f / 3f)
-        .background(AppColors.SurfaceAlt)
-    ) {
-      if (work.posterUrl.isNotBlank()) {
-        AsyncImage(
-          model = ImageRequest.Builder(context)
-            .data(work.posterUrl)
-            .crossfade(false)
-            .build(),
-          contentDescription = work.title,
-          contentScale = ContentScale.Fit,
-          modifier = Modifier.fillMaxSize()
-        )
-      }
-      // Rank badge (1..10) on top-start corner
-      Surface(
-        color = AppColors.Background.copy(alpha = 0.88f),
-        shape = AppRadius.ChipShape,
-        border = BorderStroke(1.dp, AppColors.Accent.copy(alpha = 0.7f)),
-        modifier = Modifier
-          .align(Alignment.TopStart)
-          .padding(4.dp)
-      ) {
-        Text(
-          text = "$rank".toWesternDigits(),
-          color = AppColors.Accent,
-          fontSize = 11.sp,
-          fontWeight = FontWeight.ExtraBold,
-          modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
-        )
-      }
-      // LTR-safe TMDB rating badge (★ X.Y/10) on bottom-end corner
-      if (ratingLabel.isNotBlank()) {
-        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
-          Surface(
-            color = AppColors.ChipSurface,
-            shape = AppRadius.ChipShape,
-            modifier = Modifier
-              .align(Alignment.BottomEnd)
-              .padding(4.dp)
-          ) {
-            Text(
-              text = ratingLabel,
-              color = AppColors.RatingAmber,
-              fontSize = 10.sp,
-              fontWeight = FontWeight.Bold,
-              maxLines = 1,
-              modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
-            )
-          }
-        }
-      }
-    }
-    Text(
-      text = work.title,
-      color = AppColors.TextPrimary,
-      fontSize = 12.sp,
-      fontWeight = FontWeight.Medium,
-      maxLines = 2,
-      overflow = TextOverflow.Ellipsis,
-      modifier = Modifier.padding(6.dp)
-    )
-  }
+  UniformPortraitMediaCard(
+    title = work.title,
+    posterUrl = work.posterUrl,
+    ratingLabel = ratingLabel,
+    metaLine = metaText,
+    metaColor = AppColors.TextSecondary,
+    isMetaLtr = work.year.isNotBlank(),
+    topStartBadgeText = "$rank",
+    onClick = onClick
+  )
 }
 
 @Composable
@@ -913,7 +832,7 @@ private fun LazyPosterFeedRow(
   val scope = rememberCoroutineScope()
   Column(
     modifier = Modifier.fillMaxWidth(),
-    verticalArrangement = Arrangement.spacedBy(8.dp)
+    verticalArrangement = Arrangement.spacedBy(10.dp)
   ) {
     TvSectionHeaderWithArrows(
       title = title,
@@ -959,8 +878,8 @@ private fun LazyPosterFeedRow(
         LazyRow(
           state = rowState,
           modifier = Modifier.mouseDragScrollHorizontal(rowState),
-          contentPadding = PaddingValues(horizontal = 16.dp),
-          horizontalArrangement = Arrangement.spacedBy(10.dp)
+          contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
+          horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
           items(items, key = { "${title}_${it.tmdbId}" }) { work ->
             CompactTmdbPosterCard(work = work, onClick = { onOpenWork(work) })
@@ -1043,71 +962,22 @@ private fun CompactTmdbPosterCard(
   onClick: () -> Unit,
   fillWidth: Boolean = false
 ) {
-  val context = LocalContext.current
-  val interactionSource = remember { MutableInteractionSource() }
-  val isFocused by interactionSource.collectIsFocusedAsState()
-
-  Column(
-    modifier = (if (fillWidth) Modifier.fillMaxWidth() else Modifier.width(120.dp))
-      .clip(AppRadius.CardShape)
-      .background(AppColors.Surface)
-      .border(
-        width = if (isFocused) 2.dp else 1.dp,
-        color = if (isFocused) AppColors.AccentFocus else AppColors.Border,
-        shape = AppRadius.CardShape
-      )
-      .focusable(interactionSource = interactionSource)
-      .clickable(
-        interactionSource = interactionSource,
-        indication = null,
-        onClick = onClick
-      )
-  ) {
-    Box(
-      modifier = Modifier
-        .fillMaxWidth()
-        .aspectRatio(2f / 3f)
-        .background(AppColors.SurfaceAlt)
-    ) {
-      if (work.posterUrl.isNotBlank()) {
-        AsyncImage(
-          model = ImageRequest.Builder(context)
-            .data(work.posterUrl)
-            .crossfade(false)
-            .build(),
-          contentDescription = work.title,
-          contentScale = ContentScale.Crop,
-          modifier = Modifier.fillMaxSize()
-        )
-      }
-      if (work.rating.isNotBlank()) {
-        Surface(
-          color = AppColors.ChipSurface,
-          shape = AppRadius.ChipShape,
-          modifier = Modifier
-            .align(Alignment.BottomEnd)
-            .padding(4.dp)
-        ) {
-          Text(
-            text = "★ ${work.rating}".toWesternDigits(),
-            color = AppColors.RatingAmber,
-            fontSize = 10.sp,
-            fontWeight = FontWeight.Bold,
-            modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
-          )
-        }
-      }
-    }
-    Text(
-      text = work.title,
-      color = AppColors.TextPrimary,
-      fontSize = 12.sp,
-      fontWeight = FontWeight.Medium,
-      maxLines = 2,
-      overflow = TextOverflow.Ellipsis,
-      modifier = Modifier.padding(6.dp)
-    )
+  val ratingLabel = remember(work.voteAverage, work.rating) {
+    formatCompactRatingBadge(work.voteAverage, work.rating)
   }
+  val metaText = remember(work.year, work.typeBadgeAr) {
+    work.year.trim().ifBlank { work.typeBadgeAr }
+  }
+  UniformPortraitMediaCard(
+    title = work.title,
+    posterUrl = work.posterUrl,
+    ratingLabel = ratingLabel,
+    metaLine = metaText,
+    metaColor = AppColors.TextSecondary,
+    isMetaLtr = work.year.isNotBlank(),
+    fillWidth = fillWidth,
+    onClick = onClick
+  )
 }
 
 @Composable
@@ -1232,92 +1102,17 @@ private fun UnifiedPortraitCard(
   interactionSource: MutableInteractionSource,
   onClick: () -> Unit
 ) {
-  val context = LocalContext.current
-  Column(
-    modifier = Modifier
-      .width(112.dp)
-      .clip(AppRadius.CardShape)
-      .background(AppColors.Surface)
-      .border(
-        width = if (isFocused) 2.dp else 1.dp,
-        color = if (isFocused) AppColors.AccentFocus else AppColors.Border,
-        shape = AppRadius.CardShape
-      )
-      .focusable(interactionSource = interactionSource)
-      .clickable(
-        interactionSource = interactionSource,
-        indication = null,
-        onClick = onClick
-      )
-  ) {
-    Box(
-      modifier = Modifier
-        .fillMaxWidth()
-        .aspectRatio(2f / 3f)
-        .background(AppColors.SurfaceAlt)
-    ) {
-      if (posterUrl.isNotBlank()) {
-        AsyncImage(
-          model = ImageRequest.Builder(context)
-            .data(posterUrl)
-            .crossfade(false)
-            .build(),
-          contentDescription = title,
-          contentScale = ContentScale.Fit,
-          modifier = Modifier.fillMaxSize()
-        )
-      }
-      if (rating.isNotBlank()) {
-        Surface(
-          color = AppColors.ChipSurface,
-          shape = AppRadius.ChipShape,
-          modifier = Modifier
-            .align(Alignment.BottomEnd)
-            .padding(4.dp)
-        ) {
-          Text(
-            text = "★ $rating".toWesternDigits(),
-            color = AppColors.RatingAmber,
-            fontSize = 10.sp,
-            fontWeight = FontWeight.Bold,
-            modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
-          )
-        }
-      }
-      if (progressFraction > 0f) {
-        LinearProgressIndicator(
-          progress = { progressFraction },
-          color = AppColors.Accent,
-          trackColor = AppColors.Background.copy(alpha = 0.6f),
-          modifier = Modifier
-            .align(Alignment.BottomCenter)
-            .fillMaxWidth()
-            .height(3.dp)
-        )
-      }
-    }
-    Column(
-      modifier = Modifier.padding(horizontal = 6.dp, vertical = 6.dp),
-      verticalArrangement = Arrangement.spacedBy(2.dp)
-    ) {
-      Text(
-        text = title,
-        color = AppColors.TextPrimary,
-        fontSize = 12.sp,
-        fontWeight = FontWeight.Medium,
-        maxLines = 2,
-        overflow = TextOverflow.Ellipsis
-      )
-      if (subLine.isNotBlank()) {
-        Text(
-          text = subLine,
-          color = AppColors.Accent,
-          fontSize = 11.sp,
-          fontWeight = FontWeight.Bold,
-          maxLines = 1,
-          overflow = TextOverflow.Ellipsis
-        )
-      }
-    }
+  val ratingLabel = remember(rating) {
+    formatCompactRatingBadge(0.0, rating)
   }
+  UniformPortraitMediaCard(
+    title = title,
+    posterUrl = posterUrl,
+    ratingLabel = ratingLabel,
+    metaLine = subLine,
+    metaColor = AppColors.Accent,
+    isMetaLtr = true,
+    progressFraction = progressFraction,
+    onClick = onClick
+  )
 }

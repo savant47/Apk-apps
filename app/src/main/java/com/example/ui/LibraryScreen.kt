@@ -131,7 +131,8 @@ fun LibraryScreen(
             LazyRow(
               state = savedRowState,
               modifier = Modifier.mouseDragScrollHorizontal(savedRowState),
-              horizontalArrangement = Arrangement.spacedBy(10.dp)
+              contentPadding = PaddingValues(vertical = 6.dp),
+              horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
               items(bookmarks, key = { "saved_${it.tmdbId}" }) { work ->
                 LibraryPosterCard(work = work, onClick = { onOpenWork(work) })
@@ -263,53 +264,19 @@ private fun LibraryPosterCard(
   work: TmdbWorkSummary,
   onClick: () -> Unit
 ) {
-  val context = LocalContext.current
-  val interactionSource = remember { MutableInteractionSource() }
-  val isFocused by interactionSource.collectIsFocusedAsState()
-
-  Column(
-    modifier = Modifier
-      .width(118.dp)
-      .clip(AppRadius.CardShape)
-      .background(AppColors.Surface)
-      .border(
-        width = if (isFocused) 2.dp else 1.dp,
-        color = if (isFocused) AppColors.AccentFocus else AppColors.Border,
-        shape = AppRadius.CardShape
-      )
-      .focusable(interactionSource = interactionSource)
-      .clickable(
-        interactionSource = interactionSource,
-        indication = null,
-        onClick = onClick
-      )
-  ) {
-    Box(
-      modifier = Modifier
-        .fillMaxWidth()
-        .aspectRatio(2f / 3f)
-        .background(AppColors.SurfaceAlt)
-    ) {
-      if (work.posterUrl.isNotBlank()) {
-        AsyncImage(
-          model = ImageRequest.Builder(context)
-            .data(work.posterUrl)
-            .crossfade(false)
-            .build(),
-          contentDescription = work.title,
-          contentScale = ContentScale.Crop,
-          modifier = Modifier.fillMaxSize()
-        )
-      }
-    }
-    Text(
-      text = work.title,
-      color = AppColors.TextPrimary,
-      fontSize = 12.sp,
-      fontWeight = FontWeight.Medium,
-      maxLines = 2,
-      overflow = TextOverflow.Ellipsis,
-      modifier = Modifier.padding(6.dp)
-    )
+  val ratingLabel = remember(work.voteAverage, work.rating) {
+    formatCompactRatingBadge(work.voteAverage, work.rating)
   }
+  val metaText = remember(work.year, work.typeBadgeAr) {
+    work.year.trim().ifBlank { work.typeBadgeAr }
+  }
+  UniformPortraitMediaCard(
+    title = work.title,
+    posterUrl = work.posterUrl,
+    ratingLabel = ratingLabel,
+    metaLine = metaText,
+    metaColor = AppColors.TextSecondary,
+    isMetaLtr = work.year.isNotBlank(),
+    onClick = onClick
+  )
 }
