@@ -142,6 +142,9 @@ import kotlinx.coroutines.delay
 import com.example.data.AppDiagnosticsLogger
 import com.example.data.AppDisplayMode
 import com.example.data.SearchAndSubtitlesService
+import com.example.data.ServerProbeResult
+import com.example.data.ServerSpeedProbe
+import com.example.data.ServerSpeedState
 import com.example.data.TraktFullSyncResult
 import com.example.data.NetworkReachabilityGuard
 import com.example.data.PlaybackFailoverSession
@@ -1176,6 +1179,9 @@ fun MainScreen(
   var activeServerName by remember { mutableStateOf("") }
   var activeEmbedRefererUrl by remember { mutableStateOf("") }
   var isCurrentUrlDirectEmbed by remember { mutableStateOf(false) }
+  var serverSpeedState by remember { mutableStateOf(ServerSpeedState()) }
+  var serverSpeedJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+  var serverSpeedSelectCallback by remember { mutableStateOf<((ServerProbeResult) -> Unit)?>(null) }
 
   // Virtual Mouse Coordinates
   var cursorX by remember { mutableFloatStateOf(960f) }
@@ -5001,8 +5007,217 @@ fun MainScreen(
         !preferredMemoryServer.embedUrl.equals(scraped.directStreamUrl, ignoreCase = true) &&
         !preferredMemoryServer.embedUrl.equals(scraped.directStreamReferer, ignoreCase = true)
 
+      // Cancel any previous speed check when opening a new title/episode
+      serverSpeedJob?.cancel()
+      serverSpeedJob = null
+      serverSpeedState = ServerSpeedState()
+      serverSpeedSelectCallback = null
+
+      val speedCheckCandidates = scraped.watchServers.filter { it.embedUrl.isNotBlank() || it.directStreamUrl.isNotBlank() }
+      val skipSpeedForDataSaver = ServerSpeedProbe.shouldSkipSpeedProbe(context, savedShowQualityId ?: currentVideoQuality)
+      var manualServerChosenFromSheet = false
+
+      fun playFromProbeResult(result: ServerProbeResult) {
+        if (!isRequestStillCurrent()) return
+        val chosenSrv = result.server
+        val chosenIdx = scraped.watchServers.indexOfFirst { it.id == chosenSrv.id }
+        val streamUrl = result.resolvedStreamUrl.ifBlank { chosenSrv.directStreamUrl }
+        val streamRef = result.refererUrl.ifBlank {
+          if (req.portal == StreamingPortal.AKWAM) "${StreamingPortal.effectiveBaseUrl(StreamingPortal.AKWAM)}/" else chosenSrv.embedUrl.ifBlank { resolvedPortalWatchUrl }
+        }
+        val streamOrg = result.originUrl.ifBlank { ServerSpeedProbe.deriveOriginFromUrl(streamRef) }
+        logServerScopeOnce(if (preferredMemoryServer != null && chosenSrv.id == preferredMemoryServer.id) chosenSrv.name else "")
+        activeServerName = chosenSrv.name.ifBlank { "سيرفر مباشر" }
+        AppDiagnosticsLogger.activeServerName = activeServerName
+        activeEmbedRefererUrl = streamRef
+        repository.updateHistoryPlaybackMemory(
+          watchUrl = resolvedPortalWatchUrl,
+          portal = req.portal,
+          title = canonicalTitle,
+          seasonNumber = if (scraped.isSeries) scraped.selectedSeasonNumber else 0,
+          episodeNumber = if (scraped.isSeries) scraped.currentEpisodeNumber else 0,
+          isSeries = scraped.isSeries,
+          serverName = activeServerName,
+          serverIndex = chosenIdx,
+          serverEmbedUrl = chosenSrv.embedUrl.ifBlank { streamUrl },
+          qualityId = savedShowQualityId ?: currentVideoQuality,
+          positionMs = pendingWebResumeSeekMs
+        )
+        if (streamUrl.isNotBlank()) {
+          detectedVideoUrl = streamUrl
+          detectedVideoHeaders = buildSourceBoundHeaders(
+            refererUrl = streamRef,
+            userAgent = desktopChromeUa,
+            explicitOrigin = streamOrg
+          )
+          if (result.detectedQualities.isNotEmpty()) {
+            mergeDetectedQualities(result.detectedQualities)
+          }
+          webViewStatusBannerMessage = null
+          if (shouldShowPrePlaySheet) {
+            openPrePlayQualitySheet(
+              title = pageTitle.ifBlank { canonicalTitle },
+              portal = req.portal,
+              serverName = activeServerName,
+              streamUrl = streamUrl,
+              refererUrl = streamRef,
+              originUrl = streamOrg,
+              watchPageUrl = resolvedPortalWatchUrl,
+              showKey = rememberedShowKey,
+              initialQualities = result.detectedQualities.ifEmpty { scraped.detectedQualities },
+              initialSelectedQualityId = savedShowQualityId ?: currentVideoQuality
+            )
+          } else {
+            hardDestroyWebView("Server speed check selected stream")
+            playNativeVideoUrl = streamUrl
+          }
+        } else if (req.portal != StreamingPortal.AKWAM && chosenSrv.embedUrl.isNotBlank()) {
+          pendingTopCinemaServerClick = null
+          webViewStatusBannerMessage = null
+          loadServerIntoWebView(
+            targetWebView = webViewRef,
+            targetServerUrl = chosenSrv.embedUrl,
+            isDirectEmbed = com.example.data.ServerFailoverSelector.isProtectedDirectEmbed(req.portal.id, chosenSrv.embedUrl),
+            portalRefererPageUrl = resolvedPortalWatchUrl,
+            resetNativePlayer = true
+          )
+        }
+      }
+
+      if (speedCheckCandidates.size > 1 && (preferNativePlayer || req.portal == StreamingPortal.AKWAM)) {
+        if (skipSpeedForDataSaver) {
+          AppDiagnosticsLogger.log(
+            "SPEED",
+            "[SPEED] summary chosen=${speedCheckCandidates.first().name} ttfb=n/a passed=0/${speedCheckCandidates.size} reason=skipped_data_saver"
+          )
+        } else {
+          serverSpeedSelectCallback = { tapped ->
+            manualServerChosenFromSheet = true
+            serverSpeedJob?.cancel()
+            serverSpeedState = serverSpeedState.copy(visible = false, isRunning = false)
+            if (tapped.resolvedStreamUrl.isNotBlank() || tapped.server.directStreamUrl.isNotBlank()) {
+              playFromProbeResult(tapped)
+            } else {
+              scope.launch {
+                val res = searchService.extractDirectStreamFromServer(
+                  embedUrl = tapped.server.embedUrl,
+                  refererUrl = resolvedPortalWatchUrl.ifBlank { req.portal.homeUrl }
+                )
+                playFromProbeResult(
+                  tapped.copy(
+                    resolvedStreamUrl = res.primaryStreamUrl,
+                    refererUrl = res.refererUrl.ifBlank { tapped.server.embedUrl },
+                    originUrl = res.originUrl,
+                    detectedQualities = res.detectedQualities
+                  )
+                )
+              }
+            }
+          }
+        }
+      }
+
+      val runAutoSpeedBeforePlay = speedCheckCandidates.size > 1 &&
+        (preferNativePlayer || req.portal == StreamingPortal.AKWAM) &&
+        !skipSpeedForDataSaver &&
+        preferredMemoryServer == null
+
+      val runBackgroundSpeedRanking = speedCheckCandidates.size > 1 &&
+        (preferNativePlayer || req.portal == StreamingPortal.AKWAM) &&
+        !skipSpeedForDataSaver &&
+        preferredMemoryServer != null
+
+      val initialRefForProbe = scraped.directStreamReferer.ifBlank {
+        if (req.portal == StreamingPortal.AKWAM) "${StreamingPortal.effectiveBaseUrl(StreamingPortal.AKWAM)}/" else scraped.bestCleanPlayerUrl.ifBlank { resolvedPortalWatchUrl }
+      }
+      val cleanOriginRefForProbe = runCatching {
+        val u = java.net.URI(resolvedPortalWatchUrl.ifBlank { req.portal.homeUrl })
+        if (!u.scheme.isNullOrBlank() && !u.host.isNullOrBlank()) "${u.scheme}://${u.host}/" else req.portal.homeUrl
+      }.getOrDefault(req.portal.homeUrl)
+
+      if (runBackgroundSpeedRanking) {
+        serverSpeedJob = scope.launch {
+          ServerSpeedProbe.runSpeedCheck(
+            servers = speedCheckCandidates,
+            initialDirectUrl = scraped.directStreamUrl,
+            initialDirectReferer = initialRefForProbe,
+            initialDirectOrigin = scraped.directStreamOrigin,
+            initialQualities = scraped.detectedQualities,
+            userPickedServer = preferredMemoryServer,
+            userAgent = desktopChromeUa,
+            resolveStream = { srv ->
+              var res = searchService.extractDirectStreamFromServer(
+                embedUrl = srv.embedUrl,
+                refererUrl = cleanOriginRefForProbe
+              )
+              if (res.primaryStreamUrl.isBlank()) {
+                res = searchService.extractDirectStreamFromServer(
+                  embedUrl = srv.embedUrl,
+                  refererUrl = srv.embedUrl
+                )
+              }
+              res
+            },
+            onStateUpdate = { st -> if (isRequestStillCurrent()) serverSpeedState = st },
+            onFastestReady = { /* Never auto-switch when user picked a server by hand */ },
+            onAllFailed = { /* Keep user's chosen server */ }
+          )
+        }
+      }
+
+      if (runAutoSpeedBeforePlay) {
+        serverSpeedJob = scope.launch {
+          ServerSpeedProbe.runSpeedCheck(
+            servers = speedCheckCandidates,
+            initialDirectUrl = scraped.directStreamUrl,
+            initialDirectReferer = initialRefForProbe,
+            initialDirectOrigin = scraped.directStreamOrigin,
+            initialQualities = scraped.detectedQualities,
+            userPickedServer = null,
+            userAgent = desktopChromeUa,
+            resolveStream = { srv ->
+              var res = searchService.extractDirectStreamFromServer(
+                embedUrl = srv.embedUrl,
+                refererUrl = cleanOriginRefForProbe
+              )
+              if (res.primaryStreamUrl.isBlank()) {
+                res = searchService.extractDirectStreamFromServer(
+                  embedUrl = srv.embedUrl,
+                  refererUrl = srv.embedUrl
+                )
+              }
+              res
+            },
+            onStateUpdate = { st -> if (isRequestStillCurrent()) serverSpeedState = st },
+            onFastestReady = { fastest ->
+              if (isRequestStillCurrent() && !manualServerChosenFromSheet) {
+                playFromProbeResult(fastest)
+              }
+            },
+            onAllFailed = {
+              if (isRequestStillCurrent() && !manualServerChosenFromSheet) {
+                AppDiagnosticsLogger.log(
+                  "SPEED",
+                  "[SPEED] all probes failed — falling back to first server (${speedCheckCandidates.first().name})"
+                )
+                val firstSrv = speedCheckCandidates.first()
+                playFromProbeResult(
+                  ServerProbeResult(
+                    server = firstSrv,
+                    resolvedStreamUrl = scraped.directStreamUrl.ifBlank { firstSrv.directStreamUrl },
+                    refererUrl = initialRefForProbe,
+                    originUrl = scraped.directStreamOrigin,
+                    detectedQualities = scraped.detectedQualities
+                  )
+                )
+              }
+            }
+          )
+        }
+      }
+
       // If the scraper resolved a direct .m3u8 / .mp4 stream URL matching the target server, launch NativeTvExoPlayer (or Pre-Play Quality Sheet)!
-      if (scraped.directStreamUrl.isNotBlank() && !preferredServerDiffersFromDirect) {
+      if (!runAutoSpeedBeforePlay && scraped.directStreamUrl.isNotBlank() && !preferredServerDiffersFromDirect) {
         var chosenDirectUrl = preferredQualityStreamUrl
           ?: selectPreferredDirectStreamUrl(scraped.directStreamUrl, scraped.detectedQualities, req.portal)
         val streamReferer = scraped.directStreamReferer.ifBlank {
@@ -5085,7 +5300,7 @@ fun MainScreen(
             playNativeVideoUrl = chosenDirectUrl
           }
         }
-      } else if (req.portal == StreamingPortal.AKWAM) {
+      } else if (!runAutoSpeedBeforePlay && req.portal == StreamingPortal.AKWAM) {
         logServerScopeOnce("")
         // Strictly NO WebView for Akwam: show clear Arabic status message when episode/season is missing or source is down
         hardDestroyWebView("Akwam is direct-ExoPlayer only (no WebView)")
@@ -5100,7 +5315,7 @@ fun MainScreen(
       }
 
       // Only mount & load the embed server into WebView if the scraper did NOT resolve a direct stream (and NEVER for Akwam)!
-      if (req.portal != StreamingPortal.AKWAM && req.autoLoadBestEmbed && (scraped.bestCleanPlayerUrl.isNotBlank() || preferredMemoryServer != null)) {
+      if (!runAutoSpeedBeforePlay && req.portal != StreamingPortal.AKWAM && req.autoLoadBestEmbed && (scraped.bestCleanPlayerUrl.isNotBlank() || preferredMemoryServer != null)) {
         val healthyServers = scraped.watchServers.filterNot {
           SearchAndSubtitlesService.isServerCircuitOpen(it.embedUrl, it.name)
         }
@@ -10624,6 +10839,18 @@ fun MainScreen(
         )
       },
       onDismiss = { activeDirectEpisodeTarget = null }
+    )
+  }
+
+  if (serverSpeedState.visible) {
+    ServerSpeedSheet(
+      state = serverSpeedState,
+      onSelectServer = { chosen ->
+        serverSpeedSelectCallback?.invoke(chosen)
+      },
+      onDismiss = {
+        serverSpeedState = serverSpeedState.copy(visible = false)
+      }
     )
   }
 
