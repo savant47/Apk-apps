@@ -139,4 +139,46 @@ class ServerFailoverTest {
     assertFalse(ServerFailoverSelector.isProtectedDirectEmbed("akwam", "https://down.vidtube.one/embed-1.html"))
     assertFalse(ServerFailoverSelector.shouldBlockWebViewStreamHijack(true, "topcinema", "https://down.vidtube.one/embed-d3mb6x3ikijm.html"))
   }
+
+  @Test
+  fun hostScopedMediaKey_blocksOnlyDeadCdnHostAndAllowsHealthySibling() {
+    val deadUrl = "https://serv-stream-cdn20.cdn-video.xyz/hls2/01/00085/sz0vhr3t9bfy_,l,n,h,x,.urlset/master.m3u8"
+    val healthySibling66 = "https://serv-stream-cdn66.cdn-video.xyz/hls2/01/00085/sz0vhr3t9bfy_,l,n,h,x,.urlset/master.m3u8"
+    val healthySibling42 = "https://serv-stream-cdn42.cdn-video.xyz/hls2/01/00085/sz0vhr3t9bfy_,l,n,h,x,.urlset/master.m3u8"
+
+    val blockedSet = setOf(ServerFailoverSelector.hostScopedMediaKey(deadUrl, "sz0vhr3t9bfy"))
+    assertTrue(blockedSet.contains(ServerFailoverSelector.hostScopedMediaKey(deadUrl, "sz0vhr3t9bfy")))
+    assertFalse(blockedSet.contains(ServerFailoverSelector.hostScopedMediaKey(healthySibling66, "sz0vhr3t9bfy")))
+    assertFalse(blockedSet.contains(ServerFailoverSelector.hostScopedMediaKey(healthySibling42, "sz0vhr3t9bfy")))
+  }
+
+  @Test
+  fun selectNextServerOnEmbedNoVideo_preventsByseVideoTubePingPong() {
+    val videoTube = ScrapedWatchServer(
+      id = "vt",
+      name = "سيرفر توب سينما • VideoTube",
+      embedUrl = "topcinema-ajax://https://topcineema.info|267835|0|movies2023",
+      isDirectEmbed = true
+    )
+    val byse = ScrapedWatchServer(
+      id = "byse",
+      name = "سيرفر توب سينما • Byse",
+      embedUrl = "topcinema-ajax://https://topcineema.info|267835|4|movies2023",
+      isDirectEmbed = true
+    )
+    val allServers = listOf(videoTube, byse)
+
+    // After BOTH VideoTube and Byse have failed by name (even when watchPage URL differed from topcinema-ajax://),
+    // selectNextServerOnEmbedNoVideo MUST return null instead of ping-ponging forever!
+    val next = ServerFailoverSelector.selectNextServerOnEmbedNoVideo(
+      currentServerUrl = "https://topcineema.info/episode-watch-page/",
+      currentServerName = byse.name,
+      isCurrentDirectEmbed = false,
+      portalId = "topcinema",
+      allServers = allServers,
+      failedServerUrls = setOf("https://topcineema.info/episode-watch-page/"),
+      failedServerNames = setOf(videoTube.name.lowercase(), byse.name.lowercase())
+    )
+    assertNull(next)
+  }
 }

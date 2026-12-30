@@ -1283,7 +1283,9 @@ fun MainScreen(
     markRenditionOnlyFailed(trimmed)
     val mediaKey = SearchAndSubtitlesService.extractCanonicalMediaKey(trimmed)
     if (mediaKey.isNotBlank()) {
-      failedMediaKeys.add(mediaKey)
+      // Scope by host so a dead CDN edge (e.g. cdn20) NEVER blocks healthy siblings (cdn66/cdn42)
+      val scopedKey = com.example.data.ServerFailoverSelector.hostScopedMediaKey(trimmed, mediaKey)
+      if (scopedKey.isNotBlank()) failedMediaKeys.add(scopedKey)
     }
   }
   fun isNativeStreamFailed(rawUrl: String?): Boolean {
@@ -1291,7 +1293,9 @@ fun MainScreen(
     if (trimmed.isBlank()) return false
     if (isSameFailedRendition(trimmed)) return true
     val mediaKey = SearchAndSubtitlesService.extractCanonicalMediaKey(trimmed)
-    return mediaKey.isNotBlank() && failedMediaKeys.contains(mediaKey)
+    if (mediaKey.isBlank()) return false
+    val scopedKey = com.example.data.ServerFailoverSelector.hostScopedMediaKey(trimmed, mediaKey)
+    return scopedKey.isNotBlank() && failedMediaKeys.contains(scopedKey)
   }
   fun isStreamBlockedForActiveServer(rawUrl: String?): Boolean {
     val trimmed = rawUrl?.trim().orEmpty()
@@ -4076,11 +4080,26 @@ fun MainScreen(
               }
 
               if (portalDirectUrl.startsWith("http", ignoreCase = true) && !isSameFailedRendition(portalDirectUrl)) {
+                val preservedTitle = searchQueryForPortalFailover.trim()
+                  .takeIf { it.isNotBlank() && !TvPreferencesRepository.isGenericPortalOrAppTitle(it) }
+                  ?: scrapedPortal.seriesTitle.ifBlank { seriesStructure.seriesTitle }
+                val preservedSeason = if (isSeriesFailover && targetSeasonFailover > 0) targetSeasonFailover else scrapedPortal.selectedSeasonNumber
+                val preservedEpisode = if (isSeriesFailover && targetEpisodeFailover > 0) targetEpisodeFailover else scrapedPortal.currentEpisodeNumber
                 val nextAttemptId = ++recoveryAttemptCounter
                 activeRecoveryAttemptId = nextAttemptId
                 activePortal = nextPortal
                 repository.setActivePortal(nextPortal)
-                seriesStructure = scrapedPortal
+                seriesStructure = scrapedPortal.copy(
+                  seriesTitle = preservedTitle,
+                  selectedSeasonNumber = preservedSeason,
+                  currentSeason = preservedSeason,
+                  currentEpisodeNumber = preservedEpisode
+                )
+                if (isSeriesFailover && preservedTitle.isNotBlank()) {
+                  val sPad = preservedSeason.coerceAtLeast(1).toString().padStart(2, '0')
+                  val ePad = preservedEpisode.coerceAtLeast(1).toString().padStart(2, '0')
+                  pageTitle = "$preservedTitle S${sPad}E${ePad}"
+                }
                 activeWatchPageUrl = bestPortalHit.url
                 currentUrl = bestPortalHit.url
                 activeServerName = portalChosenSrv?.name ?: nextPortal.displayNameArabic
@@ -5858,7 +5877,7 @@ fun MainScreen(
     val activeShowKeyForMemory = standardizedMediaInfo.cleanTitle.ifBlank {
       seriesStructure.seriesTitle.ifBlank { lastSearchQuery }
     }
-    if (activeShowKeyForMemory.isNotBlank()) {
+    if (isUserManualSelection && activeShowKeyForMemory.isNotBlank()) {
       repository.setShowPreferredServer(
         showTitle = activeShowKeyForMemory,
         serverName = server.name,
@@ -5996,15 +6015,17 @@ fun MainScreen(
             serverName = srvLabel,
             reason = "EMBED_NO_VIDEO: $reason"
           )
-          val nextServer = com.example.data.ServerFailoverSelector.selectNextServerOnEmbedNoVideo(
-            currentServerUrl = currentUrl,
-            currentServerName = srvLabel,
-            isCurrentDirectEmbed = isCurrentUrlDirectEmbed,
-            portalId = activePortal.id,
-            allServers = seriesStructure.watchServers,
-            failedServerUrls = failedServerEmbedUrls,
-            failedServerNames = failedServerNames
-          )
+          val nextServer = if (failedServerNames.size < 2) {
+            com.example.data.ServerFailoverSelector.selectNextServerOnEmbedNoVideo(
+              currentServerUrl = currentUrl,
+              currentServerName = srvLabel,
+              isCurrentDirectEmbed = isCurrentUrlDirectEmbed,
+              portalId = activePortal.id,
+              allServers = seriesStructure.watchServers,
+              failedServerUrls = failedServerEmbedUrls,
+              failedServerNames = failedServerNames
+            )
+          } else null
           if (nextServer != null) {
             AppDiagnosticsLogger.log(
               "EmbedFallback",
@@ -6014,6 +6035,8 @@ fun MainScreen(
             showEmbedNoVideoBar = false
             switchWatchServerFromPlayer(nextServer, isUserManualSelection = false)
             return
+          } else if (failedServerNames.size >= 2) {
+            SafeToast.show(context, "تعذّر تشغيل السيرفرات، جرّب مصدراً آخر من القائمة", isLong = true)
           }
         }
       }

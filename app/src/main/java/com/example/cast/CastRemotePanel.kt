@@ -111,8 +111,9 @@ fun CastRemotePanel(
       }
     )
 
-    // 4. Ergonomic Circular D-Pad + Back / Home (Safe Recovery)
+    // 4. Ergonomic Circular D-Pad + Back / Home (Safe Recovery) + Next Episode
     RemoteDpadCluster(
+      hasActivePlayback = remoteStatus != null && (remoteStatus.title.isNotBlank() || remoteStatus.isPlaying),
       onKeyTap = { key ->
         hapticTap()
         onSendKey(key)
@@ -120,6 +121,10 @@ fun CastRemotePanel(
       onGoHome = {
         hapticTap()
         onSendAction(CastRemoteCommand.Action.RemoteAction.GO_HOME, "")
+      },
+      onNextEpisode = {
+        hapticTap()
+        onSendControl(CastControlAction.NEXT_EPISODE)
       }
     )
 
@@ -343,8 +348,10 @@ private fun RemoteQuickSearchBar(
 
 @Composable
 private fun RemoteDpadCluster(
+  hasActivePlayback: Boolean,
   onKeyTap: (CastDpadKey) -> Unit,
-  onGoHome: () -> Unit
+  onGoHome: () -> Unit,
+  onNextEpisode: () -> Unit
 ) {
   Surface(
     color = REMOTE_CARD,
@@ -431,13 +438,33 @@ private fun RemoteDpadCluster(
         }
       }
 
-      RemoteRepeatableKeyButton(
-        label = "▼",
-        onTrigger = { onKeyTap(CastDpadKey.DOWN) },
-        modifier = Modifier
-          .size(64.dp)
-          .testTag("btn_remote_down")
-      )
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceEvenly,
+        verticalAlignment = Alignment.CenterVertically
+      ) {
+        RemoteActionChip(
+          label = "الحلقة التالية",
+          accent = hasActivePlayback,
+          onClick = onNextEpisode,
+          modifier = Modifier
+            .weight(1f)
+            .padding(end = 6.dp)
+            .testTag("btn_remote_next_episode_dpad")
+        )
+        RemoteRepeatableKeyButton(
+          label = "▼",
+          onTrigger = { onKeyTap(CastDpadKey.DOWN) },
+          modifier = Modifier
+            .size(64.dp)
+            .testTag("btn_remote_down")
+        )
+        androidx.compose.foundation.layout.Spacer(
+          modifier = Modifier
+            .weight(1f)
+            .padding(start = 6.dp)
+        )
+      }
     }
   }
 }

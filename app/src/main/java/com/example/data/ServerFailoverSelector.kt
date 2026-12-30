@@ -208,8 +208,25 @@ object ServerFailoverSelector {
   }
 
   /**
+   * Builds a host-scoped failed rendition key (`"$host|$mediaKey"`) so a dead CDN edge
+   * (e.g. `serv-stream-cdn20.cdn-video.xyz`) NEVER blocks healthy sibling edges
+   * (`serv-stream-cdn66.cdn-video.xyz`, `serv-stream-cdn42.cdn-video.xyz`).
+   */
+  fun hostScopedMediaKey(rawUrl: String, mediaKey: String): String {
+    val cleanKey = mediaKey.trim().lowercase(Locale.US)
+    if (cleanKey.isBlank()) return ""
+    val host = runCatching {
+      URI(rawUrl.trim()).host?.lowercase(Locale.US)?.removePrefix("www.").orEmpty()
+    }.getOrDefault(
+      rawUrl.trim().lowercase(Locale.US).substringAfter("://", "").substringBefore('/').substringBefore('?').removePrefix("www.")
+    )
+    return if (host.isNotBlank()) "$host|$cleanKey" else cleanKey
+  }
+
+  /**
    * Selects the next distinct-host server to auto-failover to when WebView hits EMBED_NO_VIDEO.
-   * Returns null when no untried servers remain, allowing fallback to interactive PAGE_MODE.
+   * Returns null when no untried servers remain or the server was already tried (preventing
+   * `Byse <-> VideoTube` ping-pong loops).
    */
   fun selectNextServerOnEmbedNoVideo(
     currentServerUrl: String,
@@ -243,8 +260,8 @@ object ServerFailoverSelector {
       normUrl.isNotBlank() &&
         normUrl != normCurrentUrl &&
         !failedServerUrls.contains(normUrl) &&
-        !(normUrl.isBlank() && normName.isNotBlank() && failedServerNames.contains(normName)) &&
-        !(normCurrentUrl.isBlank() && normCurrentName.isNotBlank() && normName == normCurrentName)
+        !(normName.isNotBlank() && failedServerNames.contains(normName)) &&
+        !(normCurrentName.isNotBlank() && normName == normCurrentName)
     }
     if (untried.isEmpty()) return null
     val (ordered, _) = orderCandidatesForFailover(
