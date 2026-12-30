@@ -692,7 +692,15 @@ class TvWebViewClient(
           "NET_CAPTURE",
           "[NET_CAPTURE] frame=$frameTag host=$host url=$urlStr | Referer=${capturedHeaders["Referer"] ?: capturedHeaders["referer"] ?: "none"}"
         )
-        if (view != null) {
+        val refForVal = capturedHeaders["Referer"] ?: capturedHeaders["referer"].orEmpty()
+        val uaForVal = capturedHeaders["User-Agent"] ?: capturedHeaders["user-agent"].orEmpty()
+        val isValidCandidate = com.example.data.HiddenWebViewSniffer.validateSniffedUrl(urlStr, refForVal, uaForVal)
+        if (!isValidCandidate) {
+          AppDiagnosticsLogger.log(
+            "EXTRACT",
+            "[EXTRACT] family=webview result=failed reason=invalid_manifest"
+          )
+        } else if (view != null) {
           view.post {
             onVideoDetectedCallback?.invoke(urlStr, capturedHeaders)
           }

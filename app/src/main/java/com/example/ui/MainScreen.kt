@@ -7073,12 +7073,43 @@ fun MainScreen(
                   if (!url.isNullOrBlank() && url.startsWith("http")) {
                     webViewActiveUrlRef.set(url)
                   }
+                  if (view != null && !isGeneralBrowserSession && preferNativePlayer && playNativeVideoUrl == null) {
+                    try {
+                      view.evaluateJavascript(com.example.data.HiddenWebViewSniffer.HOOK_SCRIPT, null)
+                    } catch (_: Throwable) {}
+                  }
                   baseTvWebClient.onPageStarted(view, url, favicon)
                 }
 
                 override fun onPageFinished(view: WebView?, url: String?) {
                   if (!url.isNullOrBlank() && url.startsWith("http")) {
                     webViewActiveUrlRef.set(url)
+                  }
+                  if (view != null && !isGeneralBrowserSession && preferNativePlayer && playNativeVideoUrl == null) {
+                    try {
+                      view.evaluateJavascript(com.example.data.HiddenWebViewSniffer.HOOK_SCRIPT, null)
+                      view.evaluateJavascript(com.example.data.HiddenWebViewSniffer.AUTO_PLAY_CLICK_SCRIPT, null)
+                      view.postDelayed({
+                        try { view.evaluateJavascript(com.example.data.HiddenWebViewSniffer.AUTO_PLAY_CLICK_SCRIPT, null) } catch (_: Throwable) {}
+                      }, 1_500L)
+                      view.postDelayed({
+                        try { view.evaluateJavascript(com.example.data.HiddenWebViewSniffer.AUTO_PLAY_CLICK_SCRIPT, null) } catch (_: Throwable) {}
+                      }, 4_000L)
+                      view.evaluateJavascript(
+                        "(function(){try{return (document.title||'')+'|||'+(document.body&&document.body.innerText?document.body.innerText.slice(0,2000):'');}catch(e){return '';}})();"
+                      ) { raw ->
+                        val cleaned = raw?.trim()?.removeSurrounding("\"") ?: ""
+                        val titlePart = cleaned.substringBefore("|||")
+                        val bodyPart = cleaned.substringAfter("|||", "")
+                        if (com.example.data.HiddenWebViewSniffer.isCloudflarePage(titlePart, bodyPart)) {
+                          AppDiagnosticsLogger.log(
+                            "EXTRACT",
+                            "[EXTRACT] server=$activeServerName family=webview result=failed reason=cloudflare"
+                          )
+                          try { view.stopLoading() } catch (_: Throwable) {}
+                        }
+                      }
+                    } catch (_: Throwable) {}
                   }
                   val urlLower = url.orEmpty().lowercase()
                   val isStyledOrPageInteraction = webViewPageModeRef.get() ||
@@ -10893,17 +10924,7 @@ fun MainScreen(
     }
   }
 
-  if (serverSpeedState.visible) {
-    ServerSpeedSheet(
-      state = serverSpeedState,
-      onSelectServer = { chosen ->
-        serverSpeedSelectCallback?.invoke(chosen)
-      },
-      onDismiss = {
-        serverSpeedState = serverSpeedState.copy(visible = false)
-      }
-    )
-  }
+  // Speed sheet intentionally removed from UI (Part B7): ServerSpeedProbe runs internally for [SPEED] logs only.
 
   if (!portalSwitchLoadingMessage.isNullOrBlank()) {
     Box(

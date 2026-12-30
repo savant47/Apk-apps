@@ -40,7 +40,9 @@ data class DirectStreamResolution(
   val primaryStreamUrl: String = "",
   val refererUrl: String = "",
   val originUrl: String = "",
-  val detectedQualities: List<VideoQualityOption> = emptyList()
+  val detectedQualities: List<VideoQualityOption> = emptyList(),
+  val needsHiddenSniff: Boolean = false,
+  val isContentUnavailable: Boolean = false
 )
 
 data class ScrapedWatchServer(

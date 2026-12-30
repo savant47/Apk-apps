@@ -16,7 +16,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 /**
- * Direct HTTP extractor layer for VOE, Vidara, and StreamTape families.
+ * Direct HTTP extractor layer for MySeed, VOE, Vidara, and StreamTape families.
  * - Detects family from fetched page content (not only domain) and caches family per host.
  * - 8s HTTP timeout, 12s total budget per server, no WebView created.
  * - Strictly Android 7 / API 24-25 compatible (android.util.Base64 only, no java.time).
@@ -35,6 +35,10 @@ object DirectHttpExtractors {
   private val streamTapeRegex = Regex("""document\.getElementById\('norobotlink'\)\.innerHTML\s*=\s*(.+?);""")
   private val singleQuotedRegex = Regex("""'([^']*)'""")
   private val titleRegex = Regex("""<title[^>]*>(.*?)</title>""", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
+  private val iframeSrcRegex = Regex("""<iframe[^>]+src=['"]([^'"]+)['"]""", RegexOption.IGNORE_CASE)
+  private val sourceSrcRegex = Regex("""<source[^>]+src=['"]([^'"]+)['"]""", RegexOption.IGNORE_CASE)
+  private val videoBlockRegex = Regex("""<video\b[^>]*>(.*?)</video>""", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
+  private val mp4UrlRegex = Regex("""https?://[^\s"'<>]+\.mp4(?:\?[^\s"'<>]*)?""", RegexOption.IGNORE_CASE)
   private val voeJunkTokens = listOf("@$", "^^", "~@", "%?", "*~", "!!", "#&")
 
   private val client: OkHttpClient by lazy {
@@ -53,7 +57,8 @@ object DirectHttpExtractors {
     val family: String = "none",
     val kind: String = "",
     val reason: String = "no_match",
-    val isCloudflare: Boolean = false
+    val isCloudflare: Boolean = false,
+    val isContentUnavailable: Boolean = false
   )
 
   fun hostOf(url: String): String {
@@ -89,6 +94,18 @@ object DirectHttpExtractors {
     }
   }
 
+  private fun resolveRelative(baseUrl: String, target: String): String {
+    val clean = target.trim()
+    if (clean.startsWith("http://", ignoreCase = true) || clean.startsWith("https://", ignoreCase = true)) {
+      return clean
+    }
+    return try {
+      URI(baseUrl).resolve(clean).toString()
+    } catch (_: Throwable) {
+      clean
+    }
+  }
+
   private fun isCloudflareChallenge(body: String): Boolean {
     if (body.isBlank()) return false
     val title = titleRegex.find(body)?.groupValues?.getOrNull(1).orEmpty()
@@ -120,31 +137,24 @@ object DirectHttpExtractors {
 
   internal fun decryptVoePayload(encoded: String): String? {
     return try {
-      // 1. rot13 over the whole string
       var s = rot13(encoded)
-      // 2. replace each junk token with a single underscore
       for (token in voeJunkTokens) {
         s = s.replace(token, "_")
       }
-      // 3. remove every underscore
       s = s.replace("_", "")
-      // 4. Base64 decode (NO_WRAP, fallback URL_SAFE)
       s = decodeBase64Safe(s)
-      // 5. subtract 3 from every character code
       val shifted = StringBuilder(s.length)
       for (c in s) {
         shifted.append((c.code - 3).toChar())
       }
-      // 6. reverse the whole string
       val reversed = shifted.reverse().toString()
-      // 7. Base64 decode again
       decodeBase64Safe(reversed)
     } catch (_: Throwable) {
       null
     }
   }
 
-  private fun fetchPage(url: String, referer: String, userAgent: String): Pair<String, String>? {
+  private fun fetchPageWithStatus(url: String, referer: String, userAgent: String): Triple<Int, String, String>? {
     return try {
       val req = Request.Builder()
         .url(url)
@@ -155,10 +165,59 @@ object DirectHttpExtractors {
       client.newCall(req).execute().use { resp ->
         val finalUrl = resp.request.url.toString()
         val body = resp.body?.string().orEmpty()
-        finalUrl to body
+        Triple(resp.code, finalUrl, body)
       }
     } catch (_: Throwable) {
       null
+    }
+  }
+
+  /**
+   * Part A: Plain-HTTP MySeed (vids.php -> d.myseed.tv player-gateway -> direct .mp4).
+   * Plays with Referer: https://d.myseed.tv/ and Origin: https://d.myseed.tv.
+   */
+  private fun tryMySeed(embedUrl: String, refererUrl: String, userAgent: String): ExtractOutcome? {
+    val pathOnly = embedUrl.lowercase().substringBefore('?').substringBefore('#')
+    if (!pathOnly.endsWith("vids.php")) return null
+    return try {
+      val page = fetchPageWithStatus(embedUrl, refererUrl.ifBlank { "https://myseed.sbs/" }, userAgent)
+        ?: return ExtractOutcome(family = "myseed", reason = "no_match")
+      if (page.first == 404) {
+        return ExtractOutcome(family = "myseed", reason = "content_unavailable", isContentUnavailable = true)
+      }
+      val iframeRaw = iframeSrcRegex.find(page.third)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+      if (iframeRaw.isBlank()) {
+        return ExtractOutcome(family = "myseed", reason = "no_match")
+      }
+      val gatewayUrl = resolveRelative(page.second, iframeRaw)
+      val gwPage = fetchPageWithStatus(gatewayUrl, "https://myseed.sbs/", userAgent)
+        ?: return ExtractOutcome(family = "myseed", reason = "parse_error")
+      if (gwPage.first == 404) {
+        return ExtractOutcome(family = "myseed", reason = "content_unavailable", isContentUnavailable = true)
+      }
+      val gwBody = gwPage.third
+      val videoBlock = videoBlockRegex.find(gwBody)?.groupValues?.getOrNull(1).orEmpty().ifBlank { gwBody }
+      val sourceRaw = sourceSrcRegex.find(videoBlock)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+      val mp4Candidate = if (sourceRaw.isNotBlank()) {
+        resolveRelative(gwPage.second, sourceRaw)
+      } else {
+        mp4UrlRegex.find(videoBlock)?.value.orEmpty()
+      }
+      if (!mp4Candidate.startsWith("http", ignoreCase = true)) {
+        return ExtractOutcome(family = "myseed", reason = "no_match")
+      }
+      ExtractOutcome(
+        resolution = DirectStreamResolution(
+          primaryStreamUrl = mp4Candidate,
+          refererUrl = "https://d.myseed.tv/",
+          originUrl = "https://d.myseed.tv"
+        ),
+        family = "myseed",
+        kind = "mp4",
+        reason = "ok"
+      )
+    } catch (_: Throwable) {
+      ExtractOutcome(family = "myseed", reason = "parse_error")
     }
   }
 
@@ -181,7 +240,6 @@ object DirectHttpExtractors {
           reason = "ok"
         )
       } else {
-        // Variant needs real JS evaluation -> skip to WebView sniffer
         ExtractOutcome(family = "streamtape", reason = "no_match")
       }
     } catch (_: Throwable) {
@@ -200,10 +258,10 @@ object DirectHttpExtractors {
       var body = initialBody
       val redir = redirectHrefRegex.find(body)?.groupValues?.getOrNull(1)?.trim().orEmpty()
       if (redir.startsWith("http", ignoreCase = true)) {
-        val fetched = fetchPage(redir, refererUrl.ifBlank { embedUrl }, userAgent)
+        val fetched = fetchPageWithStatus(redir, refererUrl.ifBlank { embedUrl }, userAgent)
         if (fetched != null) {
-          targetUrl = fetched.first
-          body = fetched.second
+          targetUrl = fetched.second
+          body = fetched.third
         }
       }
       if (isCloudflareChallenge(body)) {
@@ -259,13 +317,18 @@ object DirectHttpExtractors {
         .build()
 
       client.newCall(req).execute().use { resp ->
-        if (!resp.isSuccessful) return null
         val text = resp.body?.string().orEmpty()
-        if (!text.contains("streaming_url", ignoreCase = true)) return null
+        if (resp.code == 404 || text.contains("Video not found", ignoreCase = true)) {
+          return ExtractOutcome(
+            family = "vidara",
+            reason = "content_unavailable",
+            isContentUnavailable = true
+          )
+        }
+        if (!resp.isSuccessful || !text.contains("streaming_url", ignoreCase = true)) return null
         val json = JSONObject(text)
         val streamingUrl = json.optString("streaming_url").trim()
         if (!streamingUrl.startsWith("http", ignoreCase = true)) return null
-        // No Referer needed for Vidara streaming_url playback
         ExtractOutcome(
           resolution = DirectStreamResolution(
             primaryStreamUrl = streamingUrl,
@@ -314,21 +377,36 @@ object DirectHttpExtractors {
     val startMs = SystemClock.elapsedRealtime()
     val outcome = withTimeoutOrNull(TOTAL_BUDGET_MS) {
       try {
-        val cachedFamily = if (host.isNotBlank()) hostFamilyCache[host] else null
-        if (cachedFamily == "vidara") {
-          tryVidara(cleanEmbed, refererUrl, userAgent)?.let { if (it.resolution.primaryStreamUrl.isNotBlank()) return@withTimeoutOrNull it }
+        // Part A: Check MySeed vids.php first (two plain HTTP GETs)
+        tryMySeed(cleanEmbed, refererUrl, userAgent)?.let { msRes ->
+          if (msRes.resolution.primaryStreamUrl.isNotBlank() || msRes.isContentUnavailable) {
+            return@withTimeoutOrNull msRes
+          }
+          val elapsed = (SystemClock.elapsedRealtime() - startMs).coerceAtLeast(0L)
+          AppDiagnosticsLogger.log(
+            "EXTRACT",
+            "[EXTRACT] server=$labelName family=myseed result=failed reason=${msRes.reason}"
+          )
         }
 
-        val fetched = fetchPage(cleanEmbed, refererUrl, userAgent)
-        val effectiveUrl = fetched?.first ?: cleanEmbed
-        val body = fetched?.second.orEmpty()
+        val cachedFamily = if (host.isNotBlank()) hostFamilyCache[host] else null
+        if (cachedFamily == "vidara") {
+          tryVidara(cleanEmbed, refererUrl, userAgent)?.let {
+            if (it.resolution.primaryStreamUrl.isNotBlank() || it.isContentUnavailable) return@withTimeoutOrNull it
+          }
+        }
+
+        val fetched = fetchPageWithStatus(cleanEmbed, refererUrl, userAgent)
+        if (fetched != null && fetched.first == 404) {
+          return@withTimeoutOrNull ExtractOutcome(family = cachedFamily ?: "legacy", reason = "content_unavailable", isContentUnavailable = true)
+        }
+        val effectiveUrl = fetched?.second ?: cleanEmbed
+        val body = fetched?.third.orEmpty()
 
         if (isCloudflareChallenge(body)) {
           return@withTimeoutOrNull ExtractOutcome(family = cachedFamily ?: "voe", reason = "cloudflare", isCloudflare = true)
         }
 
-        // Order per spec:
-        // 1. Cached family (if voe/streamtape)
         if (cachedFamily == "streamtape") {
           tryStreamTape(effectiveUrl, body)?.let { if (it.resolution.primaryStreamUrl.isNotBlank()) return@withTimeoutOrNull it }
         } else if (cachedFamily == "voe") {
@@ -337,7 +415,6 @@ object DirectHttpExtractors {
           }
         }
 
-        // 2. norobotlink -> StreamTape family
         tryStreamTape(effectiveUrl, body)?.let {
           if (it.resolution.primaryStreamUrl.isNotBlank()) {
             if (host.isNotBlank()) hostFamilyCache[host] = "streamtape"
@@ -345,7 +422,6 @@ object DirectHttpExtractors {
           }
         }
 
-        // 3. <script type="application/json"> with decoded "source" -> VOE family
         tryVoe(effectiveUrl, body, refererUrl, userAgent)?.let {
           if (it.isCloudflare) return@withTimeoutOrNull it
           if (it.resolution.primaryStreamUrl.isNotBlank()) {
@@ -354,8 +430,8 @@ object DirectHttpExtractors {
           }
         }
 
-        // 4. POST /api/stream returning streaming_url -> Vidara family
         tryVidara(effectiveUrl, refererUrl, userAgent)?.let {
+          if (it.isContentUnavailable) return@withTimeoutOrNull it
           if (it.resolution.primaryStreamUrl.isNotBlank()) {
             if (host.isNotBlank()) hostFamilyCache[host] = "vidara"
             return@withTimeoutOrNull it
