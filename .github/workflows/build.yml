@@ -202,10 +202,7 @@ jobs:
           TITLE="Asser TV ${TAG}"
           HIGHLIGHTS=""
           if [ -f "RELEASE_NOTES.md" ] && [ -s "RELEASE_NOTES.md" ]; then
-            HIGHLIGHTS="### ✨ الجديد في هذا الإصدار
-$(cat RELEASE_NOTES.md)
-
-"
+            HIGHLIGHTS="$(printf '### ✨ الجديد في هذا الإصدار\n%s\n\n' "$(cat RELEASE_NOTES.md)")"
           fi
           NOTES="${HIGHLIGHTS}## 🎬 Asser TV - إصدار جاهز للتثبيت ($TAG)
           - **رقم الإصدار (versionCode):** \`${{ steps.version.outputs.code }}\`
