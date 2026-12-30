@@ -405,6 +405,50 @@ class CastSessionManager private constructor(context: Context) {
     }
   }
 
+  fun sendRemoteKey(key: CastDpadKey) {
+    val device = _connectedDeviceFlow.value ?: return
+    val token = getActiveAccountToken()
+    if (token.isEmpty()) return
+    scope.launch {
+      val result = LanCastClient.sendRemoteCommand(device, token, CastRemoteCommand.Key(key))
+      if (result is CastApiResult.Error) {
+        _statusMessageFlow.value = result.message
+      }
+    }
+  }
+
+  fun sendRemoteVolume(action: CastRemoteCommand.Volume.VolumeAction) {
+    val device = _connectedDeviceFlow.value ?: return
+    val token = getActiveAccountToken()
+    if (token.isEmpty()) return
+    scope.launch {
+      val result = LanCastClient.sendRemoteCommand(device, token, CastRemoteCommand.Volume(action))
+      if (result is CastApiResult.Error) {
+        _statusMessageFlow.value = result.message
+      } else {
+        refreshRemoteStatus()
+      }
+    }
+  }
+
+  fun sendRemoteAction(action: CastRemoteCommand.Action.RemoteAction, query: String = "") {
+    val device = _connectedDeviceFlow.value ?: return
+    val token = getActiveAccountToken()
+    if (token.isEmpty()) return
+    scope.launch {
+      val result = LanCastClient.sendRemoteCommand(
+        device,
+        token,
+        CastRemoteCommand.Action(action, query.trim())
+      )
+      if (result is CastApiResult.Error) {
+        _statusMessageFlow.value = result.message
+      } else {
+        refreshRemoteStatus()
+      }
+    }
+  }
+
   companion object {
     @Volatile private var INSTANCE: CastSessionManager? = null
 

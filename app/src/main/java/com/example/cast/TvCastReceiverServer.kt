@@ -234,6 +234,10 @@ class TvCastReceiverServer(
             handleDpadRequest(request.body, output)
           }
 
+          request.method == "POST" && request.path == "/remote" -> {
+            handleRemoteRequest(request.body, output)
+          }
+
           else -> {
             writeJsonResponse(output, 404, "Not Found", errorJson("المسار غير موجود"))
           }
@@ -491,6 +495,88 @@ class TvCastReceiverServer(
         put("key", keyRaw)
       }.toString()
     )
+  }
+
+  private fun handleRemoteRequest(body: String, output: OutputStream) {
+    val json = try {
+      JSONObject(body)
+    } catch (_: Throwable) {
+      writeJsonResponse(output, 400, "Bad Request", errorJson("صيغة JSON غير صالحة"))
+      return
+    }
+    val type = json.optString("type", "").trim().lowercase()
+    when (type) {
+      "key" -> {
+        val keyRaw = json.optString("key", "").trim()
+        val dpadKey = CastDpadKey.fromWire(keyRaw)
+        if (dpadKey == null) {
+          writeJsonResponse(output, 400, "Bad Request", errorJson("مفتاح غير مدعوم"))
+          return
+        }
+        val ok = CastPlaybackBridge.dispatchDpadKey(appContext, dpadKey)
+        writeJsonResponse(output, 200, "OK", JSONObject().put("ok", ok).put("type", "key").put("key", dpadKey.wireName).toString())
+      }
+      "volume" -> {
+        val actRaw = json.optString("action", "").trim().lowercase()
+        val action = when (actRaw) {
+          "vol_up", "volume_up", "up" -> CastControlAction.VOLUME_UP
+          "vol_down", "volume_down", "down" -> CastControlAction.VOLUME_DOWN
+          "mute_toggle", "mute" -> CastControlAction.MUTE
+          else -> {
+            writeJsonResponse(output, 400, "Bad Request", errorJson("أمر صوت غير مدعوم"))
+            return
+          }
+        }
+        CastPlaybackBridge.dispatchControl(appContext, action)
+        com.example.data.AppDiagnosticsLogger.log("CastRemote", "[CastRemote] rx volume=${action.wireName}")
+        val (pct, muted) = CastPlaybackBridge.getVolumeState(appContext)
+        writeJsonResponse(
+          output,
+          200,
+          "OK",
+          JSONObject()
+            .put("ok", true)
+            .put("type", "volume")
+            .put("action", actRaw)
+            .put("volumePercent", pct)
+            .put("isMuted", muted)
+            .toString()
+        )
+      }
+      "action" -> {
+        val actRaw = json.optString("action", "").trim().lowercase()
+        val query = json.optString("query", "").trim()
+        val action = when (actRaw) {
+          "go_home", "home" -> CastControlAction.GO_HOME
+          "open_search", "search" -> CastControlAction.OPEN_SEARCH
+          "open_settings", "settings" -> CastControlAction.OPEN_SETTINGS
+          "open_episodes", "episodes" -> CastControlAction.OPEN_EPISODES
+          else -> CastControlAction.fromWire(actRaw)
+        }
+        if (action == null) {
+          writeJsonResponse(output, 400, "Bad Request", errorJson("إجراء غير مدعوم"))
+          return
+        }
+        CastPlaybackBridge.dispatchControl(appContext, action, value = query)
+        com.example.data.AppDiagnosticsLogger.log(
+          "CastRemote",
+          "[CastRemote] rx action=${action.wireName}${if (query.isNotBlank()) " q='$query'" else ""}"
+        )
+        writeJsonResponse(
+          output,
+          200,
+          "OK",
+          JSONObject()
+            .put("ok", true)
+            .put("type", "action")
+            .put("action", action.wireName)
+            .toString()
+        )
+      }
+      else -> {
+        writeJsonResponse(output, 400, "Bad Request", errorJson("نوع الأمر غير مدعوم"))
+      }
+    }
   }
 
   private data class HttpRequest(

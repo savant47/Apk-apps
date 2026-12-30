@@ -373,6 +373,19 @@ object LanCastClient {
     postJson(device, "/dpad", accountToken, payload)
   }
 
+  suspend fun sendRemoteCommand(
+    device: CastDeviceInfo,
+    accountToken: String,
+    command: CastRemoteCommand
+  ): CastApiResult = withContext(Dispatchers.IO) {
+    val payload = try {
+      JSONObject(command.toJsonString())
+    } catch (_: Throwable) {
+      return@withContext CastApiResult.Error("أمر ريموت غير صالح")
+    }
+    postJson(device, "/remote", accountToken, payload)
+  }
+
   private fun postJson(
     device: CastDeviceInfo,
     path: String,

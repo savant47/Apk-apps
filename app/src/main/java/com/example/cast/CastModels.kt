@@ -136,7 +136,11 @@ enum class CastControlAction(val wireName: String) {
   SELECT_QUALITY("select_quality"),
   NEXT_EPISODE("next_episode"),
   MARK_WATCHED("mark_watched"),
-  TOGGLE_SUBTITLES("toggle_subtitles");
+  TOGGLE_SUBTITLES("toggle_subtitles"),
+  GO_HOME("go_home"),
+  OPEN_SEARCH("open_search"),
+  OPEN_SETTINGS("open_settings"),
+  OPEN_EPISODES("open_episodes");
 
   companion object {
     fun fromWire(raw: String?): CastControlAction? {

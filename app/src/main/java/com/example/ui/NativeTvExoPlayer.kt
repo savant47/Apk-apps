@@ -2670,7 +2670,11 @@ fun NativeTvExoPlayer(
           com.example.cast.CastControlAction.SELECT_SERVER,
           com.example.cast.CastControlAction.VOLUME_UP,
           com.example.cast.CastControlAction.VOLUME_DOWN,
-          com.example.cast.CastControlAction.MUTE -> Unit
+          com.example.cast.CastControlAction.MUTE,
+          com.example.cast.CastControlAction.GO_HOME,
+          com.example.cast.CastControlAction.OPEN_SEARCH,
+          com.example.cast.CastControlAction.OPEN_SETTINGS,
+          com.example.cast.CastControlAction.OPEN_EPISODES -> Unit
         }
       } catch (_: Throwable) {}
     }

@@ -153,7 +153,11 @@ object CastPlaybackBridge {
       CastControlAction.SELECT_QUALITY,
       CastControlAction.NEXT_EPISODE,
       CastControlAction.MARK_WATCHED,
-      CastControlAction.TOGGLE_SUBTITLES -> {
+      CastControlAction.TOGGLE_SUBTITLES,
+      CastControlAction.GO_HOME,
+      CastControlAction.OPEN_SEARCH,
+      CastControlAction.OPEN_SETTINGS,
+      CastControlAction.OPEN_EPISODES -> {
         _incomingControlCommands.tryEmit(IncomingControlCommand(action, positionMs, value))
       }
     }
@@ -216,8 +220,11 @@ object CastPlaybackBridge {
         val now = SystemClock.uptimeMillis()
         val down = KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0)
         val up = KeyEvent(now, now + 10L, KeyEvent.ACTION_UP, keyCode, 0)
-        activity.dispatchKeyEvent(down)
-        activity.dispatchKeyEvent(up)
+        val downHandled = activity.dispatchKeyEvent(down)
+        val upHandled = activity.dispatchKeyEvent(up)
+        if (keyCode == KeyEvent.KEYCODE_BACK && !downHandled && !upHandled) {
+          (activity as? androidx.activity.ComponentActivity)?.onBackPressedDispatcher?.onBackPressed()
+        }
       } catch (_: Throwable) {}
     }
     return true

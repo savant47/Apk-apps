@@ -99,6 +99,10 @@ fun CastAndRemoteSheet(
   var manualIpInput by remember { mutableStateOf(lastLinkedIp) }
   var isDraggingSeek by remember { mutableStateOf(false) }
   var dragSeekMs by remember { mutableFloatStateOf(0f) }
+  // 0 = Standalone Wi-Fi Remote (default when no active cast request), 1 = Cast & Playback
+  var connectedTab by remember(connectedDevice?.ip, pendingRequest != null) {
+    mutableStateOf(if (pendingRequest != null) 1 else 0)
+  }
 
   // Track foreground lifecycle so phone screen-off/backgrounding pauses ONLY the 1.5s UI polling
   // and NEVER disconnects or interrupts the independent TV playback.
@@ -449,7 +453,55 @@ fun CastAndRemoteSheet(
           }
         } else {
           // ===================================================================
-          // REMOTE CONTROL VIEW (ريموت الشاشة)
+          // 2-TAB SWITCHER: Standalone Remote (بدون بث) vs Cast & Playback
+          // ===================================================================
+          val connected = connectedDevice!!
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+          ) {
+            if (connectedTab == 0) {
+              AppPrimaryButton(
+                text = "الريموت (بدون بث)",
+                onClick = { connectedTab = 0 },
+                modifier = Modifier.weight(1f),
+                testTag = "tab_cast_standalone_remote"
+              )
+              AppOutlineButton(
+                text = "البث والتشغيل",
+                onClick = { connectedTab = 1 },
+                modifier = Modifier.weight(1f),
+                testTag = "tab_cast_playback"
+              )
+            } else {
+              AppOutlineButton(
+                text = "الريموت (بدون بث)",
+                onClick = { connectedTab = 0 },
+                modifier = Modifier.weight(1f),
+                testTag = "tab_cast_standalone_remote"
+              )
+              AppPrimaryButton(
+                text = "البث والتشغيل",
+                onClick = { connectedTab = 1 },
+                modifier = Modifier.weight(1f),
+                testTag = "tab_cast_playback"
+              )
+            }
+          }
+
+          if (connectedTab == 0) {
+            CastRemotePanel(
+              device = connected,
+              remoteStatus = remoteStatus,
+              onDisconnect = { castManager.disconnect() },
+              onSendKey = { key -> castManager.sendRemoteKey(key) },
+              onSendVolume = { vol -> castManager.sendRemoteVolume(vol) },
+              onSendAction = { action, q -> castManager.sendRemoteAction(action, q) },
+              onSendControl = { ctrl -> castManager.sendControl(ctrl) }
+            )
+          } else {
+          // ===================================================================
+          // REMOTE CONTROL VIEW (البث والتشغيل)
           // ===================================================================
           AppCardContainer {
             Column(
@@ -880,6 +932,7 @@ fun CastAndRemoteSheet(
                 )
               }
             }
+          }
           }
         }
       }
