@@ -46,7 +46,7 @@ object HiddenWebViewSniffer {
 
   /**
    * Validates a sniffed media URL with GET Range: bytes=0-1024.
-   * Accepts #EXTM3U, video/*, mpegurl, dash+xml, and also application/octet-stream /
+   * Accepts #EXTM3U, video MIME types, mpegurl, dash+xml, and also application/octet-stream /
    * application/binary (or any 200/206 with > 0 bytes) when path ends in .mp4, .m4v, or .m3u8.
    */
   fun validateSniffedUrl(url: String, referer: String, userAgent: String): Boolean {
