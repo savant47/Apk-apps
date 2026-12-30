@@ -5746,6 +5746,28 @@ class SearchAndSubtitlesService {
     val normalizedTitle = StrictTitleMatcher.normalize(cleanTitle)
     val showTokens = extractNormalizedShowTokens(cleanTitle.ifBlank { cleanUrl })
 
+    fun fetchHtmlWithResolvedUrl(targetUrl: String): Pair<String, String> {
+      if (!targetUrl.startsWith("http")) return "" to targetUrl
+      val targetOrigin = extractOrigin(targetUrl, portal.homeUrl)
+      val cookieHeader = safeGetWebViewCookie(targetUrl)
+      return try {
+        val reqBuilder = Request.Builder()
+          .url(targetUrl)
+          .header("User-Agent", desktopUserAgent)
+          .header("Referer", "$targetOrigin/")
+          .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+          .header("Accept-Language", "ar,en-US;q=0.9,en;q=0.8")
+        if (cookieHeader.isNotBlank()) reqBuilder.header("Cookie", cookieHeader)
+        fastScraperClient.newCall(reqBuilder.build()).execute().use { resp ->
+          val finalUrl = resp.request.url.toString().ifBlank { targetUrl }
+          val bodyStr = resp.body?.string().orEmpty()
+          if (isCloudflareOrBlockedHtml(resp.code, bodyStr)) "" to finalUrl else bodyStr to finalUrl
+        }
+      } catch (_: Exception) {
+        "" to targetUrl
+      }
+    }
+
     try {
       when (portal) {
         StreamingPortal.TOP_CINEMA -> {
