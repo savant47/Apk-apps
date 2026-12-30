@@ -51,6 +51,9 @@ data class ServerSpeedState(
   val isRunning: Boolean = false,
   val completedCount: Int = 0,
   val totalCount: Int = 0,
+  val passedCount: Int = 0,
+  val testedCount: Int = 0,
+  val skippedCount: Int = 0,
   val results: List<ServerProbeResult> = emptyList(),
   val chosenServerId: String = "",
   val userPickedServerId: String = ""
@@ -334,6 +337,11 @@ object ServerSpeedProbe {
 
               val elapsedMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(0L)
               when {
+                outcome == null && resolvedUrl.isBlank() && elapsedMs < 1_000L -> {
+                  status = ServerSpeedStatus.NOT_PROBED
+                  errorReason = "not_attempted"
+                  ttfbMs = elapsedMs
+                }
                 outcome == null && resolvedUrl.isBlank() -> {
                   status = ServerSpeedStatus.UNREACHABLE
                   errorReason = "extract_failed"
@@ -378,6 +386,10 @@ object ServerSpeedProbe {
                 "SPEED",
                 "[SPEED] server=${srv.name} status=PASS ttfb=${ttfbMs}ms read32k=${read32KbMs}ms"
               )
+              ServerSpeedStatus.NOT_PROBED -> AppDiagnosticsLogger.log(
+                "SPEED",
+                "[SPEED] server=${srv.name} status=NOT_PROBED ttfb=${ttfbMs}ms reason=not_attempted"
+              )
               ServerSpeedStatus.UNREACHABLE -> AppDiagnosticsLogger.log(
                 "SPEED",
                 "[SPEED] server=${srv.name} status=UNREACHABLE ttfb=${ttfbMs}ms reason=extract_failed"
@@ -413,11 +425,18 @@ object ServerSpeedProbe {
                   fireFastest = bestNow
                 }
               }
+              val passedNow = sorted.count { it.status == ServerSpeedStatus.PASSED }
+              val failedNow = sorted.count { it.status == ServerSpeedStatus.FAILED }
+              val testedNow = passedNow + failedNow
+              val skippedNow = sorted.count { it.status == ServerSpeedStatus.NOT_PROBED || it.status == ServerSpeedStatus.UNREACHABLE }
               ServerSpeedState(
                 visible = true,
                 isRunning = completed < total,
                 completedCount = completed,
                 totalCount = total,
+                passedCount = passedNow,
+                testedCount = testedNow,
+                skippedCount = skippedNow,
                 results = sorted,
                 chosenServerId = fireFastest?.server?.id ?: userId,
                 userPickedServerId = userId
@@ -442,7 +461,7 @@ object ServerSpeedProbe {
       val sorted = sortProbeResults(resultsMap.values.toList())
       passedCount = sorted.count { it.status == ServerSpeedStatus.PASSED }
       val failedCount = sorted.count { it.status == ServerSpeedStatus.FAILED }
-      unreachableCount = sorted.count { it.status == ServerSpeedStatus.UNREACHABLE }
+      unreachableCount = sorted.count { it.status == ServerSpeedStatus.UNREACHABLE || it.status == ServerSpeedStatus.NOT_PROBED }
       probedCount = passedCount + failedCount
       chosenResult = if (userPickedServer != null) {
         sorted.firstOrNull { it.server.id == userPickedServer.id }
@@ -454,6 +473,9 @@ object ServerSpeedProbe {
         isRunning = false,
         completedCount = total,
         totalCount = total,
+        passedCount = passedCount,
+        testedCount = probedCount,
+        skippedCount = unreachableCount,
         results = sorted,
         chosenServerId = chosenResult?.server?.id ?: userId,
         userPickedServerId = userId

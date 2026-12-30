@@ -78,7 +78,11 @@ fun ServerSpeedSheet(
           )
           Spacer(modifier = Modifier.width(10.dp))
           Text(
-            text = "فحص ${state.completedCount}/${state.totalCount}",
+            text = if (state.isRunning) {
+              "فحص ${state.completedCount}/${state.totalCount}"
+            } else {
+              "نجح ${state.passedCount} من ${state.testedCount}"
+            },
             color = if (state.isRunning) Color(0xFFF5B942) else Color(0xFF9AA5B4),
             fontSize = 13.sp,
             fontWeight = FontWeight.Medium

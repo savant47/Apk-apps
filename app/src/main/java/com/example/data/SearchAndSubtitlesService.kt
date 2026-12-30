@@ -4116,6 +4116,22 @@ class SearchAndSubtitlesService {
       }
     }
 
+    // Step 2: Direct HTTP extractors (VOE, Vidara, StreamTape) before WebView / legacy extractors
+    if (resolvedEmbedUrl.startsWith("http", ignoreCase = true)) {
+      val directHttpOutcome = DirectHttpExtractors.resolve(
+        embedUrl = resolvedEmbedUrl,
+        refererUrl = refererUrl,
+        userAgent = userAgentOverride,
+        portalId = StreamingPortal.fromUrl(refererUrl.ifBlank { resolvedEmbedUrl }).id
+      )
+      if (directHttpOutcome.resolution.primaryStreamUrl.isNotBlank()) {
+        return@withContext directHttpOutcome.resolution
+      }
+      if (directHttpOutcome.isCloudflare) {
+        return@withContext DirectStreamResolution(primaryStreamUrl = "", refererUrl = resolvedEmbedUrl)
+      }
+    }
+
     // Cloud extract intentionally bypassed: local scraper resolves direct streams without WebView stalls
     if (false && CloudScraperClient.isEnabled && resolvedEmbedUrl.startsWith("http", ignoreCase = true)) {
       val inferredPortal = when {

@@ -580,10 +580,10 @@ fun PrePlayConfirmSheet(
                   val label = when {
                     status == ResolutionStatus.SEARCHING || status == ResolutionStatus.SCRAPING ->
                       "${portal.displayNameArabic} (جارٍ الفحص)"
-                    isReady ->
-                      "${portal.displayNameArabic} (متوفر $srvCount)".toWesternDigits()
+                    srvCount > 0 ->
+                      PortalResolution.formatAvailabilityLabel(portal, srvCount).toWesternDigits()
                     else ->
-                      "${portal.displayNameArabic} (غير متوفر)"
+                      PortalResolution.formatAvailabilityLabel(portal, 0)
                   }
                   SheetChoiceChip(
                     label = label,

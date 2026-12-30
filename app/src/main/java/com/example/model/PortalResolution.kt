@@ -60,8 +60,21 @@ data class PortalResolution(
     val DEFAULT_FALLBACK_ORDER: List<StreamingPortal> = listOf(
       StreamingPortal.TOP_CINEMA,
       StreamingPortal.EGYBEST,
-      StreamingPortal.AKWAM
+      StreamingPortal.AKWAM,
+      StreamingPortal.ARABSEED
     )
+
+    /**
+     * Single shared availability formatter for both WorkDetailScreen and PrePlayConfirmSheet.
+     * Never reports "غير متوفر" for a portal with at least one resolved server.
+     */
+    fun formatAvailabilityLabel(portal: StreamingPortal, serverCount: Int): String {
+      return if (serverCount > 0) {
+        "${portal.displayNameArabic}: متوفر ($serverCount)"
+      } else {
+        "${portal.displayNameArabic}: غير متوفر"
+      }
+    }
 
     private val DEAD_THIRD_PARTY_IFRAME_HOSTS = listOf(
       "bingeapi",

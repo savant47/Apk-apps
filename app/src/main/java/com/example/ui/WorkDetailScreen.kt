@@ -514,13 +514,13 @@ fun WorkDetailScreen(
                       AppColors.SuccessSubtle,
                       AppColors.Success.copy(alpha = 0.5f),
                       AppColors.Success,
-                      "${portal.displayNameArabic}: متوفر ($count)".toWesternDigits()
+                      com.example.model.PortalResolution.formatAvailabilityLabel(portal, count).toWesternDigits()
                     )
                     PortalAvailabilityState.NOT_FOUND -> Quad(
                       AppColors.Surface,
                       AppColors.Border,
                       AppColors.TextSecondary.copy(alpha = 0.7f),
-                      "${portal.displayNameArabic}: غير متوفر"
+                      com.example.model.PortalResolution.formatAvailabilityLabel(portal, 0)
                     )
                   }
                   Surface(

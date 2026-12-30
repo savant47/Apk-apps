@@ -6624,6 +6624,24 @@ fun MainScreen(
               )
 
               addJavascriptInterface(
+                object {
+                  @android.webkit.JavascriptInterface
+                  fun onMedia(url: String?) {
+                    val candidate = url?.trim().orEmpty()
+                    if (!com.example.data.HiddenWebViewSniffer.isCandidateMediaUrl(candidate)) return
+                    post {
+                      onStreamUrlIntercepted(
+                        url = candidate,
+                        headers = mapOf("Referer" to currentUrl, "User-Agent" to desktopChromeUa),
+                        sourceTag = "asser_media_bridge"
+                      )
+                    }
+                  }
+                },
+                com.example.data.HiddenWebViewSniffer.JS_BRIDGE_NAME
+              )
+
+              addJavascriptInterface(
                 TvPlayerBridge(
                   onVideoEnded = {
                     post {
