@@ -2153,51 +2153,6 @@ fun MainScreen(
     }
   }
 
-  // Handle TV server-switch & standalone Wi-Fi remote shortcut commands from paired phone
-  LaunchedEffect(Unit) {
-    com.example.cast.CastPlaybackBridge.incomingControlCommands.collect { cmd ->
-      when (cmd.action) {
-        com.example.cast.CastControlAction.SELECT_SERVER -> {
-          val curCast = activeCastSession ?: return@collect
-          val alts = curCast.alternativeServers
-          val targetIdx = cmd.value.toIntOrNull()
-            ?: alts.indexOfFirst { it.name.equals(cmd.value, ignoreCase = true) }
-          val targetSrv = alts.getOrNull(targetIdx) ?: return@collect
-          switchCastSessionServer(targetSrv, targetIdx)
-        }
-        com.example.cast.CastControlAction.GO_HOME -> {
-          showSettingsDialog = false
-          showCastEpisodesSheet = false
-          showWebGearSettingsSheet = false
-          prePlayQualitySheet = null
-          if (playNativeVideoUrl != null || activeCastSession != null || !isHomeActive) {
-            resetPlayerStateOnExit(clearWebView = true)
-          }
-          activeMainTab = AppMainTab.HOME
-          isHomeActive = true
-        }
-        com.example.cast.CastControlAction.OPEN_SEARCH -> {
-          showSettingsDialog = false
-          if (playNativeVideoUrl != null || activeCastSession != null) {
-            resetPlayerStateOnExit(clearWebView = true)
-          }
-          openMovieSearchScreen(query = cmd.value.trim(), mediaType = null, source = "wifi_remote_search")
-        }
-        com.example.cast.CastControlAction.OPEN_SETTINGS -> {
-          showSettingsDialog = true
-        }
-        com.example.cast.CastControlAction.OPEN_EPISODES -> {
-          if (activeCastSession != null) {
-            showCastEpisodesSheet = true
-          } else if (seriesStructure.episodes.isNotEmpty() || seriesStructure.seasons.isNotEmpty()) {
-            isWatchSidePanelOpen = true
-          }
-        }
-        else -> Unit
-      }
-    }
-  }
-
   /**
    * Synchronously clears all player/stream/Cast/diagnostics state on exit to Home so
    * Diagnostics and focus state never leak zombie player values after ExoPlayer release.
@@ -2229,6 +2184,51 @@ fun MainScreen(
     AppDiagnosticsLogger.activeServerName = ""
     AppDiagnosticsLogger.detectedQualitiesSummary = "لم يتم التقاط جودات بعد"
     isHomeActive = true
+  }
+
+  // Handle TV server-switch & standalone Wi-Fi remote shortcut commands from paired phone
+  LaunchedEffect(Unit) {
+    com.example.cast.CastPlaybackBridge.incomingControlCommands.collect { cmd ->
+      when (cmd.action) {
+        com.example.cast.CastControlAction.SELECT_SERVER -> {
+          val curCast = activeCastSession ?: return@collect
+          val alts = curCast.alternativeServers
+          val targetIdx = cmd.value.toIntOrNull()
+            ?: alts.indexOfFirst { it.name.equals(cmd.value, ignoreCase = true) }
+          val targetSrv = alts.getOrNull(targetIdx) ?: return@collect
+          switchCastSessionServer(targetSrv, targetIdx)
+        }
+        com.example.cast.CastControlAction.GO_HOME -> {
+          showSettingsDialog = false
+          showCastEpisodesSheet = false
+          showWebGearSettingsSheet = false
+          prePlayQualitySheet = null
+          if (playNativeVideoUrl != null || activeCastSession != null || !isHomeActive) {
+            resetPlayerStateOnExit(clearWebView = true)
+          }
+          selectedMainTab = AppMainTab.ASSER_TV
+          isHomeActive = true
+        }
+        com.example.cast.CastControlAction.OPEN_SEARCH -> {
+          showSettingsDialog = false
+          if (playNativeVideoUrl != null || activeCastSession != null) {
+            resetPlayerStateOnExit(clearWebView = true)
+          }
+          openMovieSearchScreen(query = cmd.value.trim(), mediaType = null, source = "wifi_remote_search")
+        }
+        com.example.cast.CastControlAction.OPEN_SETTINGS -> {
+          showSettingsDialog = true
+        }
+        com.example.cast.CastControlAction.OPEN_EPISODES -> {
+          if (activeCastSession != null) {
+            showCastEpisodesSheet = true
+          } else if (seriesStructure.episodes.isNotEmpty() || seriesStructure.seasons.isNotEmpty()) {
+            isWatchSidePanelOpen = true
+          }
+        }
+        else -> Unit
+      }
+    }
   }
 
   // Ensure FLAG_KEEP_SCREEN_ON stays active on the TV window throughout independent Cast playback.

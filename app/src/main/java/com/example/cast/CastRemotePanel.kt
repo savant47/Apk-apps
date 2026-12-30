@@ -59,7 +59,7 @@ private val REMOTE_ONLINE_GREEN = Color(0xFF22C55E)
 @Composable
 fun CastRemotePanel(
   device: CastDeviceInfo,
-  remoteStatus: CastRemoteStatus?,
+  remoteStatus: CastPlaybackStatus?,
   onDisconnect: () -> Unit,
   onSendKey: (CastDpadKey) -> Unit,
   onSendVolume: (CastRemoteCommand.Volume.VolumeAction) -> Unit,
@@ -221,7 +221,7 @@ private fun RemoteTvHeaderCard(
 
 @Composable
 private fun RemoteNowPlayingStrip(
-  status: CastRemoteStatus,
+  status: CastPlaybackStatus,
   onControl: (CastControlAction) -> Unit
 ) {
   Surface(
