@@ -37,7 +37,7 @@ datastorePreferences = "1.1.7"
 robolectric = "4.16.1"
 roborazzi = "1.59.0"
 secretsGradlePlugin = "2.0.1"
-media3 = "1.5.1"
+media3 = "1.11.2"
 jsoup = "1.18.3"
 zxingCore = "3.5.3"
 
