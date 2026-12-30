@@ -910,6 +910,16 @@ class SearchAndSubtitlesService {
           )
         } catch (_: Exception) { emptyList() }
       }
+      StreamingPortal.ARABSEED -> {
+        try {
+          StrictTitleMatcher.filterAndLog(
+            portalId = portal.id,
+            query = cleanQuery,
+            queryYear = targetYear,
+            items = ArabSeedClient.search(cleanQuery)
+          )
+        } catch (_: Exception) { emptyList() }
+      }
       StreamingPortal.LAROZA, StreamingPortal.PORTAL_5 -> emptyList()
     }
   }
@@ -938,6 +948,9 @@ class SearchAndSubtitlesService {
         }
         StreamingPortal.EGYBEST -> {
           try { EgyBestClient.search(cleanQuery) } catch (_: Exception) { emptyList() }
+        }
+        StreamingPortal.ARABSEED -> {
+          try { ArabSeedClient.search(cleanQuery) } catch (_: Exception) { emptyList() }
         }
         StreamingPortal.LAROZA, StreamingPortal.PORTAL_5 -> emptyList()
       }
@@ -2773,6 +2786,9 @@ class SearchAndSubtitlesService {
     if (portal == StreamingPortal.EGYBEST) {
       return@withContext EgyBestClient.scrapeTitlePage(normalizedWatchUrl)
     }
+    if (portal == StreamingPortal.ARABSEED) {
+      return@withContext ArabSeedClient.scrapeSeriesAndServers(normalizedWatchUrl)
+    }
     val cleanSeriesTitleHint = stripEpisodeAndSeasonSuffix(titleHint).ifBlank { titleHint.trim() }
     val seasons = mutableListOf<ScrapedSeasonItem>()
     val episodes = mutableListOf<ScrapedEpisodeItem>()
@@ -4106,7 +4122,7 @@ class SearchAndSubtitlesService {
           StreamingPortal.belongsToPortalDomain(resolvedEmbedUrl, StreamingPortal.AKWAM) -> StreamingPortal.AKWAM
         refererUrl.contains("egybest", ignoreCase = true) ||
           StreamingPortal.belongsToPortalDomain(refererUrl, StreamingPortal.EGYBEST) -> StreamingPortal.EGYBEST
-        refererUrl.contains("arabseed", ignoreCase = true) -> StreamingPortal.PORTAL_5
+        refererUrl.contains("myseed", ignoreCase = true) || refererUrl.contains("arabseed", ignoreCase = true) -> StreamingPortal.ARABSEED
         else -> StreamingPortal.TOP_CINEMA
       }
       val cloudExtract = CloudScraperClient.extract(

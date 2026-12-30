@@ -105,7 +105,6 @@ fun ServerSpeedSheet(
       ) {
         items(items = state.results, key = { it.server.id }) { item ->
           val isFailed = item.status == ServerSpeedStatus.FAILED
-          val isPassed = item.status == ServerSpeedStatus.PASSED
           val rowBg = when {
             item.isUserChoice -> Color(0xFF1F2A38)
             item.isFastest -> Color(0xFF163024)
@@ -117,7 +116,11 @@ fun ServerSpeedSheet(
             item.isFastest -> Color(0xFF22C55E)
             else -> Color(0xFF2A313D)
           }
-          val titleColor = if (isFailed) Color(0xFF6B7280) else Color.White
+          val titleColor = when (item.status) {
+            ServerSpeedStatus.FAILED -> Color(0xFF6B7280)
+            ServerSpeedStatus.NOT_PROBED -> Color(0xFFCBD5E1)
+            else -> Color.White
+          }
 
           Row(
             modifier = Modifier
@@ -171,7 +174,7 @@ fun ServerSpeedSheet(
             when (item.status) {
               ServerSpeedStatus.PASSED -> {
                 Text(
-                  text = "${item.ttfbMs} ms",
+                  text = "يعمل • ${item.ttfbMs} ms",
                   color = if (item.isFastest) Color(0xFF86EFAC) else Color(0xFFCBD5E1),
                   fontSize = 12.sp,
                   fontWeight = FontWeight.Medium
@@ -188,6 +191,23 @@ fun ServerSpeedSheet(
                     .padding(horizontal = 6.dp, vertical = 2.dp)
                 )
               }
+              ServerSpeedStatus.NOT_PROBED -> {
+                Text(
+                  text = "لم يُفحص",
+                  color = Color(0xFF94A3B8),
+                  fontSize = 11.sp,
+                  modifier = Modifier
+                    .background(Color(0xFF252C38), RoundedCornerShape(4.dp))
+                    .padding(horizontal = 6.dp, vertical = 2.dp)
+                )
+              }
+              ServerSpeedStatus.EXTRACTING -> {
+                Text(
+                  text = "جارٍ الاستخراج",
+                  color = Color(0xFFF5B942),
+                  fontSize = 11.sp
+                )
+              }
               ServerSpeedStatus.PROBING -> {
                 Text(
                   text = "جاري الفحص...",
@@ -197,8 +217,8 @@ fun ServerSpeedSheet(
               }
               ServerSpeedStatus.PENDING -> {
                 Text(
-                  text = "انتظار",
-                  color = Color(0xFF6B7280),
+                  text = "لم يُفحص",
+                  color = Color(0xFF94A3B8),
                   fontSize = 11.sp
                 )
               }

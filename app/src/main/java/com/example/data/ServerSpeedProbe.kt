@@ -24,9 +24,11 @@ import java.util.concurrent.TimeUnit
 
 enum class ServerSpeedStatus {
   PENDING,
+  EXTRACTING,
   PROBING,
   PASSED,
-  FAILED
+  FAILED,
+  NOT_PROBED
 }
 
 data class ServerProbeResult(
@@ -35,7 +37,7 @@ data class ServerProbeResult(
   val refererUrl: String = "",
   val originUrl: String = "",
   val detectedQualities: List<VideoQualityOption> = emptyList(),
-  val status: ServerSpeedStatus = ServerSpeedStatus.PENDING,
+  val status: ServerSpeedStatus = ServerSpeedStatus.NOT_PROBED,
   val ttfbMs: Long = -1L,
   val read32KbMs: Long = -1L,
   val errorReason: String = "",
@@ -118,7 +120,9 @@ object ServerSpeedProbe {
             ServerSpeedStatus.PASSED -> 0
             ServerSpeedStatus.PROBING -> 1
             ServerSpeedStatus.PENDING -> 2
-            ServerSpeedStatus.FAILED -> 3
+            ServerSpeedStatus.EXTRACTING -> 3
+            ServerSpeedStatus.NOT_PROBED -> 4
+            ServerSpeedStatus.FAILED -> 5
           }
         },
         { if (it.status == ServerSpeedStatus.PASSED) it.ttfbMs.coerceAtLeast(0L) else Long.MAX_VALUE },
@@ -136,6 +140,15 @@ object ServerSpeedProbe {
         item
       }
     }
+  }
+
+  private fun isDirectMediaUrl(url: String): Boolean {
+    val clean = url.trim()
+    if (!clean.startsWith("http", ignoreCase = true)) return false
+    val path = clean.lowercase().substringBefore('?').substringBefore('#')
+    return path.endsWith(".m3u8") || path.endsWith(".mp4") || path.endsWith(".mpd") ||
+      path.endsWith(".ts") || path.endsWith(".m4s") || path.endsWith(".mkv") ||
+      clean.lowercase().contains("/manifest") || clean.lowercase().contains(".urlset")
   }
 
   private fun probeMediaUrl(
@@ -163,6 +176,10 @@ object ServerSpeedProbe {
         if (!resp.isSuccessful) {
           return Result.failure(IllegalStateException("HTTP ${resp.code}"))
         }
+        val contentType = resp.header("Content-Type").orEmpty().lowercase()
+        if (contentType.contains("text/html")) {
+          return Result.failure(IllegalStateException("unplayable_html"))
+        }
         val ttfbMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(0L)
         val readStartNs = System.nanoTime()
         val body = resp.body
@@ -187,8 +204,9 @@ object ServerSpeedProbe {
   }
 
   /**
-   * Probes candidate servers in parallel (max 3 concurrent, 2.5s per server, 6s total cap).
-   * Logs one `[SPEED]` line per server plus one summary line to AppDiagnosticsLogger.
+   * Probes ONLY candidate servers that already have a resolved direct media URL.
+   * Servers still needing extraction or cut off before entering the probe queue are marked
+   * NOT_PROBED (reason=not_probed) and are NEVER reported as FAIL.
    */
   suspend fun runSpeedCheck(
     servers: List<ScrapedWatchServer>,
@@ -213,13 +231,43 @@ object ServerSpeedProbe {
     var completed = 0
     var fastestTriggered = false
 
+    // Classify servers: only those with an already-resolved direct media URL enter the probe queue.
+    val probeTargets = mutableListOf<Triple<ScrapedWatchServer, String, Pair<String, String>>>()
+    val skippedServers = mutableListOf<ScrapedWatchServer>()
+
     for (srv in servers) {
-      resultsMap[srv.id] = ServerProbeResult(
-        server = srv,
-        status = ServerSpeedStatus.PENDING,
-        isUserChoice = userPickedServer != null && srv.id == userPickedServer.id
-      )
+      val directFromSrv = srv.directStreamUrl.trim().takeIf { isDirectMediaUrl(it) }
+      val matchesInitialDirect = initialDirectUrl.isNotBlank() &&
+        isDirectMediaUrl(initialDirectUrl) &&
+        (srv.embedUrl.equals(initialDirectUrl, ignoreCase = true) ||
+          srv.embedUrl.equals(initialDirectReferer, ignoreCase = true))
+
+      val resolvedDirect = directFromSrv ?: if (matchesInitialDirect) initialDirectUrl.trim() else null
+      if (resolvedDirect != null) {
+        val ref = initialDirectReferer.ifBlank { srv.embedUrl }
+        val org = initialDirectOrigin.ifBlank { deriveOriginFromUrl(ref) }
+        probeTargets.add(Triple(srv, resolvedDirect, ref to org))
+        resultsMap[srv.id] = ServerProbeResult(
+          server = srv,
+          resolvedStreamUrl = resolvedDirect,
+          refererUrl = ref,
+          originUrl = org,
+          detectedQualities = if (matchesInitialDirect) initialQualities else emptyList(),
+          status = ServerSpeedStatus.PENDING,
+          isUserChoice = userPickedServer != null && srv.id == userPickedServer.id
+        )
+      } else {
+        skippedServers.add(srv)
+        resultsMap[srv.id] = ServerProbeResult(
+          server = srv,
+          status = ServerSpeedStatus.NOT_PROBED,
+          errorReason = "not_probed",
+          isUserChoice = userPickedServer != null && srv.id == userPickedServer.id
+        )
+      }
     }
+
+    val probeQueueSize = probeTargets.size
 
     suspend fun emitState(isRunning: Boolean, chosenId: String = "") {
       val snapshot = mutex.withLock {
@@ -228,7 +276,7 @@ object ServerSpeedProbe {
           visible = true,
           isRunning = isRunning,
           completedCount = completed,
-          totalCount = total,
+          totalCount = probeQueueSize,
           results = sorted,
           chosenServerId = chosenId,
           userPickedServerId = userId
@@ -239,159 +287,143 @@ object ServerSpeedProbe {
       }
     }
 
-    emitState(isRunning = true, chosenId = userId)
+    emitState(isRunning = probeQueueSize > 0, chosenId = userId)
 
-    withTimeoutOrNull(TOTAL_TIMEOUT_MS) {
-      coroutineScope {
-        servers.map { srv ->
-          async {
-            semaphore.withPermit {
-              mutex.withLock {
-                val cur = resultsMap[srv.id] ?: return@withLock
-                resultsMap[srv.id] = cur.copy(status = ServerSpeedStatus.PROBING)
-              }
-              emitState(isRunning = true, chosenId = userId)
+    // Probe only servers with resolved direct media URLs
+    if (probeTargets.isNotEmpty()) {
+      withTimeoutOrNull(TOTAL_TIMEOUT_MS) {
+        coroutineScope {
+          probeTargets.map { (srv, resolvedUrl, refOrigin) ->
+            val (resolvedRef, resolvedOrigin) = refOrigin
+            async {
+              semaphore.withPermit {
+                mutex.withLock {
+                  val cur = resultsMap[srv.id] ?: return@withLock
+                  resultsMap[srv.id] = cur.copy(status = ServerSpeedStatus.PROBING)
+                }
+                emitState(isRunning = true, chosenId = userId)
 
-              val probeStartNs = System.nanoTime()
-              var resolvedUrl = ""
-              var resolvedRef = ""
-              var resolvedOrigin = ""
-              var resolvedQuals = emptyList<VideoQualityOption>()
-              var status = ServerSpeedStatus.FAILED
-              var ttfbMs = -1L
-              var read32KbMs = -1L
-              var errorReason = ""
+                val probeStartNs = System.nanoTime()
+                var status = ServerSpeedStatus.FAILED
+                var ttfbMs = -1L
+                var read32KbMs = -1L
+                var errorReason = ""
 
-              try {
-                val outcome = withTimeoutOrNull(PER_SERVER_TIMEOUT_MS) {
-                  // Reuse already-resolved direct URL when it belongs to this server
-                  if (srv.directStreamUrl.isNotBlank() && srv.directStreamUrl.startsWith("http", ignoreCase = true)) {
-                    resolvedUrl = srv.directStreamUrl.trim()
-                    resolvedRef = initialDirectReferer.ifBlank { srv.embedUrl }
-                    resolvedOrigin = initialDirectOrigin.ifBlank { deriveOriginFromUrl(resolvedRef) }
-                  } else if (
-                    initialDirectUrl.isNotBlank() &&
-                    (srv.embedUrl.equals(initialDirectUrl, ignoreCase = true) ||
-                      srv.embedUrl.equals(initialDirectReferer, ignoreCase = true))
-                  ) {
-                    resolvedUrl = initialDirectUrl.trim()
-                    resolvedRef = initialDirectReferer.ifBlank { srv.embedUrl }
-                    resolvedOrigin = initialDirectOrigin.ifBlank { deriveOriginFromUrl(resolvedRef) }
-                    resolvedQuals = initialQualities
+                try {
+                  val outcome = withTimeoutOrNull(PER_SERVER_TIMEOUT_MS) {
+                    probeMediaUrl(resolvedUrl, resolvedRef, resolvedOrigin, userAgent)
+                  }
+
+                  if (outcome == null) {
+                    errorReason = "timeout"
+                    ttfbMs = ((System.nanoTime() - probeStartNs) / 1_000_000L).coerceAtLeast(0L)
                   } else {
-                    val res = resolveStream(srv)
-                    resolvedUrl = res.primaryStreamUrl.trim()
-                    resolvedRef = res.refererUrl.ifBlank { srv.embedUrl }
-                    resolvedOrigin = res.originUrl.ifBlank { deriveOriginFromUrl(resolvedRef) }
-                    resolvedQuals = res.detectedQualities
+                    outcome.fold(
+                      onSuccess = { (measuredTtfb, measuredRead) ->
+                        status = ServerSpeedStatus.PASSED
+                        ttfbMs = measuredTtfb
+                        read32KbMs = measuredRead
+                      },
+                      onFailure = { err ->
+                        errorReason = err.message?.take(48)?.ifBlank { err.javaClass.simpleName } ?: "error"
+                        ttfbMs = ((System.nanoTime() - probeStartNs) / 1_000_000L).coerceAtLeast(0L)
+                      }
+                    )
                   }
-
-                  if (resolvedUrl.isBlank()) {
-                    return@withTimeoutOrNull Result.failure<Pair<Long, Long>>(IllegalStateException("no_media_url"))
-                  }
-                  probeMediaUrl(resolvedUrl, resolvedRef, resolvedOrigin, userAgent)
+                } catch (ce: CancellationException) {
+                  throw ce
+                } catch (t: Throwable) {
+                  errorReason = t.message?.take(48)?.ifBlank { t.javaClass.simpleName } ?: "error"
+                  ttfbMs = ((System.nanoTime() - probeStartNs) / 1_000_000L).coerceAtLeast(0L)
                 }
 
-                if (outcome == null) {
-                  errorReason = "timeout"
-                  ttfbMs = ((System.nanoTime() - probeStartNs) / 1_000_000L).coerceAtLeast(0L)
+                if (status == ServerSpeedStatus.PASSED) {
+                  AppDiagnosticsLogger.log(
+                    "SPEED",
+                    "[SPEED] server=${srv.name} status=PASS ttfb=${ttfbMs}ms read32k=${read32KbMs}ms"
+                  )
                 } else {
-                  outcome.fold(
-                    onSuccess = { (measuredTtfb, measuredRead) ->
-                      status = ServerSpeedStatus.PASSED
-                      ttfbMs = measuredTtfb
-                      read32KbMs = measuredRead
-                    },
-                    onFailure = { err ->
-                      errorReason = err.message?.take(48)?.ifBlank { err.javaClass.simpleName } ?: "error"
-                      ttfbMs = ((System.nanoTime() - probeStartNs) / 1_000_000L).coerceAtLeast(0L)
-                    }
+                  AppDiagnosticsLogger.log(
+                    "SPEED",
+                    "[SPEED] server=${srv.name} status=FAIL ttfb=${ttfbMs}ms reason=${errorReason.ifBlank { "error" }}"
                   )
                 }
-              } catch (ce: CancellationException) {
-                throw ce
-              } catch (t: Throwable) {
-                errorReason = t.message?.take(48)?.ifBlank { t.javaClass.simpleName } ?: "error"
-                ttfbMs = ((System.nanoTime() - probeStartNs) / 1_000_000L).coerceAtLeast(0L)
-              }
 
-              if (status == ServerSpeedStatus.PASSED) {
-                AppDiagnosticsLogger.log(
-                  "SPEED",
-                  "[SPEED] server=${srv.name} status=PASS ttfb=${ttfbMs}ms read32k=${read32KbMs}ms"
-                )
-              } else {
-                AppDiagnosticsLogger.log(
-                  "SPEED",
-                  "[SPEED] server=${srv.name} status=FAIL ttfb=${ttfbMs}ms reason=${errorReason.ifBlank { "error" }}"
-                )
-              }
-
-              var fireFastest: ServerProbeResult? = null
-              val updatedState = mutex.withLock {
-                val prev = resultsMap[srv.id]
-                val updated = ServerProbeResult(
-                  server = srv,
-                  resolvedStreamUrl = resolvedUrl,
-                  refererUrl = resolvedRef,
-                  originUrl = resolvedOrigin,
-                  detectedQualities = resolvedQuals,
-                  status = status,
-                  ttfbMs = ttfbMs,
-                  read32KbMs = read32KbMs,
-                  errorReason = errorReason,
-                  isUserChoice = prev?.isUserChoice == true
-                )
-                resultsMap[srv.id] = updated
-                completed += 1
-                val sorted = sortProbeResults(resultsMap.values.toList())
-                if (userPickedServer == null && !fastestTriggered && status == ServerSpeedStatus.PASSED) {
-                  val bestNow = sorted.firstOrNull { it.status == ServerSpeedStatus.PASSED }
-                  if (bestNow != null) {
-                    fastestTriggered = true
-                    fireFastest = bestNow
+                var fireFastest: ServerProbeResult? = null
+                val updatedState = mutex.withLock {
+                  val prev = resultsMap[srv.id]
+                  val updated = ServerProbeResult(
+                    server = srv,
+                    resolvedStreamUrl = resolvedUrl,
+                    refererUrl = resolvedRef,
+                    originUrl = resolvedOrigin,
+                    detectedQualities = prev?.detectedQualities.orEmpty(),
+                    status = status,
+                    ttfbMs = ttfbMs,
+                    read32KbMs = read32KbMs,
+                    errorReason = errorReason,
+                    isUserChoice = prev?.isUserChoice == true
+                  )
+                  resultsMap[srv.id] = updated
+                  completed += 1
+                  val sorted = sortProbeResults(resultsMap.values.toList())
+                  if (userPickedServer == null && !fastestTriggered && status == ServerSpeedStatus.PASSED) {
+                    val bestNow = sorted.firstOrNull { it.status == ServerSpeedStatus.PASSED }
+                    if (bestNow != null) {
+                      fastestTriggered = true
+                      fireFastest = bestNow
+                    }
                   }
+                  ServerSpeedState(
+                    visible = true,
+                    isRunning = completed < probeQueueSize,
+                    completedCount = completed,
+                    totalCount = probeQueueSize,
+                    results = sorted,
+                    chosenServerId = fireFastest?.server?.id ?: userId,
+                    userPickedServerId = userId
+                  )
                 }
-                ServerSpeedState(
-                  visible = true,
-                  isRunning = completed < total,
-                  completedCount = completed,
-                  totalCount = total,
-                  results = sorted,
-                  chosenServerId = fireFastest?.server?.id ?: userId,
-                  userPickedServerId = userId
-                )
-              }
 
-              withContext(Dispatchers.Main) {
-                onStateUpdate(updatedState)
-                fireFastest?.let(onFastestReady)
+                withContext(Dispatchers.Main) {
+                  onStateUpdate(updatedState)
+                  fireFastest?.let(onFastestReady)
+                }
               }
             }
-          }
-        }.awaitAll()
+          }.awaitAll()
+        }
       }
     }
 
-    // Finalize any servers that did not complete before the 6s total cap
+    // Any server that never entered or finished the probe queue is NOT_PROBED, never FAIL.
     var finalState: ServerSpeedState
     var passedCount = 0
+    var probedCount = 0
+    var skippedCount = 0
     var chosenResult: ServerProbeResult? = null
     mutex.withLock {
       val keys = resultsMap.keys.toList()
       for (k in keys) {
         val cur = resultsMap[k] ?: continue
-        if (cur.status == ServerSpeedStatus.PENDING || cur.status == ServerSpeedStatus.PROBING) {
-          resultsMap[k] = cur.copy(status = ServerSpeedStatus.FAILED, errorReason = "timeout")
-          completed += 1
-          AppDiagnosticsLogger.log(
-            "SPEED",
-            "[SPEED] server=${cur.server.name} status=FAIL ttfb=${TOTAL_TIMEOUT_MS}ms reason=total_cap"
-          )
+        if (cur.status == ServerSpeedStatus.PENDING || cur.status == ServerSpeedStatus.EXTRACTING) {
+          resultsMap[k] = cur.copy(status = ServerSpeedStatus.NOT_PROBED, errorReason = "not_probed")
+        } else if (cur.status == ServerSpeedStatus.PROBING) {
+          // Was actively probing when total cap hit -> treat as not finished rather than fake HTTP error
+          resultsMap[k] = cur.copy(status = ServerSpeedStatus.NOT_PROBED, errorReason = "not_probed")
         }
+      }
+      for (srv in skippedServers) {
+        AppDiagnosticsLogger.log(
+          "SPEED",
+          "[SPEED] server=${srv.name} status=NOT_PROBED ttfb=0ms reason=not_probed"
+        )
       }
       val sorted = sortProbeResults(resultsMap.values.toList())
       passedCount = sorted.count { it.status == ServerSpeedStatus.PASSED }
+      val failedCount = sorted.count { it.status == ServerSpeedStatus.FAILED }
+      probedCount = passedCount + failedCount
+      skippedCount = sorted.count { it.status == ServerSpeedStatus.NOT_PROBED }
       chosenResult = if (userPickedServer != null) {
         sorted.firstOrNull { it.server.id == userPickedServer.id }
       } else {
@@ -400,8 +432,8 @@ object ServerSpeedProbe {
       finalState = ServerSpeedState(
         visible = true,
         isRunning = false,
-        completedCount = total,
-        totalCount = total,
+        completedCount = probedCount,
+        totalCount = probeQueueSize,
         results = sorted,
         chosenServerId = chosenResult?.server?.id ?: userId,
         userPickedServerId = userId
@@ -411,13 +443,14 @@ object ServerSpeedProbe {
     val reason = when {
       userPickedServer != null -> "user_choice"
       passedCount > 0 -> "auto_fastest"
+      probedCount == 0 -> "no_direct_urls"
       else -> "all_failed"
     }
     val chosenName = chosenResult?.server?.name ?: servers.first().name
     val chosenTtfb = chosenResult?.ttfbMs?.takeIf { it >= 0L }?.let { "${it}ms" } ?: "n/a"
     AppDiagnosticsLogger.log(
       "SPEED",
-      "[SPEED] summary chosen=$chosenName ttfb=$chosenTtfb passed=$passedCount/$total reason=$reason"
+      "[SPEED] summary chosen=$chosenName ttfb=$chosenTtfb passed=$passedCount/$probedCount skipped=$skippedCount reason=$reason"
     )
 
     withContext(Dispatchers.Main) {

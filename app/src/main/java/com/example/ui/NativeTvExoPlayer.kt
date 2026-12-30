@@ -425,6 +425,7 @@ fun NativeTvExoPlayer(
   }
 
   var retryAttempt by remember(videoUrl, recoveryAttemptId) { mutableIntStateOf(0) }
+  var useLocalProxyForCurrentUrl by remember(videoUrl, recoveryAttemptId) { mutableStateOf(false) }
   var hasReachedReadyOnce by remember(videoUrl) { mutableStateOf(false) }
   // NEVER reset castSameTrackRetryCount / lastCdnErrorPosMs / failedTrackHeightsAtSamePos on STATE_READY!
   // Only reset after playback genuinely advances continuously >= 5000ms past lastCdnErrorPosMs while playing.
@@ -1994,6 +1995,23 @@ fun NativeTvExoPlayer(
           }
         }
 
+        // Retry once through LocalHlsProxy on 403 or HTTP error on the first segment
+        val isFirstSegmentFailure = !hasReachedReadyForUrl || failurePosMs <= 5_000L
+        if (!useLocalProxyForCurrentUrl &&
+          !com.example.data.LocalHlsProxy.isProxyUrl(curUrl) &&
+          (httpStatusCode == 403 || (isFirstSegmentFailure && error.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS))
+        ) {
+          useLocalProxyForCurrentUrl = true
+          activeRecoverySeekMs = failurePosMs
+          hasAppliedRecoverySeek = false
+          AppDiagnosticsLogger.log(
+            "PROXY",
+            "[PROXY] retrying through LocalHlsProxy reason=${if (httpStatusCode == 403) "http_403" else "first_segment_error"} pos=${failurePosMs}ms"
+          )
+          retryAttempt += 1
+          return
+        }
+
         // Smart mid-stream retry on Cast: cap at 2 quick retries max (1.2s, 2.5s) when stuck at the same
         // position (|currentPos - lastErrorPos| < 3000ms), then immediately escalate to TV-side re-extraction
         // and alternativeServers failover.
@@ -2532,6 +2550,9 @@ fun NativeTvExoPlayer(
         player.release()
       } catch (_: Throwable) {}
       try {
+        com.example.data.LocalHlsProxy.stop()
+      } catch (_: Throwable) {}
+      try {
         streamingOkHttpClient.connectionPool.evictAll()
       } catch (_: Throwable) {}
       AppDiagnosticsLogger.recordBreadcrumb(context, "EXOPLAYER_RELEASE", "Released ExoPlayer + SurfaceView")
@@ -2818,7 +2839,16 @@ fun NativeTvExoPlayer(
 
       try {
         val lowerUrl = videoUrl.lowercase()
-        val mediaItemBuilder = MediaItem.Builder().setUri(videoUrl)
+        val playbackUrl = if (useLocalProxyForCurrentUrl && !com.example.data.LocalHlsProxy.isProxyUrl(videoUrl)) {
+          com.example.data.LocalHlsProxy.buildProxyUrl(
+            originalUrl = videoUrl,
+            referer = effectiveReferer,
+            userAgent = userAgent
+          )
+        } else {
+          videoUrl
+        }
+        val mediaItemBuilder = MediaItem.Builder().setUri(playbackUrl)
         when {
           lowerUrl.contains(".mpd") || lowerUrl.contains("/dash/") -> {
             mediaItemBuilder.setMimeType(MimeTypes.APPLICATION_MPD)

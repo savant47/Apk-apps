@@ -40,6 +40,15 @@ enum class StreamingPortal(
     description = "مكتبة أكوام للأفلام والمسلسلات العربية والأجنبية بروابط مباشرة سريعة",
     isEnabled = true
   ),
+  ARABSEED(
+    id = "arabseed",
+    displayNameArabic = "عرب سيد",
+    displayNameEnglish = "ArabSeed",
+    homeUrl = "https://myseed.sbs",
+    searchBaseUrl = "https://myseed.sbs/find/?word=",
+    description = "عرب سيد (ماي سيد) للأفلام والمسلسلات العربية والأجنبية المترجمة",
+    isEnabled = true
+  ),
   LAROZA(
     id = "laroza",
     displayNameArabic = "لاروزا",
@@ -80,6 +89,10 @@ enum class StreamingPortal(
         val base = homeUrl.trimEnd('/').ifBlank { AKWAM_BASE_URL }
         "$base/search?q=$encoded"
       }
+      ARABSEED -> {
+        val base = homeUrl.trimEnd('/').ifBlank { "https://myseed.sbs" }
+        "$base/find/?word=$encoded"
+      }
       EGYBEST -> {
         val base = homeUrl.trimEnd('/').ifBlank { "https://egybesttv.net" }
         "$base/?s=$encoded"
@@ -104,6 +117,7 @@ enum class StreamingPortal(
       val fallback = when (portal) {
         TOP_CINEMA -> "https://topcineema.co"
         AKWAM -> AKWAM_BASE_URL
+        ARABSEED -> "https://myseed.sbs"
         EGYBEST -> "https://egybesttv.net"
         LAROZA -> "https://llaroza.boats"
         PORTAL_5 -> ""
@@ -128,6 +142,7 @@ enum class StreamingPortal(
         "topcinema", "top_cinema", "top-cinema", "watchseries", "fmovies", "flixer", "spacepowerfan" -> TOP_CINEMA
         "laroza" -> LAROZA
         "akwam", "akwam.ss", "ak.sv" -> AKWAM
+        "arabseed", "myseed", "myseed.sbs" -> ARABSEED
         "egbest", "egybest", "egybesttv.net" -> EGYBEST
         "portal5" -> PORTAL_5
         else -> null
@@ -166,6 +181,10 @@ enum class StreamingPortal(
           portal.homeUrl = origin
           portal.searchBaseUrl = cleanSearchOverride.ifBlank { "$origin/search?q=" }
         }
+        ARABSEED -> {
+          portal.homeUrl = origin
+          portal.searchBaseUrl = cleanSearchOverride.ifBlank { "$origin/find/?word=" }
+        }
         EGYBEST -> {
           portal.homeUrl = if (hasCustomPath) normalized else "$origin/home/"
           portal.searchBaseUrl = cleanSearchOverride.ifBlank { "$origin/home/?q=" }
@@ -202,6 +221,8 @@ enum class StreamingPortal(
         LAROZA
       } else if (lower.contains("akwam") || lower.contains("ak.sv")) {
         AKWAM
+      } else if (lower.contains("myseed") || lower.contains("arabseed")) {
+        ARABSEED
       } else if (PORTAL_5.isEnabled && PORTAL_5.homeUrl.isNotBlank() && lower.contains(PORTAL_5.homeUrl.substringAfter("://").substringBefore("/").lowercase())) {
         PORTAL_5
       } else {
@@ -331,6 +352,7 @@ enum class StreamingPortal(
       return when (portal) {
         TOP_CINEMA -> host.contains("topcinema") || host.contains("topcineema")
         AKWAM -> host.contains("akwam") || host.contains("ak.sv")
+        ARABSEED -> host.contains("myseed") || host.contains("arabseed")
         EGYBEST -> host.contains("egbest") || host.contains("egybest")
         LAROZA -> host.contains("laroza") || host.contains("llaroza") || host.contains("larooza")
         PORTAL_5 -> {
