@@ -10884,7 +10884,7 @@ fun MainScreen(
 
     LaunchedEffect(directTarget, retryNonce) {
       prepFailed = false
-      val meta = DirectEpisodeResolver.resolveTmdbShowMeta(directTarget.tmdbId, directTarget.title, directTarget.year)
+      val meta = com.example.data.DirectEpisodeResolver.resolveTmdbShowMeta(directTarget.tmdbId, directTarget.title, directTarget.year)
       val safeS = directTarget.season.coerceAtLeast(1)
       val safeE = directTarget.episode.coerceAtLeast(1)
       val outcome = com.example.data.OneTapPlayController.runOneTapCascade(
@@ -10892,7 +10892,7 @@ fun MainScreen(
         onCheckingPortal = { portal -> checkingPortalName = portal.displayNameArabic },
         resolvePortal = { portal ->
           var resolvedHit: SearchResultItem? = null
-          DirectEpisodeResolver.resolveAllPortalsDirect(
+          com.example.data.DirectEpisodeResolver.resolveAllPortalsDirect(
             target = directTarget,
             enabledPortals = listOf(portal)
           ) { res ->
