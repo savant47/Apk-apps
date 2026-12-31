@@ -123,19 +123,39 @@ object ServerRanker {
     }
   }
 
+  private val INVALID_HOST_SCHEMES = setOf(
+    "http", "https", "ftp", "javascript", "about", "data", "blob", "file", "topcinema-ajax"
+  )
+
   fun extractHost(url: String): String {
-    val clean = url.trim()
+    var clean = url.trim()
     if (clean.isBlank()) return ""
-    return try {
+    if (clean.startsWith("//")) {
+      clean = "https:$clean"
+    }
+    val parsedHost = try {
       URI(clean).host?.lowercase(Locale.US)?.removePrefix("www.").orEmpty()
     } catch (_: Throwable) {
-      clean.substringAfter("://", "")
-        .substringBefore('/')
-        .substringBefore('?')
-        .substringBefore(':')
-        .lowercase(Locale.US)
-        .removePrefix("www.")
+      ""
     }
+    if (parsedHost.isNotBlank() && parsedHost !in INVALID_HOST_SCHEMES) {
+      return parsedHost
+    }
+    // Fallback for URLs with unencoded chars / spaces that URI() rejects
+    val afterScheme = if (clean.contains("://")) clean.substringAfter("://") else return ""
+    val authority = afterScheme
+      .substringBefore('/')
+      .substringBefore('?')
+      .substringBefore('#')
+      .substringAfterLast('@')
+      .substringBefore(':')
+      .trim()
+      .lowercase(Locale.US)
+      .removePrefix("www.")
+    if (authority.isBlank() || authority in INVALID_HOST_SCHEMES || !authority.contains('.')) {
+      return ""
+    }
+    return authority
   }
 
   /**
@@ -197,8 +217,13 @@ object ServerRanker {
 
   fun hostKey(url: String): String {
     val host = extractHost(url)
-    if (host.isNotBlank()) return host
-    return classifyProvider(url)
+    if (host.isNotBlank() && host !in INVALID_HOST_SCHEMES) return host
+    val provider = classifyProvider(url)
+    return if (provider.isNotBlank() && provider != "server" && provider !in INVALID_HOST_SCHEMES) {
+      provider
+    } else {
+      "unknown"
+    }
   }
 
   fun getStats(host: String): HostStats? = statsMap[host.trim().lowercase(Locale.US)]

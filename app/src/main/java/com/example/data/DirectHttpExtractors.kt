@@ -33,6 +33,34 @@ object DirectHttpExtractors {
 
   private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
   private val hostFamilyCache = ConcurrentHashMap<String, String>()
+  private val sessionResolvedCache = ConcurrentHashMap<String, ExtractOutcome>()
+
+  fun isDirectMediaUrl(rawUrl: String): Boolean {
+    val clean = rawUrl.trim().lowercase()
+    if (!clean.startsWith("http://") && !clean.startsWith("https://")) return false
+    if (clean.contains("dl365s.com/download/")) return true
+    val pathOnly = clean.substringBefore('?').substringBefore('#')
+    return pathOnly.endsWith(".mp4") || pathOnly.endsWith(".m3u8") || pathOnly.endsWith(".mpd")
+  }
+
+  fun isVoeHost(host: String): Boolean {
+    val clean = host.trim().lowercase().removePrefix("www.")
+    if (clean.isBlank()) return false
+    return clean == "voe.sx" ||
+      clean.endsWith(".voe.sx") ||
+      clean.startsWith("voe.") ||
+      clean.contains("voe-network") ||
+      clean.contains("voedelivery") ||
+      clean.contains("voeunblock") ||
+      clean.contains("voe.to") ||
+      clean.contains("jilliandescribecompany") ||
+      clean.contains("mikaylaarealike") ||
+      clean.contains("christopheruntilpoint")
+  }
+
+  fun clearSessionCache() {
+    sessionResolvedCache.clear()
+  }
 
   private val byseKnownHosts = setOf(
     "bysezejataos.com",
@@ -688,6 +716,38 @@ object DirectHttpExtractors {
       return@withContext ExtractOutcome(family = "legacy", reason = "not_attempted")
     }
 
+    // 3.1 Direct media URLs must never be fetched or extracted as HTML pages
+    if (isDirectMediaUrl(cleanEmbed)) {
+      val kind = if (cleanEmbed.lowercase().contains(".m3u8")) "hls" else "mp4"
+      AppDiagnosticsLogger.log(
+        "EXTRACT",
+        "[EXTRACT] server=$labelName portal=$portalLabel family=direct result=ok kind=$kind reason=direct_media_url"
+      )
+      return@withContext ExtractOutcome(
+        resolution = DirectStreamResolution(
+          primaryStreamUrl = cleanEmbed,
+          refererUrl = refererUrl,
+          originUrl = originOf(refererUrl)
+        ),
+        family = "direct",
+        kind = kind,
+        reason = "direct_media_url"
+      )
+    }
+
+    // 3.3 Reuse resolved result for this server within the current session (never cache expiring myseed vids.php)
+    val cacheKey = cleanEmbed.lowercase()
+    val isMySeed = ServerRanker.isMySeedVidsPhp(cleanEmbed)
+    if (!isMySeed) {
+      sessionResolvedCache[cacheKey]?.let { cached ->
+        AppDiagnosticsLogger.log(
+          "EXTRACT",
+          "[EXTRACT] server=$labelName portal=$portalLabel family=${cached.family} result=cache_hit kind=${cached.kind}"
+        )
+        return@withContext cached
+      }
+    }
+
     if (ServerRanker.isDemotedForSession(cleanEmbed)) {
       AppDiagnosticsLogger.log(
         "EXTRACT",
@@ -769,7 +829,7 @@ object DirectHttpExtractors {
 
         if (cachedFamily == "streamtape") {
           tryStreamTape(effectiveUrl, body)?.let { if (it.resolution.primaryStreamUrl.isNotBlank()) return@withTimeoutOrNull it }
-        } else if (cachedFamily == "voe") {
+        } else if (cachedFamily == "voe" && isVoeHost(hostOf(effectiveUrl).ifBlank { host })) {
           tryVoe(effectiveUrl, fetchedStatus, body, refererUrl, userAgent, fetchedElapsedMs)?.let {
             if (it.isCloudflare || it.resolution.primaryStreamUrl.isNotBlank()) return@withTimeoutOrNull it
           }
@@ -782,12 +842,21 @@ object DirectHttpExtractors {
           }
         }
 
-        tryVoe(effectiveUrl, fetchedStatus, body, refererUrl, userAgent, fetchedElapsedMs)?.let {
-          if (it.isCloudflare) return@withTimeoutOrNull it
-          if (it.resolution.primaryStreamUrl.isNotBlank()) {
-            if (host.isNotBlank()) hostFamilyCache[host] = "voe"
-            return@withTimeoutOrNull it
+        // 3.2 Run tryVoe strictly on voe-family hosts only
+        val effHost = hostOf(effectiveUrl).ifBlank { host }
+        if (isVoeHost(effHost)) {
+          tryVoe(effectiveUrl, fetchedStatus, body, refererUrl, userAgent, fetchedElapsedMs)?.let {
+            if (it.isCloudflare) return@withTimeoutOrNull it
+            if (it.resolution.primaryStreamUrl.isNotBlank()) {
+              if (host.isNotBlank()) hostFamilyCache[host] = "voe"
+              return@withTimeoutOrNull it
+            }
           }
+        } else {
+          AppDiagnosticsLogger.log(
+            "EXTRACT",
+            "[EXTRACT] server=$labelName portal=$portalLabel family=skip reason=host_not_voe host=$effHost"
+          )
         }
 
         ExtractOutcome(family = "legacy", reason = "no_match")
@@ -798,6 +867,9 @@ object DirectHttpExtractors {
 
     val elapsedMs = (SystemClock.elapsedRealtime() - startMs).coerceAtLeast(0L)
     if (outcome.resolution.primaryStreamUrl.isNotBlank()) {
+      if (!isMySeed) {
+        sessionResolvedCache[cacheKey] = outcome
+      }
       AppDiagnosticsLogger.log(
         "EXTRACT",
         "[EXTRACT] server=$labelName family=${outcome.family} result=ok kind=${outcome.kind} t=${elapsedMs}ms"

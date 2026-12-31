@@ -4147,7 +4147,8 @@ class SearchAndSubtitlesService {
   suspend fun extractDirectStreamFromServer(
     embedUrl: String,
     refererUrl: String,
-    userAgentOverride: String = desktopUserAgent
+    userAgentOverride: String = desktopUserAgent,
+    portalIdOverride: String = ""
   ): DirectStreamResolution = withContext(Dispatchers.IO) {
     // Plain-HTTP extraction for EgyBest embed hosts (never opens a WebView).
     if (refererUrl.contains("egybesttv.net", ignoreCase = true) || EgyBestClient.isSupportedHost(embedUrl)) {
@@ -4182,7 +4183,7 @@ class SearchAndSubtitlesService {
         embedUrl = resolvedEmbedUrl,
         refererUrl = refererUrl,
         userAgent = userAgentOverride,
-        portalId = StreamingPortal.fromUrl(refererUrl.ifBlank { resolvedEmbedUrl }).id
+        portalId = portalIdOverride.trim().ifBlank { StreamingPortal.fromUrl(refererUrl.ifBlank { resolvedEmbedUrl }).id }
       )
       if (directHttpOutcome.resolution.primaryStreamUrl.isNotBlank()) {
         return@withContext directHttpOutcome.resolution

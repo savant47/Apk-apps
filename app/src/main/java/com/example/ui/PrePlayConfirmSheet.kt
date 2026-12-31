@@ -485,7 +485,8 @@ fun PrePlayConfirmSheet(
       val resolution = withContext(Dispatchers.IO) {
         searchService.extractDirectStreamFromServer(
           embedUrl = selectedServer.embedUrl,
-          refererUrl = targetScrapeUrl
+          refererUrl = targetScrapeUrl,
+          portalIdOverride = activePortal.id
         )
       }
       if (resolution.primaryStreamUrl.isBlank()) {
