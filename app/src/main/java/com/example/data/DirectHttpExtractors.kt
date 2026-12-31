@@ -207,11 +207,18 @@ object DirectHttpExtractors {
     }
   }
 
+  private val voeTokenMaskRegex = Regex("""([?&]t=)[^&#]*""")
+
+  private fun maskTokenParam(rawUrl: String): String {
+    return voeTokenMaskRegex.replace(rawUrl.trim()) { "${it.groupValues[1]}***" }
+  }
+
   private fun fetchPageWithStatus(
     url: String,
     referer: String,
     userAgent: String,
-    extraHeaders: Map<String, String> = emptyMap()
+    extraHeaders: Map<String, String> = emptyMap(),
+    logMySeedSent: Boolean = false
   ): Triple<Int, String, String>? {
     return try {
       val req = Request.Builder()
@@ -223,6 +230,9 @@ object DirectHttpExtractors {
           for ((k, v) in extraHeaders) header(k, v)
         }
         .build()
+      if (logMySeedSent) {
+        AppDiagnosticsLogger.log("EXTRACT", "[EXTRACT] myseed sent=${maskTokenParam(req.url.toString())}")
+      }
       client.newCall(req).execute().use { resp ->
         val finalUrl = resp.request.url.toString()
         val body = resp.body?.string().orEmpty()
@@ -400,8 +410,13 @@ object DirectHttpExtractors {
         }
       }
 
-      val page = fetchPageWithStatus(effectiveVidsUrl, refererUrl.ifBlank { "https://myseed.sbs/" }, userAgent)
-        ?: return ExtractOutcome(family = "myseed", reason = "no_match")
+      AppDiagnosticsLogger.log("EXTRACT", "[EXTRACT] myseed url=${maskTokenParam(effectiveVidsUrl)}")
+      val page = fetchPageWithStatus(
+        url = effectiveVidsUrl,
+        referer = refererUrl.ifBlank { "https://myseed.sbs/" },
+        userAgent = userAgent,
+        logMySeedSent = true
+      ) ?: return ExtractOutcome(family = "myseed", reason = "no_match")
       AppDiagnosticsLogger.log(
         "EXTRACT",
         "[EXTRACT] myseed step=vids status=${page.first} bytes=${page.third.length} url=${hostAndPath(page.second)}"
@@ -481,27 +496,48 @@ object DirectHttpExtractors {
 
   private fun tryVoe(
     embedUrl: String,
+    initialStatus: Int,
     initialBody: String,
     refererUrl: String,
-    userAgent: String
+    userAgent: String,
+    fetchElapsedMs: Long = 0L
   ): ExtractOutcome? {
     return try {
       var targetUrl = embedUrl
+      var statusCode = initialStatus
       var body = initialBody
+      var elapsedMs = fetchElapsedMs
       val redir = unescapeHtmlEntities(
         redirectHrefRegex.find(body)?.groupValues?.getOrNull(1).orEmpty()
       ).trim()
       if (redir.startsWith("http", ignoreCase = true)) {
+        val redirStart = SystemClock.elapsedRealtime()
         val fetched = fetchPageWithStatus(redir, refererUrl.ifBlank { embedUrl }, userAgent)
+        elapsedMs = (SystemClock.elapsedRealtime() - redirStart).coerceAtLeast(0L)
+        val followed = fetched != null
+        AppDiagnosticsLogger.log(
+          "EXTRACT",
+          "[EXTRACT] voe redirect host=${hostOf(fetched?.second ?: redir)} followed=$followed"
+        )
         if (fetched != null) {
+          statusCode = fetched.first
           targetUrl = fetched.second
           body = fetched.third
         }
       }
       if (isCloudflareChallenge(body)) {
+        AppDiagnosticsLogger.log(
+          "EXTRACT",
+          "[EXTRACT] voe status=$statusCode bytes=${body.length} json=missing t=${elapsedMs}ms"
+        )
         return ExtractOutcome(family = "voe", reason = "cloudflare", isCloudflare = true)
       }
-      val scriptMatch = jsonScriptRegex.find(body) ?: return null
+      val scriptMatch = jsonScriptRegex.find(body)
+      AppDiagnosticsLogger.log(
+        "EXTRACT",
+        "[EXTRACT] voe status=$statusCode bytes=${body.length} json=${if (scriptMatch != null) "found" else "missing"} t=${elapsedMs}ms"
+      )
+      if (scriptMatch == null) return null
       val trimmed = scriptMatch.groupValues[1].trim()
       if (!trimmed.contains("[\"")) return null
       val payload = trimmed.substringAfter("[\"").substringBeforeLast("\"]")
@@ -649,7 +685,10 @@ object DirectHttpExtractors {
           }
         }
 
+        val fetchedStartMs = SystemClock.elapsedRealtime()
         val fetched = fetchPageWithStatus(cleanEmbed, refererUrl, userAgent)
+        val fetchedElapsedMs = (SystemClock.elapsedRealtime() - fetchedStartMs).coerceAtLeast(0L)
+        val fetchedStatus = fetched?.first ?: 0
         if (fetched != null && fetched.first == 404 && isVidaraHost(host)) {
           return@withTimeoutOrNull ExtractOutcome(family = "vidara", reason = "content_unavailable", isContentUnavailable = true)
         }
@@ -677,7 +716,7 @@ object DirectHttpExtractors {
         if (cachedFamily == "streamtape") {
           tryStreamTape(effectiveUrl, body)?.let { if (it.resolution.primaryStreamUrl.isNotBlank()) return@withTimeoutOrNull it }
         } else if (cachedFamily == "voe") {
-          tryVoe(effectiveUrl, body, refererUrl, userAgent)?.let {
+          tryVoe(effectiveUrl, fetchedStatus, body, refererUrl, userAgent, fetchedElapsedMs)?.let {
             if (it.isCloudflare || it.resolution.primaryStreamUrl.isNotBlank()) return@withTimeoutOrNull it
           }
         }
@@ -689,7 +728,7 @@ object DirectHttpExtractors {
           }
         }
 
-        tryVoe(effectiveUrl, body, refererUrl, userAgent)?.let {
+        tryVoe(effectiveUrl, fetchedStatus, body, refererUrl, userAgent, fetchedElapsedMs)?.let {
           if (it.isCloudflare) return@withTimeoutOrNull it
           if (it.resolution.primaryStreamUrl.isNotBlank()) {
             if (host.isNotBlank()) hostFamilyCache[host] = "voe"
