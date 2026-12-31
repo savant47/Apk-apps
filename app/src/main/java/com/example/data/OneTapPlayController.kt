@@ -22,6 +22,21 @@ object OneTapPlayController {
     val succeeded: Boolean get() = portal != null && item != null
   }
 
+  fun shouldShowPrePlaySheetForMovie(): Boolean = false
+
+  fun logUnifiedMoviePrep(
+    title: String,
+    portal: StreamingPortal,
+    serverName: String,
+    quality: String,
+    prepMs: Long = 0L
+  ) {
+    AppDiagnosticsLogger.log(
+      "UNIFIED_PREP",
+      "[UNIFIED_PREP] title='$title' type=movie portal=${portal.id} server='${serverName.ifBlank { "default" }}' quality=${quality.ifBlank { "lowest" }} prepMs=$prepMs"
+    )
+  }
+
   fun logEpisodeAutoPlay(
     title: String,
     season: Int,

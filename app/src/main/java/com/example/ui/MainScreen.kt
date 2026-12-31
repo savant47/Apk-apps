@@ -9446,6 +9446,14 @@ fun MainScreen(
                       }
                     )
                   } else {
+                    if (targetIsMovie) {
+                      com.example.data.OneTapPlayController.logUnifiedMoviePrep(
+                        title = finalTitle,
+                        portal = portal,
+                        serverName = "auto",
+                        quality = currentVideoQuality.ifBlank { "lowest" }
+                      )
+                    }
                     navigateTo(
                       url = targetUrl,
                       portal = portal,
@@ -9454,9 +9462,11 @@ fun MainScreen(
                       autoScrapeAndLoadEmbed = true,
                       selectedSeasonNum = targetSeason,
                       selectedEpisodeNum = targetEpisode,
+                      allowAutoPortalRecovery = true,
                       isMovieHint = targetIsMovie,
+                      preferredQualityId = currentVideoQuality.ifBlank { "lowest" },
                       resumeSeekMs = targetResumeMs,
-                      showPrePlayQualitySheet = true
+                      showPrePlayQualitySheet = com.example.data.OneTapPlayController.shouldShowPrePlaySheetForMovie()
                     )
                   }
                 },
@@ -9612,6 +9622,14 @@ fun MainScreen(
                   activeTmdbIsMovie = isMovie
                   activeTmdbSeason = logSeason.coerceAtLeast(1)
                   activeTmdbEpisode = logEpisode.coerceAtLeast(1)
+                  if (isMovie) {
+                    com.example.data.OneTapPlayController.logUnifiedMoviePrep(
+                      title = boundTitle,
+                      portal = item.portal,
+                      serverName = "auto",
+                      quality = currentVideoQuality.ifBlank { "lowest" }
+                    )
+                  }
                   navigateTo(
                     url = targetUrl,
                     portal = item.portal,
@@ -9620,8 +9638,10 @@ fun MainScreen(
                     autoScrapeAndLoadEmbed = (item.portal != StreamingPortal.EGYBEST),
                     selectedSeasonNum = logSeason,
                     selectedEpisodeNum = logEpisode,
+                    allowAutoPortalRecovery = true,
                     isMovieHint = isMovie,
-                    showPrePlayQualitySheet = true
+                    preferredQualityId = currentVideoQuality.ifBlank { "lowest" },
+                    showPrePlayQualitySheet = com.example.data.OneTapPlayController.shouldShowPrePlaySheetForMovie()
                   )
                 },
                 modifier = Modifier.weight(1f)

@@ -14,8 +14,8 @@ android {
     applicationId = "com.aistudio.assertv"
     minSdk = 24
     targetSdk = 36
-    val defaultVersionCode = 401
-    val defaultVersionName = "1.0.401"
+    val defaultVersionCode = 402
+    val defaultVersionName = "1.0.402"
     val propVersionCode = providers.gradleProperty("versionCode").orNull?.trim()?.toIntOrNull()
     val propVersionName = providers.gradleProperty("versionName").orNull?.trim()?.takeIf { it.isNotBlank() }
     val envVersionCode = providers.environmentVariable("APP_VERSION_CODE").orNull?.trim()?.toIntOrNull()

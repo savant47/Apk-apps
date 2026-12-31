@@ -89,4 +89,19 @@ class OneTapPlayAndSearchFixTest {
     assertEquals(1, filtered.size)
     assertEquals("https://ak.sv/movie/2/hp2", filtered.first().url)
   }
+
+  @Test
+  fun moviePlayAction_neverShowsPrePlayQualitySheetAndUsesCascade() = runTest {
+    assertFalse(OneTapPlayController.shouldShowPrePlaySheetForMovie())
+    val called = mutableListOf<StreamingPortal>()
+    val res = OneTapPlayController.runOneTapCascade(title = "Harry Potter") { portal ->
+      called.add(portal)
+      if (portal == StreamingPortal.TOP_CINEMA) {
+        item(portal, "Harry Potter 2001", "https://topcineema.cc/movie/harry-potter-2001/watch/")
+      } else null
+    }
+    assertTrue(res.succeeded)
+    assertEquals(listOf(StreamingPortal.TOP_CINEMA), called)
+    assertEquals("مفيش مصدر شغال دلوقتي، جرّب تاني", OneTapPlayController.FAIL_MESSAGE_AR)
+  }
 }
