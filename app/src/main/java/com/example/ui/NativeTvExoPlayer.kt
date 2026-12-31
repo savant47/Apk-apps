@@ -2929,7 +2929,7 @@ fun NativeTvExoPlayer(
               else -> autoFirstFrameTimeoutMs
             }
           } else {
-            autoFirstFrameTimeoutMs
+            com.example.data.FirstFrameWatchdogPolicy.FIRST_FRAME_TIMEOUT_MS
           }
           if (stallTimeoutMs > 0L) {
             delay(stallTimeoutMs)
@@ -2953,8 +2953,25 @@ fun NativeTvExoPlayer(
           if (stateNow == Player.STATE_READY || stateNow == Player.STATE_ENDED) {
             return@launch
           }
+          if (!com.example.data.FirstFrameWatchdogPolicy.shouldTriggerTimeout(
+              hasRenderedFirstFrame = hasRenderedFirstFrameForCurrentUrl,
+              isReleased = isPlayerReleased,
+              isPrayerPaused = com.example.data.PrayerPauseController.isPrayerPauseActive,
+              isUserPaused = userPausedDuringRecovery || latestExternalPause,
+              isResumePromptVisible = showResumePrompt,
+              elapsedMs = stallTimeoutMs,
+              timeoutMs = stallTimeoutMs
+            )
+          ) {
+            return@launch
+          }
           val curPos = try { player.currentPosition.coerceAtLeast(0L) } catch (_: Throwable) { 0L }
           val seekPos = maxOf(curPos, lastKnownGoodPositionMs, activeRecoverySeekMs, currentPlaybackPosMs)
+          com.example.data.FirstFrameWatchdogPolicy.logFirstFrameTimeout(
+            title = title,
+            serverName = latestActiveServerName,
+            waitedMs = stallTimeoutMs
+          )
           AppDiagnosticsLogger.log(
             "FAILOVER_NEXT_SERVER",
             "[FAILOVER_NEXT_SERVER] portal=${activePortal.id} from=#$latestActiveServerIndex($latestActiveServerName) reason=stall_before_ready_${stallTimeoutMs / 1000}s pos=${seekPos}ms",
