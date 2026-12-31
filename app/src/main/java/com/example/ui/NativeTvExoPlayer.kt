@@ -538,6 +538,7 @@ fun NativeTvExoPlayer(
     expectedAttemptId: Long = latestRecoveryAttemptId
   ): Boolean {
     if (isPlayerReleased) return false
+    if (com.example.data.PrayerPauseController.shouldBlockRecovery("escalate_recovery:$reason")) return false
     if (expectedAttemptKey != currentRecoveryAttemptKey()) return false
     if (!escalatedRecoveryAttemptKeys.add(expectedAttemptKey)) return false
     stallWatchdogJob?.cancel()
@@ -2932,6 +2933,9 @@ fun NativeTvExoPlayer(
           }
           if (stallTimeoutMs > 0L) {
             delay(stallTimeoutMs)
+          }
+          if (com.example.data.PrayerPauseController.shouldBlockRecovery("stall_watchdog")) {
+            return@launch
           }
           if (isPlayerReleased ||
             watchdogGen != serverGeneration ||

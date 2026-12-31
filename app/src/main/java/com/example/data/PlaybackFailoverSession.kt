@@ -75,12 +75,8 @@ data class PlaybackFailoverSession(
     const val MAX_WEBVIEW_ATTEMPTS_PER_PORTAL = 5
     const val RAM_RECLAIM_DELAY_MS = 250L
 
-    val CROSS_PORTAL_FAILOVER_ORDER: List<StreamingPortal> = listOf(
-      StreamingPortal.TOP_CINEMA,
-      StreamingPortal.EGYBEST,
-      StreamingPortal.AKWAM,
-      StreamingPortal.ARABSEED
-    )
+    val CROSS_PORTAL_FAILOVER_ORDER: List<StreamingPortal>
+      get() = com.example.model.PortalResolution.DEFAULT_FALLBACK_ORDER
 
     fun enabledSourceOrder(): List<StreamingPortal> {
       return CROSS_PORTAL_FAILOVER_ORDER.filter { it.isEnabled }

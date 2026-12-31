@@ -111,7 +111,7 @@ class AsserTv395UnitTest {
     )
     assertEquals(listOf("4", "3", "2", "1"), initialRanked.map { it.id })
 
-    // Record success for streamtape -> moves ahead of unknown voe
+    // Record success for streamtape -> moves ahead of unknown myseed/vidtube on non-default portals
     ServerRanker.recordSuccess(streamtape.embedUrl, firstFrameMs = 1050L, nowMs = now)
     // Record recent failure for vidtube -> demoted behind unknown myseed
     ServerRanker.recordFailure(vidtube.embedUrl, reason = "timeout", nowMs = now)
@@ -122,7 +122,8 @@ class AsserTv395UnitTest {
       nowMs = now,
       logResult = false
     )
-    assertEquals(listOf("3", "4", "1", "2"), afterRanked.map { it.id })
+    // 3.2: voe is ArabSeed's default starting server, so voe stays #1 when not demoted
+    assertEquals(listOf("4", "3", "1", "2"), afterRanked.map { it.id })
   }
 
   @Test
@@ -140,6 +141,68 @@ class AsserTv395UnitTest {
     val ranked = ServerRanker.rankServers("arabseed", listOf(myseed, voe), nowMs = now, logResult = false)
     assertEquals("1", ranked.first().id)
     assertEquals(0, ServerRanker.selectBestServerIndex(ranked, preferredQuality = "lowest"))
+  }
+
+  @Test
+  fun portalOrder_matchesTopCinemaArabSeedAkwamEgyBest() {
+    assertEquals(
+      listOf(
+        StreamingPortal.TOP_CINEMA,
+        StreamingPortal.ARABSEED,
+        StreamingPortal.AKWAM,
+        StreamingPortal.EGYBEST
+      ),
+      com.example.model.PortalResolution.DEFAULT_FALLBACK_ORDER
+    )
+    assertEquals(
+      com.example.model.PortalResolution.DEFAULT_FALLBACK_ORDER,
+      com.example.data.PlaybackFailoverSession.CROSS_PORTAL_FAILOVER_ORDER
+    )
+  }
+
+  @Test
+  fun serverRanker_defaultProviderOverridesPriorityAndDemotionExpiresAfter30Min() {
+    val now = 1_700_000_000_000L
+    val vidtube = ScrapedWatchServer("vt", "مشغل مباشر 1 • VidTube", "https://vidtube.pro/embed-1.html", "720p", true)
+    val streamtape = ScrapedWatchServer("st", "streamtape 2", "https://streamtape.com/e/xyz", "720p", true)
+
+    // Even if streamtape succeeded recently, VidTube stays #1 on TopCinema when not demoted (3.2 overrides 3.3)
+    ServerRanker.recordSuccess(streamtape.embedUrl, firstFrameMs = 1000L, nowMs = now)
+    val beforeDemote = ServerRanker.rankServers("topcinema", listOf(streamtape, vidtube), nowMs = now, logResult = false)
+    assertEquals("vt", beforeDemote.first().id)
+
+    // Demote VidTube -> streamtape becomes #1 immediately
+    ServerRanker.demoteForSession(vidtube.embedUrl, reason = "timeout", httpStatus = 0, nowMs = now)
+    assertTrue(ServerRanker.isDemotedForSession(vidtube.embedUrl, nowMs = now + 60_000L))
+    val duringDemote = ServerRanker.rankServers("topcinema", listOf(vidtube, streamtape), nowMs = now + 60_000L, logResult = false)
+    assertEquals("st", duringDemote.first().id)
+
+    // After 30 minutes, demotion expires -> VidTube wins back #1 (3.4)
+    val afterExpiry = now + ServerRanker.DEMOTION_EXPIRY_MS + 1_000L
+    assertFalse(ServerRanker.isDemotedForSession(vidtube.embedUrl, nowMs = afterExpiry))
+    val recovered = ServerRanker.rankServers("topcinema", listOf(streamtape, vidtube), nowMs = afterExpiry, logResult = false)
+    assertEquals("vt", recovered.first().id)
+
+    // Also verify per-episode clearEpisodeDemotions() restores preferred server immediately
+    ServerRanker.demoteForSession(vidtube.embedUrl, reason = "http_410", httpStatus = 410, nowMs = afterExpiry)
+    assertTrue(ServerRanker.isDemotedForSession(vidtube.embedUrl, nowMs = afterExpiry + 100L))
+    ServerRanker.clearEpisodeDemotions()
+    assertFalse(ServerRanker.isDemotedForSession(vidtube.embedUrl, nowMs = afterExpiry + 100L))
+  }
+
+  @Test
+  fun prayerPauseController_blocksRecoveryAndRemembersWasPlaying() {
+    com.example.data.PrayerPauseController.onPrayerPauseShown(
+      prayerName = "العصر",
+      playerMode = "native",
+      wasPlaying = true
+    )
+    assertTrue(com.example.data.PrayerPauseController.isPrayerPauseActive)
+    assertTrue(com.example.data.PrayerPauseController.shouldBlockRecovery("stall_watchdog"))
+    val shouldResume = com.example.data.PrayerPauseController.onPrayerPauseDismissed()
+    assertTrue(shouldResume)
+    assertFalse(com.example.data.PrayerPauseController.isPrayerPauseActive)
+    assertFalse(com.example.data.PrayerPauseController.shouldBlockRecovery("stall_watchdog"))
   }
 
   // ---- PART 7.4, 7.2 & PART 5.2: Exact Primary Search, Direct Guard, Akwam Grouping ----

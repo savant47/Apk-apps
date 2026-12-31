@@ -1087,6 +1087,7 @@ fun MainScreen(
   var activeDirectEpisodeTarget by remember { mutableStateOf<com.example.data.DirectEpisodeTarget?>(null) }
   var showSurahAlKahfScreen by remember { mutableStateOf(false) }
   var activePrayerPauseName by remember { mutableStateOf<String?>(null) }
+  var showPlayerExitConfirmDialog by remember { mutableStateOf(false) }
   val triggeredPrayerKeys = remember { mutableStateOf<Set<String>>(emptySet()) }
   var activePortalRequestId by remember { mutableLongStateOf(0L) }
   var portalStatesMap by remember { mutableStateOf<Map<StreamingPortal, com.example.model.PortalResolution>>(emptyMap()) }
@@ -6004,6 +6005,8 @@ fun MainScreen(
       gearMenuInitialCategory = null
     } else if (isWatchSidePanelOpen) {
       isWatchSidePanelOpen = false
+    } else if (showPlayerExitConfirmDialog) {
+      showPlayerExitConfirmDialog = false
     } else if (showQualityDialog) {
       showQualityDialog = false
     } else if (webChromeClientRef?.isCustomViewShowing() == true) {
@@ -6019,7 +6022,8 @@ fun MainScreen(
       } else if (isGeneralBrowserSession) {
         isHomeActive = true
       } else {
-        resetPlayerStateOnExit(clearWebView = true)
+        // 7.1–7.2 First Back press inside playback never exits immediately: show exit confirmation dialog.
+        showPlayerExitConfirmDialog = true
       }
     } else if (selectedMainTab == AppMainTab.ASSER_TV && isMovieSearchScreenOpen) {
       isMovieSearchScreenOpen = false
@@ -8881,7 +8885,7 @@ fun MainScreen(
               }
             }
           },
-          externalPause = showSubtitlesDialog,
+          externalPause = showSubtitlesDialog || (activePrayerPauseName != null),
           isExternalOverlayOpen = isWatchSidePanelOpen || showDiagnosticsDialog || showSubtitlesDialog,
           isSeriesContent = !isMoviePlaybackNow && (seriesStructure.isSeries || seriesStructure.episodes.isNotEmpty() || seriesStructure.seasons.isNotEmpty() || activeEpNumResolved > 0),
           onOpenEpisodesSheet = if (!isMoviePlaybackNow && (seriesStructure.isSeries || seriesStructure.episodes.isNotEmpty() || seriesStructure.seasons.isNotEmpty())) {
@@ -10286,7 +10290,7 @@ fun MainScreen(
             )
           }
         },
-        externalPause = showSubtitlesDialog,
+        externalPause = showSubtitlesDialog || (activePrayerPauseName != null),
         isExternalOverlayOpen = showCastEpisodesSheet || showDiagnosticsDialog || showSubtitlesDialog,
         isSeriesContent = castSession.isSeriesSession && castSession.episodes.isNotEmpty(),
         onOpenSubtitles = { showSubtitlesDialog = true },
@@ -10988,6 +10992,19 @@ fun MainScreen(
           val triggerId = "${dayKey}_${match.id}"
           if (!triggeredPrayerKeys.value.contains(triggerId)) {
             triggeredPrayerKeys.value = triggeredPrayerKeys.value + triggerId
+            val modeLabel = if (playNativeVideoUrl != null) "native" else "webview"
+            val wasPlaying = !isHomeActive && !isOfflinePlaybackError
+            com.example.data.PrayerPauseController.onPrayerPauseShown(
+              prayerName = match.nameAr,
+              playerMode = modeLabel,
+              wasPlaying = wasPlaying
+            )
+            if (playNativeVideoUrl == null) {
+              try {
+                webViewRef?.evaluateJavascript(com.example.data.PrayerPauseController.JS_PAUSE_ALL_MEDIA, null)
+                webViewRef?.onPause()
+              } catch (_: Throwable) {}
+            }
             activePrayerPauseName = match.nameAr
           }
         }
@@ -11004,10 +11021,40 @@ fun MainScreen(
       prayerNameAr = activePrayerPauseName!!,
       pauseDurationMinutes = repository.prayerPauseMinutesFlow.value,
       onResume = {
+        val shouldResume = com.example.data.PrayerPauseController.onPrayerPauseDismissed()
         activePrayerPauseName = null
+        if (playNativeVideoUrl == null) {
+          try {
+            webViewRef?.onResume()
+            if (shouldResume) {
+              webViewRef?.evaluateJavascript(com.example.data.PrayerPauseController.JS_RESUME_ALL_MEDIA, null)
+            }
+          } catch (_: Throwable) {}
+        }
       },
       onSkip = {
+        val shouldResume = com.example.data.PrayerPauseController.onPrayerPauseDismissed()
         activePrayerPauseName = null
+        if (playNativeVideoUrl == null) {
+          try {
+            webViewRef?.onResume()
+            if (shouldResume) {
+              webViewRef?.evaluateJavascript(com.example.data.PrayerPauseController.JS_RESUME_ALL_MEDIA, null)
+            }
+          } catch (_: Throwable) {}
+        }
+      }
+    )
+  }
+
+  if (showPlayerExitConfirmDialog && !isHomeActive) {
+    PlayerExitConfirmDialog(
+      onContinueWatching = {
+        showPlayerExitConfirmDialog = false
+      },
+      onConfirmExit = {
+        showPlayerExitConfirmDialog = false
+        resetPlayerStateOnExit(clearWebView = true)
       }
     )
   }

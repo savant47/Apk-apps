@@ -73,6 +73,40 @@ object AppDiagnosticsLogger {
       message.startsWith("[SEASON_UNKNOWN]")
   }
 
+  private const val MAX_ACTIVITY_LOGS = 80
+  private val ACTIVITY_LOG_TAGS = setOf(
+    "TAP",
+    "SEARCH",
+    "EXTRACT",
+    "SERVER_RANK",
+    "ADBLOCK",
+    "PLAYER",
+    "PRAYER_PAUSE",
+    "EXIT_CONFIRM"
+  )
+  private val activityLogs = ArrayDeque<DiagnosticLogEntry>(MAX_ACTIVITY_LOGS)
+
+  private fun isActivityTag(tag: String, message: String): Boolean {
+    val upperTag = tag.uppercase(Locale.US)
+    if (upperTag in ACTIVITY_LOG_TAGS) return true
+    return message.startsWith("[TAP]") ||
+      message.startsWith("[SEARCH") ||
+      message.startsWith("[EXTRACT]") ||
+      message.startsWith("[SERVER_RANK]") ||
+      message.startsWith("[ADBLOCK]") ||
+      message.startsWith("[PLAYER") ||
+      message.startsWith("[PRAYER_PAUSE]") ||
+      message.startsWith("[EXIT_CONFIRM]")
+  }
+
+  fun getActivityLogs(): List<DiagnosticLogEntry> = synchronized(this) {
+    activityLogs.toList()
+  }
+
+  fun logTap(screen: String, control: String) {
+    log("TAP", "[TAP] screen=$screen control=$control")
+  }
+
   fun getExtractionLogs(): List<DiagnosticLogEntry> = synchronized(this) {
     extractionLogs.toList()
   }
@@ -233,6 +267,12 @@ object AppDiagnosticsLogger {
       }
       extractionLogs.addLast(entry)
     }
+    if (isActivityTag(tag, safeMessage)) {
+      if (activityLogs.size >= MAX_ACTIVITY_LOGS) {
+        activityLogs.removeFirst()
+      }
+      activityLogs.addLast(entry)
+    }
   }
 
   @Synchronized
@@ -253,6 +293,7 @@ object AppDiagnosticsLogger {
   fun clear() {
     _logsFlow.value = emptyList()
     extractionLogs.clear()
+    activityLogs.clear()
     lastPlayerError = "لا توجد أخطاء"
   }
 
@@ -701,6 +742,17 @@ object AppDiagnosticsLogger {
       sb.appendLine("(empty)")
     } else {
       for (entry in extSnapshot) {
+        val prefix = if (entry.isError) "[ERR]" else "[LOG]"
+        sb.appendLine("${entry.timestamp} $prefix [${entry.tag}] ${entry.message}")
+      }
+    }
+    sb.appendLine("-----------------------------------------")
+    val actSnapshot = getActivityLogs()
+    sb.appendLine("=== Activity Log (last 80) ===")
+    if (actSnapshot.isEmpty()) {
+      sb.appendLine("(empty)")
+    } else {
+      for (entry in actSnapshot) {
         val prefix = if (entry.isError) "[ERR]" else "[LOG]"
         sb.appendLine("${entry.timestamp} $prefix [${entry.tag}] ${entry.message}")
       }

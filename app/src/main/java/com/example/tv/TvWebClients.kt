@@ -313,6 +313,7 @@ class TvWebViewClient(
 
     if (!isGeneralBrowserMode() && isForMainFrame && isHijackSearchDomain && !isCaptchaChallengeResource) {
       AppDiagnosticsLogger.log("WebViewRedirect", "[BLOCKED_REDIRECT] mainFrame hijack blocked: $url", isError = true)
+      com.example.data.AdBlockLogAggregator.recordBlocked(targetHost)
       onAdBlockedCallback?.invoke("hijack:$targetHost")
       return true
     }
@@ -326,6 +327,7 @@ class TvWebViewClient(
       for (ad in adHostKeywords) {
         if (lower.contains(ad)) {
           AppDiagnosticsLogger.log("WebViewRedirect", "[BLOCKED_REDIRECT] ad navigation blocked: $url")
+          com.example.data.AdBlockLogAggregator.recordBlocked(url)
           onAdBlockedCallback?.invoke(url)
           return true // Strictly block ad navigation
         }
@@ -355,6 +357,7 @@ class TvWebViewClient(
       if (isCurrentlyOnStreamingPortal) {
         if (targetHost.isNotBlank() && !isAllowedMainFrameHost(targetHost)) {
           AppDiagnosticsLogger.log("WebViewRedirect", "[BLOCKED_REDIRECT] unapproved host blocked from $currentPageUrl -> $url", isError = true)
+          com.example.data.AdBlockLogAggregator.recordBlocked(targetHost)
           onAdBlockedCallback?.invoke(targetHost)
           return true // Cancel popunder/hijack redirect while inside streaming portal/embed
         }
@@ -738,8 +741,10 @@ class TvWebViewClient(
       }
       if (isAd && !isStreamingOrCdnHost(host)) {
         if (view != null) {
+          com.example.data.AdBlockLogAggregator.recordBlocked(host)
           view.post { onAdBlockedCallback?.invoke(host) }
         } else {
+          com.example.data.AdBlockLogAggregator.recordBlocked(host)
           onAdBlockedCallback?.invoke(host)
         }
         return emptyBlockedResponse()

@@ -27,6 +27,7 @@ object ServerRanker {
   private const val PREFS_NAME = "assertv_server_rank_prefs"
   private const val KEY_HOST_STATS = "host_stats_json"
   private const val RECENT_FAILURE_WINDOW_MS = 30L * 60_000L // 30 minutes
+  const val DEMOTION_EXPIRY_MS = 30L * 60_000L // 3.4: demotion expires after 30 minutes max or on episode change
   private const val MAX_LATENCY_SAMPLES = 9
 
   const val AUTO_TIMEOUT_NORMAL_MS = 8_000L
@@ -62,7 +63,7 @@ object ServerRanker {
   }
 
   private val statsMap = ConcurrentHashMap<String, HostStats>()
-  private val sessionDemotedHosts = ConcurrentHashMap.newKeySet<String>()
+  private val demotedHostExpiryMs = ConcurrentHashMap<String, Long>()
   @Volatile private var prefs: SharedPreferences? = null
 
   fun init(context: Context) {
@@ -252,40 +253,78 @@ object ServerRanker {
   }
 
   /**
-   * Demotes a host for the rest of the current session (no retry, no probe, no failover back).
+   * Demotes a host for the current episode OR up to 30 minutes max (3.4).
+   * Never demotes a preferred server permanently so it can win back the default slot.
    */
-  fun demoteForSession(url: String, reason: String = "demoted", httpStatus: Int = 0) {
+  fun demoteForSession(
+    url: String,
+    reason: String = "demoted",
+    httpStatus: Int = 0,
+    nowMs: Long = System.currentTimeMillis()
+  ) {
     val host = hostKey(url)
     if (host.isBlank()) return
-    sessionDemotedHosts.add(host)
-    recordFailure(url, reason = reason, httpStatus = httpStatus)
+    demotedHostExpiryMs[host] = nowMs + DEMOTION_EXPIRY_MS
+    recordFailure(url, reason = reason, httpStatus = httpStatus, nowMs = nowMs)
     AppDiagnosticsLogger.log(
       "SERVER_PROBE",
-      "[SERVER_PROBE] host=$host ms=0 result=session_demoted_${reason}"
+      "[SERVER_PROBE] host=$host ms=0 result=demoted_30m_$reason"
     )
   }
 
-  fun isDemotedForSession(url: String): Boolean {
+  /**
+   * Clears episode-scoped host demotions when switching to a new episode so preferred servers
+   * are tried first again (3.4).
+   */
+  fun clearEpisodeDemotions() {
+    demotedHostExpiryMs.clear()
+  }
+
+  fun isDemotedForSession(url: String, nowMs: Long = System.currentTimeMillis()): Boolean {
     val host = hostKey(url)
-    return host.isNotBlank() && sessionDemotedHosts.contains(host)
+    if (host.isBlank()) return false
+    val expiry = demotedHostExpiryMs[host] ?: return false
+    return if (nowMs < expiry) {
+      true
+    } else {
+      demotedHostExpiryMs.remove(host)
+      false
+    }
+  }
+
+  /**
+   * Returns true if [url] matches the portal's default starting provider (3.2):
+   * - TopCinema -> VidTube
+   * - ArabSeed -> voe
+   */
+  fun isDefaultProviderForPortal(portalId: String, url: String, fallbackName: String = ""): Boolean {
+    val p = portalId.trim().lowercase(Locale.US)
+    val provider = classifyProvider(url, fallbackName)
+    return (p == "topcinema" && provider == "vidtube") ||
+      (p == "arabseed" && provider == "voe")
   }
 
   /**
    * Tier:
-   *  0 = recently played (successes > 0 and lastSuccess >= lastFailure)
-   *  1 = unknown
-   *  2 = failed recently (within RECENT_FAILURE_WINDOW_MS or lastFailure > lastSuccess)
-   *  3 = demoted for this session
+   *  -1 = portal default preferred server (3.2 overrides 3.3 whenever not demoted under 3.4)
+   *   0 = recently played (successes > 0 and lastSuccess >= lastFailure)
+   *   1 = unknown
+   *   2 = failed recently (within RECENT_FAILURE_WINDOW_MS or lastFailure > lastSuccess)
+   *   3 = currently demoted (expires after 30m or on episode change)
    */
   fun computeTierAndScore(
     url: String,
     fallbackName: String = "",
-    nowMs: Long = System.currentTimeMillis()
+    nowMs: Long = System.currentTimeMillis(),
+    portalId: String = ""
   ): Pair<Int, Int> {
     val host = hostKey(url)
     val providerIdx = providerPriorityIndex(url, fallbackName)
-    if (host.isNotBlank() && sessionDemotedHosts.contains(host)) {
+    if (isDemotedForSession(url, nowMs)) {
       return 3 to (300 + providerIdx)
+    }
+    if (portalId.isNotBlank() && isDefaultProviderForPortal(portalId, url, fallbackName)) {
+      return -1 to providerIdx
     }
     val st = statsMap[host]
     val tier = when {
@@ -315,7 +354,8 @@ object ServerRanker {
       val (tier, score) = computeTierAndScore(
         url = srv.embedUrl.ifBlank { srv.directStreamUrl },
         fallbackName = srv.name,
-        nowMs = nowMs
+        nowMs = nowMs,
+        portalId = portalId
       )
       val medianMs = statsMap[host]?.medianFirstFrameMs ?: 0L
       RankedItem(srv = srv, originalIdx = idx, host = host, tier = tier, score = score, medianMs = medianMs)
@@ -399,7 +439,7 @@ object ServerRanker {
    */
   fun clearForTests() {
     statsMap.clear()
-    sessionDemotedHosts.clear()
+    demotedHostExpiryMs.clear()
   }
 
   private data class RankedItem(

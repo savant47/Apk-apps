@@ -59,9 +59,9 @@ data class PortalResolution(
   companion object {
     val DEFAULT_FALLBACK_ORDER: List<StreamingPortal> = listOf(
       StreamingPortal.TOP_CINEMA,
-      StreamingPortal.EGYBEST,
+      StreamingPortal.ARABSEED,
       StreamingPortal.AKWAM,
-      StreamingPortal.ARABSEED
+      StreamingPortal.EGYBEST
     )
 
     /**
