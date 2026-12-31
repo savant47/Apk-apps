@@ -7341,7 +7341,7 @@ fun MainScreen(
           }
         }
 
-        // 12-second playable <video> watchdog: if no playable <video> or captured stream is found within 12s, switch cleanly to Page Mode without silently jumping servers
+        // Playable <video> watchdog: if no playable <video> or captured stream is found within HARD_CAP_MS, switch cleanly to Page Mode without silently jumping servers
         LaunchedEffect(isWebViewMounted, showPrimaryNativePlayer, isGeneralBrowserSession, currentUrl, webViewServerLoadNonce) {
           val watchedUrl = currentUrl
           val watchedNonce = webViewServerLoadNonce
@@ -7365,7 +7365,7 @@ fun MainScreen(
               // Switch to Page Mode so the user can interact with Play/Cloudflare on slow embeds,
               // while keeping preferNativePlayer enabled so captured HLS/MP4 streams still launch NativeTvExoPlayer.
               enterWebPageMode(
-                reason = "No playable <video> detected within 12s",
+                reason = "No playable <video> detected within ${com.example.data.HiddenWebViewSniffer.HARD_CAP_MS / 1000L}s",
                 noVideoDetected = true
               )
             }

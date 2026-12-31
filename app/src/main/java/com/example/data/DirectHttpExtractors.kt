@@ -75,7 +75,8 @@ object DirectHttpExtractors {
     val kind: String = "",
     val reason: String = "no_match",
     val isCloudflare: Boolean = false,
-    val isContentUnavailable: Boolean = false
+    val isContentUnavailable: Boolean = false,
+    val isGated: Boolean = false
   )
 
   fun hostOf(url: String): String {
@@ -292,12 +293,12 @@ object DirectHttpExtractors {
       val pMs = (SystemClock.elapsedRealtime() - t2).coerceAtLeast(0L)
       if (playbackResp == null) {
         AppDiagnosticsLogger.log("EXTRACT", "[EXTRACT] byse step=playback status=fail t=${pMs}ms")
-        return ExtractOutcome(family = "byse", reason = "no_match")
+        return ExtractOutcome(family = "byse", reason = "gated", isGated = true)
       }
       AppDiagnosticsLogger.log("EXTRACT", "[EXTRACT] byse step=playback status=${playbackResp.first} t=${pMs}ms")
       val pBody = playbackResp.third
       if (playbackResp.first == 403 || playbackResp.first == 405 || isCloudflareChallenge(pBody) || !pBody.trimStart().startsWith("{")) {
-        return ExtractOutcome(family = "byse", reason = "no_match")
+        return ExtractOutcome(family = "byse", reason = "gated", isGated = true)
       }
 
       val t3 = SystemClock.elapsedRealtime()
@@ -631,6 +632,10 @@ object DirectHttpExtractors {
               if (host.isNotBlank()) hostFamilyCache[host] = "byse"
               return@withTimeoutOrNull it
             }
+            if (it.isGated) {
+              AppDiagnosticsLogger.log("EXTRACT", "[EXTRACT] byse result=skipped reason=gated")
+              return@withTimeoutOrNull ExtractOutcome(family = "byse", reason = "no_match", isGated = true)
+            }
           }
         }
 
@@ -661,6 +666,10 @@ object DirectHttpExtractors {
             if (it.resolution.primaryStreamUrl.isNotBlank()) {
               if (host.isNotBlank()) hostFamilyCache[host] = "byse"
               return@withTimeoutOrNull it
+            }
+            if (it.isGated) {
+              AppDiagnosticsLogger.log("EXTRACT", "[EXTRACT] byse result=skipped reason=gated")
+              return@withTimeoutOrNull ExtractOutcome(family = "byse", reason = "no_match", isGated = true)
             }
           }
         }

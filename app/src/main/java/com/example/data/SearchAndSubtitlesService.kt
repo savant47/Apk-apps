@@ -4127,11 +4127,11 @@ class SearchAndSubtitlesService {
       if (directHttpOutcome.resolution.primaryStreamUrl.isNotBlank()) {
         return@withContext directHttpOutcome.resolution
       }
-      if (directHttpOutcome.isContentUnavailable) {
+      if (directHttpOutcome.isContentUnavailable || directHttpOutcome.isGated) {
         return@withContext DirectStreamResolution(
           primaryStreamUrl = "",
           refererUrl = resolvedEmbedUrl,
-          isContentUnavailable = true
+          isContentUnavailable = directHttpOutcome.isContentUnavailable
         )
       }
       if (directHttpOutcome.isCloudflare) {

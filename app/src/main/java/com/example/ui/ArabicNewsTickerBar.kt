@@ -570,8 +570,8 @@ fun PlayerHourlyNewsBulletin(
         lastTriggeredHourKey = hourKey
         ArabicNewsRepository.refreshIfStale(context, minIntervalMs = 15 * 60_000L)
         isBulletinVisible = true
-        // Safety cap 5 min so 1 full pass over all headlines can finish cleanly
-        delay(300_000L)
+        // Visible window: 90 seconds, then hide
+        delay(90_000L)
         isBulletinVisible = false
       } else {
         delay(15_000L)
@@ -593,7 +593,7 @@ fun PlayerHourlyNewsBulletin(
     if (!isBulletinVisible) return@LaunchedEffect
     val startMs = System.currentTimeMillis()
     for (i in headlines.indices) {
-      if (System.currentTimeMillis() - startMs >= 300_000L) break
+      if (System.currentTimeMillis() - startMs >= 90_000L) break
       currentIndex = i
       delay(stepMs)
     }
@@ -609,7 +609,7 @@ fun PlayerHourlyNewsBulletin(
     Row(
       modifier = modifier
         .fillMaxWidth()
-        .padding(top = if (areControlsVisible) 52.dp else 4.dp)
+        .padding(top = if (areControlsVisible) 6.dp else 0.dp, end = 110.dp)
         .testTag("arabic_news_player_bulletin")
     ) {
       Box(modifier = Modifier.weight(1f)) {
@@ -659,10 +659,10 @@ fun PlayerHourlyNewsBulletin(
                   Text(
                     text = item.title,
                     color = Color(0xFFF1F5F9),
-                    fontSize = if (isTvMode) 15.sp else 12.5.sp,
-                    lineHeight = if (isTvMode) 20.sp else 17.sp,
+                    fontSize = if (isTvMode) 15.sp else 13.5.sp,
+                    lineHeight = if (isTvMode) 20.sp else 18.sp,
                     fontWeight = FontWeight.Medium,
-                    maxLines = 2,
+                    maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.fillMaxWidth()
                   )
