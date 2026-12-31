@@ -7088,7 +7088,9 @@ fun MainScreen(
                   if (view != null && !isGeneralBrowserSession && preferNativePlayer && playNativeVideoUrl == null) {
                     try {
                       view.evaluateJavascript(com.example.data.HiddenWebViewSniffer.HOOK_SCRIPT, null)
-                      view.evaluateJavascript(com.example.data.HiddenWebViewSniffer.AUTO_PLAY_CLICK_SCRIPT, null)
+                      view.evaluateJavascript(com.example.data.HiddenWebViewSniffer.AUTO_PLAY_CLICK_SCRIPT) { _ ->
+                        AppDiagnosticsLogger.log("EXTRACT", "[EXTRACT] webview kick=ran")
+                      }
                       view.postDelayed({
                         try { view.evaluateJavascript(com.example.data.HiddenWebViewSniffer.AUTO_PLAY_CLICK_SCRIPT, null) } catch (_: Throwable) {}
                       }, 1_500L)
@@ -7344,8 +7346,12 @@ fun MainScreen(
           val watchedUrl = currentUrl
           val watchedNonce = webViewServerLoadNonce
           if (isWebViewMounted && !showPrimaryNativePlayer && !isGeneralBrowserSession && watchedUrl.startsWith("http")) {
-            kotlinx.coroutines.delay(12_000L)
+            kotlinx.coroutines.delay(com.example.data.HiddenWebViewSniffer.HARD_CAP_MS)
             val hasActiveHtml5Video = webPlayableVideoDetected || webVideoDurationMs > 0L || webVideoCurrentTimeMs > 0L
+            AppDiagnosticsLogger.log(
+              "EXTRACT",
+              "[EXTRACT] webview captured=${if (!detectedVideoUrl.isNullOrBlank() || hasActiveHtml5Video) 1 else 0}"
+            )
             if (!isHomeActive &&
                 isWebViewMounted &&
                 !isGeneralBrowserSession &&
