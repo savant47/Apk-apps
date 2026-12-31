@@ -94,8 +94,20 @@ object DirectHttpExtractors {
     }
   }
 
+  private fun unescapeHtmlEntities(raw: String): String {
+    if (raw.isBlank() || !raw.contains('&')) return raw
+    return raw
+      .replace("&amp;", "&")
+      .replace("&quot;", "\"")
+      .replace("&#39;", "'")
+      .replace("&lt;", "<")
+      .replace("&gt;", ">")
+      .replace("&#x2F;", "/", ignoreCase = true)
+      .replace("&nbsp;", " ")
+  }
+
   private fun resolveRelative(baseUrl: String, target: String): String {
-    val clean = target.trim()
+    val clean = unescapeHtmlEntities(target).trim()
     if (clean.startsWith("http://", ignoreCase = true) || clean.startsWith("https://", ignoreCase = true)) {
       return clean
     }
@@ -175,6 +187,7 @@ object DirectHttpExtractors {
   /**
    * Part A: Plain-HTTP MySeed (vids.php -> d.myseed.tv player-gateway -> direct .mp4).
    * Plays with Referer: https://d.myseed.tv/ and Origin: https://d.myseed.tv.
+   * Always runs fresh (never caches the tokenized mp4 URL).
    */
   private fun tryMySeed(embedUrl: String, refererUrl: String, userAgent: String): ExtractOutcome? {
     val pathOnly = embedUrl.lowercase().substringBefore('?').substringBefore('#')
@@ -182,26 +195,38 @@ object DirectHttpExtractors {
     return try {
       val page = fetchPageWithStatus(embedUrl, refererUrl.ifBlank { "https://myseed.sbs/" }, userAgent)
         ?: return ExtractOutcome(family = "myseed", reason = "no_match")
+      AppDiagnosticsLogger.log(
+        "EXTRACT",
+        "[EXTRACT] myseed step=vids status=${page.first} bytes=${page.third.length} url=${hostAndPath(page.second)}"
+      )
       if (page.first == 404) {
         return ExtractOutcome(family = "myseed", reason = "content_unavailable", isContentUnavailable = true)
       }
-      val iframeRaw = iframeSrcRegex.find(page.third)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+      val iframeRaw = unescapeHtmlEntities(
+        iframeSrcRegex.find(page.third)?.groupValues?.getOrNull(1).orEmpty()
+      ).trim()
       if (iframeRaw.isBlank()) {
         return ExtractOutcome(family = "myseed", reason = "no_match")
       }
       val gatewayUrl = resolveRelative(page.second, iframeRaw)
       val gwPage = fetchPageWithStatus(gatewayUrl, "https://myseed.sbs/", userAgent)
         ?: return ExtractOutcome(family = "myseed", reason = "parse_error")
-      if (gwPage.first == 404) {
+      val gwBody = gwPage.third
+      AppDiagnosticsLogger.log(
+        "EXTRACT",
+        "[EXTRACT] myseed step=gateway status=${gwPage.first} bytes=${gwBody.length} url=${hostAndPath(gwPage.second)}"
+      )
+      if (gwPage.first == 404 || gwBody.trim().length < 64 || gwBody.contains("File was deleted", ignoreCase = true)) {
         return ExtractOutcome(family = "myseed", reason = "content_unavailable", isContentUnavailable = true)
       }
-      val gwBody = gwPage.third
       val videoBlock = videoBlockRegex.find(gwBody)?.groupValues?.getOrNull(1).orEmpty().ifBlank { gwBody }
-      val sourceRaw = sourceSrcRegex.find(videoBlock)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+      val sourceRaw = unescapeHtmlEntities(
+        sourceSrcRegex.find(videoBlock)?.groupValues?.getOrNull(1).orEmpty()
+      ).trim()
       val mp4Candidate = if (sourceRaw.isNotBlank()) {
         resolveRelative(gwPage.second, sourceRaw)
       } else {
-        mp4UrlRegex.find(videoBlock)?.value.orEmpty()
+        unescapeHtmlEntities(mp4UrlRegex.find(videoBlock)?.value.orEmpty()).trim()
       }
       if (!mp4Candidate.startsWith("http", ignoreCase = true)) {
         return ExtractOutcome(family = "myseed", reason = "no_match")
@@ -256,7 +281,9 @@ object DirectHttpExtractors {
     return try {
       var targetUrl = embedUrl
       var body = initialBody
-      val redir = redirectHrefRegex.find(body)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+      val redir = unescapeHtmlEntities(
+        redirectHrefRegex.find(body)?.groupValues?.getOrNull(1).orEmpty()
+      ).trim()
       if (redir.startsWith("http", ignoreCase = true)) {
         val fetched = fetchPageWithStatus(redir, refererUrl.ifBlank { embedUrl }, userAgent)
         if (fetched != null) {
