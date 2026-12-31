@@ -9503,7 +9503,7 @@ fun MainScreen(
                           val raw = searchService.searchSinglePortalPageOneForFailover(portal, query, "movie")
                           raw.firstOrNull { cand ->
                             StreamingPortal.isRealTitleUrl(cand.url, portal) &&
-                              StrictTitleMatcher.match(query = query, candidateTitle = cand.title, queryYear = year, candidateYear = cand.year).accepted
+                              com.example.data.StrictTitleMatcher.match(query = query, candidateTitle = cand.title, queryYear = year, candidateYear = cand.year).accepted
                           }
                         }
                       )
