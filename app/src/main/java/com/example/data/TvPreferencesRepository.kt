@@ -866,7 +866,7 @@ class TvPreferencesRepository(context: Context) {
       if (map.remove(contentKey) != null) {
         persistPlaybackProgressLocked(map)
       }
-      updateHistoryProgressForContentKeyLocked(contentKey, 0L, durationMs)
+      updateHistoryProgressForContentKeyLocked(contentKey, 0L, durationMs, reason = "completed_95pct")
       lastProgressPersistWallMs = System.currentTimeMillis()
       lastProgressPersistPosMs = positionMs
       lastProgressPersistKey = contentKey
@@ -888,21 +888,28 @@ class TvPreferencesRepository(context: Context) {
     lastProgressPersistPosMs = positionMs
     lastProgressPersistKey = contentKey
 
+    val cleanDisplayTitle = sanitizeRealMediaTitle(rawTitle = displayTitle).ifBlank { displayTitle }
     map[contentKey] = PlaybackProgressRecord(
       contentKey = contentKey,
-      displayTitle = displayTitle,
+      displayTitle = cleanDisplayTitle,
       positionMs = positionMs,
       durationMs = durationMs.coerceAtLeast(0L),
       updatedAtMs = nowWall
     )
     persistPlaybackProgressLocked(map)
-    updateHistoryProgressForContentKeyLocked(contentKey, positionMs, durationMs.coerceAtLeast(0L))
+    updateHistoryProgressForContentKeyLocked(
+      contentKey = contentKey,
+      positionMs = positionMs,
+      durationMs = durationMs.coerceAtLeast(0L),
+      reason = if (forceImmediate) "force_immediate" else "progress_tick"
+    )
   }
 
   private fun updateHistoryProgressForContentKeyLocked(
     contentKey: String,
     positionMs: Long,
-    durationMs: Long
+    durationMs: Long,
+    reason: String = "progress_tick"
   ) {
     val current = _historyFlow.value
     if (current.isEmpty()) return
@@ -917,7 +924,13 @@ class TvPreferencesRepository(context: Context) {
       )
       if (entryContentKey.isNotBlank() && entryContentKey == contentKey) {
         modified = true
+        val cleanEntryTitle = sanitizeRealMediaTitle(rawTitle = entry.title, watchUrl = entry.url).ifBlank { entry.title }
+        AppDiagnosticsLogger.log(
+          "CONTINUE_WRITE",
+          "[CONTINUE_WRITE] action=update source=player title='$cleanEntryTitle' s=${entry.seasonNumber} e=${entry.episodeNumber} pos=${positionMs.coerceAtLeast(0L)} dur=$durationMs reason=$reason"
+        )
         entry.copy(
+          title = cleanEntryTitle,
           positionMs = positionMs.coerceAtLeast(0L),
           durationMs = if (durationMs > 0L) durationMs else entry.durationMs
         )
@@ -2164,9 +2177,14 @@ class TvPreferencesRepository(context: Context) {
       watchUrl = canonicalUrl
     )
     val rawTitle = sanitizedInputTitle.ifBlank { canonicalUrl }
+    val sourceLabel = when {
+      serverEmbedUrl.contains("trakt", ignoreCase = true) || fallbackTitleHint.contains("trakt", ignoreCase = true) -> "trakt"
+      serverName.contains("cast", ignoreCase = true) || fallbackTitleHint.contains("cast", ignoreCase = true) -> "cast"
+      else -> "search"
+    }
     AppDiagnosticsLogger.log(
       "CONTINUE_WRITE",
-      "[CONTINUE_WRITE] source=${if (serverEmbedUrl.contains("trakt", ignoreCase = true) || fallbackTitleHint.contains("trakt", ignoreCase = true)) "trakt" else "search"} title='$rawTitle' s=$seasonNumber e=$episodeNumber posMs=$positionMs"
+      "[CONTINUE_WRITE] action=add source=$sourceLabel title='$rawTitle' s=$seasonNumber e=$episodeNumber pos=$positionMs dur=$durationMs reason=history_add"
     )
 
     val parsedInfo = SearchAndSubtitlesService.formatStandardizedEpisodeInfo(
@@ -2596,6 +2614,10 @@ class TvPreferencesRepository(context: Context) {
   fun removeMovieFromContinueWatching(title: String, watchUrl: String = "") {
     val updated = removeMovieFromHistoryList(_historyFlow.value, title, watchUrl)
     if (updated.size != _historyFlow.value.size) {
+      AppDiagnosticsLogger.log(
+        "CONTINUE_WRITE",
+        "[CONTINUE_WRITE] action=remove source=player title='$title' s=0 e=0 pos=0 dur=0 reason=movie_removed"
+      )
       saveHistory(updated)
     }
   }
@@ -3029,6 +3051,23 @@ class TvPreferencesRepository(context: Context) {
       }
     }
 
+    fun stripPortalMediaLabels(raw: String): String {
+      if (raw.isBlank()) return ""
+      var cleaned = raw.trim()
+      // Strip leading Arabic/English media prefixes ("مسلسل", "فيلم", "مشاهدة", "تحميل", "انمي")
+      val leadingPrefixRegex = Regex("""^\s*(?:مشاهدة|مشاهده|تحميل|مسلسل|فيلم|انمي|أنمي|انيمي|أنيمي|movie|series|anime)\s+""", RegexOption.IGNORE_CASE)
+      while (leadingPrefixRegex.containsMatchIn(cleaned)) {
+        cleaned = cleaned.replace(leadingPrefixRegex, "").trim()
+      }
+      // Strip trailing season/episode/language labels
+      cleaned = cleaned
+        .replace(Regex("""\s+(?:الموسم|موسم)\s+.*$"""), "")
+        .replace(Regex("""\s+(?:الحلقة|الحلقه|حلقة|حلقه)\s+.*$"""), "")
+        .replace(Regex("""\s+(?:مترجم|مترجمة|مترجمه|مدبلج|مدبلجة|مدبلجه|كامل|كاملة|اون\s*لاين|اونلاين).*$"""), "")
+        .trim()
+      return cleaned
+    }
+
     fun sanitizeRealMediaTitle(
       rawTitle: String? = null,
       watchUrl: String = "",
@@ -3037,22 +3076,24 @@ class TvPreferencesRepository(context: Context) {
       fallbackHint: String = ""
     ): String {
       val primary = (rawTitle?.takeIf { it.isNotBlank() } ?: candidateTitle)?.trim().orEmpty()
-      val strippedPrimary = SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix(primary).trim()
+      val strippedPrimary = stripPortalMediaLabels(
+        SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix(primary)
+      ).trim()
       if (strippedPrimary.isNotBlank() && !isGenericPortalOrAppTitle(strippedPrimary)) {
         return strippedPrimary
       }
-      if (primary.isNotBlank() && !isGenericPortalOrAppTitle(primary)) {
-        return primary
+      val strippedPrimaryDirect = stripPortalMediaLabels(primary)
+      if (strippedPrimaryDirect.isNotBlank() && !isGenericPortalOrAppTitle(strippedPrimaryDirect)) {
+        return strippedPrimaryDirect
       }
       val hint = (fallbackTitle.takeIf { it.isNotBlank() } ?: fallbackHint).trim()
-      val strippedHint = SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix(hint).trim()
+      val strippedHint = stripPortalMediaLabels(
+        SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix(hint)
+      ).trim()
       if (strippedHint.isNotBlank() && !isGenericPortalOrAppTitle(strippedHint)) {
         return strippedHint
       }
-      if (hint.isNotBlank() && !isGenericPortalOrAppTitle(hint)) {
-        return hint
-      }
-      val fromUrl = extractReadableTitleFromWatchUrl(watchUrl)
+      val fromUrl = stripPortalMediaLabels(extractReadableTitleFromWatchUrl(watchUrl))
       if (fromUrl.isNotBlank() && !isGenericPortalOrAppTitle(fromUrl)) {
         return fromUrl
       }
