@@ -812,7 +812,7 @@ fun PrePlayConfirmSheet(
 }
 
 @Composable
-private fun SheetChoiceChip(
+internal fun SheetChoiceChip(
   label: String,
   selected: Boolean,
   enabled: Boolean = true,
