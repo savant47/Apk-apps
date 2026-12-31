@@ -472,6 +472,18 @@ class TraktSyncService {
 
     // Rule 5: A show the user has not watched a single episode of must not appear; completed shows must not appear
     if (completed <= 0 || aired <= 0 || completed >= aired) {
+      val dropReason = TraktWatchPolicy.classifyUpNextDropReason(
+        aired = aired,
+        completed = completed,
+        hasNextEpisode = progressObj.optJSONObject("next_episode") != null,
+        nextEpisodeFirstAiredIso = "",
+        firstAiredMs = 0L,
+        nowMs = nowMs
+      ) ?: "completed_ge_aired"
+      AppDiagnosticsLogger.log(
+        "UPNEXT_DROP",
+        "[UPNEXT_DROP] show='$showTitle' reason=$dropReason aired=$aired completed=$completed next_episode=${progressObj.optJSONObject("next_episode")?.let { "S${it.optInt("season")}E${it.optInt("number")}" } ?: "null"}"
+      )
       return ProgressCheckOutcome.FilteredCompleted(
         TraktExcludedShow(
           traktShowId = traktShowId,
@@ -485,19 +497,29 @@ class TraktSyncService {
 
     // Rule 3 & Rule 4: Use ONLY progress.next_episode; drop if null or if first_aired is null or in the future
     val nextEp = progressObj.optJSONObject("next_episode")
-      ?: return ProgressCheckOutcome.FilteredNoNextEpisode(
-        TraktExcludedShow(
-          traktShowId = traktShowId,
-          showTitle = showTitle,
-          reason = TraktExcludedReason.NO_AIRED_NEXT_EPISODE,
-          watchedCount = completed,
-          airedCount = aired
+      ?: run {
+        AppDiagnosticsLogger.log(
+          "UPNEXT_DROP",
+          "[UPNEXT_DROP] show='$showTitle' reason=next_episode_null aired=$aired completed=$completed next_episode=null"
         )
-      )
+        return ProgressCheckOutcome.FilteredNoNextEpisode(
+          TraktExcludedShow(
+            traktShowId = traktShowId,
+            showTitle = showTitle,
+            reason = TraktExcludedReason.NO_AIRED_NEXT_EPISODE,
+            watchedCount = completed,
+            airedCount = aired
+          )
+        )
+      }
 
     val season = nextEp.optInt("season", 0)
     val number = nextEp.optInt("number", 0)
     if (season <= 0 || number <= 0) {
+      AppDiagnosticsLogger.log(
+        "UPNEXT_DROP",
+        "[UPNEXT_DROP] show='$showTitle' reason=next_episode_invalid aired=$aired completed=$completed next_episode=S${season}E${number}"
+      )
       return ProgressCheckOutcome.FilteredNoNextEpisode(
         TraktExcludedShow(
           traktShowId = traktShowId,
@@ -515,6 +537,18 @@ class TraktSyncService {
     if (firstAiredIso.isBlank() || firstAiredMs <= 0L || firstAiredMs > nowMs) {
       // Unaired or unknown-air-date episode — must NEVER appear
       val nextLabel = "S%02dE%02d".format(Locale.US, season, number)
+      val dropReason = TraktWatchPolicy.classifyUpNextDropReason(
+        aired = aired,
+        completed = completed,
+        hasNextEpisode = true,
+        nextEpisodeFirstAiredIso = firstAiredIso,
+        firstAiredMs = firstAiredMs,
+        nowMs = nowMs
+      ) ?: "first_aired_missing"
+      AppDiagnosticsLogger.log(
+        "UPNEXT_DROP",
+        "[UPNEXT_DROP] show='$showTitle' reason=$dropReason aired=$aired completed=$completed next_episode=$nextLabel first_aired=${firstAiredIso.ifBlank { "null" }}"
+      )
       return ProgressCheckOutcome.FilteredNoNextEpisode(
         TraktExcludedShow(
           traktShowId = traktShowId,
@@ -1406,7 +1440,14 @@ class TraktSyncService {
         }
         isAcceptableScrobbleResponse(cleanAction, resp.code)
       }
-      if (cleanAction == "stop" && clampedProgress >= 80f) {
+      val willMarkHistory = cleanAction == "stop" && clampedProgress >= TraktWatchPolicy.SCROBBLE_STOP_WATCHED_THRESHOLD_PERCENT
+      if (cleanAction == "stop") {
+        AppDiagnosticsLogger.log(
+          "WATCH_CLAIM",
+          "[WATCH_CLAIM] source=trakt_scrobble_stop title='$cleanTitle' s=${enrichedItem.seasonNumber} e=${enrichedItem.episodeNumber} pos=-1 dur=-1 pct=${clampedProgress.toInt()} sent=$willMarkHistory"
+        )
+      }
+      if (willMarkHistory) {
         val historyOk = markEpisodeWatched(clientId, accessToken, enrichedItem)
         return@withContext scrobbleOk || historyOk
       }

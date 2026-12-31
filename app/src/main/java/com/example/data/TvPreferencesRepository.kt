@@ -2164,6 +2164,10 @@ class TvPreferencesRepository(context: Context) {
       watchUrl = canonicalUrl
     )
     val rawTitle = sanitizedInputTitle.ifBlank { canonicalUrl }
+    AppDiagnosticsLogger.log(
+      "CONTINUE_WRITE",
+      "[CONTINUE_WRITE] source=${if (serverEmbedUrl.contains("trakt", ignoreCase = true) || fallbackTitleHint.contains("trakt", ignoreCase = true)) "trakt" else "search"} title='$rawTitle' s=$seasonNumber e=$episodeNumber posMs=$positionMs"
+    )
 
     val parsedInfo = SearchAndSubtitlesService.formatStandardizedEpisodeInfo(
       seriesTitle = SearchAndSubtitlesService.stripEpisodeAndSeasonSuffix(rawTitle),

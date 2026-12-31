@@ -810,7 +810,14 @@ fun MainScreen(
     if (activeCastSession == null && com.example.cast.CastPlaybackBridge.isPhoneScrobbleSuppressedFlow.value) {
       return
     }
-    if (episodeNumber > 0 && progressPercent >= 85f) {
+    val shouldMarkLocalWatched = episodeNumber > 0 && progressPercent >= com.example.data.TraktWatchPolicy.WATCHED_THRESHOLD_PERCENT
+    if (action.equals("stop", ignoreCase = true) || shouldMarkLocalWatched) {
+      AppDiagnosticsLogger.log(
+        "WATCH_CLAIM",
+        "[WATCH_CLAIM] source=sendPlayerScrobbleToTrakt_$action title='$cleanTitle' s=$seasonNumber e=$episodeNumber pos=-1 dur=-1 pct=${progressPercent.toInt()} sent=$shouldMarkLocalWatched"
+      )
+    }
+    if (shouldMarkLocalWatched) {
       updateLocalWatchedEpisodeState(
         rawShowTitle = cleanTitle,
         seasonNumber = seasonNumber,
@@ -5768,6 +5775,10 @@ fun MainScreen(
       lastSearchQuery,
       pendingSourcePickShowTitle,
       pageTitle
+    )
+    AppDiagnosticsLogger.log(
+      "WATCH_CLAIM",
+      "[WATCH_CLAIM] source=$reason title='$cleanShow' s=${if (resolvedEpNum > 0) resolvedSeasonNum else 0} e=$resolvedEpNum pos=-1 dur=-1 pct=-1 sent=true"
     )
     AppDiagnosticsLogger.log(
       "AutoWatched85",
