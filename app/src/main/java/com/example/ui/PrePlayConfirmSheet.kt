@@ -585,7 +585,7 @@ fun PrePlayConfirmSheet(
                     srvCount > 0 ->
                       PortalResolution.formatAvailabilityLabel(portal, srvCount).toWesternDigits()
                     else ->
-                      PortalResolution.formatAvailabilityLabel(portal, 0)
+                      PortalResolution.formatAvailabilityLabel(portal, 0, st?.error.orEmpty())
                   }
                   SheetChoiceChip(
                     label = label,

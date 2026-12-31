@@ -68,12 +68,18 @@ data class PortalResolution(
      * Single shared availability formatter for both WorkDetailScreen and PrePlayConfirmSheet.
      * Never reports "غير متوفر" for a portal with at least one resolved server.
      */
-    fun formatAvailabilityLabel(portal: StreamingPortal, serverCount: Int): String {
-      return if (serverCount > 0) {
-        "${portal.displayNameArabic}: متوفر ($serverCount)"
-      } else {
-        "${portal.displayNameArabic}: غير متوفر"
+    fun formatAvailabilityLabel(portal: StreamingPortal, serverCount: Int, reason: String = ""): String {
+      if (serverCount > 0) {
+        return "${portal.displayNameArabic}: متوفر ($serverCount)"
       }
+      val r = reason.trim().lowercase(Locale.US)
+      val statusText = when {
+        r.contains("unsupported") -> "غير مدعوم"
+        r.contains("wrong_season") || r.contains("الموسم") -> "الموسم غير موجود"
+        r.contains("no_results") || r.contains("not_on_site") || r.contains("parse_empty") -> "لا نتائج"
+        else -> "غير متوفر"
+      }
+      return "${portal.displayNameArabic}: $statusText"
     }
 
     private val DEAD_THIRD_PARTY_IFRAME_HOSTS = listOf(

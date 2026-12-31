@@ -252,4 +252,63 @@ class AsserTv395UnitTest {
     assertTrue(grouped.first().description.contains("35"))
     assertTrue(grouped.first().description.contains("37"))
   }
+
+  @Test
+  fun directEpisodeResolver_arabSeedResolvesKnownSeasonAndEpisodeFromRestFixture() {
+    val fixture = listOf(
+      SearchResultItem(
+        id = "as_s31_e22",
+        title = "مسلسل The Simpsons الموسم 31 الحلقة 22",
+        url = "https://myseed.sbs/%D9%85%D8%B3%D9%84%D8%B3%D9%84-the-simpsons-%D9%85%D9%88%D8%B3%D9%85-31-s1-eps22/",
+        portal = StreamingPortal.ARABSEED,
+        type = "مسلسل"
+      ),
+      SearchResultItem(
+        id = "as_s35_e01",
+        title = "مسلسل The Simpsons الموسم الخامس و الثلاثون الحلقة 1",
+        url = "https://myseed.sbs/%D9%85%D8%B3%D9%84%D8%B3%D9%84-the-simpsons-%D9%85%D9%88%D8%B3%D9%85-35-s1-eps1/",
+        portal = StreamingPortal.ARABSEED,
+        type = "مسلسل"
+      )
+    )
+
+    val okRes = com.example.data.DirectEpisodeResolver.selectArabSeedSeasonFromRestItems(
+      query = "The Simpsons",
+      rawItems = fixture,
+      season = 31,
+      episode = 22
+    )
+    assertEquals("ok", okRes.reason)
+    assertEquals("as_s31_e22", okRes.chosen?.id)
+
+    val missingSeasonRes = com.example.data.DirectEpisodeResolver.selectArabSeedSeasonFromRestItems(
+      query = "The Simpsons",
+      rawItems = fixture,
+      season = 9,
+      episode = 1
+    )
+    assertNull(missingSeasonRes.chosen)
+    assertTrue(missingSeasonRes.reason.startsWith("wrong_season("))
+    assertFalse(missingSeasonRes.reason.contains("unsupported"))
+  }
+
+  @Test
+  fun portalResolution_formatsSpecificArabicUnavailabilityReasons() {
+    assertEquals(
+      "عرب سيد: متوفر (4)",
+      com.example.model.PortalResolution.formatAvailabilityLabel(StreamingPortal.ARABSEED, 4)
+    )
+    assertEquals(
+      "عرب سيد: غير مدعوم",
+      com.example.model.PortalResolution.formatAvailabilityLabel(StreamingPortal.ARABSEED, 0, "unsupported_direct_portal")
+    )
+    assertEquals(
+      "أكوام: الموسم غير موجود",
+      com.example.model.PortalResolution.formatAvailabilityLabel(StreamingPortal.AKWAM, 0, "wrong_season(found=35,want=9)")
+    )
+    assertEquals(
+      "إيجي بست: لا نتائج",
+      com.example.model.PortalResolution.formatAvailabilityLabel(StreamingPortal.EGYBEST, 0, "not_on_site")
+    )
+  }
 }

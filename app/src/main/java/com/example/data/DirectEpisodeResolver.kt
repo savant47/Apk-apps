@@ -191,6 +191,7 @@ object DirectEpisodeResolver {
       async {
         val res = when (portal) {
           StreamingPortal.TOP_CINEMA -> resolveTopCinemaDirect(meta, safeS, safeE)
+          StreamingPortal.ARABSEED -> resolveArabSeedDirect(meta, safeS, safeE)
           StreamingPortal.EGYBEST -> resolveEgyBestDirect(meta, safeS, safeE)
           StreamingPortal.AKWAM -> resolveAkwamDirect(meta, safeS, safeE)
           else -> {
@@ -295,6 +296,131 @@ object DirectEpisodeResolver {
       ?: matched.first()
     logDiag(StreamingPortal.TOP_CINEMA, q, via, httpStatus, rawCandidates.size, matched.size, rejected, sample, "ok", url = chosen.url, resolved = true)
     return DirectEpisodePortalResult(StreamingPortal.TOP_CINEMA, chosen, chosen.url, true, "ok")
+  }
+
+  /**
+   * Pure fixture-testable selector for ArabSeed REST search items:
+   * - Filters strictly with `StrictTitleMatcher`
+   * - Parses season & episode using `ArabicOrdinalSeasonParser`
+   * - Returns `no_results`, `matcher_rejected`, `wrong_season(found=...,want=...)`, or `ok`
+   */
+  internal data class ArabSeedSelectionResult(
+    val chosen: SearchResultItem? = null,
+    val matchedCount: Int = 0,
+    val rejectedCount: Int = 0,
+    val reason: String = "no_results"
+  )
+
+  internal fun selectArabSeedSeasonFromRestItems(
+    query: String,
+    rawItems: List<SearchResultItem>,
+    season: Int,
+    episode: Int
+  ): ArabSeedSelectionResult {
+    if (rawItems.isEmpty()) {
+      return ArabSeedSelectionResult(reason = "no_results")
+    }
+    val matched = rawItems.filter { cand ->
+      StrictTitleMatcher.match(query = query, candidateTitle = cand.title).accepted
+    }
+    val rejected = rawItems.size - matched.size
+    if (matched.isEmpty()) {
+      return ArabSeedSelectionResult(matchedCount = 0, rejectedCount = rejected, reason = "matcher_rejected")
+    }
+
+    val parsed = matched.map { item ->
+      val (s, e) = ArabSeedClient.parseSeasonAndEpisode(item.title, item.url)
+      Triple(item, s, e)
+    }
+
+    val exactEp = parsed.firstOrNull { (_, s, e) -> s == season && e == episode }
+    if (exactEp != null) {
+      return ArabSeedSelectionResult(chosen = exactEp.first, matchedCount = matched.size, rejectedCount = rejected, reason = "ok")
+    }
+    val matchingSeason = parsed.firstOrNull { (_, s, _) -> s == season }
+    if (matchingSeason != null) {
+      return ArabSeedSelectionResult(chosen = matchingSeason.first, matchedCount = matched.size, rejectedCount = rejected, reason = "ok")
+    }
+
+    val foundSeasons = parsed.mapNotNull { it.second }.distinct().sorted()
+    val foundLabel = foundSeasons.joinToString(",")
+    return ArabSeedSelectionResult(
+      chosen = null,
+      matchedCount = matched.size,
+      rejectedCount = rejected,
+      reason = "wrong_season(found=$foundLabel,want=$season)"
+    )
+  }
+
+  /**
+   * Resolves a series/episode on ArabSeed using the existing WordPress REST search
+   * (`ArabSeedClient.search`) and shared Arabic ordinal season parser.
+   */
+  private suspend fun resolveArabSeedDirect(
+    meta: TmdbShowMeta,
+    season: Int,
+    episode: Int
+  ): DirectEpisodePortalResult {
+    val q = sanitizeQuery(meta.exactTitle)
+    if (q.isBlank()) {
+      logDiag(StreamingPortal.ARABSEED, "", "none", "err", 0, 0, 0, emptyList(), "no_results", resolved = false)
+      return DirectEpisodePortalResult(StreamingPortal.ARABSEED, null, "", false, "no_results")
+    }
+
+    val rawItems = runCatching { ArabSeedClient.search(q) }.getOrDefault(emptyList())
+    val sample = rawItems.take(3).map { it.title }
+    val sel = selectArabSeedSeasonFromRestItems(q, rawItems, season, episode)
+
+    if (sel.chosen == null) {
+      logDiag(
+        portal = StreamingPortal.ARABSEED,
+        query = q,
+        via = "wp_rest",
+        http = "ok",
+        raw = rawItems.size,
+        matched = sel.matchedCount,
+        rejected = sel.rejectedCount,
+        sample = sample,
+        reason = sel.reason,
+        resolved = false
+      )
+      return DirectEpisodePortalResult(StreamingPortal.ARABSEED, null, "", false, sel.reason)
+    }
+
+    // If the matched REST entry is already the exact episode, use it directly;
+    // otherwise fetch that season's `.episodes__list` lazily once and pick the requested episode.
+    val (chosenS, chosenE) = ArabSeedClient.parseSeasonAndEpisode(sel.chosen.title, sel.chosen.url)
+    var finalItem = sel.chosen
+    var finalUrl = sel.chosen.url
+    if (!(chosenS == season && chosenE == episode)) {
+      val seasonEpisodes = runCatching {
+        ArabSeedClient.fetchEpisodesForSeason(sel.chosen.url, season)
+      }.getOrDefault(emptyList())
+      val exactEpItem = seasonEpisodes.firstOrNull { it.episodeNumber == episode && it.url.isNotBlank() }
+      if (exactEpItem != null) {
+        finalUrl = exactEpItem.url
+        finalItem = sel.chosen.copy(
+          id = "arabseed_direct_${meta.tmdbId}_${season}_${episode}",
+          title = exactEpItem.title.ifBlank { sel.chosen.title },
+          url = finalUrl
+        )
+      }
+    }
+
+    logDiag(
+      portal = StreamingPortal.ARABSEED,
+      query = q,
+      via = "wp_rest",
+      http = "ok",
+      raw = rawItems.size,
+      matched = sel.matchedCount,
+      rejected = sel.rejectedCount,
+      sample = sample,
+      reason = "ok",
+      url = finalUrl,
+      resolved = true
+    )
+    return DirectEpisodePortalResult(StreamingPortal.ARABSEED, finalItem, finalUrl, true, "ok")
   }
 
   /**
@@ -441,12 +567,19 @@ object DirectEpisodeResolver {
       .sortedByDescending { it.length }
       .take(3)
 
+    val arabicTitle = if (meta.tmdbId > 0) {
+      runCatching { TmdbCatalogClient.getArabicTitle(meta.tmdbId, "tv") }.getOrDefault("").trim()
+    } else ""
+
     val attempts = buildList {
       add(q to "direct")
       for (tok in fallbackTokens) {
         if (!tok.equals(q, ignoreCase = true)) {
           add(tok to "direct(token=$tok)")
         }
+      }
+      if (arabicTitle.isNotBlank() && !arabicTitle.equals(q, ignoreCase = true)) {
+        add(arabicTitle to "direct(ar_tmdb)")
       }
     }
 
