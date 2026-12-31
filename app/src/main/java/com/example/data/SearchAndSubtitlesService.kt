@@ -1226,12 +1226,16 @@ class SearchAndSubtitlesService {
             }
             rawFetchCount = maxOf(rawFetchCount, arCloudItems.size)
             val arMatched = if (arCloudItems.isNotEmpty()) {
-              StrictTitleMatcher.filterAndLog(
-                portalId = portal.id,
-                query = arabicTitle,
-                queryYear = targetYear,
-                items = arCloudItems
-              )
+              if (portal == StreamingPortal.AKWAM) {
+                OneTapPlayController.filterAkwamArabicFallback(arCloudItems, arabicTitle, cleanQuery, targetYear)
+              } else {
+                StrictTitleMatcher.filterAndLog(
+                  portalId = portal.id,
+                  query = arabicTitle,
+                  queryYear = targetYear,
+                  items = arCloudItems
+                )
+              }
             } else {
               val res = kotlinx.coroutines.withTimeoutOrNull(12_000L) {
                 searchSinglePortal(
@@ -1245,10 +1249,8 @@ class SearchAndSubtitlesService {
               }
               res.orEmpty()
             }
-            if (arMatched.isNotEmpty()) {
-              val seenUrls = HashSet<String>()
-              rawItems = (rawItems + arMatched).filter { seenUrls.add(it.url) }
-            }
+            // Part F.1: Never overwrite a non-empty primary result set with an empty fallback retry
+            rawItems = OneTapPlayController.mergeFallbackResults(rawItems, arMatched)
           }
         }
 
@@ -1448,15 +1450,20 @@ class SearchAndSubtitlesService {
     mediaType: String? = null,
     page: Int = 1
   ): SearchPageResult = withContext(Dispatchers.IO) {
-    val encoded = URLEncoder.encode(query, "UTF-8")
+    val cleanQuery = query.trim()
+    val encoded = URLEncoder.encode(cleanQuery, "UTF-8")
     val baseHome = StreamingPortal.TOP_CINEMA.homeUrl.substringBefore("/home").trimEnd('/').ifBlank { "https://topcineema.co" }
+    val effectiveBase = TopCinemaSearchHelper.getEffectiveBaseUrl(baseHome)
     val urlsToTry = if (page <= 1) {
-      listOf("$baseHome/search/?query=$encoded&type=all")
+      listOf(
+        "$effectiveBase/search/?query=$encoded&type=all",
+        "$effectiveBase/?s=$encoded&type=all"
+      )
     } else {
       listOf(
-        "$baseHome/search/?query=$encoded&type=all&page=$page",
-        "$baseHome/page/$page/?s=$encoded&type=all",
-        "$baseHome/search/page/$page/?query=$encoded&type=all"
+        "$effectiveBase/search/?query=$encoded&type=all&page=$page",
+        "$effectiveBase/page/$page/?s=$encoded&type=all",
+        "$effectiveBase/search/page/$page/?query=$encoded&type=all"
       )
     }
 
@@ -1464,7 +1471,6 @@ class SearchAndSubtitlesService {
     var hasNextPage = false
 
     for (url in urlsToTry) {
-      val pageResults = mutableListOf<SearchResultItem>()
       var detectedNext = false
       try {
         val request = Request.Builder()
@@ -1474,17 +1480,23 @@ class SearchAndSubtitlesService {
           .header("Accept-Language", "ar,en-US;q=0.7,en;q=0.3")
           .build()
 
-        val (html, resolvedUrl) = httpClient.newCall(request).execute().use { resp ->
-          (resp.body?.string() ?: "") to resp.request.url.toString()
+        val (httpCode, html, resolvedUrl) = httpClient.newCall(request).execute().use { resp ->
+          Triple(resp.code, resp.body?.string() ?: "", resp.request.url.toString())
         }
+        TopCinemaSearchHelper.cacheResolvedOriginFromUrl(resolvedUrl)
+        val finalHost = ServerRanker.hostKey(resolvedUrl)
+        val pageResults = if (html.isNotBlank()) {
+          TopCinemaSearchHelper.parseSearchHtml(html, resolvedUrl).toMutableList()
+        } else {
+          mutableListOf()
+        }
+        AppDiagnosticsLogger.log(
+          "TOPCINEMA_PARSE",
+          "[TOPCINEMA_PARSE] query='$cleanQuery' httpStatus=$httpCode length=${html.length} finalHost=$finalHost parsedCards=${pageResults.size} url=$url"
+        )
         if (html.isBlank()) continue
 
         val doc = Jsoup.parse(html, resolvedUrl)
-        val liveOrigin = extractOrigin(resolvedUrl, baseHome)
-        val seenUrls = mutableSetOf<String>()
-        val candidates = doc.select("div.Small--Box, article, a.recent--block")
-
-        // Detect real pagination links from TopCinema HTML (next page arrow or page=N+1 link)
         val nextNum = page + 1
         detectedNext = doc.select("a.next.page-numbers, a.next, a[rel='next'], li.next a").isNotEmpty() ||
           doc.select(".pagination a[href], .paginate a[href], .nav-links a[href]").any { a ->
@@ -1492,62 +1504,18 @@ class SearchAndSubtitlesService {
             href.contains("page=$nextNum") || href.contains("/page/$nextNum/")
           }
 
-        for (el in candidates) {
-          val anchor = if (el.tagName().equals("a", ignoreCase = true)) el else el.selectFirst("a[href]") ?: continue
-          val rawLink = anchor.attr("href").trim()
-          if (rawLink.isBlank() || rawLink.startsWith("#") || rawLink.startsWith("javascript:")) continue
-          if (rawLink.contains("/recent/") || rawLink.contains("/category/") || rawLink.contains("/tag/") || rawLink.contains("/page/")) continue
-
-          val rawTitle = cleanHtmlEntities(
-            anchor.attr("title").trim()
-              .ifBlank { el.selectFirst("h3, h2, .title, .Title")?.text()?.trim().orEmpty() }
-              .ifBlank { anchor.text().replace(whitespaceRegex, " ").trim() }
-          )
-          if (rawTitle.isBlank()) continue
-
-          val absoluteLink = resolveRelativeUrl(liveOrigin, rawLink)
-          if (!seenUrls.add(absoluteLink)) continue
-
-          val imgEl = el.selectFirst("img[data-src], img[src]")
-          val rawPoster = imgEl?.attr("data-src")?.trim().orEmpty().ifBlank { imgEl?.attr("src")?.trim().orEmpty() }
-          val absolutePoster = if (rawPoster.isNotBlank()) {
-            resolveRelativeUrl(liveOrigin, rawPoster)
-          } else {
-            "https://images.unsplash.com/photo-1517604931442-7e0c8ed2963c?w=400&q=80"
-          }
-
-          val decodedLink = try { java.net.URLDecoder.decode(absoluteLink, "UTF-8") } catch (_: Exception) { absoluteLink }
-          val isSeries = rawTitle.contains("مسلسل", ignoreCase = true) ||
-            rawTitle.contains("حلقة", ignoreCase = true) ||
-            rawTitle.contains("الموسم", ignoreCase = true) ||
-            decodedLink.contains("/series/", ignoreCase = true) ||
-            decodedLink.contains("مسلسل")
-          val isSeriesOverview = decodedLink.contains("/series/", ignoreCase = true) ||
-            (isSeries && !rawTitle.contains("حلقة") && !rawTitle.contains("الحلقة") && !rawTitle.contains("الحلقه") && !decodedLink.contains("الحلقة") && !decodedLink.contains("حلقة"))
-
-          val cleanBase = absoluteLink.trimEnd('/')
-          val watchUrl = if (!cleanBase.endsWith("/watch") && !isSeriesOverview) "$cleanBase/watch/" else "$cleanBase/"
-
-          pageResults.add(
-            SearchResultItem(
-              id = UUID.randomUUID().toString(),
-              title = rawTitle,
-              url = watchUrl,
-              portal = StreamingPortal.TOP_CINEMA,
-              posterUrl = absolutePoster,
-              type = if (isSeries) "مسلسل (توب سينما)" else "فيلم (توب سينما)",
-              quality = if (rawTitle.contains("1080", ignoreCase = true)) "1080p Web-DL" else "HD 720p",
-              year = Regex("(19|20)[0-9]{2}").find(rawTitle)?.value ?: "2025",
-              rating = ""
-            )
-          )
-        }
         if (pageResults.isNotEmpty()) {
           results = pageResults
           hasNextPage = detectedNext || pageResults.size >= 18
           break
         }
-      } catch (_: Exception) {}
+      } catch (e: Exception) {
+        AppDiagnosticsLogger.log(
+          "TOPCINEMA_PARSE",
+          "[TOPCINEMA_PARSE] error=${e.javaClass.simpleName} msg=${e.message ?: "-"} url=$url",
+          isError = true
+        )
+      }
     }
 
     val filtered = when {

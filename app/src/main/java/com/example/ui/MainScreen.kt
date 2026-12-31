@@ -5155,7 +5155,9 @@ fun MainScreen(
         if (!u.scheme.isNullOrBlank() && !u.host.isNullOrBlank()) "${u.scheme}://${u.host}/" else req.portal.homeUrl
       }.getOrDefault(req.portal.homeUrl)
 
-      if (runBackgroundSpeedRanking) {
+      // Part G.1: Do not run concurrent [SPEED] probes on other servers while ExoPlayer is still
+      // reaching its first frame — they starved index-v1-a1.m3u8 manifest reads for 25s.
+      if (false && runBackgroundSpeedRanking) {
         serverSpeedJob = scope.launch {
           ServerSpeedProbe.runSpeedCheck(
             servers = speedCheckCandidates,
@@ -5185,7 +5187,7 @@ fun MainScreen(
         }
       }
 
-      if (runAutoSpeedBeforePlay) {
+      if (false && runAutoSpeedBeforePlay) {
         serverSpeedJob = scope.launch {
           ServerSpeedProbe.runSpeedCheck(
             servers = speedCheckCandidates,
@@ -10874,65 +10876,135 @@ fun MainScreen(
 
   val directTarget = activeDirectEpisodeTarget
   if (directTarget != null) {
-    PrePlayConfirmSheet(
-      title = directTarget.title,
-      searchQuery = directTarget.title,
-      year = directTarget.year,
-      tmdbId = directTarget.tmdbId,
-      isMovie = false,
-      initialSeasonNumber = directTarget.season,
-      initialEpisodeNumber = directTarget.episode,
-      searchService = searchService,
-      directEpisodeMode = true,
-      preferredPortal = directTarget.preferredPortal,
-      onPortalStatesUpdated = { states -> portalStatesMap = states },
-      onConfirmPlay = { item, isMovie, season, episode, tmdbId, srvName, srvIdx, srvEmbed, qId ->
-        activeDirectEpisodeTarget = null
-        val targetUrl = item.url.trim()
-        if (!StreamingPortal.isRealTitleUrl(targetUrl, item.portal)) {
-          SafeToast.show(context, "لم يتم العثور على رابط مباشر للعمل في ${item.portal.displayNameArabic}")
-          return@PrePlayConfirmSheet
+    var checkingPortalName by remember(directTarget) { mutableStateOf("") }
+    var prepFailed by remember(directTarget) { mutableStateOf(false) }
+    var retryNonce by remember(directTarget) { mutableIntStateOf(0) }
+
+    BackHandler { activeDirectEpisodeTarget = null }
+
+    LaunchedEffect(directTarget, retryNonce) {
+      prepFailed = false
+      val meta = DirectEpisodeResolver.resolveTmdbShowMeta(directTarget.tmdbId, directTarget.title, directTarget.year)
+      val safeS = directTarget.season.coerceAtLeast(1)
+      val safeE = directTarget.episode.coerceAtLeast(1)
+      val outcome = com.example.data.OneTapPlayController.runOneTapCascade(
+        title = directTarget.title,
+        onCheckingPortal = { portal -> checkingPortalName = portal.displayNameArabic },
+        resolvePortal = { portal ->
+          var resolvedHit: SearchResultItem? = null
+          DirectEpisodeResolver.resolveAllPortalsDirect(
+            target = directTarget,
+            enabledPortals = listOf(portal)
+          ) { res ->
+            if (res.resolved && res.item != null && StreamingPortal.isRealTitleUrl(res.item.url, portal)) {
+              resolvedHit = res.item
+            }
+          }
+          resolvedHit
         }
-        seriesStructure = ScrapedSeriesStructure()
-        activeServerName = srvName
-        AppDiagnosticsLogger.activeServerName = srvName
-        activeEmbedRefererUrl = ""
-        detectedVideoUrl = null
-        playNativeVideoUrl = null
-        detectedVideoHeaders = emptyMap()
-        detectedVideoQualities = emptyList()
-        AppDiagnosticsLogger.extractedStreamUrl = ""
-        val boundTitle = directTarget.title.ifBlank { item.title }
-        AppDiagnosticsLogger.log(
-          "TITLE_BIND",
-          "[TITLE_BIND] title=$boundTitle tmdbId=$tmdbId url=$targetUrl"
-        )
-        isMovieSearchScreenOpen = false
-        isWatchSidePanelOpen = false
-        activeTmdbId = tmdbId
-        activeTmdbIsMovie = isMovie
-        activeTmdbSeason = season.coerceAtLeast(1)
-        activeTmdbEpisode = episode.coerceAtLeast(1)
-        navigateTo(
-          url = targetUrl,
-          portal = item.portal,
-          title = boundTitle,
-          isGeneralBrowser = false,
-          autoScrapeAndLoadEmbed = true,
-          selectedSeasonNum = season,
-          selectedEpisodeNum = episode,
-          allowAutoPortalRecovery = false,
-          isMovieHint = isMovie,
-          preferredServerName = srvName,
-          preferredServerIndex = srvIdx,
-          preferredServerEmbedUrl = srvEmbed,
-          preferredQualityId = qId,
-          resumeSeekMs = directTarget.resumeSeekMs,
-          showPrePlayQualitySheet = false
-        )
-      },
-      onDismiss = { activeDirectEpisodeTarget = null }
-    )
+      )
+      if (!outcome.succeeded || outcome.item == null || outcome.portal == null) {
+        prepFailed = true
+        return@LaunchedEffect
+      }
+      val item = outcome.item
+      val portal = outcome.portal
+      val targetUrl = item.url.trim()
+      activeDirectEpisodeTarget = null
+      seriesStructure = ScrapedSeriesStructure()
+      activeServerName = ""
+      activeEmbedRefererUrl = ""
+      detectedVideoUrl = null
+      playNativeVideoUrl = null
+      detectedVideoHeaders = emptyMap()
+      detectedVideoQualities = emptyList()
+      AppDiagnosticsLogger.extractedStreamUrl = ""
+      val boundTitle = meta.exactTitle.ifBlank { directTarget.title.ifBlank { item.title } }
+      com.example.data.OneTapPlayController.logEpisodeAutoPlay(
+        title = boundTitle,
+        season = safeS,
+        episode = safeE,
+        portal = portal,
+        serverName = "auto"
+      )
+      AppDiagnosticsLogger.log(
+        "TITLE_BIND",
+        "[TITLE_BIND] title=$boundTitle tmdbId=${directTarget.tmdbId} url=$targetUrl"
+      )
+      isMovieSearchScreenOpen = false
+      isWatchSidePanelOpen = false
+      activeTmdbId = directTarget.tmdbId
+      activeTmdbIsMovie = false
+      activeTmdbSeason = safeS
+      activeTmdbEpisode = safeE
+      navigateTo(
+        url = targetUrl,
+        portal = portal,
+        title = boundTitle,
+        isGeneralBrowser = false,
+        autoScrapeAndLoadEmbed = true,
+        selectedSeasonNum = safeS,
+        selectedEpisodeNum = safeE,
+        allowAutoPortalRecovery = true,
+        isMovieHint = false,
+        preferredQualityId = currentVideoQuality.ifBlank { "lowest" },
+        resumeSeekMs = directTarget.resumeSeekMs,
+        showPrePlayQualitySheet = false
+      )
+    }
+
+    Box(
+      modifier = Modifier
+        .fillMaxSize()
+        .background(Color.Black.copy(alpha = 0.55f)),
+      contentAlignment = Alignment.BottomCenter
+    ) {
+      Surface(
+        color = AppColors.Surface,
+        shape = AppRadius.CardShape,
+        border = BorderStroke(1.dp, AppColors.Accent.copy(alpha = 0.7f)),
+        modifier = Modifier.padding(20.dp)
+      ) {
+        if (prepFailed) {
+          Row(
+            modifier = Modifier.padding(horizontal = 18.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+          ) {
+            Text(
+              text = com.example.data.OneTapPlayController.FAIL_MESSAGE_AR,
+              color = AppColors.Danger,
+              fontSize = 14.sp,
+              fontWeight = FontWeight.Bold
+            )
+            AppPrimaryButton(text = "إعادة", onClick = { retryNonce++ })
+            AppOutlineButton(text = "إغلاق", onClick = { activeDirectEpisodeTarget = null })
+          }
+        } else {
+          Row(
+            modifier = Modifier.padding(horizontal = 18.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+          ) {
+            CircularProgressIndicator(
+              color = AppColors.Accent,
+              strokeWidth = 2.dp,
+              modifier = Modifier.size(18.dp)
+            )
+            Text(
+              text = if (checkingPortalName.isNotBlank()) {
+                "${com.example.data.OneTapPlayController.LOADING_LINE_AR} ($checkingPortalName)"
+              } else {
+                com.example.data.OneTapPlayController.LOADING_LINE_AR
+              },
+              color = AppColors.TextPrimary,
+              fontSize = 14.sp,
+              fontWeight = FontWeight.Medium
+            )
+          }
+        }
+      }
+    }
   }
 
   if (!isHomeActive && !isGeneralBrowserSession && preferNativePlayer && playNativeVideoUrl == null && isWebViewMounted) {
