@@ -110,6 +110,7 @@ fun WorkDetailScreen(
     qualityId: String
   ) -> Unit)? = null,
   onBack: () -> Unit,
+  isPreparingPlayback: Boolean = false,
   modifier: Modifier = Modifier
 ) {
   BackHandler(onBack = onBack)
@@ -146,7 +147,6 @@ fun WorkDetailScreen(
   var seasonDropdownExpanded by remember { mutableStateOf(false) }
   var episodes by remember(summary.tmdbId, selectedSeasonNumber) { mutableStateOf<List<TmdbEpisode>>(emptyList()) }
   var isLoadingEpisodes by remember(summary.tmdbId, selectedSeasonNumber) { mutableStateOf(false) }
-  var sourceSheetTarget by remember(summary.tmdbId) { mutableStateOf<Pair<Int, Int>?>(null) } // null=closed, (season, episode) where (0,0)=movie
 
   val enabledPortals = remember(summary.mediaType) {
     SearchAndSubtitlesService.resolveSearchPortals(mediaType = summary.mediaType)
@@ -236,33 +236,26 @@ fun WorkDetailScreen(
 
   val playQuery = activeDetail.originalTitle.ifBlank { activeDetail.title }
 
-  val pendingSourceTarget = sourceSheetTarget
-  if (pendingSourceTarget != null) {
-    val (sheetSeason, sheetEpisode) = pendingSourceTarget
-    val sheetIsMovie = activeDetail.isMovie || sheetEpisode <= 0
-    PrePlayConfirmSheet(
-      title = activeDetail.title,
-      searchQuery = playQuery,
-      year = activeDetail.year,
-      tmdbId = activeDetail.tmdbId,
-      isMovie = sheetIsMovie,
-      initialSeasonNumber = sheetSeason,
-      initialEpisodeNumber = sheetEpisode,
-      searchService = searchService,
-      onConfirmPlay = { item, isMov, s, e, tId, srvName, srvIdx, srvEmbed, qId ->
-        sourceSheetTarget = null
-        if (onConfirmPrePlay != null) {
-          onConfirmPrePlay(item, isMov, s, e, tId, srvName, srvIdx, srvEmbed, qId)
-        } else if (onLaunchPortalResult != null) {
-          onLaunchPortalResult(item, isMov, s, e, tId)
-        } else if (isMov) {
-          onPlayMovie(playQuery, activeDetail.year, activeDetail.tmdbId)
-        } else {
-          onPlayEpisode(playQuery, s, e, activeDetail.year, activeDetail.tmdbId)
-        }
-      },
-      onDismiss = { sourceSheetTarget = null }
-    )
+  if (isPreparingPlayback) {
+    Box(
+      modifier = modifier
+        .fillMaxSize()
+        .background(AppColors.Background),
+      contentAlignment = Alignment.Center
+    ) {
+      Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+      ) {
+        CircularProgressIndicator(color = AppColors.Accent)
+        Text(
+          text = com.example.data.DetailsPlayCoordinator.LOADING_TEXT_AR,
+          color = AppColors.TextPrimary,
+          fontSize = 15.sp,
+          fontWeight = FontWeight.Medium
+        )
+      }
+    }
     return
   }
 
@@ -558,7 +551,13 @@ fun WorkDetailScreen(
                     LocalLibraryStore.recordTmdbMapping(context, activeDetail.title, activeDetail.tmdbId)
                     LocalLibraryStore.recordTmdbMapping(context, playQuery, activeDetail.tmdbId)
                   }
-                  sourceSheetTarget = 0 to 0
+                  com.example.data.DetailsPlayCoordinator.logPlayTap(
+                    title = playQuery,
+                    isMovie = true,
+                    season = 0,
+                    episode = 0
+                  )
+                  onPlayMovie(playQuery, activeDetail.year, activeDetail.tmdbId)
                 },
                 modifier = Modifier.fillMaxWidth(),
                 testTag = "work_detail_play_movie_btn"
@@ -686,7 +685,13 @@ fun WorkDetailScreen(
                     LocalLibraryStore.recordTmdbMapping(context, activeDetail.title, activeDetail.tmdbId)
                     LocalLibraryStore.recordTmdbMapping(context, playQuery, activeDetail.tmdbId)
                   }
-                  sourceSheetTarget = ep.seasonNumber to ep.episodeNumber
+                  com.example.data.DetailsPlayCoordinator.logPlayTap(
+                    title = playQuery,
+                    isMovie = false,
+                    season = ep.seasonNumber,
+                    episode = ep.episodeNumber
+                  )
+                  onPlayEpisode(playQuery, ep.seasonNumber, ep.episodeNumber, activeDetail.year, activeDetail.tmdbId)
                 },
                 modifier = Modifier.padding(horizontal = 16.dp)
               )

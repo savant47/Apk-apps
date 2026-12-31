@@ -1092,6 +1092,8 @@ fun MainScreen(
   var movieSearchRequestNonce by remember { mutableIntStateOf(0) }
   var activePhase2Work by remember { mutableStateOf<com.example.data.TmdbWorkSummary?>(null) }
   var activeDirectEpisodeTarget by remember { mutableStateOf<com.example.data.DirectEpisodeTarget?>(null) }
+  var detailsPrepState by remember { mutableStateOf(com.example.data.DetailsPlayCoordinator.PrepState()) }
+  var detailsMoviePrepJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
   var showSurahAlKahfScreen by remember { mutableStateOf(false) }
   var activePrayerPauseName by remember { mutableStateOf<String?>(null) }
   var showPlayerExitConfirmDialog by remember { mutableStateOf(false) }
@@ -9487,32 +9489,79 @@ fun MainScreen(
                 summary = selectedWork,
                 searchService = searchService,
                 onPlayMovie = { query, year, tmdbId ->
-                  activePhase2Work = null
-                  openMovieSearchScreen(
-                    query = query,
-                    mediaType = "movie",
-                    source = "phase2_work_detail",
-                    targetIsMovie = true,
-                    preservePendingTarget = true,
-                    targetYear = year,
-                    targetTmdbId = tmdbId
-                  )
+                  detailsMoviePrepJob?.cancel()
+                  detailsPrepState = com.example.data.DetailsPlayCoordinator.startPreparing(query)
+                  detailsMoviePrepJob = scope.launch {
+                    try {
+                      val startMs = System.currentTimeMillis()
+                      val outcome = com.example.data.OneTapPlayController.runOneTapCascade(
+                        title = query,
+                        onCheckingPortal = { portal ->
+                          detailsPrepState = com.example.data.DetailsPlayCoordinator.startPreparing(query, portal.displayNameArabic)
+                        },
+                        resolvePortal = { portal ->
+                          val raw = searchService.searchSinglePortalPageOneForFailover(portal, query, "movie")
+                          raw.firstOrNull { cand ->
+                            StreamingPortal.isRealTitleUrl(cand.url, portal) &&
+                              StrictTitleMatcher.match(query = query, candidateTitle = cand.title, queryYear = year, candidateYear = cand.year).accepted
+                          }
+                        }
+                      )
+                      detailsPrepState = com.example.data.DetailsPlayCoordinator.clearPreparing()
+                      if (!outcome.succeeded || outcome.item == null || outcome.portal == null) {
+                        SafeToast.show(context, com.example.data.OneTapPlayController.FAIL_MESSAGE_AR, isLong = true)
+                        return@launch
+                      }
+                      val chosen = outcome.item
+                      val portal = outcome.portal
+                      activePhase2Work = null
+                      activeTmdbId = tmdbId
+                      activeTmdbIsMovie = true
+                      activeTmdbSeason = 0
+                      activeTmdbEpisode = 0
+                      com.example.data.OneTapPlayController.logUnifiedMoviePrep(
+                        title = query,
+                        portal = portal,
+                        serverName = "auto",
+                        quality = currentVideoQuality.ifBlank { "lowest" },
+                        prepMs = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
+                      )
+                      navigateTo(
+                        url = chosen.url,
+                        portal = portal,
+                        title = query,
+                        isGeneralBrowser = false,
+                        autoScrapeAndLoadEmbed = true,
+                        selectedSeasonNum = 0,
+                        selectedEpisodeNum = 0,
+                        allowAutoPortalRecovery = true,
+                        isMovieHint = true,
+                        preferredQualityId = currentVideoQuality.ifBlank { "lowest" },
+                        showPrePlayQualitySheet = com.example.data.OneTapPlayController.shouldShowPrePlaySheetForMovie()
+                      )
+                    } catch (_: kotlinx.coroutines.CancellationException) {
+                      detailsPrepState = com.example.data.DetailsPlayCoordinator.clearPreparing()
+                    }
+                  }
                 },
                 onPlayEpisode = { query, seasonNumber, episodeNumber, year, tmdbId ->
+                  detailsMoviePrepJob?.cancel()
+                  detailsPrepState = com.example.data.DetailsPlayCoordinator.clearPreparing()
                   activePhase2Work = null
-                  openMovieSearchScreen(
-                    query = query,
-                    mediaType = "tv",
-                    source = "phase2_work_detail",
-                    targetSeason = seasonNumber,
-                    targetEpisode = episodeNumber,
-                    targetIsMovie = false,
-                    preservePendingTarget = true,
-                    targetYear = year,
-                    targetTmdbId = tmdbId
+                  activeDirectEpisodeTarget = com.example.data.DirectEpisodeTarget(
+                    tmdbId = tmdbId,
+                    season = seasonNumber.coerceAtLeast(1),
+                    episode = episodeNumber.coerceAtLeast(1),
+                    title = query,
+                    year = year
                   )
                 },
-                onBack = { activePhase2Work = null },
+                onBack = {
+                  detailsMoviePrepJob?.cancel()
+                  detailsPrepState = com.example.data.DetailsPlayCoordinator.clearPreparing()
+                  activePhase2Work = null
+                },
+                isPreparingPlayback = detailsPrepState.isPreparing,
                 onConfirmPrePlay = { item, isMovie, season, episode, tmdbId, srvName, srvIdx, srvEmbed, qId ->
                   val targetUrl = item.url.trim()
                   if (!StreamingPortal.isRealTitleUrl(targetUrl, item.portal)) {
