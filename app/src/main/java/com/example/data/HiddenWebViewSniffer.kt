@@ -17,12 +17,14 @@ object HiddenWebViewSniffer {
     ".m3u8", ".mp4", ".mpd", "manifest", "playlist", "/hls/", "master"
   )
 
+  private const val MAX_PROBE_BYTES = 64 * 1024
+
   private val validationClient: OkHttpClient by lazy {
     SearchAndSubtitlesService.buildSslTolerantHttpClient()
       .newBuilder()
       .connectTimeout(5, TimeUnit.SECONDS)
       .readTimeout(5, TimeUnit.SECONDS)
-      .callTimeout(6, TimeUnit.SECONDS)
+      .callTimeout(8, TimeUnit.SECONDS)
       .followRedirects(true)
       .followSslRedirects(true)
       .build()
@@ -58,6 +60,7 @@ object HiddenWebViewSniffer {
         .url(url.trim())
         .get()
         .header("Range", "bytes=0-1024")
+        .header("Accept-Encoding", "identity")
         .apply {
           if (referer.isNotBlank()) header("Referer", referer.trim())
           if (userAgent.isNotBlank()) header("User-Agent", userAgent.trim())
@@ -66,15 +69,34 @@ object HiddenWebViewSniffer {
       validationClient.newCall(req).execute().use { resp ->
         if (resp.code != 200 && resp.code != 206) return false
         val ct = resp.header("Content-Type").orEmpty().lowercase()
-        val bodyBytes = resp.body?.bytes() ?: ByteArray(0)
-        val prefix = String(bodyBytes.take(16).toByteArray(), Charsets.UTF_8).trimStart()
+        val buf = ByteArray(MAX_PROBE_BYTES)
+        var bytesRead = 0
+        resp.body?.byteStream()?.use { input ->
+          while (bytesRead < MAX_PROBE_BYTES) {
+            val n = input.read(buf, bytesRead, MAX_PROBE_BYTES - bytesRead)
+            if (n <= 0) break
+            bytesRead += n
+          }
+        }
+        val prefixLen = minOf(bytesRead, 16)
+        val prefix = if (prefixLen > 0) String(buf, 0, prefixLen, Charsets.UTF_8).trimStart() else ""
         val isOctetStream = ct.contains("application/octet-stream") || ct.contains("application/binary")
         prefix.startsWith("#EXTM3U") ||
           ct.startsWith("video/") ||
           ct.contains("mpegurl") ||
           ct.contains("dash+xml") ||
           (isKnownMediaExt && isOctetStream) ||
-          (isKnownMediaExt && bodyBytes.isNotEmpty())
+          (isKnownMediaExt && bytesRead > 0)
+      }
+    } catch (_: java.io.InterruptedIOException) {
+      if (isKnownMediaExt) {
+        AppDiagnosticsLogger.log(
+          "EXTRACT",
+          "[EXTRACT] validate=inconclusive url=${DirectHttpExtractors.hostAndPath(url)}"
+        )
+        true
+      } else {
+        false
       }
     } catch (_: Throwable) {
       false
