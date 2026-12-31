@@ -205,6 +205,7 @@ object StrictTitleMatcher {
     val exactMatches = ArrayList<SearchResultItem>()
     val prefixMatches = ArrayList<SearchResultItem>()
     var rejectedCount = 0
+    var rejectedLogged = 0
     for (item in items) {
       val res = match(
         query = query,
@@ -212,10 +213,16 @@ object StrictTitleMatcher {
         queryYear = queryYear,
         candidateYear = item.year
       )
-      if (res.accepted || logRejected) {
+      if (res.accepted) {
         AppDiagnosticsLogger.log(
           "TITLE_MATCH",
-          "[TITLE_MATCH] portal=$portalId query='$query' candidate='${item.title}' rule=${res.rule} ${if (res.accepted) "accepted" else "rejected"}"
+          "[TITLE_MATCH] portal=$portalId query='$query' candidate='${item.title}' rule=${res.rule} accepted"
+        )
+      } else if (logRejected && rejectedLogged < 3) {
+        rejectedLogged++
+        AppDiagnosticsLogger.log(
+          "TITLE_MATCH",
+          "[TITLE_MATCH] portal=$portalId query='$query' candidate='${item.title}' rule=${res.rule} rejected"
         )
       }
       when {

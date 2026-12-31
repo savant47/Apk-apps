@@ -2142,9 +2142,10 @@ class TvPreferencesRepository(context: Context) {
     fallbackTitleHint: String = ""
   ) {
     if (url.isBlank() || url.startsWith("about:") || url.startsWith("data:")) return
-    // CRITICAL: Never persist third-party embed iframe URLs (vidtube, vidlink, vidsrc, etc.) or raw streams
-    // as Watch History entries — Resume Playback must always reopen the canonical Portal Watch Page!
-    if (StreamingPortal.isEmbedIframeUrl(url)) return
+    // CRITICAL: Never persist third-party embed iframe URLs (vidtube, vidlink, vidsrc, etc.),
+    // myseed vids.php tokenized links, or raw streams as Watch History entries —
+    // Resume Playback must always reopen the canonical Portal Watch Page!
+    if (StreamingPortal.isEmbedIframeUrl(url) || ServerRanker.isMySeedVidsPhp(url)) return
     val lowerUrl = url.lowercase()
     // Skip transient search URLs so Continue Watching only shows real movies & series episodes
     if (lowerUrl.contains("/search/") ||

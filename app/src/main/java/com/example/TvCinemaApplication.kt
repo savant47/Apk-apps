@@ -184,6 +184,7 @@ class TvCinemaApplication : Application(), ImageLoaderFactory {
   override fun onCreate() {
     super.onCreate()
     AppRuntimeMemoryGuard.appContext = applicationContext
+    com.example.data.ServerRanker.init(applicationContext)
 
     // Install global persistent crash handler BEFORE anything else so fatal crashes
     // on 1GB RAM Android TV devices (e.g. Xiaomi MiTV-AESP0) are saved to last_crash_log.txt.

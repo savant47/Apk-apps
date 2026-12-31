@@ -11,22 +11,28 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import org.json.JSONArray
+import org.json.JSONObject
 import org.jsoup.Jsoup
 import java.net.URI
 import java.net.URLDecoder
 import java.net.URLEncoder
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 const val ARABSEED_BASE_URL = "https://myseed.sbs"
 
 /**
- * Modular HTTP scraper for ArabSeed / MySeed (myseed.sbs),
- * using selectors derived directly from live HTML.
- * Logs first 2000 chars under [ARABSEED_RAW] if any parse step returns zero results.
+ * Modular HTTP scraper for ArabSeed / MySeed (myseed.sbs).
+ * - Uses `.episodes__list a[href]` (no tag name) for episodes inside `<ul class="episodes__list">`.
+ * - Discovers all seasons via WordPress REST API (`/wp-json/wp/v2/search?search=...&per_page=100&page=n`, cap 5).
+ * - Falls back to `/find/?word=` HTML search only when the REST API answers with non-JSON.
+ * - Lazily fetches episodes only for the active season; caches per-season episode lists in memory.
  */
 object ArabSeedClient {
   private const val UA =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+  private const val MAX_WP_SEARCH_PAGES = 5
 
   private val client: OkHttpClient by lazy {
     SearchAndSubtitlesService.buildSslTolerantHttpClient()
@@ -39,29 +45,51 @@ object ArabSeedClient {
       .build()
   }
 
+  /** Session-scoped cache of parsed episode lists keyed by canonical season/sample episode URL. */
+  private val seasonEpisodesCache = ConcurrentHashMap<String, List<ScrapedEpisodeItem>>()
+
   private fun baseUrl(): String = StreamingPortal.effectiveBaseUrl(StreamingPortal.ARABSEED).ifBlank { ARABSEED_BASE_URL }
 
-  private fun fetchHtml(url: String, referer: String = "${baseUrl()}/"): String? {
+  private data class HttpResponsePayload(
+    val code: Int,
+    val body: String,
+    val totalPages: Int,
+    val contentType: String
+  )
+
+  private fun fetchWithHeaders(url: String, referer: String = "${baseUrl()}/", accept: String = "*/*"): HttpResponsePayload? {
     return try {
       val req = Request.Builder()
         .url(url)
         .get()
         .header("User-Agent", UA)
         .header("Referer", referer)
-        .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+        .header("Accept", accept)
         .header("Accept-Language", "ar,en-US;q=0.9,en;q=0.8")
         .build()
       client.newCall(req).execute().use { resp ->
+        val totalPages = resp.header("X-WP-TotalPages")?.trim()?.toIntOrNull() ?: 1
+        val ct = resp.header("Content-Type").orEmpty()
+        val body = resp.body?.string().orEmpty()
         if (!resp.isSuccessful) {
           AppDiagnosticsLogger.log("ARABSEED", "[ARABSEED] HTTP ${resp.code} for $url", isError = true)
-          return null
+          return HttpResponsePayload(resp.code, body, totalPages, ct)
         }
-        resp.body?.string()
+        HttpResponsePayload(resp.code, body, totalPages, ct)
       }
     } catch (t: Throwable) {
       AppDiagnosticsLogger.log("ARABSEED", "[ARABSEED] fetch error: ${t.javaClass.simpleName} ${t.message}", isError = true)
       null
     }
+  }
+
+  private fun fetchHtml(url: String, referer: String = "${baseUrl()}/"): String? {
+    val resp = fetchWithHeaders(
+      url = url,
+      referer = referer,
+      accept = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+    ) ?: return null
+    return if (resp.code in 200..299) resp.body else null
   }
 
   private fun logRawIfEmpty(step: String, html: String) {
@@ -111,9 +139,112 @@ object ArabSeedClient {
   }
 
   private val yearRegex = Regex("""\b(19\d{2}|20\d{2})\b""")
-  private val episodeNumRegex = Regex("""(?:الحلقة|حلقة|eps?|episode)\s*[-_]?\s*(\d{1,4})""", RegexOption.IGNORE_CASE)
-  private val seasonNumRegex = Regex("""(?:الموسم|موسم|s)\s*[-_]?\s*(\d{1,2})""", RegexOption.IGNORE_CASE)
 
+  /**
+   * Pure parser for ArabSeed season & episode numbers from percent-decoded URL and title.
+   * Priority: url `موسم-(\d+)` -> url `-s(\d+)-eps(\d+)` -> title `موسم N` -> Arabic ordinal.
+   */
+  internal fun parseSeasonAndEpisode(title: String, url: String): Pair<Int?, Int?> {
+    val season = ArabicOrdinalSeasonParser.parseSeasonNumber(title = title, url = url)
+    val episode = ArabicOrdinalSeasonParser.parseEpisodeNumber(title = title, url = url)
+    return season to episode
+  }
+
+  /**
+   * Pure parser for a WordPress REST search JSON array of `{title, url}`.
+   * Returns null if the body is not a JSON array (signaling caller to use HTML fallback).
+   */
+  internal fun parseWpSearchJson(jsonBody: String): List<SearchResultItem>? {
+    val trimmed = jsonBody.trim()
+    if (!trimmed.startsWith("[")) return null
+    return try {
+      val arr = JSONArray(trimmed)
+      val out = ArrayList<SearchResultItem>(arr.length())
+      for (i in 0 until arr.length()) {
+        val obj = arr.optJSONObject(i) ?: continue
+        val title = obj.optString("title").trim()
+        val url = resolveUrl(obj.optString("url"))
+        if (title.isBlank() || url.isBlank()) continue
+        val year = yearRegex.find(title)?.groupValues?.getOrNull(1).orEmpty()
+        val type = if (title.contains("مسلسل") || title.contains("الحلقة") || url.contains("eps", ignoreCase = true)) {
+          "مسلسل"
+        } else {
+          "فيلم"
+        }
+        out.add(
+          SearchResultItem(
+            id = "arabseed_${url.hashCode()}",
+            title = title,
+            url = url,
+            portal = StreamingPortal.ARABSEED,
+            posterUrl = "",
+            type = type,
+            year = year,
+            quality = "HD"
+          )
+        )
+      }
+      out
+    } catch (_: Throwable) {
+      null
+    }
+  }
+
+  /**
+   * Pure parser for ArabSeed episode list items from `<ul class="episodes__list">`.
+   * Uses the class-only selector `.episodes__list a[href]` with no tag name.
+   */
+  internal fun parseEpisodesFromHtml(html: String, baseUri: String, defaultSeasonNumber: Int?): List<ScrapedEpisodeItem> {
+    if (html.isBlank()) return emptyList()
+    val doc = Jsoup.parse(html, baseUri)
+    val epLinks = doc.select(".episodes__list a[href]")
+    if (epLinks.isEmpty()) return emptyList()
+
+    val episodes = mutableListOf<ScrapedEpisodeItem>()
+    val seenEps = HashSet<String>()
+    for ((idx, el) in epLinks.withIndex()) {
+      val epUrl = el.attr("abs:href").ifBlank { el.attr("href") }.trim()
+      if (epUrl.isBlank() || !seenEps.add(epUrl)) continue
+      val epTitle = el.attr("title").trim().ifBlank { el.text().trim() }
+      val (parsedSeason, parsedEp) = parseSeasonAndEpisode(epTitle, epUrl)
+      val epNum = parsedEp ?: (idx + 1)
+      val sNum = parsedSeason ?: defaultSeasonNumber ?: 1
+      episodes.add(
+        ScrapedEpisodeItem(
+          episodeNumber = epNum,
+          title = epTitle.ifBlank { "الحلقة $epNum" },
+          url = epUrl,
+          seasonNumber = sNum
+        )
+      )
+    }
+    return episodes.sortedBy { it.episodeNumber }
+  }
+
+  /**
+   * Extracts the `partOfSeries.url` hub link from JSON-LD when present on an episode page.
+   */
+  internal fun extractPartOfSeriesHub(html: String): String {
+    if (html.isBlank() || !html.contains("partOfSeries", ignoreCase = true)) return ""
+    return try {
+      val doc = Jsoup.parse(html)
+      for (script in doc.select("script[type=application/ld+json]")) {
+        val raw = script.data().trim()
+        if (!raw.contains("partOfSeries", ignoreCase = true)) continue
+        val obj = JSONObject(raw)
+        val hub = obj.optJSONObject("partOfSeries")?.optString("url")?.trim().orEmpty()
+        if (hub.startsWith("http", ignoreCase = true)) return hub
+      }
+      ""
+    } catch (_: Throwable) {
+      ""
+    }
+  }
+
+  /**
+   * Fetches all seasons/entries for a query via the open WordPress REST API (`per_page=100`, max 5 pages).
+   * Falls back to HTML `/find/?word=` only if the API returns non-JSON.
+   */
   suspend fun search(query: String): List<SearchResultItem> = withContext(Dispatchers.IO) {
     val cleanQuery = query.trim()
     if (cleanQuery.isBlank()) return@withContext emptyList()
@@ -122,17 +253,62 @@ object ArabSeedClient {
     } catch (_: Throwable) {
       cleanQuery.replace(" ", "+")
     }
+
+    val seen = HashSet<String>()
+    val allItems = mutableListOf<SearchResultItem>()
+    var apiReturnedJson = false
+
+    var page = 1
+    var totalPages = 1
+    while (page <= totalPages && page <= MAX_WP_SEARCH_PAGES) {
+      val apiUrl = "${baseUrl()}/wp-json/wp/v2/search?search=$encoded&per_page=100&page=$page"
+      val resp = fetchWithHeaders(apiUrl, accept = "application/json")
+      if (resp == null || resp.code !in 200..299) {
+        if (page == 1) apiReturnedJson = false
+        break
+      }
+      val parsed = parseWpSearchJson(resp.body)
+      if (parsed == null) {
+        if (page == 1) apiReturnedJson = false
+        break
+      }
+      apiReturnedJson = true
+      totalPages = resp.totalPages.coerceIn(1, MAX_WP_SEARCH_PAGES)
+      for (item in parsed) {
+        if (seen.add(item.url)) allItems.add(item)
+      }
+      if (parsed.isEmpty()) break
+      page++
+    }
+
+    if (!apiReturnedJson) {
+      val fallbackResults = searchHtmlFallback(cleanQuery, encoded)
+      AppDiagnosticsLogger.log(
+        "ARABSEED_SEARCH",
+        "[ARABSEED_SEARCH] query='$cleanQuery' raw=${fallbackResults.size} matched=${fallbackResults.size} via=html_fallback"
+      )
+      return@withContext fallbackResults
+    }
+
+    AppDiagnosticsLogger.log(
+      "ARABSEED_SEARCH",
+      "[ARABSEED_SEARCH] query='$cleanQuery' raw=${allItems.size} matched=${allItems.size} via=wp_rest"
+    )
+    allItems
+  }
+
+  private fun searchHtmlFallback(cleanQuery: String, encoded: String): List<SearchResultItem> {
     val searchUrl = "${baseUrl()}/find/?word=$encoded"
     val html = fetchHtml(searchUrl) ?: run {
       AppDiagnosticsLogger.log("ARABSEED_EMPTY", "[ARABSEED_EMPTY] query=$cleanQuery")
-      return@withContext emptyList()
+      return emptyList()
     }
     val doc = Jsoup.parse(html, baseUrl())
     val cards = doc.select("a.movie__block")
     if (cards.isEmpty()) {
       AppDiagnosticsLogger.log("ARABSEED_EMPTY", "[ARABSEED_EMPTY] query=$cleanQuery")
       logRawIfEmpty("search:$cleanQuery", html)
-      return@withContext emptyList()
+      return emptyList()
     }
 
     val seen = HashSet<String>()
@@ -173,10 +349,118 @@ object ArabSeedClient {
       AppDiagnosticsLogger.log("ARABSEED_EMPTY", "[ARABSEED_EMPTY] query=$cleanQuery")
       logRawIfEmpty("search_parsed_empty:$cleanQuery", html)
     }
-    results
+    return results
   }
 
-  suspend fun scrapeSeriesAndServers(targetUrl: String): ScrapedSeriesStructure = withContext(Dispatchers.IO) {
+  /**
+   * Builds a clean series-title query from an ArabSeed episode/season title for REST season discovery.
+   */
+  internal fun extractSeriesSearchTitle(rawTitle: String): String {
+    if (rawTitle.isBlank()) return ""
+    var cleaned = rawTitle
+      .replace(Regex("""^\s*(?:مشاهدة|مشاهده|تحميل)\s+"""), "")
+      .replace(Regex("""^\s*(?:مسلسل|انمي|أنمي|فيلم)\s+"""), "")
+      .replace(Regex("""(?:الموسم|موسم)\s+.*$"""), "")
+      .replace(Regex("""(?:الحلقة|الحلقه|حلقة|حلقه)\s+\d+.*$"""), "")
+      .replace(Regex("""\s+(?:مترجم|مترجمة|مترجمه|مدبلج|مدبلجة|مدبلجه|كامل|كاملة|اون\s*لاين).*$"""), "")
+      .replace(Regex("""\s+S\d{1,2}\s*(?:E|EPS?)?\d*.*$""", RegexOption.IGNORE_CASE), "")
+      .trim()
+    if (cleaned.isBlank()) cleaned = rawTitle.trim()
+    return cleaned
+  }
+
+  /**
+   * Groups REST search results into a sorted seasons list (one sample episode URL per season).
+   * Strictly avoids fetching every season page on open.
+   */
+  private fun discoverSeasonsFromRestResults(
+    items: List<SearchResultItem>,
+    seriesTitleHint: String,
+    activeSeasonNumber: Int,
+    activePageUrl: String
+  ): List<ScrapedSeasonItem> {
+    val bySeason = LinkedHashMap<Int, ScrapedSeasonItem>()
+    for (item in items) {
+      if (seriesTitleHint.isNotBlank()) {
+        val m = StrictTitleMatcher.match(
+          query = seriesTitleHint,
+          candidateTitle = item.title
+        )
+        if (!m.accepted) continue
+      }
+      val (parsedSeason, seasonLabel) = ArabicOrdinalSeasonParser.parseSeasonOrLogUnknown(item.title, item.url)
+      if (parsedSeason == null || parsedSeason <= 0) {
+        if (seasonLabel.isNotBlank()) {
+          // Unknown season label already logged by parseSeasonOrLogUnknown; do not collapse to season 1.
+          continue
+        }
+        continue
+      }
+      if (!bySeason.containsKey(parsedSeason)) {
+        bySeason[parsedSeason] = ScrapedSeasonItem(
+          seasonNumber = parsedSeason,
+          title = "الموسم $parsedSeason",
+          url = item.url
+        )
+      }
+    }
+    if (activeSeasonNumber > 0 && activePageUrl.isNotBlank() && !bySeason.containsKey(activeSeasonNumber)) {
+      bySeason[activeSeasonNumber] = ScrapedSeasonItem(
+        seasonNumber = activeSeasonNumber,
+        title = "الموسم $activeSeasonNumber",
+        url = activePageUrl
+      )
+    }
+    return bySeason.values.sortedBy { it.seasonNumber }
+  }
+
+  /**
+   * Lazily fetches and caches `.episodes__list a[href]` for a single season sample URL.
+   */
+  suspend fun fetchEpisodesForSeason(
+    seasonSampleUrl: String,
+    seasonNumber: Int
+  ): List<ScrapedEpisodeItem> = withContext(Dispatchers.IO) {
+    val cleanUrl = resolveUrl(seasonSampleUrl)
+    if (cleanUrl.isBlank()) return@withContext emptyList()
+    val cacheKey = cleanUrl.trimEnd('/').lowercase()
+    seasonEpisodesCache[cacheKey]?.let { cached ->
+      return@withContext cached
+    }
+    val html = fetchHtml(cleanUrl) ?: return@withContext emptyList()
+    val parsed = parseEpisodesFromHtml(html, baseUrl(), seasonNumber)
+      .map { ep -> ep.copy(seasonNumber = if (seasonNumber > 0) seasonNumber else ep.seasonNumber) }
+      .sortedBy { it.episodeNumber }
+    if (parsed.isNotEmpty()) {
+      seasonEpisodesCache[cacheKey] = parsed
+    }
+    parsed
+  }
+
+  /**
+   * Re-fetches `/watch/` once to obtain a fresh `myseed` `vids.php?t=...` token when HTTP 410 is hit.
+   */
+  suspend fun fetchFreshMySeedVidsUrl(watchPageUrl: String): String? = withContext(Dispatchers.IO) {
+    val cleanWatch = resolveUrl(watchPageUrl)
+    if (cleanWatch.isBlank()) return@withContext null
+    val html = fetchHtml(cleanWatch) ?: return@withContext null
+    val doc = Jsoup.parse(html, baseUrl())
+    for (node in doc.select("[data-link]")) {
+      val rawLink = node.attr("data-link").trim()
+      if (rawLink.isBlank()) continue
+      val decoded = unwrapMySeedEmbedUrl(rawLink)
+      if (ServerRanker.isMySeedVidsPhp(decoded)) {
+        return@withContext decoded
+      }
+    }
+    null
+  }
+
+  suspend fun scrapeSeriesAndServers(
+    targetUrl: String,
+    titleHint: String = "",
+    selectedSeasonHint: Int = 0
+  ): ScrapedSeriesStructure = withContext(Dispatchers.IO) {
     val cleanUrl = resolveUrl(targetUrl)
     if (cleanUrl.isBlank()) return@withContext ScrapedSeriesStructure()
     val pageHtml = fetchHtml(cleanUrl) ?: return@withContext ScrapedSeriesStructure()
@@ -186,36 +470,46 @@ object ArabSeedClient {
       .orEmpty()
       .ifBlank { doc.selectFirst("meta[property=og:title]")?.attr("content")?.substringBefore("|")?.trim().orEmpty() }
 
+    val (pageSeasonParsed, pageEpParsed) = parseSeasonAndEpisode(title, cleanUrl)
+    val activeSeasonNum = pageSeasonParsed
+      ?: selectedSeasonHint.takeIf { it > 0 }
+      ?: run {
+        if (ArabicOrdinalSeasonParser.containsSeasonWord(title, cleanUrl)) {
+          ArabicOrdinalSeasonParser.parseSeasonOrLogUnknown(title, cleanUrl)
+        }
+        1
+      }
+
+    // 1.1 Parse episodes upfront ONLY for the active season using class-only selector `.episodes__list a[href]`
+    val activeSeasonEpisodes = parseEpisodesFromHtml(pageHtml, baseUrl(), activeSeasonNum)
+      .map { ep -> ep.copy(seasonNumber = activeSeasonNum) }
+      .sortedBy { it.episodeNumber }
+    if (activeSeasonEpisodes.isNotEmpty()) {
+      seasonEpisodesCache[cleanUrl.trimEnd('/').lowercase()] = activeSeasonEpisodes
+    }
+
     val isSeries = cleanUrl.contains("/selary/", ignoreCase = true) ||
       title.contains("مسلسل") ||
-      title.contains("الحلقة")
+      title.contains("الحلقة") ||
+      activeSeasonEpisodes.isNotEmpty()
 
-    // Collect episodes from div.episodes__list a (confirmed live selector on /selary/ pages)
-    val episodes = mutableListOf<ScrapedEpisodeItem>()
-    val seenEps = HashSet<String>()
-    val epLinks = doc.select("div.episodes__list a[href]")
-    for ((idx, el) in epLinks.withIndex()) {
-      val epUrl = resolveUrl(el.attr("href"))
-      if (epUrl.isBlank() || !seenEps.add(epUrl)) continue
-      val epTitle = el.attr("title").trim().ifBlank { el.text().trim() }
-      val epNum = episodeNumRegex.find(epTitle)?.groupValues?.getOrNull(1)?.toIntOrNull()
-        ?: episodeNumRegex.find(epUrl)?.groupValues?.getOrNull(1)?.toIntOrNull()
-        ?: (idx + 1)
-      val sNum = seasonNumRegex.find(epTitle)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 1
-      episodes.add(
-        ScrapedEpisodeItem(
-          episodeNumber = epNum,
-          title = epTitle.ifBlank { "الحلقة $epNum" },
-          url = epUrl,
-          seasonNumber = sNum
-        )
-      )
+    // 1.2 + 1.4 Discover all seasons via WP REST API without fetching every season page on open
+    val seriesQuery = extractSeriesSearchTitle(titleHint.ifBlank { title })
+    val restItems = if (isSeries && seriesQuery.isNotBlank()) {
+      search(seriesQuery)
+    } else {
+      emptyList()
     }
-    val sortedEpisodes = episodes.sortedBy { it.episodeNumber }
-    val seasons = if (sortedEpisodes.isNotEmpty()) {
-      sortedEpisodes.map { it.seasonNumber }.distinct().sorted().map { sNum ->
-        ScrapedSeasonItem(seasonNumber = sNum, title = "الموسم $sNum", url = cleanUrl)
-      }
+    val partOfSeriesHub = extractPartOfSeriesHub(pageHtml)
+    val seasons = if (isSeries) {
+      discoverSeasonsFromRestResults(
+        items = restItems,
+        seriesTitleHint = seriesQuery,
+        activeSeasonNumber = activeSeasonNum,
+        activePageUrl = partOfSeriesHub.ifBlank { cleanUrl }.let {
+          if (restItems.isEmpty()) cleanUrl else cleanUrl
+        }
+      )
     } else {
       emptyList()
     }
@@ -231,7 +525,7 @@ object ArabSeedClient {
     val watchHtml = if (watchUrl == cleanUrl) pageHtml else fetchHtml(watchUrl, referer = cleanUrl).orEmpty()
     val watchDoc = if (watchHtml.isNotBlank()) Jsoup.parse(watchHtml, baseUrl()) else doc
 
-    val servers = mutableListOf<ScrapedWatchServer>()
+    val rawServers = mutableListOf<ScrapedWatchServer>()
     val seenServers = HashSet<String>()
     val serverNodes = watchDoc.select("[data-link]")
     for ((idx, node) in serverNodes.withIndex()) {
@@ -242,13 +536,8 @@ object ArabSeedClient {
       val serverNum = node.attr("data-server").trim().ifBlank { (idx + 1).toString() }
       val qualityAttr = node.attr("data-qu").trim()
       val qualityLabel = if (qualityAttr.isNotBlank()) "${qualityAttr}p" else "Auto HD"
-      val hostLabel = try {
-        URI(embedUrl).host?.removePrefix("www.")?.substringBefore('.').orEmpty()
-      } catch (_: Throwable) {
-        ""
-      }
-      val displayName = if (hostLabel.isNotBlank()) "سيرفر $serverNum ($hostLabel)" else "سيرفر $serverNum"
-      servers.add(
+      val displayName = ServerRanker.formatProviderLabel(embedUrl, serverNum, qualityLabel)
+      rawServers.add(
         ScrapedWatchServer(
           id = "arabseed_srv_${idx}_${embedUrl.hashCode()}",
           name = displayName,
@@ -260,15 +549,16 @@ object ArabSeedClient {
     }
 
     // Fallback to iframe#video_frame[src]
-    if (servers.isEmpty()) {
+    if (rawServers.isEmpty()) {
       val iframeSrc = watchDoc.selectFirst("iframe#video_frame[src]")?.attr("src").orEmpty().trim()
       if (iframeSrc.isNotBlank()) {
         val resolvedIframe = unwrapMySeedEmbedUrl(iframeSrc)
         if (resolvedIframe.isNotBlank()) {
-          servers.add(
+          val displayName = ServerRanker.formatProviderLabel(resolvedIframe, "1", "Auto HD")
+          rawServers.add(
             ScrapedWatchServer(
               id = "arabseed_iframe_${resolvedIframe.hashCode()}",
-              name = "سيرفر رئيسي",
+              name = displayName,
               embedUrl = resolvedIframe,
               qualityLabel = "Auto HD",
               isDirectEmbed = true
@@ -278,26 +568,41 @@ object ArabSeedClient {
       }
     }
 
-    if (servers.isEmpty() && watchHtml.isNotBlank()) {
+    if (rawServers.isEmpty() && watchHtml.isNotBlank()) {
       logRawIfEmpty("watch_servers:$watchUrl", watchHtml)
     }
 
-    val curEpNum = episodeNumRegex.find(title)?.groupValues?.getOrNull(1)?.toIntOrNull()
-      ?: sortedEpisodes.firstOrNull()?.episodeNumber ?: 1
-    val curSeasonNum = seasonNumRegex.find(title)?.groupValues?.getOrNull(1)?.toIntOrNull()
-      ?: seasons.firstOrNull()?.seasonNumber ?: 1
+    // 3.3 Rank servers consistently by reliability store + provider priority
+    val rankedServers = ServerRanker.rankServers(StreamingPortal.ARABSEED.id, rawServers)
+
+    val curEpNum = pageEpParsed
+      ?: activeSeasonEpisodes.firstOrNull()?.episodeNumber
+      ?: 1
+
+    // 1.5 Cross-season nextEpisode resolution
+    val nextEpTarget = SeasonHydrationHelper.resolveCrossSeasonNextTarget(
+      currentSeason = activeSeasonNum,
+      currentEpisode = curEpNum,
+      currentSeasonEpisodes = activeSeasonEpisodes,
+      seasons = seasons
+    )
+
+    AppDiagnosticsLogger.log(
+      "ARABSEED",
+      "[ARABSEED] scraped season=$activeSeasonNum ep=$curEpNum seasons=${seasons.size} eps=${activeSeasonEpisodes.size} servers=${rankedServers.size} hub=${partOfSeriesHub.isNotBlank()}"
+    )
 
     ScrapedSeriesStructure(
-      isSeries = isSeries || sortedEpisodes.isNotEmpty(),
+      isSeries = isSeries,
       seriesTitle = title,
-      currentSeason = curSeasonNum,
-      selectedSeasonNumber = curSeasonNum,
+      currentSeason = activeSeasonNum,
+      selectedSeasonNumber = activeSeasonNum,
       currentEpisodeNumber = curEpNum,
       seasons = seasons,
-      episodes = sortedEpisodes,
-      nextEpisode = sortedEpisodes.firstOrNull { it.episodeNumber == curEpNum + 1 },
-      watchServers = servers,
-      bestCleanPlayerUrl = servers.firstOrNull()?.embedUrl.orEmpty()
+      episodes = activeSeasonEpisodes,
+      nextEpisode = nextEpTarget?.episode,
+      watchServers = rankedServers,
+      bestCleanPlayerUrl = rankedServers.firstOrNull()?.embedUrl.orEmpty()
     )
   }
 }

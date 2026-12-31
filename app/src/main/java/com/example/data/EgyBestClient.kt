@@ -145,7 +145,7 @@ object EgyBestClient {
     } catch (_: Throwable) {
       rawUrl
     }.replace('-', ' ').replace('_', ' ')
-    val season = SearchAndSubtitlesService.parseArabicOrdinalSeason(decoded)
+    val season = ArabicOrdinalSeasonParser.parseSeasonNumber(title = "", url = rawUrl)
       ?: Regex("""(?:الموسم|season)\s*(\d+)""", RegexOption.IGNORE_CASE)
         .find(decoded)?.groupValues?.getOrNull(1)?.toIntOrNull()
     val episode = Regex("""(?:الحلقة|الحلقه|episode|ep)\s*(\d+)""", RegexOption.IGNORE_CASE)
@@ -356,9 +356,10 @@ object EgyBestClient {
       addDecodedUrl(decodeBase64WatchParam(m.groupValues[1]))
     }
 
-    val orderedServers = rawCandidates
+    val preOrderedServers = rawCandidates
       .sortedWith(compareBy<Triple<Int, Int, ScrapedWatchServer>> { it.first }.thenBy { it.second })
       .map { it.third }
+    val orderedServers = ServerRanker.rankServers(StreamingPortal.EGYBEST.id, preOrderedServers)
 
     // Parse seasons & episodes ONLY on series pages; movie pages must return emptyList().
     val decodedPageUrl = try {

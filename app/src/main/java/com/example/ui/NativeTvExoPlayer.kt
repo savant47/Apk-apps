@@ -2895,23 +2895,40 @@ fun NativeTvExoPlayer(
         firstFrameWatchdogJob = playerScope.launch {
           val isProgressiveMp4 = watchdogUrl.contains(".mp4", ignoreCase = true) &&
             !watchdogUrl.contains(".m3u8", ignoreCase = true)
+          val isLowRamOrTvBox = try {
+            com.example.AppRuntimeMemoryGuard.isLowRamDevice(context) ||
+              android.os.Build.VERSION.SDK_INT <= android.os.Build.VERSION_CODES.P
+          } catch (_: Throwable) {
+            false
+          }
+          val autoFirstFrameTimeoutMs = com.example.data.ServerRanker.firstFrameTimeoutMs(isLowRamOrTvBox)
           val stallTimeoutMs = if (isProgressiveMp4) {
             // Probe off main thread to measure firstByteMs and confirm video/mp4 or octet-stream with Accept-Ranges.
-            // Start the 15s watchdog AFTER the first byte arrives; keep 7s for HLS.
+            // 7.1 Do NOT fail over at 0ms on an inconclusive probe (status=0 with no contentType).
             val probeResult = com.example.data.AkwamStreamProbe.probe(
               url = watchdogUrl,
               referer = effectiveReferer,
               userAgent = headersMap["User-Agent"].orEmpty(),
               cookies = headersMap["Cookie"].orEmpty()
             )
-            if (!probeResult.isAliveProgressiveMp4) {
-              // Fail over immediately on 4xx/5xx/timeout/HTML.
-              0L
-            } else {
-              15_000L
+            val isInconclusive = probeResult.statusCode == 0 && probeResult.contentType.isBlank()
+            val isHardDead = probeResult.statusCode in setOf(403, 404, 410) ||
+              probeResult.contentType.contains("text/html", ignoreCase = true)
+            when {
+              isHardDead -> {
+                com.example.data.ServerRanker.demoteForSession(
+                  url = watchdogUrl,
+                  reason = if (probeResult.statusCode > 0) "http_${probeResult.statusCode}" else "html_body",
+                  httpStatus = probeResult.statusCode
+                )
+                0L
+              }
+              isInconclusive -> autoFirstFrameTimeoutMs
+              probeResult.isAliveProgressiveMp4 -> maxOf(15_000L, autoFirstFrameTimeoutMs)
+              else -> autoFirstFrameTimeoutMs
             }
           } else {
-            7_000L
+            autoFirstFrameTimeoutMs
           }
           if (stallTimeoutMs > 0L) {
             delay(stallTimeoutMs)

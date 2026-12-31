@@ -42,6 +42,41 @@ object AppDiagnosticsLogger {
   private val _logsFlow = MutableStateFlow<List<DiagnosticLogEntry>>(emptyList())
   val logsFlow: StateFlow<List<DiagnosticLogEntry>> = _logsFlow.asStateFlow()
 
+  private const val MAX_EXTRACTION_LOGS = 60
+  private val EXTRACTION_LOG_TAGS = setOf(
+    "EXTRACT",
+    "ARABSEED",
+    "ARABSEED_RAW",
+    "ARABSEED_SEARCH",
+    "ARABSEED_EMPTY",
+    "SEARCH_RESULT",
+    "EGYBEST",
+    "AKWAM_PARSE",
+    "SERVER_RANK",
+    "SERVER_PROBE",
+    "HTTP",
+    "SEASON_UNKNOWN"
+  )
+  private val extractionLogs = ArrayDeque<DiagnosticLogEntry>(MAX_EXTRACTION_LOGS)
+
+  private fun isExtractionTag(tag: String, message: String): Boolean {
+    val upperTag = tag.uppercase(Locale.US)
+    if (upperTag in EXTRACTION_LOG_TAGS) return true
+    return message.startsWith("[EXTRACT]") ||
+      message.startsWith("[ARABSEED") ||
+      message.startsWith("[SEARCH_RESULT]") ||
+      message.startsWith("[EGYBEST]") ||
+      message.startsWith("[AKWAM_PARSE]") ||
+      message.startsWith("[SERVER_RANK]") ||
+      message.startsWith("[SERVER_PROBE]") ||
+      message.startsWith("[HTTP]") ||
+      message.startsWith("[SEASON_UNKNOWN]")
+  }
+
+  fun getExtractionLogs(): List<DiagnosticLogEntry> = synchronized(this) {
+    extractionLogs.toList()
+  }
+
   @Volatile var activePortalName: String = ""
   @Volatile var activeWatchUrl: String = ""
   @Volatile var currentWebViewUrl: String = ""
@@ -192,6 +227,12 @@ object AppDiagnosticsLogger {
     }
     val updated = (_logsFlow.value + entry).takeLast(100)
     _logsFlow.value = updated
+    if (isExtractionTag(tag, safeMessage)) {
+      if (extractionLogs.size >= MAX_EXTRACTION_LOGS) {
+        extractionLogs.removeFirst()
+      }
+      extractionLogs.addLast(entry)
+    }
   }
 
   @Synchronized
@@ -211,6 +252,7 @@ object AppDiagnosticsLogger {
   @Synchronized
   fun clear() {
     _logsFlow.value = emptyList()
+    extractionLogs.clear()
     lastPlayerError = "لا توجد أخطاء"
   }
 
@@ -652,6 +694,17 @@ object AppDiagnosticsLogger {
     sb.appendLine("Last Error: ${maskSensitiveLogData(lastPlayerError)}")
     sb.appendLine("-----------------------------------------")
     sb.appendLine(PlaybackForensicsTracker.buildPlaybackHealthBlock())
+    sb.appendLine("-----------------------------------------")
+    val extSnapshot = getExtractionLogs()
+    sb.appendLine("=== Extraction Log (last 60) ===")
+    if (extSnapshot.isEmpty()) {
+      sb.appendLine("(empty)")
+    } else {
+      for (entry in extSnapshot) {
+        val prefix = if (entry.isError) "[ERR]" else "[LOG]"
+        sb.appendLine("${entry.timestamp} $prefix [${entry.tag}] ${entry.message}")
+      }
+    }
     sb.appendLine("-----------------------------------------")
     sb.appendLine("=== App Events Log (${_logsFlow.value.size} entries) ===")
     for (entry in _logsFlow.value.takeLast(100)) {

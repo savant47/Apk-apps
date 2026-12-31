@@ -4095,11 +4095,18 @@ fun MainScreen(
                 activeRecoveryAttemptId = nextAttemptId
                 activePortal = nextPortal
                 repository.setActivePortal(nextPortal)
+                val keptSeasons = scrapedPortal.seasons.ifEmpty { seriesStructure.seasons }
+                val keptEpisodes = scrapedPortal.episodes.ifEmpty { seriesStructure.episodes }
+                val keptNextEpisode = scrapedPortal.nextEpisode ?: if (scrapedPortal.episodes.isEmpty()) seriesStructure.nextEpisode else null
                 seriesStructure = scrapedPortal.copy(
+                  isSeries = scrapedPortal.isSeries || keptEpisodes.isNotEmpty() || isSeriesFailover,
                   seriesTitle = preservedTitle,
                   selectedSeasonNumber = preservedSeason,
                   currentSeason = preservedSeason,
-                  currentEpisodeNumber = preservedEpisode
+                  currentEpisodeNumber = preservedEpisode,
+                  seasons = keptSeasons,
+                  episodes = keptEpisodes,
+                  nextEpisode = keptNextEpisode
                 )
                 if (isSeriesFailover && preservedTitle.isNotBlank()) {
                   val sPad = preservedSeason.coerceAtLeast(1).toString().padStart(2, '0')
@@ -4864,14 +4871,19 @@ fun MainScreen(
         null
       }
 
+      val keptSeasons = (if (mergedSeasons.size > scraped.seasons.size) mergedSeasons else scraped.seasons)
+        .ifEmpty { if (effectiveIsSeries) seriesStructure.seasons else emptyList() }
+      val keptEpisodes = mergedEpisodes.ifEmpty {
+        if (effectiveIsSeries) seriesStructure.episodes else emptyList()
+      }
       seriesStructure = scraped.copy(
         isSeries = effectiveIsSeries,
         selectedSeasonNumber = effectiveSeasonNum,
         currentSeason = effectiveSeasonNum,
         currentEpisodeNumber = effectiveEpNum,
-        seasons = if (mergedSeasons.size > scraped.seasons.size) mergedSeasons else scraped.seasons,
-        episodes = mergedEpisodes,
-        nextEpisode = mergedNextEpisode
+        seasons = keptSeasons,
+        episodes = keptEpisodes,
+        nextEpisode = mergedNextEpisode ?: if (mergedEpisodes.isEmpty() && effectiveIsSeries) seriesStructure.nextEpisode else null
       )
       isScrapingSeries = false
 

@@ -937,30 +937,35 @@ class SearchAndSubtitlesService {
     if (cleanQuery.isBlank()) return@withContext emptyList()
     val normalizedMediaType = mediaType?.trim()?.lowercase()?.ifBlank { null }
     ensureActive()
-    AppDiagnosticsLogger.log("SEARCH_QUERY", "[SEARCH_QUERY] portal=${portal.id} query=$cleanQuery")
-    val timedResult = kotlinx.coroutines.withTimeoutOrNull(12_000L) {
-      when (portal) {
-        StreamingPortal.TOP_CINEMA -> {
-          try { searchTopCinemaPage(cleanQuery, normalizedMediaType, page = 1).items } catch (_: Exception) { emptyList() }
+    val queryAttempts = SearchQueryHelper.buildExactThenStrippedQueries(cleanQuery)
+    for ((attemptIdx, attemptQuery) in queryAttempts.withIndex()) {
+      AppDiagnosticsLogger.log("SEARCH_QUERY", "[SEARCH_QUERY] portal=${portal.id} query=$attemptQuery attempt=${attemptIdx + 1}")
+      val timedResult = kotlinx.coroutines.withTimeoutOrNull(12_000L) {
+        when (portal) {
+          StreamingPortal.TOP_CINEMA -> {
+            try { searchTopCinemaPage(attemptQuery, normalizedMediaType, page = 1).items } catch (_: Exception) { emptyList() }
+          }
+          StreamingPortal.AKWAM -> {
+            try { searchAkwamSinglePage(attemptQuery, normalizedMediaType, page = 1) { !isActive }.items } catch (_: Exception) { emptyList() }
+          }
+          StreamingPortal.EGYBEST -> {
+            try { EgyBestClient.search(attemptQuery) } catch (_: Exception) { emptyList() }
+          }
+          StreamingPortal.ARABSEED -> {
+            try { ArabSeedClient.search(attemptQuery) } catch (_: Exception) { emptyList() }
+          }
+          StreamingPortal.LAROZA, StreamingPortal.PORTAL_5 -> emptyList()
         }
-        StreamingPortal.AKWAM -> {
-          try { searchAkwamSinglePage(cleanQuery, normalizedMediaType, page = 1) { !isActive }.items } catch (_: Exception) { emptyList() }
-        }
-        StreamingPortal.EGYBEST -> {
-          try { EgyBestClient.search(cleanQuery) } catch (_: Exception) { emptyList() }
-        }
-        StreamingPortal.ARABSEED -> {
-          try { ArabSeedClient.search(cleanQuery) } catch (_: Exception) { emptyList() }
-        }
-        StreamingPortal.LAROZA, StreamingPortal.PORTAL_5 -> emptyList()
+      }
+      if (timedResult == null) {
+        AppDiagnosticsLogger.log("PORTAL_TIMEOUT", "[PORTAL_TIMEOUT] portal=${portal.id} timeoutMs=12000 query=$attemptQuery", isError = true)
+        return@withContext emptyList()
+      }
+      if (timedResult.isNotEmpty()) {
+        return@withContext timedResult
       }
     }
-    if (timedResult == null) {
-      AppDiagnosticsLogger.log("PORTAL_TIMEOUT", "[PORTAL_TIMEOUT] portal=${portal.id} timeoutMs=12000 query=$cleanQuery", isError = true)
-      emptyList()
-    } else {
-      timedResult
-    }
+    emptyList()
   }
 
   /**
@@ -1130,20 +1135,17 @@ class SearchAndSubtitlesService {
 
     val jobs = activePortals.map { portal ->
       launch(Dispatchers.IO) {
-        var rawItems = if (portal in cloudEligible && cloudResultsDef != null) {
-          val cloudItems = cloudResultsDef.await()?.get(portal).orEmpty()
-          if (cloudItems.isNotEmpty()) {
-            StrictTitleMatcher.filterAndLog(
-              portalId = portal.id,
-              query = cleanQuery,
-              queryYear = targetYear,
-              items = cloudItems
-            )
-          } else {
-            val res = kotlinx.coroutines.withTimeoutOrNull(12_000L) {
+        var rawFetchCount = 0
+        // 5.1 ArabSeed: cloud worker returns zero arabseed items for every query, so local ArabSeedClient
+        // must always run and an empty cloud answer is never final.
+        val queryAttempts = SearchQueryHelper.buildExactThenStrippedQueries(cleanQuery)
+        var rawItems = emptyList<SearchResultItem>()
+        for (attemptQuery in queryAttempts) {
+          val attemptMatched = if (portal == StreamingPortal.ARABSEED) {
+            val res = kotlinx.coroutines.withTimeoutOrNull(15_000L) {
               searchSinglePortal(
                 portal = portal,
-                query = cleanQuery,
+                query = attemptQuery,
                 mediaType = normalizedMediaType,
                 targetSeason = targetSeason,
                 targetEpisode = targetEpisode,
@@ -1151,42 +1153,78 @@ class SearchAndSubtitlesService {
               )
             }
             if (res == null) {
-              AppDiagnosticsLogger.log("PORTAL_TIMEOUT", "[PORTAL_TIMEOUT] portal=${portal.id} timeoutMs=12000 query=$cleanQuery", isError = true)
+              AppDiagnosticsLogger.log("PORTAL_TIMEOUT", "[PORTAL_TIMEOUT] portal=${portal.id} timeoutMs=15000 query=$attemptQuery", isError = true)
               emptyList()
             } else {
+              rawFetchCount = maxOf(rawFetchCount, res.size)
+              res
+            }
+          } else if (portal in cloudEligible && cloudResultsDef != null && attemptQuery == cleanQuery) {
+            val cloudItems = cloudResultsDef.await()?.get(portal).orEmpty()
+            rawFetchCount = maxOf(rawFetchCount, cloudItems.size)
+            if (cloudItems.isNotEmpty()) {
+              StrictTitleMatcher.filterAndLog(
+                portalId = portal.id,
+                query = attemptQuery,
+                queryYear = targetYear,
+                items = cloudItems
+              )
+            } else {
+              val res = kotlinx.coroutines.withTimeoutOrNull(12_000L) {
+                searchSinglePortal(
+                  portal = portal,
+                  query = attemptQuery,
+                  mediaType = normalizedMediaType,
+                  targetSeason = targetSeason,
+                  targetEpisode = targetEpisode,
+                  targetYear = targetYear
+                )
+              }
+              if (res == null) {
+                AppDiagnosticsLogger.log("PORTAL_TIMEOUT", "[PORTAL_TIMEOUT] portal=${portal.id} timeoutMs=12000 query=$attemptQuery", isError = true)
+                emptyList()
+              } else {
+                rawFetchCount = maxOf(rawFetchCount, res.size)
+                res
+              }
+            }
+          } else {
+            val res = kotlinx.coroutines.withTimeoutOrNull(12_000L) {
+              searchSinglePortal(
+                portal = portal,
+                query = attemptQuery,
+                mediaType = normalizedMediaType,
+                targetSeason = targetSeason,
+                targetEpisode = targetEpisode,
+                targetYear = targetYear
+              )
+            }
+            if (res == null) {
+              AppDiagnosticsLogger.log("PORTAL_TIMEOUT", "[PORTAL_TIMEOUT] portal=${portal.id} timeoutMs=12000 query=$attemptQuery", isError = true)
+              emptyList()
+            } else {
+              rawFetchCount = maxOf(rawFetchCount, res.size)
               res
             }
           }
-        } else {
-          val res = kotlinx.coroutines.withTimeoutOrNull(12_000L) {
-            searchSinglePortal(
-              portal = portal,
-              query = cleanQuery,
-              mediaType = normalizedMediaType,
-              targetSeason = targetSeason,
-              targetEpisode = targetEpisode,
-              targetYear = targetYear
-            )
-          }
-          if (res == null) {
-            AppDiagnosticsLogger.log("PORTAL_TIMEOUT", "[PORTAL_TIMEOUT] portal=${portal.id} timeoutMs=12000 query=$cleanQuery", isError = true)
-            emptyList()
-          } else {
-            res
+          if (attemptMatched.isNotEmpty()) {
+            rawItems = attemptMatched
+            break
           }
         }
 
-        // Fix 6: Only if Akwam Latin query returned zero matched results, try Arabic TMDB title once, merge & dedupe by URL.
-        if (portal == StreamingPortal.AKWAM && rawItems.isEmpty() && targetTmdbId > 0) {
+        // Fix 6 & 5.3: Only if Akwam or EgyBest Latin query returned zero matched results, try Arabic TMDB title once.
+        if ((portal == StreamingPortal.AKWAM || portal == StreamingPortal.EGYBEST) && rawItems.isEmpty() && targetTmdbId > 0) {
           val arabicTitle = runCatching {
             TmdbCatalogClient.getArabicTitle(targetTmdbId, normalizedMediaType)
           }.getOrDefault("").trim()
           if (arabicTitle.isNotBlank() && !arabicTitle.equals(cleanQuery, ignoreCase = true)) {
-            val arCloudItems = if (CloudScraperClient.isEnabled) {
+            val arCloudItems = if (portal == StreamingPortal.AKWAM && CloudScraperClient.isEnabled) {
               CloudScraperClient.search(query = arabicTitle, portals = listOf("akwam"))?.get(portal).orEmpty()
             } else {
               emptyList()
             }
+            rawFetchCount = maxOf(rawFetchCount, arCloudItems.size)
             val arMatched = if (arCloudItems.isNotEmpty()) {
               StrictTitleMatcher.filterAndLog(
                 portalId = portal.id,
@@ -1214,9 +1252,21 @@ class SearchAndSubtitlesService {
           }
         }
 
+        // 5.3 If EgyBest still has zero results after English + Arabic retry, log cleanly without failing app.
+        if (portal == StreamingPortal.EGYBEST && rawItems.isEmpty()) {
+          AppDiagnosticsLogger.log("EGYBEST", "[EGYBEST] no_results query='$cleanQuery'")
+        }
+
+        // 5.2 Group Akwam per-season entries into one work card per series
+        val matchedItems = if (portal == StreamingPortal.AKWAM) {
+          SearchQueryHelper.groupAkwamSeasons(rawItems)
+        } else {
+          rawItems
+        }
+
         // Fix 7: Dedupe by normalized title + year and allow up to 10 matched results per portal.
         val dedupedKeys = HashSet<String>()
-        val cappedItems = rawItems.filter { cand ->
+        val cappedItems = matchedItems.filter { cand ->
           val normKey = "${StrictTitleMatcher.normalize(cand.title)}|${StrictTitleMatcher.extractYear(cand.year) ?: StrictTitleMatcher.extractYear(cand.title) ?: ""}"
           dedupedKeys.add(normKey)
         }.take(10)
@@ -1226,6 +1276,11 @@ class SearchAndSubtitlesService {
         } else {
           cappedItems
         }
+        // 5.5 Log one summary line per portal
+        AppDiagnosticsLogger.log(
+          "SEARCH_RESULT",
+          "[SEARCH_RESULT] portal=${portal.id} raw=${maxOf(rawFetchCount, rawItems.size)} matched=${matchedItems.size} shown=${items.size}"
+        )
         resultStore[portal] = items
         onPortalCompleted(portal, items)
       }
@@ -2644,7 +2699,7 @@ class SearchAndSubtitlesService {
       seasons = seasons,
       episodes = episodes,
       nextEpisode = nextEp,
-      watchServers = watchServers,
+      watchServers = ServerRanker.rankServers(StreamingPortal.AKWAM.id, watchServers),
       bestCleanPlayerUrl = targetPlayPageUrl,
       directStreamUrl = streamResolution.primaryStreamUrl,
       directStreamReferer = streamResolution.refererUrl.ifBlank { "${akwamBaseUrl()}/" },
@@ -2790,7 +2845,11 @@ class SearchAndSubtitlesService {
       return@withContext EgyBestClient.scrapeTitlePage(normalizedWatchUrl)
     }
     if (portal == StreamingPortal.ARABSEED) {
-      return@withContext ArabSeedClient.scrapeSeriesAndServers(normalizedWatchUrl)
+      return@withContext ArabSeedClient.scrapeSeriesAndServers(
+        targetUrl = normalizedWatchUrl,
+        titleHint = titleHint,
+        selectedSeasonHint = selectedSeasonNumber
+      )
     }
     val cleanSeriesTitleHint = stripEpisodeAndSeasonSuffix(titleHint).ifBlank { titleHint.trim() }
     val seasons = mutableListOf<ScrapedSeasonItem>()
@@ -3634,6 +3693,7 @@ class SearchAndSubtitlesService {
       null
     }
 
+    val rankedWatchServers = ServerRanker.rankServers(portal.id, watchServers)
     ScrapedSeriesStructure(
       isSeries = resolvedIsSeries && (hasSeriesStructure || effectiveEpisodeNumber > 0),
       seriesTitle = cleanSeriesTitleHint.ifBlank { stripEpisodeAndSeasonSuffix(activeDocTitle) },
@@ -3643,8 +3703,8 @@ class SearchAndSubtitlesService {
       seasons = seasons.distinctBy { it.seasonNumber }.sortedBy { it.seasonNumber },
       episodes = sortedEpisodes,
       nextEpisode = resolvedNextEpisode,
-      watchServers = watchServers,
-      bestCleanPlayerUrl = bestEmbedUrl,
+      watchServers = rankedWatchServers,
+      bestCleanPlayerUrl = rankedWatchServers.firstOrNull()?.embedUrl ?: bestEmbedUrl,
       directStreamUrl = extractedDirectStream,
       directStreamReferer = extractedStreamReferer,
       directStreamOrigin = extractedStreamOrigin,
@@ -4187,6 +4247,18 @@ class SearchAndSubtitlesService {
     ) {
       return@withContext DirectStreamResolution(refererUrl = resolvedEmbedUrl)
     }
+    // 7.2 Never pass a direct .mp4/.m3u8 URL into the HTML legacy embed extractor during recovery.
+    if (SearchQueryHelper.isDirectMediaStreamUrl(resolvedEmbedUrl)) {
+      AppDiagnosticsLogger.log(
+        "EXTRACT",
+        "[EXTRACT] skip_legacy_html_for_direct_media host=${DirectHttpExtractors.hostOf(resolvedEmbedUrl)}"
+      )
+      return@withContext DirectStreamResolution(
+        primaryStreamUrl = resolvedEmbedUrl,
+        refererUrl = refererUrl
+      )
+    }
+
     val res = resolveDirectStreamFromEmbed(resolvedEmbedUrl, refererUrl, userAgentOverride)
     if (res.primaryStreamUrl.isBlank() && res.refererUrl.isBlank()) {
       DirectStreamResolution(refererUrl = resolvedEmbedUrl)

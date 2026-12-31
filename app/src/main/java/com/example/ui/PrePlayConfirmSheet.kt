@@ -51,6 +51,7 @@ import com.example.data.DirectEpisodeTarget
 import com.example.data.EgyBestClient
 import com.example.data.PlaybackFailoverSession
 import com.example.data.SearchAndSubtitlesService
+import com.example.data.ServerRanker
 import com.example.data.StrictTitleMatcher
 import com.example.model.EpisodeEntry
 import com.example.model.PortalResolution
@@ -214,7 +215,8 @@ fun PrePlayConfirmSheet(
       }
       if (reqId != activeRequestId) return
 
-      val validatedServers = scraped.watchServers.map { srv ->
+      val rankedScrapedServers = ServerRanker.rankServers(portal.id, scraped.watchServers)
+      val validatedServers = rankedScrapedServers.map { srv ->
         ServerEntry(
           id = srv.id,
           name = srv.name,

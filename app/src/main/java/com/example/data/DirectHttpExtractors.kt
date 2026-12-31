@@ -54,7 +54,7 @@ object DirectHttpExtractors {
   private val sourceSrcRegex = Regex("""<source[^>]+src=['"]([^'"]+)['"]""", RegexOption.IGNORE_CASE)
   private val videoBlockRegex = Regex("""<video\b[^>]*>(.*?)</video>""", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
   private val mp4UrlRegex = Regex("""https?://[^\s"'<>]+\.mp4(?:\?[^\s"'<>]*)?""", RegexOption.IGNORE_CASE)
-  private val mySeedDataLinkRegex = Regex("""data-link=['"](/vids\.php\?t=[^'"]+)['"]""", RegexOption.IGNORE_CASE)
+  private val mySeedDataLinkRegex = Regex("""data-link=['"]([^'"]*vids\.php\?t=[^'"]+|https?://m\.myseed\.pics/vid/\?id=[^'"]+)['"]""", RegexOption.IGNORE_CASE)
   private val byseAssetRegex = Regex("""assets/index-[^"']+\.js""", RegexOption.IGNORE_CASE)
   private val voeJunkTokens = listOf("@$", "^^", "~@", "%?", "*~", "!!", "#&")
 
@@ -411,7 +411,7 @@ object DirectHttpExtractors {
       }
 
       AppDiagnosticsLogger.log("EXTRACT", "[EXTRACT] myseed url=${maskTokenParam(effectiveVidsUrl)}")
-      val page = fetchPageWithStatus(
+      var page = fetchPageWithStatus(
         url = effectiveVidsUrl,
         referer = refererUrl.ifBlank { "https://myseed.sbs/" },
         userAgent = userAgent,
@@ -421,7 +421,49 @@ object DirectHttpExtractors {
         "EXTRACT",
         "[EXTRACT] myseed step=vids status=${page.first} bytes=${page.third.length} url=${hostAndPath(page.second)}"
       )
-      if (page.first == 404) {
+      // Re-fetch /watch/ once if vids.php answers HTTP 410 (e.g. 30-byte "Link expired or access denied")
+      if (page.first == 410) {
+        val freshUrl = if (refererUrl.startsWith("http", ignoreCase = true)) {
+          val watchPage = fetchPageWithStatus(refererUrl, "https://myseed.sbs/", userAgent)
+          if (watchPage != null && watchPage.first in 200..299) {
+            val freshRel = unescapeHtmlEntities(
+              mySeedDataLinkRegex.find(watchPage.third)?.groupValues?.getOrNull(1).orEmpty()
+            ).trim()
+            if (freshRel.isNotBlank()) {
+              val resolved = resolveRelative(watchPage.second, freshRel)
+              ArabSeedClient.unwrapMySeedEmbedUrl(resolved).takeIf { it.isNotBlank() } ?: resolved
+            } else null
+          } else null
+        } else null
+
+        if (!freshUrl.isNullOrBlank()) {
+          effectiveVidsUrl = freshUrl
+          AppDiagnosticsLogger.log("EXTRACT", "[EXTRACT] myseed retry_410 url=${maskTokenParam(effectiveVidsUrl)}")
+          val retryPage = fetchPageWithStatus(
+            url = effectiveVidsUrl,
+            referer = refererUrl.ifBlank { "https://myseed.sbs/" },
+            userAgent = userAgent,
+            logMySeedSent = true
+          )
+          if (retryPage == null || retryPage.first == 410 || retryPage.first == 403 || retryPage.third.trim().isEmpty()) {
+            val code = retryPage?.first ?: 410
+            ServerRanker.demoteForSession(embedUrl, reason = "myseed_410_fresh", httpStatus = code)
+            return ExtractOutcome(family = "myseed", reason = "http_$code", isContentUnavailable = true)
+          }
+          page = retryPage
+          AppDiagnosticsLogger.log(
+            "EXTRACT",
+            "[EXTRACT] myseed step=vids_retry status=${page.first} bytes=${page.third.length} url=${hostAndPath(page.second)}"
+          )
+        } else {
+          ServerRanker.demoteForSession(embedUrl, reason = "myseed_410", httpStatus = 410)
+          return ExtractOutcome(family = "myseed", reason = "http_410", isContentUnavailable = true)
+        }
+      }
+      if (page.first == 404 || page.first == 403 || (page.first == 200 && page.third.trim().isEmpty())) {
+        if (page.first == 403 || page.first == 200) {
+          ServerRanker.demoteForSession(embedUrl, reason = "http_${page.first}", httpStatus = page.first)
+        }
         return ExtractOutcome(family = "myseed", reason = "content_unavailable", isContentUnavailable = true)
       }
       val iframeRaw = unescapeHtmlEntities(
@@ -646,6 +688,14 @@ object DirectHttpExtractors {
       return@withContext ExtractOutcome(family = "legacy", reason = "not_attempted")
     }
 
+    if (ServerRanker.isDemotedForSession(cleanEmbed)) {
+      AppDiagnosticsLogger.log(
+        "EXTRACT",
+        "[EXTRACT] server=$labelName family=demoted result=skipped reason=session_demoted"
+      )
+      return@withContext ExtractOutcome(family = "demoted", reason = "session_demoted", isContentUnavailable = true)
+    }
+
     val startMs = SystemClock.elapsedRealtime()
     val outcome = withTimeoutOrNull(TOTAL_BUDGET_MS) {
       try {
@@ -691,6 +741,10 @@ object DirectHttpExtractors {
         val fetchedStatus = fetched?.first ?: 0
         if (fetched != null && fetched.first == 404 && isVidaraHost(host)) {
           return@withTimeoutOrNull ExtractOutcome(family = "vidara", reason = "content_unavailable", isContentUnavailable = true)
+        }
+        if (fetched != null && (fetched.first == 410 || fetched.first == 403 || (fetched.first == 200 && fetched.third.trim().isEmpty()))) {
+          ServerRanker.demoteForSession(cleanEmbed, reason = "http_${fetched.first}", httpStatus = fetched.first)
+          return@withTimeoutOrNull ExtractOutcome(family = cachedFamily ?: "legacy", reason = "http_${fetched.first}", isContentUnavailable = true)
         }
         val effectiveUrl = fetched?.second ?: cleanEmbed
         val body = fetched?.third.orEmpty()

@@ -1,0 +1,192 @@
+package com.example
+
+import com.example.data.ArabSeedClient
+import com.example.data.ArabicOrdinalSeasonParser
+import com.example.data.SearchQueryHelper
+import com.example.data.ServerRanker
+import com.example.model.ScrapedWatchServer
+import com.example.model.SearchResultItem
+import com.example.model.StreamingPortal
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+
+class AsserTv395UnitTest {
+
+  @Before
+  fun setUp() {
+    ServerRanker.clearForTests()
+  }
+
+  // ---- PART 2: Arabic Ordinal Season Parser ----
+
+  @Test
+  fun ordinalParser_parsesSpacedAndUnspacedCompoundForms() {
+    assertEquals(33, ArabicOrdinalSeasonParser.parseOrdinal("الموسم الثالث و الثلاثون"))
+    assertEquals(33, ArabicOrdinalSeasonParser.parseOrdinal("الموسم الثالث والثلاثون"))
+    assertEquals(33, ArabicOrdinalSeasonParser.parseOrdinal("الموسم الثالث والثلاثين"))
+    assertEquals(31, ArabicOrdinalSeasonParser.parseOrdinal("الموسم الحادي والثلاثين"))
+    assertEquals(31, ArabicOrdinalSeasonParser.parseOrdinal("الموسم الحادي والثلاثون"))
+    assertEquals(30, ArabicOrdinalSeasonParser.parseOrdinal("الموسم الثلاثون"))
+    assertEquals(30, ArabicOrdinalSeasonParser.parseOrdinal("الموسم الثلاثين"))
+    assertEquals(20, ArabicOrdinalSeasonParser.parseOrdinal("الموسم العشرون"))
+    assertEquals(20, ArabicOrdinalSeasonParser.parseOrdinal("الموسم العشرين"))
+    assertEquals(40, ArabicOrdinalSeasonParser.parseOrdinal("الموسم الاربعون"))
+    assertEquals(40, ArabicOrdinalSeasonParser.parseOrdinal("الموسم الاربعين"))
+    assertEquals(45, ArabicOrdinalSeasonParser.parseOrdinal("الموسم الخامس والاربعون"))
+  }
+
+  @Test
+  fun ordinalParser_acceptsAlWahidAndAlAwalForSeason1() {
+    assertEquals(1, ArabicOrdinalSeasonParser.parseOrdinal("الموسم الاول"))
+    assertEquals(1, ArabicOrdinalSeasonParser.parseOrdinal("الموسم الأول"))
+    assertEquals(1, ArabicOrdinalSeasonParser.parseOrdinal("الموسم الواحد"))
+    assertEquals(6, ArabicOrdinalSeasonParser.parseOrdinal("الموسم السادس"))
+    assertEquals(11, ArabicOrdinalSeasonParser.parseOrdinal("الموسم الحادي عشر"))
+    assertEquals(19, ArabicOrdinalSeasonParser.parseOrdinal("الموسم التاسع عشر"))
+    assertEquals(21, ArabicOrdinalSeasonParser.parseOrdinal("الموسم الحادي والعشرين"))
+  }
+
+  @Test
+  fun ordinalParser_unknownSeasonDoesNotDefaultTo1() {
+    assertNull(ArabicOrdinalSeasonParser.parseSeasonNumber("مسلسل تجريبي الموسم المئوي"))
+    assertTrue(ArabicOrdinalSeasonParser.containsSeasonWord("مسلسل تجريبي الموسم المئوي"))
+  }
+
+  // ---- PART 1: ArabSeed Season/Episode Parsing & .episodes__list Selector ----
+
+  @Test
+  fun arabSeed_parsesSeasonAndEpisodeFromUrls() {
+    val (s1, e1) = ArabSeedClient.parseSeasonAndEpisode(
+      title = "Emily in Paris",
+      url = "https://myseed.sbs/%D9%85%D8%B3%D9%84%D8%B3%D9%84-emily-in-paris-s6-eps10/"
+    )
+    assertEquals(6, s1)
+    assertEquals(10, e1)
+
+    val (s2, e2) = ArabSeedClient.parseSeasonAndEpisode(
+      title = "The Simpsons",
+      url = "https://myseed.sbs/%D9%85%D8%B3%D9%84%D8%B3%D9%84-the-simpsons-%D9%85%D9%88%D8%B3%D9%85-38-s1-eps13/"
+    )
+    assertEquals(38, s2)
+    assertEquals(13, e2)
+  }
+
+  @Test
+  fun arabSeed_parsesUlEpisodesListSelector() {
+    val html = """
+      <html><body>
+        <ul class="episodes__list">
+          <li><a href="https://myseed.sbs/ep-2/" title="مسلسل The Simpsons الموسم 31 الحلقة 2">2</a></li>
+          <li><a href="https://myseed.sbs/ep-1/" title="مسلسل The Simpsons الموسم 31 الحلقة 1">1</a></li>
+        </ul>
+      </body></html>
+    """.trimIndent()
+    val eps = ArabSeedClient.parseEpisodesFromHtml(html, "https://myseed.sbs", 31)
+    assertEquals(2, eps.size)
+    assertEquals(1, eps[0].episodeNumber)
+    assertEquals(31, eps[0].seasonNumber)
+    assertEquals(2, eps[1].episodeNumber)
+    assertEquals(31, eps[1].seasonNumber)
+  }
+
+  // ---- PART 3: ServerRanker & Session Demotion ----
+
+  @Test
+  fun serverRanker_ordersByReliabilityTierAndProviderPriority() {
+    val now = 1_700_000_000_000L
+    val myseed = ScrapedWatchServer("1", "myseed 1", "https://m.myseed.pics/vids.php?t=abc", "720p", true)
+    val vidtube = ScrapedWatchServer("2", "vidtube 2", "https://vidtube.pro/embed-1.html", "720p", true)
+    val streamtape = ScrapedWatchServer("3", "streamtape 3", "https://streamtape.com/e/xyz", "720p", true)
+    val voe = ScrapedWatchServer("4", "voe 4", "https://voe.sx/e/123", "720p", true)
+
+    val initialRanked = ServerRanker.rankServers(
+      portalId = "arabseed",
+      servers = listOf(myseed, vidtube, streamtape, voe),
+      nowMs = now,
+      logResult = false
+    )
+    assertEquals(listOf("4", "3", "2", "1"), initialRanked.map { it.id })
+
+    // Record success for streamtape -> moves ahead of unknown voe
+    ServerRanker.recordSuccess(streamtape.embedUrl, firstFrameMs = 1050L, nowMs = now)
+    // Record recent failure for vidtube -> demoted behind unknown myseed
+    ServerRanker.recordFailure(vidtube.embedUrl, reason = "timeout", nowMs = now)
+
+    val afterRanked = ServerRanker.rankServers(
+      portalId = "arabseed",
+      servers = listOf(myseed, vidtube, streamtape, voe),
+      nowMs = now,
+      logResult = false
+    )
+    assertEquals(listOf("3", "4", "1", "2"), afterRanked.map { it.id })
+  }
+
+  @Test
+  fun serverRanker_sessionDemotion410MovesHostToBottomAndMarksDemoted() {
+    val now = 1_700_000_000_000L
+    val voe = ScrapedWatchServer("1", "voe 1", "https://voe.sx/e/123", "720p", true)
+    val myseed = ScrapedWatchServer("2", "myseed 2", "https://m.myseed.pics/vids.php?t=expired", "720p", true)
+
+    assertTrue(ServerRanker.isMySeedVidsPhp(myseed.embedUrl))
+    assertFalse(ServerRanker.isDemotedForSession(myseed.embedUrl))
+
+    ServerRanker.demoteForSession(myseed.embedUrl, reason = "myseed_410_fresh", httpStatus = 410)
+    assertTrue(ServerRanker.isDemotedForSession(myseed.embedUrl))
+
+    val ranked = ServerRanker.rankServers("arabseed", listOf(myseed, voe), nowMs = now, logResult = false)
+    assertEquals("1", ranked.first().id)
+    assertEquals(0, ServerRanker.selectBestServerIndex(ranked, preferredQuality = "lowest"))
+  }
+
+  // ---- PART 7.4, 7.2 & PART 5.2: Exact Primary Search, Direct Guard, Akwam Grouping ----
+
+  @Test
+  fun searchQueryHelper_usesExactTitleFirstThenStrippedArticle() {
+    assertEquals(
+      listOf("The Simpsons", "Simpsons"),
+      SearchQueryHelper.buildExactThenStrippedQueries("The Simpsons")
+    )
+    assertEquals(
+      listOf("A Quiet Place", "Quiet Place"),
+      SearchQueryHelper.buildExactThenStrippedQueries("A Quiet Place")
+    )
+    assertEquals(
+      listOf("Breaking Bad"),
+      SearchQueryHelper.buildExactThenStrippedQueries("Breaking Bad")
+    )
+  }
+
+  @Test
+  fun searchQueryHelper_detectsDirectMediaStreamUrls() {
+    assertTrue(SearchQueryHelper.isDirectMediaStreamUrl("https://s202d1.dl365s.com/video/ep1.mp4"))
+    assertTrue(SearchQueryHelper.isDirectMediaStreamUrl("https://cdn.example.com/master.m3u8?token=1"))
+    assertFalse(SearchQueryHelper.isDirectMediaStreamUrl("https://voe.sx/e/abc123"))
+  }
+
+  @Test
+  fun searchQueryHelper_groupsAkwamSeasonCardsIntoOneWork() {
+    val s35 = SearchResultItem(
+      id = "ak1",
+      title = "The Simpsons الموسم الخامس و الثلاثون",
+      url = "https://ak.sv/series/100/the-simpsons-s35",
+      portal = StreamingPortal.AKWAM,
+      type = "مسلسل"
+    )
+    val s37 = SearchResultItem(
+      id = "ak2",
+      title = "The Simpsons الموسم 37",
+      url = "https://ak.sv/series/101/the-simpsons-s37",
+      portal = StreamingPortal.AKWAM,
+      type = "مسلسل"
+    )
+    val grouped = SearchQueryHelper.groupAkwamSeasons(listOf(s35, s37))
+    assertEquals(1, grouped.size)
+    assertEquals("ak2", grouped.first().id)
+    assertTrue(grouped.first().description.contains("35"))
+    assertTrue(grouped.first().description.contains("37"))
+  }
+}
