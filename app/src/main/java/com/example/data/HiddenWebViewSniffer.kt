@@ -11,7 +11,12 @@ import java.util.concurrent.TimeUnit
 object HiddenWebViewSniffer {
   const val JS_BRIDGE_NAME = "__asserMedia"
   const val POLL_INTERVAL_MS = 500L
+  const val FAILOVER_FAST_CAP_MS = 8_000L
   const val HARD_CAP_MS = 20_000L
+
+  fun computeCaptureWaitMs(remainingServers: Int): Long {
+    return if (remainingServers > 0) FAILOVER_FAST_CAP_MS else HARD_CAP_MS
+  }
 
   private val mediaMarkers = listOf(
     ".m3u8", ".mp4", ".mpd", "manifest", "playlist", "/hls/", "master"

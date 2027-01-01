@@ -501,7 +501,7 @@ object ArabSeedClient {
       emptyList()
     }
     val partOfSeriesHub = extractPartOfSeriesHub(pageHtml)
-    val seasons = if (isSeries) {
+    val restSeasons = if (isSeries) {
       discoverSeasonsFromRestResults(
         items = restItems,
         seriesTitleHint = seriesQuery,
@@ -512,6 +512,44 @@ object ArabSeedClient {
       )
     } else {
       emptyList()
+    }
+
+    // FIX 5 (v1.0.410): Apply the same real-seasons treatment as TopCinema — if the portal page
+    // states a different season count than REST-discovered structure, the page wins.
+    val seasons = if (!isSeries) {
+      emptyList()
+    } else {
+      val pageSeasonEls = doc.select(".seasons__list a[href], .season__list a[href], .dropdown-menu a[href]")
+      val realPageSeasons = mutableListOf<ScrapedSeasonItem>()
+      val seenPageS = HashSet<Int>()
+      for (el in pageSeasonEls) {
+        val href = resolveUrl(el.attr("abs:href").ifBlank { el.attr("href") })
+        val text = el.text().trim()
+        if (href.isBlank() || (!text.contains("موسم") && !href.contains("season", ignoreCase = true))) continue
+        if (seriesQuery.isNotBlank() && !StrictTitleMatcher.match(query = seriesQuery, candidateTitle = text).accepted && !text.startsWith("الموسم")) {
+          continue
+        }
+        val sNum = ArabicOrdinalSeasonParser.parseSeasonNumber(text, href) ?: continue
+        if (sNum > 0 && seenPageS.add(sNum)) {
+          realPageSeasons.add(ScrapedSeasonItem(seasonNumber = sNum, title = text.ifBlank { "الموسم $sNum" }, url = href))
+        }
+      }
+      val (finalSeasons, src, reason) = when {
+        realPageSeasons.isNotEmpty() -> Triple(realPageSeasons.sortedBy { it.seasonNumber }, "page", "ok")
+        restSeasons.size > 1 && (pageSeasonParsed == null || pageSeasonParsed == 1) && activeSeasonEpisodes.isNotEmpty() && !title.contains("الموسم الثاني") -> {
+          val single = listOf(
+            ScrapedSeasonItem(
+              seasonNumber = activeSeasonNum,
+              title = "الموسم $activeSeasonNum",
+              url = cleanUrl
+            )
+          )
+          Triple(single, "page", "single_season_page_override")
+        }
+        else -> Triple(restSeasons, if (restSeasons.isNotEmpty()) "worker" else "page", if (restSeasons.isNotEmpty()) "rest_fallback" else "empty_parse")
+      }
+      Bug407Helpers.logSeasonsSource(StreamingPortal.ARABSEED.id, finalSeasons.size, activeSeasonEpisodes.size, src, reason)
+      finalSeasons
     }
 
     // Resolve /watch/ page

@@ -4881,8 +4881,13 @@ fun MainScreen(
         null
       }
 
-      val keptSeasons = (if (mergedSeasons.size > scraped.seasons.size) mergedSeasons else scraped.seasons)
-        .ifEmpty { if (effectiveIsSeries) seriesStructure.seasons else emptyList() }
+      val keptSeasons = (if ((req.portal == StreamingPortal.ARABSEED || req.portal == StreamingPortal.TOPCINEMA) && scraped.seasons.isNotEmpty()) {
+        scraped.seasons
+      } else if (mergedSeasons.size > scraped.seasons.size) {
+        mergedSeasons
+      } else {
+        scraped.seasons
+      }).ifEmpty { if (effectiveIsSeries) seriesStructure.seasons else emptyList() }
       val keptEpisodes = mergedEpisodes.ifEmpty {
         if (effectiveIsSeries) seriesStructure.episodes else emptyList()
       }
@@ -4897,9 +4902,12 @@ fun MainScreen(
       )
       isScrapingSeries = false
 
+      val cleanBindTitle = com.example.data.Bug407Helpers.cleanShowTitleForBind(
+        scraped.seriesTitle.ifBlank { req.titleHint.ifBlank { pageTitle } }
+      )
       AppDiagnosticsLogger.log(
         "TITLE_BIND",
-        "[TITLE_BIND] title=${scraped.seriesTitle.ifBlank { req.titleHint.ifBlank { pageTitle } }} tmdbId=$activeTmdbId url=${req.targetUrl}"
+        "[TITLE_BIND] title=$cleanBindTitle tmdbId=$activeTmdbId url=${req.targetUrl}"
       )
 
       AppDiagnosticsLogger.recordBreadcrumb(
@@ -6121,10 +6129,27 @@ fun MainScreen(
         .takeIf { it.isNotBlank() }
         ?.let { blockedWatchPageDefaultMediaKeys.add(it) }
     }
+    val prevUrlForReset = currentUrl.ifBlank { activeEmbedRefererUrl }
     resetEpisodeRecoveryState(clearFailedSets = false)
     pendingTopCinemaServerClick = null
     userManuallyDismissedNativePlayer = false
     preferNativePlayer = true
+    if (!isUserManualSelection) {
+      com.example.data.Bug407Helpers.logFailoverStateReset(prevUrlForReset, server.embedUrl)
+    }
+    webViewServerLoadNonce += 1L
+    webViewActiveUrlRef.set("")
+    isWebPageMode = false
+    webViewPageModeRef.set(false)
+    showEmbedNoVideoBar = false
+    webViewStatusBannerMessage = null
+    isOfflinePlaybackError = false
+    detectedVideoUrl = null
+    detectedVideoHeaders = emptyMap()
+    webPlayableVideoDetected = false
+    webVideoDurationMs = 0L
+    webVideoCurrentTimeMs = 0L
+    currentUrl = server.embedUrl
     activeEmbedRefererUrl = server.embedUrl
     activeServerName = server.name
     val activeShowKeyForMemory = standardizedMediaInfo.cleanTitle.ifBlank {
@@ -6209,6 +6234,30 @@ fun MainScreen(
         SafeToast.show(context, akwamStatus, isLong = true)
       } else {
         playNativeVideoUrl = null
+        val targetHostForGate = com.example.data.DirectHttpExtractors.hostOf(
+          resolution.refererUrl.ifBlank { server.embedUrl }
+        )
+        if (!isUserManualSelection && com.example.data.DirectHttpExtractors.isHostGatedForSession(targetHostForGate)) {
+          val curFailUrl = server.embedUrl.trim().lowercase()
+          val curFailName = server.name.trim().lowercase()
+          if (curFailUrl.isNotBlank()) failedServerEmbedUrls.add(curFailUrl)
+          if (targetHostForGate.isNotBlank()) failedServerEmbedUrls.add("https://$targetHostForGate/")
+          if (curFailName.isNotBlank()) failedServerNames.add(curFailName)
+          val curIdxGated = seriesStructure.watchServers.indexOfFirst {
+            it.embedUrl.equals(server.embedUrl, ignoreCase = true) || it.name.equals(server.name, ignoreCase = true)
+          }.coerceAtLeast(0)
+          val failedHostsGated = failedServerEmbedUrls.map { com.example.data.ServerRanker.hostKey(it) }.toSet()
+          val nextAfterGated = com.example.data.Bug407Helpers.selectNextRankedServer(
+            servers = seriesStructure.watchServers,
+            currentIndex = curIdxGated,
+            failedHosts = failedHostsGated,
+            reason = "gated"
+          )?.second
+          if (nextAfterGated != null) {
+            switchWatchServerFromPlayer(nextAfterGated, isUserManualSelection = false)
+            return@launch
+          }
+        }
         delay(PlaybackFailoverSession.RAM_RECLAIM_DELAY_MS)
         val resolvedEmbedTarget = resolution.refererUrl.takeIf {
           it.startsWith("http", ignoreCase = true) && it.trimEnd('/') != watchReferer.trimEnd('/')
@@ -7380,12 +7429,29 @@ fun MainScreen(
           }
         }
 
-        // Playable <video> watchdog: if no playable <video> or captured stream is found within HARD_CAP_MS, switch cleanly to Page Mode without silently jumping servers
+        // Playable <video> watchdog: if no playable <video> or captured stream is found within the budget, switch cleanly to Page Mode
         LaunchedEffect(isWebViewMounted, showPrimaryNativePlayer, isGeneralBrowserSession, currentUrl, webViewServerLoadNonce) {
           val watchedUrl = currentUrl
           val watchedNonce = webViewServerLoadNonce
           if (isWebViewMounted && !showPrimaryNativePlayer && !isGeneralBrowserSession && watchedUrl.startsWith("http")) {
-            kotlinx.coroutines.delay(com.example.data.HiddenWebViewSniffer.HARD_CAP_MS)
+            val failedHostsForWait = failedServerEmbedUrls.map { com.example.data.ServerRanker.hostKey(it) }.toSet()
+            val curHostForWait = com.example.data.ServerRanker.hostKey(watchedUrl)
+            val curNameForWait = activeServerName.trim().lowercase()
+            val remainingUntriedServers = seriesStructure.watchServers.count { srv ->
+              val srvHost = com.example.data.ServerRanker.hostKey(srv.embedUrl)
+              val srvUrlNorm = srv.embedUrl.trim().lowercase()
+              val srvNameNorm = srv.name.trim().lowercase()
+              srvUrlNorm != watchedUrl.trim().lowercase() &&
+                srvNameNorm != curNameForWait &&
+                srvNameNorm !in failedServerNames &&
+                (srvHost.isBlank() || (srvHost != curHostForWait && srvHost !in failedHostsForWait))
+            }
+            val webViewWaitMs = com.example.data.HiddenWebViewSniffer.computeCaptureWaitMs(remainingUntriedServers)
+            AppDiagnosticsLogger.log(
+              "EXTRACT",
+              "[WEBVIEW_BUDGET] waitMs=$webViewWaitMs remainingServers=$remainingUntriedServers"
+            )
+            kotlinx.coroutines.delay(webViewWaitMs)
             val hasActiveHtml5Video = webPlayableVideoDetected || webVideoDurationMs > 0L || webVideoCurrentTimeMs > 0L
             AppDiagnosticsLogger.log(
               "EXTRACT",
@@ -7404,7 +7470,7 @@ fun MainScreen(
               // Switch to Page Mode so the user can interact with Play/Cloudflare on slow embeds,
               // while keeping preferNativePlayer enabled so captured HLS/MP4 streams still launch NativeTvExoPlayer.
               enterWebPageMode(
-                reason = "No playable <video> detected within ${com.example.data.HiddenWebViewSniffer.HARD_CAP_MS / 1000L}s",
+                reason = "No playable <video> detected within ${webViewWaitMs / 1000L}s",
                 noVideoDetected = true
               )
             }
@@ -9594,7 +9660,9 @@ fun MainScreen(
                   detectedVideoHeaders = emptyMap()
                   detectedVideoQualities = emptyList()
                   AppDiagnosticsLogger.extractedStreamUrl = ""
-                  val boundTitle = selectedWork.originalTitle.ifBlank { item.title }
+                  val boundTitle = com.example.data.Bug407Helpers.cleanShowTitleForBind(
+                    selectedWork.originalTitle.ifBlank { item.title }
+                  )
                   AppDiagnosticsLogger.log(
                     "TITLE_BIND",
                     "[TITLE_BIND] title=$boundTitle tmdbId=$tmdbId url=$targetUrl"
@@ -9666,7 +9734,9 @@ fun MainScreen(
                   detectedVideoHeaders = emptyMap()
                   detectedVideoQualities = emptyList()
                   AppDiagnosticsLogger.extractedStreamUrl = ""
-                  val boundTitle = selectedWork.originalTitle.ifBlank { item.title }
+                  val boundTitle = com.example.data.Bug407Helpers.cleanShowTitleForBind(
+                    selectedWork.originalTitle.ifBlank { item.title }
+                  )
                   AppDiagnosticsLogger.log(
                     "TITLE_BIND",
                     "[TITLE_BIND] title=$boundTitle tmdbId=$tmdbId url=$targetUrl"
@@ -11009,7 +11079,7 @@ fun MainScreen(
       )
       AppDiagnosticsLogger.log(
         "TITLE_BIND",
-        "[TITLE_BIND] title=$boundTitle tmdbId=${directTarget.tmdbId} url=$targetUrl"
+        "[TITLE_BIND] title=${com.example.data.Bug407Helpers.cleanShowTitleForBind(boundTitle)} tmdbId=${directTarget.tmdbId} url=$targetUrl"
       )
       isMovieSearchScreenOpen = false
       isWatchSidePanelOpen = false

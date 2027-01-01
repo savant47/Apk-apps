@@ -255,4 +255,28 @@ object Bug407Helpers {
       "[EXTRACT_ROUTE] host=${host.ifBlank { "unknown" }} -> $route"
     )
   }
+
+  fun logFailoverStateReset(fromUrl: String, toUrl: String) {
+    AppDiagnosticsLogger.log(
+      "FAILOVER_STATE_RESET",
+      "[FAILOVER_STATE_RESET] from=${fromUrl.ifBlank { "none" }} to=${toUrl.ifBlank { "none" }}"
+    )
+  }
+
+  /**
+   * Strips leading "مسلسل ", "الموسم ...", and "الحلقة ..." segments so TITLE_BIND stores
+   * the clean show title rather than the episode/page title.
+   */
+  fun cleanShowTitleForBind(raw: String): String {
+    var s = raw.trim()
+    if (s.isBlank()) return ""
+    s = s
+      .replace(Regex("""^\s*(?:مشاهدة|مشاهده|تحميل)\s+"""), "")
+      .replace(Regex("""^\s*مسلسل\s+"""), "")
+      .replace(Regex("""\s*(?:الموسم|موسم)\s+\S+(?:\s+\d+)?"""), "")
+      .replace(Regex("""\s*(?:الحلقة|الحلقه|حلقة|حلقه)\s+\d+.*$"""), "")
+      .replace(Regex("""\s{2,}"""), " ")
+      .trim(' ', '-', '|', ':', '•')
+    return s.ifBlank { raw.trim() }
+  }
 }

@@ -28,12 +28,16 @@ import javax.crypto.spec.SecretKeySpec
 object DirectHttpExtractors {
   const val HTTP_TIMEOUT_MS = 8_000L
   const val TOTAL_BUDGET_MS = 12_000L
+  const val VOE_ATTEMPT_TIMEOUT_MS = 4_000L
+  const val VOE_TOTAL_BUDGET_MS = 8_000L
   private const val DEFAULT_UA =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
 
   private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
   private val hostFamilyCache = ConcurrentHashMap<String, String>()
   private val sessionResolvedCache = ConcurrentHashMap<String, ExtractOutcome>()
+  private val gatedHostsSession = ConcurrentHashMap.newKeySet<String>()
+  val SUPPORTED_EXTRACTOR_FAMILIES = setOf("voe", "byse", "vidara", "streamtape", "myseed", "direct")
 
   fun isDirectMediaUrl(rawUrl: String): Boolean {
     val clean = rawUrl.trim().lowercase()
@@ -60,6 +64,29 @@ object DirectHttpExtractors {
 
   fun clearSessionCache() {
     sessionResolvedCache.clear()
+    gatedHostsSession.clear()
+  }
+
+  fun isHostGatedForSession(host: String): Boolean {
+    val clean = host.trim().lowercase().removePrefix("www.")
+    return clean.isNotBlank() && gatedHostsSession.contains(clean)
+  }
+
+  fun markHostGatedForSession(host: String) {
+    val clean = host.trim().lowercase().removePrefix("www.")
+    if (clean.isNotBlank()) gatedHostsSession.add(clean)
+  }
+
+  fun hasSupportedExtractor(embedUrl: String): Boolean {
+    val clean = unescapeHtmlEntities(embedUrl).trim()
+    if (!clean.startsWith("http", ignoreCase = true)) return false
+    if (isDirectMediaUrl(clean)) return true
+    if (ServerRanker.isMySeedVidsPhp(clean)) return true
+    val host = hostOf(clean)
+    if (host.isBlank()) return false
+    if (isVoeHost(host) || isByseHost(host) || isVidaraHost(host)) return true
+    if (host.contains("streamtape")) return true
+    return hostFamilyCache[host] in SUPPORTED_EXTRACTOR_FAMILIES
   }
 
   private val byseKnownHosts = setOf(
@@ -92,6 +119,17 @@ object DirectHttpExtractors {
       .connectTimeout(HTTP_TIMEOUT_MS, TimeUnit.MILLISECONDS)
       .readTimeout(HTTP_TIMEOUT_MS, TimeUnit.MILLISECONDS)
       .callTimeout(HTTP_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+      .followRedirects(true)
+      .followSslRedirects(true)
+      .build()
+  }
+
+  private val voeClient: OkHttpClient by lazy {
+    SearchAndSubtitlesService.buildSslTolerantHttpClient()
+      .newBuilder()
+      .connectTimeout(VOE_ATTEMPT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+      .readTimeout(VOE_ATTEMPT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+      .callTimeout(VOE_ATTEMPT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
       .followRedirects(true)
       .followSslRedirects(true)
       .build()
@@ -246,7 +284,8 @@ object DirectHttpExtractors {
     referer: String,
     userAgent: String,
     extraHeaders: Map<String, String> = emptyMap(),
-    logMySeedSent: Boolean = false
+    logMySeedSent: Boolean = false,
+    httpClient: OkHttpClient = client
   ): Triple<Int, String, String>? {
     return try {
       val req = Request.Builder()
@@ -261,7 +300,7 @@ object DirectHttpExtractors {
       if (logMySeedSent) {
         AppDiagnosticsLogger.log("EXTRACT", "[EXTRACT] myseed sent=${maskTokenParam(req.url.toString())}")
       }
-      client.newCall(req).execute().use { resp ->
+      httpClient.newCall(req).execute().use { resp ->
         val finalUrl = resp.request.url.toString()
         val body = resp.body?.string().orEmpty()
         Triple(resp.code, finalUrl, body)
@@ -564,6 +603,110 @@ object DirectHttpExtractors {
     }
   }
 
+  private suspend fun tryVoeFromUrl(
+    embedUrl: String,
+    refererUrl: String,
+    userAgent: String
+  ): ExtractOutcome = withTimeoutOrNull(VOE_TOTAL_BUDGET_MS) {
+    val origHost = hostOf(embedUrl)
+    val start1 = SystemClock.elapsedRealtime()
+    val firstFetch = fetchPageWithStatus(
+      url = embedUrl,
+      referer = refererUrl,
+      userAgent = userAgent,
+      httpClient = voeClient
+    )
+    val elapsed1 = (SystemClock.elapsedRealtime() - start1).coerceAtLeast(0L)
+    val firstFinalUrl = firstFetch?.second ?: embedUrl
+    val firstFinalHost = hostOf(firstFinalUrl).ifBlank { origHost }
+    if (firstFetch != null && firstFinalHost != origHost) {
+      AppDiagnosticsLogger.log(
+        "EXTRACT",
+        "[VOE_REDIRECT] from=$origHost to=$firstFinalHost followed=true"
+      )
+    }
+
+    var targetUrl = firstFinalUrl
+    var statusCode = firstFetch?.first ?: 0
+    var body = firstFetch?.third.orEmpty()
+    var elapsedMs = elapsed1
+
+    // Follow JS window.location.href redirect stub when HTTP GET returned 200 with a script redirect
+    val redir = unescapeHtmlEntities(
+      redirectHrefRegex.find(body)?.groupValues?.getOrNull(1).orEmpty()
+    ).trim()
+    if (redir.startsWith("http", ignoreCase = true)) {
+      val redirFromHost = hostOf(targetUrl).ifBlank { origHost }
+      val redirStart = SystemClock.elapsedRealtime()
+      val fetched = fetchPageWithStatus(
+        url = redir,
+        referer = refererUrl.ifBlank { targetUrl },
+        userAgent = userAgent,
+        httpClient = voeClient
+      )
+      elapsedMs = (SystemClock.elapsedRealtime() - redirStart).coerceAtLeast(0L)
+      val followed = fetched != null
+      val redirToHost = hostOf(fetched?.second ?: redir)
+      AppDiagnosticsLogger.log(
+        "EXTRACT",
+        "[VOE_REDIRECT] from=$redirFromHost to=$redirToHost followed=$followed"
+      )
+      if (fetched != null) {
+        statusCode = fetched.first
+        targetUrl = fetched.second
+        body = fetched.third
+      }
+    } else if (firstFinalHost == origHost) {
+      AppDiagnosticsLogger.log(
+        "EXTRACT",
+        "[VOE_REDIRECT] from=$origHost to=$firstFinalHost followed=false"
+      )
+    }
+
+    // Retry ONCE immediately against the final redirected URL on status 0 or 404
+    if ((statusCode == 0 || statusCode == 404) && targetUrl.startsWith("http", ignoreCase = true)) {
+      val retryStart = SystemClock.elapsedRealtime()
+      val retryFetch = fetchPageWithStatus(
+        url = targetUrl,
+        referer = refererUrl.ifBlank { embedUrl },
+        userAgent = userAgent,
+        httpClient = voeClient
+      )
+      elapsedMs = (SystemClock.elapsedRealtime() - retryStart).coerceAtLeast(0L)
+      if (retryFetch != null) {
+        statusCode = retryFetch.first
+        targetUrl = retryFetch.second
+        body = retryFetch.third
+        val retryRedir = unescapeHtmlEntities(
+          redirectHrefRegex.find(body)?.groupValues?.getOrNull(1).orEmpty()
+        ).trim()
+        if (retryRedir.startsWith("http", ignoreCase = true)) {
+          val fromH = hostOf(targetUrl)
+          val rrStart = SystemClock.elapsedRealtime()
+          val rrFetch = fetchPageWithStatus(
+            url = retryRedir,
+            referer = targetUrl,
+            userAgent = userAgent,
+            httpClient = voeClient
+          )
+          elapsedMs = (SystemClock.elapsedRealtime() - rrStart).coerceAtLeast(0L)
+          AppDiagnosticsLogger.log(
+            "EXTRACT",
+            "[VOE_REDIRECT] from=$fromH to=${hostOf(rrFetch?.second ?: retryRedir)} followed=${rrFetch != null}"
+          )
+          if (rrFetch != null) {
+            statusCode = rrFetch.first
+            targetUrl = rrFetch.second
+            body = rrFetch.third
+          }
+        }
+      }
+    }
+
+    tryVoe(targetUrl, statusCode, body, refererUrl, userAgent, elapsedMs)
+      ?: ExtractOutcome(family = "voe", reason = if (statusCode == 0 || statusCode == 404) "http_$statusCode" else "no_match")
+  } ?: ExtractOutcome(family = "voe", reason = "timeout")
+
   private fun tryVoe(
     embedUrl: String,
     initialStatus: Int,
@@ -581,13 +724,19 @@ object DirectHttpExtractors {
         redirectHrefRegex.find(body)?.groupValues?.getOrNull(1).orEmpty()
       ).trim()
       if (redir.startsWith("http", ignoreCase = true)) {
+        val redirFromHost = hostOf(targetUrl)
         val redirStart = SystemClock.elapsedRealtime()
-        val fetched = fetchPageWithStatus(redir, refererUrl.ifBlank { embedUrl }, userAgent)
+        val fetched = fetchPageWithStatus(
+          url = redir,
+          referer = refererUrl.ifBlank { embedUrl },
+          userAgent = userAgent,
+          httpClient = voeClient
+        )
         elapsedMs = (SystemClock.elapsedRealtime() - redirStart).coerceAtLeast(0L)
         val followed = fetched != null
         AppDiagnosticsLogger.log(
           "EXTRACT",
-          "[EXTRACT] voe redirect host=${hostOf(fetched?.second ?: redir)} followed=$followed"
+          "[VOE_REDIRECT] from=$redirFromHost to=${hostOf(fetched?.second ?: redir)} followed=$followed"
         )
         if (fetched != null) {
           statusCode = fetched.first
@@ -767,6 +916,22 @@ object DirectHttpExtractors {
       return@withContext ExtractOutcome(family = "demoted", reason = "session_demoted", isContentUnavailable = true)
     }
 
+    if (isHostGatedForSession(host)) {
+      AppDiagnosticsLogger.log(
+        "EXTRACT",
+        "[EXTRACT_SKIP] host=$host reason=gated"
+      )
+      return@withContext ExtractOutcome(family = "gated", reason = "gated", isGated = true)
+    }
+
+    if (!hasSupportedExtractor(cleanEmbed)) {
+      AppDiagnosticsLogger.log(
+        "EXTRACT",
+        "[EXTRACT_SKIP] host=$host reason=no_extractor"
+      )
+      return@withContext ExtractOutcome(family = "skip", reason = "no_extractor")
+    }
+
     val startMs = SystemClock.elapsedRealtime()
     val outcome = withTimeoutOrNull(TOTAL_BUDGET_MS) {
       try {
@@ -790,8 +955,9 @@ object DirectHttpExtractors {
               return@withTimeoutOrNull it
             }
             if (it.isGated) {
+              if (host.isNotBlank()) markHostGatedForSession(host)
               AppDiagnosticsLogger.log("EXTRACT", "[EXTRACT] byse result=skipped reason=gated")
-              return@withTimeoutOrNull ExtractOutcome(family = "byse", reason = "no_match", isGated = true)
+              return@withTimeoutOrNull ExtractOutcome(family = "byse", reason = "gated", isGated = true)
             }
           }
         }
@@ -804,6 +970,15 @@ object DirectHttpExtractors {
               return@withTimeoutOrNull it
             }
           }
+        }
+
+        // 4. VOE-family hosts: resolve rotated domain first with 4s/attempt & 8s total cap
+        if (isVoeHost(host) || cachedFamily == "voe") {
+          val voeOutcome = tryVoeFromUrl(cleanEmbed, refererUrl, userAgent)
+          if (voeOutcome.resolution.primaryStreamUrl.isNotBlank() && host.isNotBlank()) {
+            hostFamilyCache[host] = "voe"
+          }
+          return@withTimeoutOrNull voeOutcome
         }
 
         val fetchedStartMs = SystemClock.elapsedRealtime()
@@ -832,8 +1007,11 @@ object DirectHttpExtractors {
               return@withTimeoutOrNull it
             }
             if (it.isGated) {
+              if (host.isNotBlank()) markHostGatedForSession(host)
+              val effHostGated = hostOf(effectiveUrl)
+              if (effHostGated.isNotBlank()) markHostGatedForSession(effHostGated)
               AppDiagnosticsLogger.log("EXTRACT", "[EXTRACT] byse result=skipped reason=gated")
-              return@withTimeoutOrNull ExtractOutcome(family = "byse", reason = "no_match", isGated = true)
+              return@withTimeoutOrNull ExtractOutcome(family = "byse", reason = "gated", isGated = true)
             }
           }
         }
