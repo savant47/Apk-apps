@@ -101,16 +101,61 @@ object TopCinemaAjaxHelper {
   }
 
   /**
-   * Part D.1: Extracts REAL seasons ONLY from `section.allseasonss div.Small--Box.Season a`
-   * and REAL episodes ONLY from `section.allepcont a`. Never synthesizes extra seasons!
+   * Single shared builder for lazy TopCinema AJAX server URIs.
+   * Format: `topcinema-ajax://<origin>|<postId>|<serverNum>|<providerKey>|<theme>`
+   * Field 3 is ALWAYS the real provider key from the `<span>` label (never `movies2023`).
+   */
+  fun buildLazyAjaxUri(
+    origin: String,
+    postId: String,
+    serverNum: String,
+    spanLabel: String,
+    theme: String = ""
+  ): String {
+    val providerKey = if (spanLabel.isNotBlank()) {
+      providerFromSpanName(spanLabel)
+    } else {
+      "server${serverNum.trim()}"
+    }
+    return if (theme.isNotBlank()) {
+      "topcinema-ajax://${origin.trimEnd('/')}|${postId.trim()}|${serverNum.trim()}|$providerKey|${theme.trim()}"
+    } else {
+      "topcinema-ajax://${origin.trimEnd('/')}|${postId.trim()}|${serverNum.trim()}|$providerKey"
+    }
+  }
+
+  /**
+   * Part D.1 + Rule 1.3 refinement:
+   * - Uses real `.allseasonss` season count and `.allepcont` episode count when present.
+   * - Forces 1 season when `.allseasonss` is absent ONLY if `.allepcont` IS present on the fetched HTML.
+   * - If BOTH `.allseasonss` and `.allepcont` are missing (blocked/incomplete HTML), keeps the worker's
+   *   season list instead of overwriting it.
    */
   fun parseRealSeasonsAndEpisodes(pageHtml: String, baseOrigin: String): Pair<Int, Int> {
     if (pageHtml.isBlank()) return 0 to 0
     val doc = Jsoup.parse(pageHtml, baseOrigin)
-    val seasonCount = doc.select("section.allseasonss div.Small--Box.Season a[href]").size
-      .let { if (it == 0 && doc.select("section.allepcont a[href]").isNotEmpty()) 1 else it }
-    val episodeCount = doc.select("section.allepcont a[href]").size
-    return seasonCount to episodeCount
+    val explicitSeasons = doc.select("section.allseasonss div.Small--Box.Season a[href]").size
+    val episodes = doc.select("section.allepcont a[href]").size
+    val seasons = when {
+      explicitSeasons > 0 -> explicitSeasons
+      episodes > 0 -> 1
+      else -> 0
+    }
+    return seasons to episodes
+  }
+
+  fun resolveRealSeasonsOrKeepFallback(
+    pageHtml: String,
+    baseOrigin: String,
+    fallbackSeasonCount: Int,
+    fallbackEpisodeCount: Int
+  ): Triple<Int, Int, String> {
+    val (parsedSeasons, parsedEpisodes) = parseRealSeasonsAndEpisodes(pageHtml, baseOrigin)
+    return if (parsedSeasons > 0 || parsedEpisodes > 0) {
+      Triple(parsedSeasons.coerceAtLeast(1), parsedEpisodes, "page")
+    } else {
+      Triple(fallbackSeasonCount, fallbackEpisodeCount, "worker")
+    }
   }
 
   fun logPrepStage(portal: String, stage: String, ms: Long) {

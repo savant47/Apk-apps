@@ -1097,6 +1097,33 @@ fun MainScreen(
   var showSurahAlKahfScreen by remember { mutableStateOf(false) }
   var activePrayerPauseName by remember { mutableStateOf<String?>(null) }
   var showPlayerExitConfirmDialog by remember { mutableStateOf(false) }
+
+  LaunchedEffect(
+    isHomeActive,
+    isGeneralBrowserSession,
+    showPlayerExitConfirmDialog,
+    isWatchSidePanelOpen,
+    showWebGearSettingsSheet,
+    showQualityDialog,
+    showSubtitlesDialog
+  ) {
+    val playerActive = !isHomeActive && !isGeneralBrowserSession
+    val anySheet = isWatchSidePanelOpen || showWebGearSettingsSheet || showQualityDialog || showSubtitlesDialog
+    com.example.ui.PlayerExitGate.isPlayerActive = playerActive
+    com.example.ui.PlayerExitGate.isAnySheetOpen = anySheet
+    com.example.ui.PlayerExitGate.isExitDialogVisible = showPlayerExitConfirmDialog
+    com.example.ui.PlayerExitGate.onCloseSheet = {
+      when {
+        showSubtitlesDialog -> showSubtitlesDialog = false
+        showWebGearSettingsSheet -> { showWebGearSettingsSheet = false; gearMenuInitialCategory = null }
+        isWatchSidePanelOpen -> isWatchSidePanelOpen = false
+        showQualityDialog -> showQualityDialog = false
+      }
+    }
+    com.example.ui.PlayerExitGate.onShowExitDialog = {
+      showPlayerExitConfirmDialog = true
+    }
+  }
   val triggeredPrayerKeys = remember { mutableStateOf<Set<String>>(emptySet()) }
   var activePortalRequestId by remember { mutableLongStateOf(0L) }
   var portalStatesMap by remember { mutableStateOf<Map<StreamingPortal, com.example.model.PortalResolution>>(emptyMap()) }
@@ -9518,6 +9545,7 @@ fun MainScreen(
                       }
                       val chosen = outcome.item
                       val portal = outcome.portal
+                      seriesStructure = ScrapedSeriesStructure()
                       activePhase2Work = null
                       activeTmdbId = tmdbId
                       activeTmdbIsMovie = true
@@ -9551,6 +9579,7 @@ fun MainScreen(
                 onPlayEpisode = { query, seasonNumber, episodeNumber, year, tmdbId ->
                   detailsMoviePrepJob?.cancel()
                   detailsPrepState = com.example.data.DetailsPlayCoordinator.clearPreparing()
+                  seriesStructure = ScrapedSeriesStructure()
                   activePhase2Work = null
                   activeDirectEpisodeTarget = com.example.data.DirectEpisodeTarget(
                     tmdbId = tmdbId,

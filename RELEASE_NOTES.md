@@ -1,4 +1,4 @@
-- تشغيل السيرفر #0 تلقائياً فور التجهيز بدون انتظار ضغطة يدوية أو التوقف على صفحة الويب (تعطيل `runAutoSpeedBeforePlay` الذي كان يعطّل الإقلاع التلقائي)، مع منع اختيار سيرفر صفحة الموقع الأصلي طالما توجد سيرفرات حقيقية.
-- إضافة قائمة نطاقات بيضاء لـ TopCinema (`TopCinemaSearchHelper`) لرفض التحويلات المسممة مثل `watchseries.bar` والتمسك بـ `topcineema.cc`.
-- إضافة مساعد `TopCinemaAjaxHelper` لتحليل سيرفرات `li.server--item` و`Server.php` بشكل كسول (Lazy) مع إظهار أسماء المزودات الحقيقية (`vidtube`, `okstream`, `updown`, `byse`, `streamtape`, `lulustream`) بدلاً من `unknown`، وحد 8 ثوانٍ لكل مصدر مع تسجيل `[PORTAL_TIMEOUT]`.
-- اختيار الحلقة المطلوبة بدقة (`selectExactEpisodeMatch`) من القوائم المرتبة من الأحدث للأقدم مع تسجيل `[EPISODE_PICK]`.
+- ربط `TopCinemaAjaxHelper.parseRealSeasonsAndEpisodes` فعلياً بمسار الكشط مع القاعدة المحسنة (1.3): اعتماد عدد المواسم الحقيقي من الصفحة، أو موسم واحد فقط عند وجود `.allepcont` وغياب `.allseasonss`، والاحتفاظ ببيانات السيرفر السحابي عند غياب الاثنين معاً، وتسجيل `[SEASONS_SOURCE]`.
+- ربط `TopCinemaAjaxHelper.parseServerItems` وبناء رابط موحد (`buildLazyAjaxUri`) يضع اسم المزود الحقيقي في الحقل الرابع لمنع ظهور `movies2023` نهائياً، وحذف سيرفر الصفحة الوهمي عند وجود سيرفرات حقيقية.
+- إضافة بوابة تأكيد الخروج (`PlayerExitGate`) لدعم الزر الأيمن للماوس (`BUTTON_SECONDARY` / `BUTTON_BACK`) وزر الرجوع/Escape على أجهزة Android TV 7.1.2 (SDK 25) دون التأثير على اللمس العادي أو الشاشات غير المشغّلة.
+- مسح `seriesStructure` عند بدء عمل جديد لمنع ظهور عنوان المسلسل السابق في نافذة الحلقات (`[SHEET_OPEN]`).

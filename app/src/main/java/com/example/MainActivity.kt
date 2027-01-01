@@ -152,6 +152,9 @@ class MainActivity : ComponentActivity(), KeyEventProvider {
   }
 
   override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+    if (com.example.ui.PlayerExitGate.handleKeyEvent(event)) {
+      return true
+    }
     // Intercept remote keys first with custom handler
     if (keyEventCallback?.onDispatchKeyEvent(event) == true) {
       return true
@@ -159,7 +162,17 @@ class MainActivity : ComponentActivity(), KeyEventProvider {
     return super.dispatchKeyEvent(event)
   }
 
+  override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+    if (com.example.ui.PlayerExitGate.handleMotionEvent(ev)) {
+      return true
+    }
+    return super.dispatchTouchEvent(ev)
+  }
+
   override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean {
+    if (com.example.ui.PlayerExitGate.handleMotionEvent(ev)) {
+      return true
+    }
     if (super.dispatchGenericMotionEvent(ev)) {
       return true
     }

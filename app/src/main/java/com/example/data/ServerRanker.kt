@@ -217,12 +217,14 @@ object ServerRanker {
 
   fun hostKey(url: String): String {
     val clean = url.trim()
-    // Part C.3: Derive real provider/host key from lazy topcinema-ajax://origin|id|server|spanName
+    // Part C.3: Derive real provider/host key from lazy topcinema-ajax://origin|id|server|providerKey|theme
     if (clean.startsWith("topcinema-ajax://", ignoreCase = true)) {
       val hintName = clean.removePrefix("topcinema-ajax://").split('|').getOrNull(3).orEmpty()
-      if (hintName.isNotBlank()) {
+      if (hintName.isNotBlank() && !hintName.equals("movies2023", ignoreCase = true)) {
         return TopCinemaAjaxHelper.providerFromSpanName(hintName)
       }
+      val srvNum = clean.removePrefix("topcinema-ajax://").split('|').getOrNull(2).orEmpty()
+      return if (srvNum.isNotBlank()) "server$srvNum" else "unknown"
     }
     val host = extractHost(clean)
     if (host.isNotBlank() && host !in INVALID_HOST_SCHEMES) return host

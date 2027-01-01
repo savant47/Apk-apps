@@ -2824,6 +2824,7 @@ class SearchAndSubtitlesService {
     val episodes = mutableListOf<ScrapedEpisodeItem>()
     val watchServers = mutableListOf<ScrapedWatchServer>()
     val seenEmbedUrls = mutableSetOf<String>()
+    var capturedTopCinemaHtml = ""
 
     // Cloud details intentionally bypassed: keep fast cloud search, use local scraper for reliable direct streams
     if (false && CloudScraperClient.isEnabled &&
@@ -3016,6 +3017,28 @@ class SearchAndSubtitlesService {
         }
 
         if (html.isNotBlank()) {
+          if (portal == StreamingPortal.TOP_CINEMA && capturedTopCinemaHtml.isBlank()) {
+            capturedTopCinemaHtml = html
+            val lazyItems = TopCinemaAjaxHelper.parseServerItems(html)
+            if (lazyItems.isNotEmpty() && watchServers.isEmpty()) {
+              for (li in lazyItems) {
+                if (li.dataServer != "0") {
+                  val lazyUri = TopCinemaAjaxHelper.buildLazyAjaxUri(
+                    origin = watchOrigin,
+                    postId = li.dataId,
+                    serverNum = li.dataServer,
+                    spanLabel = li.spanName
+                  )
+                  addServerIfValid(
+                    name = "سيرفر توب سينما • ${li.spanName}",
+                    rawEmbedUrl = lazyUri,
+                    qualityLabel = "مترجم HD",
+                    isDirect = true
+                  )
+                }
+              }
+            }
+          }
           var doc = Jsoup.parse(html, resolvedHttpUrl)
           activeDocTitle = doc.title()
 
@@ -3423,7 +3446,7 @@ class SearchAndSubtitlesService {
       lowerWatchUrl.contains("&s=") ||
       lowerWatchUrl.contains("?query=") ||
       lowerWatchUrl.contains("search.php")
-    if (!isSearchWatchUrl) {
+    if (!isSearchWatchUrl && watchServers.isEmpty()) {
       addServerIfValid(
         name = "سيرفر موقع ${portal.displayNameArabic} الأصلي",
         rawEmbedUrl = normalizedWatchUrl,
@@ -3661,6 +3684,15 @@ class SearchAndSubtitlesService {
       null
     }
 
+    if (portal == StreamingPortal.TOP_CINEMA) {
+      val (realS, realE, src) = TopCinemaAjaxHelper.resolveRealSeasonsOrKeepFallback(
+        pageHtml = capturedTopCinemaHtml,
+        baseOrigin = extractOrigin(normalizedWatchUrl, portal.homeUrl),
+        fallbackSeasonCount = seasons.size,
+        fallbackEpisodeCount = sortedEpisodes.size
+      )
+      TopCinemaAjaxHelper.logSeasonsSource(portal.id, realS, realE, src)
+    }
     val rankedWatchServers = ServerRanker.rankServers(portal.id, watchServers)
     ScrapedSeriesStructure(
       isSeries = resolvedIsSeries && (hasSeriesStructure || effectiveEpisodeNumber > 0),
@@ -4135,7 +4167,9 @@ class SearchAndSubtitlesService {
           postId = parts[1],
           serverNum = parts[2],
           refererUrl = refererUrl,
-          themeHint = parts.getOrNull(3).orEmpty()
+          themeHint = parts.getOrNull(4).orEmpty().ifBlank {
+            parts.getOrNull(3).orEmpty().takeIf { it.contains("movies", ignoreCase = true) }.orEmpty()
+          }
         )
         if (resolvedEmbedUrl.isBlank()) {
           return@withContext DirectStreamResolution(primaryStreamUrl = "", refererUrl = "")
@@ -4989,12 +5023,14 @@ class SearchAndSubtitlesService {
             continue
           }
         }
-        // Register remaining servers lazily so switching servers resolves on-demand in < 1s
-        val lazyAjaxUri = if (detectedTheme.isNotBlank()) {
-          "topcinema-ajax://$pageOrigin|$postId|$serverNum|$detectedTheme"
-        } else {
-          "topcinema-ajax://$pageOrigin|$postId|$serverNum"
-        }
+        // Register remaining servers lazily using the single shared builder (field 3 = real provider key, field 4 = theme)
+        val lazyAjaxUri = TopCinemaAjaxHelper.buildLazyAjaxUri(
+          origin = pageOrigin,
+          postId = postId,
+          serverNum = serverNum,
+          spanLabel = labelText,
+          theme = detectedTheme
+        )
         addServer(
           "سيرفر توب سينما • $friendlyLabel",
           lazyAjaxUri,
