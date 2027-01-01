@@ -4881,7 +4881,7 @@ fun MainScreen(
         null
       }
 
-      val keptSeasons = (if ((req.portal == StreamingPortal.ARABSEED || req.portal == StreamingPortal.TOPCINEMA) && scraped.seasons.isNotEmpty()) {
+      val keptSeasons = (if ((req.portal == StreamingPortal.ARABSEED || req.portal == StreamingPortal.TOP_CINEMA) && scraped.seasons.isNotEmpty()) {
         scraped.seasons
       } else if (mergedSeasons.size > scraped.seasons.size) {
         mergedSeasons
