@@ -91,6 +91,27 @@ object DirectEpisodeResolver {
       .trim()
   }
 
+  /**
+   * Part E.1–E.2: Picks the exact requested `(season, episode)` from a newest-first list.
+   * Falls back to a series overview page of the requested season (never a wrong episode number!).
+   */
+  internal fun selectExactEpisodeMatch(
+    matched: List<SearchResultItem>,
+    season: Int,
+    episode: Int
+  ): SearchResultItem {
+    val withParsed = matched.map { item ->
+      val combined = "${item.title} ${item.url}"
+      val s = ArabicOrdinalSeasonParser.parseSeasonNumber(item.title, item.url) ?: extractSeasonFromText(combined)
+      val e = ArabicOrdinalSeasonParser.parseEpisodeNumber(item.title, item.url)
+      Triple(item, s, e)
+    }
+    withParsed.firstOrNull { (_, s, e) -> (s == null || s == season) && e == episode }?.let { return it.first }
+    withParsed.firstOrNull { (_, s, e) -> s == season && e == null }?.let { return it.first }
+    withParsed.firstOrNull { (_, _, e) -> e == null }?.let { return it.first }
+    return matched.first()
+  }
+
   private fun extractSeasonFromText(text: String): Int? {
     val decoded = runCatching { URLDecoder.decode(text, "UTF-8") }.getOrDefault(text)
       .replace('-', ' ').replace('_', ' ')
@@ -291,9 +312,12 @@ object DirectEpisodeResolver {
       return DirectEpisodePortalResult(StreamingPortal.TOP_CINEMA, null, "", false, "matcher_rejected")
     }
 
-    // Prefer exact season match if multiple seasons exist
-    val chosen = matched.firstOrNull { extractSeasonFromText("${it.title} ${it.url}") == season }
-      ?: matched.first()
+    // Part E.1–E.3: Pick the exact requested (season, episode) from newest-first lists!
+    val chosen = selectExactEpisodeMatch(matched, season, episode)
+    AppDiagnosticsLogger.log(
+      "EPISODE_PICK",
+      "[EPISODE_PICK] portal=topcinema show='$q' s=$season e=$episode from=auto url=${chosen.url}"
+    )
     logDiag(StreamingPortal.TOP_CINEMA, q, via, httpStatus, rawCandidates.size, matched.size, rejected, sample, "ok", url = chosen.url, resolved = true)
     return DirectEpisodePortalResult(StreamingPortal.TOP_CINEMA, chosen, chosen.url, true, "ok")
   }

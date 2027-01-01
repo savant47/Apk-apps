@@ -10,8 +10,17 @@ import kotlinx.coroutines.withTimeoutOrNull
  */
 object OneTapPlayController {
   const val PREP_BUDGET_MS = 25_000L
+  const val PER_PORTAL_TIMEOUT_MS = 8_000L
   const val LOADING_LINE_AR = "جاري تجهيز المصادر..."
   const val FAIL_MESSAGE_AR = "مفيش مصدر شغال دلوقتي، جرّب تاني"
+
+  fun logPortalTimeout(portal: StreamingPortal, waitedMs: Long) {
+    AppDiagnosticsLogger.log(
+      "PORTAL_TIMEOUT",
+      "[PORTAL_TIMEOUT] portal=${portal.id} waitedMs=$waitedMs",
+      isError = true
+    )
+  }
 
   data class OneTapOutcome(
     val portal: StreamingPortal? = null,
@@ -109,6 +118,7 @@ object OneTapPlayController {
     title: String,
     portalOrder: List<StreamingPortal> = UnifiedSourcePrepCoordinator.CASCADE_ORDER,
     budgetMs: Long = PREP_BUDGET_MS,
+    perPortalTimeoutMs: Long = PER_PORTAL_TIMEOUT_MS,
     onCheckingPortal: (StreamingPortal) -> Unit = {},
     resolvePortal: suspend (StreamingPortal) -> SearchResultItem?
   ): OneTapOutcome {
@@ -119,7 +129,14 @@ object OneTapPlayController {
       for (portal in portalOrder) {
         onCheckingPortal(portal)
         tried.add(portal)
-        val hit = resolvePortal(portal)
+        val portalStartMs = System.currentTimeMillis()
+        val hit = withTimeoutOrNull(perPortalTimeoutMs) {
+          resolvePortal(portal)
+        }
+        val waitedMs = (System.currentTimeMillis() - portalStartMs).coerceAtLeast(0L)
+        if (hit == null && waitedMs >= perPortalTimeoutMs - 50L) {
+          logPortalTimeout(portal, waitedMs)
+        }
         if (hit != null && hit.url.isNotBlank()) {
           found = OneTapOutcome(portal = portal, item = hit, triedPortals = tried.toList())
           return@withTimeoutOrNull true

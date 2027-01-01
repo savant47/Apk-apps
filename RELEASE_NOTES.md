@@ -1,3 +1,4 @@
-- إزالة نافذة `PrePlayConfirmSheet` (`تأكيد التشغيل`) نهائياً من `WorkDetailScreen` ليصبح زر **«تشغيل»** والضغط على أي حلقة تشغيلاً فورياً بضغطة واحدة دون فتح شاشة البحث.
-- تمرير مساري الأفلام والمسلسلات من شاشة التفاصيل عبر نفس سلسلة التشغيل (`OneTapPlayController.runOneTapCascade`) مع عرض رسالة قصيرة فقط: «جاري تجهيز المصادر...» وإلغائها تلقائياً عند البدء أو الفشل أو الرجوع.
-- تسجيل `[PLAY_TAP] source=details title= type=movie|tv s= e=` فور الضغط.
+- تشغيل السيرفر #0 تلقائياً فور التجهيز بدون انتظار ضغطة يدوية أو التوقف على صفحة الويب (تعطيل `runAutoSpeedBeforePlay` الذي كان يعطّل الإقلاع التلقائي)، مع منع اختيار سيرفر صفحة الموقع الأصلي طالما توجد سيرفرات حقيقية.
+- إضافة قائمة نطاقات بيضاء لـ TopCinema (`TopCinemaSearchHelper`) لرفض التحويلات المسممة مثل `watchseries.bar` والتمسك بـ `topcineema.cc`.
+- إضافة مساعد `TopCinemaAjaxHelper` لتحليل سيرفرات `li.server--item` و`Server.php` بشكل كسول (Lazy) مع إظهار أسماء المزودات الحقيقية (`vidtube`, `okstream`, `updown`, `byse`, `streamtape`, `lulustream`) بدلاً من `unknown`، وحد 8 ثوانٍ لكل مصدر مع تسجيل `[PORTAL_TIMEOUT]`.
+- اختيار الحلقة المطلوبة بدقة (`selectExactEpisodeMatch`) من القوائم المرتبة من الأحدث للأقدم مع تسجيل `[EPISODE_PICK]`.

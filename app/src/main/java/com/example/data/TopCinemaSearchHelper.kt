@@ -11,18 +11,56 @@ import java.util.UUID
  * Pure helper for TopCinema search redirect caching and HTML parsing (Part E).
  */
 object TopCinemaSearchHelper {
+  const val CLEAN_DEFAULT_BASE = "https://topcineema.cc"
+
   @Volatile
   private var cachedResolvedOrigin: String = ""
 
-  fun getEffectiveBaseUrl(fallbackBase: String): String {
-    val cached = cachedResolvedOrigin.trim().trimEnd('/')
-    return if (cached.startsWith("http", ignoreCase = true)) cached else fallbackBase.trimEnd('/')
+  /**
+   * Part B.1: Strict TopCinema domain whitelist. Rejects hijacked redirects like `watchseries.bar`.
+   */
+  fun isAllowedTopCinemaHost(host: String, configuredHomeUrl: String = ""): Boolean {
+    val clean = host.trim().lowercase().removePrefix("www.")
+    if (clean.isBlank()) return false
+    if (clean.contains("topcineema.") || clean.contains("topcinema.")) return true
+    val configuredHost = extractOrigin(configuredHomeUrl)
+      .substringAfter("://", "")
+      .substringBefore('/')
+      .lowercase()
+      .removePrefix("www.")
+    return configuredHost.isNotBlank() &&
+      (configuredHost.contains("topcineema.") || configuredHost.contains("topcinema.")) &&
+      clean == configuredHost
   }
 
-  fun cacheResolvedOriginFromUrl(finalUrl: String) {
+  fun getEffectiveBaseUrl(fallbackBase: String): String {
+    val cached = cachedResolvedOrigin.trim().trimEnd('/')
+    if (cached.startsWith("http", ignoreCase = true)) {
+      val cachedHost = extractOrigin(cached).substringAfter("://", "").substringBefore('/')
+      if (isAllowedTopCinemaHost(cachedHost, fallbackBase)) {
+        return cached
+      }
+      // Part B.2: Purge poisoned cached host immediately
+      cachedResolvedOrigin = ""
+    }
+    val fbHost = extractOrigin(fallbackBase).substringAfter("://", "").substringBefore('/')
+    return if (isAllowedTopCinemaHost(fbHost, fallbackBase)) fallbackBase.trimEnd('/') else CLEAN_DEFAULT_BASE
+  }
+
+  fun cacheResolvedOriginFromUrl(finalUrl: String, configuredHomeUrl: String = "") {
     val origin = extractOrigin(finalUrl)
-    if (origin.startsWith("http", ignoreCase = true)) {
+    val host = origin.substringAfter("://", "").substringBefore('/')
+    if (origin.startsWith("http", ignoreCase = true) && isAllowedTopCinemaHost(host, configuredHomeUrl)) {
       cachedResolvedOrigin = origin
+    }
+  }
+
+  fun purgeIfInvalid(configuredHomeUrl: String = "") {
+    val cached = cachedResolvedOrigin
+    if (cached.isBlank()) return
+    val host = extractOrigin(cached).substringAfter("://", "").substringBefore('/')
+    if (!isAllowedTopCinemaHost(host, configuredHomeUrl)) {
+      cachedResolvedOrigin = ""
     }
   }
 

@@ -5139,10 +5139,9 @@ fun MainScreen(
         }
       }
 
-      val runAutoSpeedBeforePlay = speedCheckCandidates.size > 1 &&
-        (preferNativePlayer || req.portal == StreamingPortal.AKWAM) &&
-        !skipSpeedForDataSaver &&
-        preferredMemoryServer == null
+      // Part A: Always auto-launch ranked server #0 when no saved ServerScope exists.
+      // (Setting runAutoSpeedBeforePlay=true previously skipped BOTH direct ExoPlayer launch and embed extraction!)
+      val runAutoSpeedBeforePlay = false
 
       val runBackgroundSpeedRanking = speedCheckCandidates.size > 1 &&
         (preferNativePlayer || req.portal == StreamingPortal.AKWAM) &&
@@ -5343,7 +5342,10 @@ fun MainScreen(
         val healthyServers = scraped.watchServers.filterNot {
           SearchAndSubtitlesService.isServerCircuitOpen(it.embedUrl, it.name)
         }
-        val candidatePool = healthyServers.ifEmpty { scraped.watchServers }
+        val realServers = healthyServers.filterNot {
+          it.name.contains("سيرفر موقع توب سينما الأصلي") || it.embedUrl.trimEnd('/') == resolvedPortalWatchUrl.trimEnd('/')
+        }
+        val candidatePool = realServers.ifEmpty { healthyServers.ifEmpty { scraped.watchServers } }
         val rememberedServer = preferredMemoryServer?.takeIf {
           it.embedUrl.isNotBlank() && !SearchAndSubtitlesService.isServerCircuitOpen(it.embedUrl, it.name)
         } ?: savedShowServerName.takeIf { it.isNotBlank() }?.let { savedName ->
@@ -5397,12 +5399,14 @@ fun MainScreen(
             }.getOrDefault(req.portal.homeUrl)
             var resolution = searchService.extractDirectStreamFromServer(
               embedUrl = chosenServerUrl,
-              refererUrl = cleanOriginReferer
+              refererUrl = cleanOriginReferer,
+              portalIdOverride = req.portal.id
             )
             if (resolution.primaryStreamUrl.isBlank()) {
               resolution = searchService.extractDirectStreamFromServer(
                 embedUrl = chosenServerUrl,
-                refererUrl = chosenServerUrl
+                refererUrl = chosenServerUrl,
+                portalIdOverride = req.portal.id
               )
             }
             val extractElapsedMs = (android.os.SystemClock.elapsedRealtime() - extractStartMs).coerceAtLeast(0L)
