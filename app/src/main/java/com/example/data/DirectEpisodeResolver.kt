@@ -312,14 +312,25 @@ object DirectEpisodeResolver {
       return DirectEpisodePortalResult(StreamingPortal.TOP_CINEMA, null, "", false, "matcher_rejected")
     }
 
-    // Part E.1–E.3: Pick the exact requested (season, episode) from newest-first lists!
-    val chosen = selectExactEpisodeMatch(matched, season, episode)
+    // Bug 2: Strict (season, episode) matching — NEVER silently open S06E10 when S01E03 was asked for!
+    val strictMatch = Bug407Helpers.resolveStrictEpisodeOrNull(
+      portal = StreamingPortal.TOP_CINEMA,
+      candidates = matched,
+      targetSeason = season,
+      targetEpisode = episode
+    )
+    if (strictMatch == null) {
+      val foundSeasons = matched.mapNotNull { ArabicOrdinalSeasonParser.parseSeasonNumber(it.title, it.url) }.distinct().sorted()
+      val reason = "wrong_season(found=${foundSeasons.joinToString(",")},want=$season)"
+      logDiag(StreamingPortal.TOP_CINEMA, q, via, httpStatus, rawCandidates.size, matched.size, rejected, sample, reason, resolved = false)
+      return DirectEpisodePortalResult(StreamingPortal.TOP_CINEMA, null, "", false, reason)
+    }
     AppDiagnosticsLogger.log(
       "EPISODE_PICK",
-      "[EPISODE_PICK] portal=topcinema show='$q' s=$season e=$episode from=auto url=${chosen.url}"
+      "[EPISODE_PICK] portal=topcinema show='$q' s=$season e=$episode from=auto url=${strictMatch.url}"
     )
-    logDiag(StreamingPortal.TOP_CINEMA, q, via, httpStatus, rawCandidates.size, matched.size, rejected, sample, "ok", url = chosen.url, resolved = true)
-    return DirectEpisodePortalResult(StreamingPortal.TOP_CINEMA, chosen, chosen.url, true, "ok")
+    logDiag(StreamingPortal.TOP_CINEMA, q, via, httpStatus, rawCandidates.size, matched.size, rejected, sample, "ok", url = strictMatch.url, resolved = true)
+    return DirectEpisodePortalResult(StreamingPortal.TOP_CINEMA, strictMatch, strictMatch.url, true, "ok")
   }
 
   /**

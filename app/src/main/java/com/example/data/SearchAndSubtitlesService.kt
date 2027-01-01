@@ -3685,15 +3685,27 @@ class SearchAndSubtitlesService {
     }
 
     if (portal == StreamingPortal.TOP_CINEMA) {
+      val canonUrl = Bug407Helpers.canonicalizeTopCinemaEpisodeUrl(normalizedWatchUrl)
+      Bug407Helpers.logSeasonsFetch(
+        url = canonUrl,
+        code = if (capturedTopCinemaHtml.isNotBlank()) 200 else 0,
+        len = capturedTopCinemaHtml.length
+      )
       val (realS, realE, src) = TopCinemaAjaxHelper.resolveRealSeasonsOrKeepFallback(
         pageHtml = capturedTopCinemaHtml,
-        baseOrigin = extractOrigin(normalizedWatchUrl, portal.homeUrl),
+        baseOrigin = extractOrigin(canonUrl, portal.homeUrl),
         fallbackSeasonCount = seasons.size,
         fallbackEpisodeCount = sortedEpisodes.size
       )
-      TopCinemaAjaxHelper.logSeasonsSource(portal.id, realS, realE, src)
+      val reason = when {
+        capturedTopCinemaHtml.isBlank() -> "no_html"
+        src == "page" -> "ok"
+        else -> "empty_parse"
+      }
+      Bug407Helpers.logSeasonsSource(portal.id, realS, realE, src, reason)
     }
-    val rankedWatchServers = ServerRanker.rankServers(portal.id, watchServers)
+    val dedupedWatchServers = Bug407Helpers.dedupeServers(watchServers)
+    val rankedWatchServers = ServerRanker.rankServers(portal.id, dedupedWatchServers)
     ScrapedSeriesStructure(
       isSeries = resolvedIsSeries && (hasSeriesStructure || effectiveEpisodeNumber > 0),
       seriesTitle = cleanSeriesTitleHint.ifBlank { stripEpisodeAndSeasonSuffix(activeDocTitle) },

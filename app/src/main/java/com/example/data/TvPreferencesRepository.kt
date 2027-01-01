@@ -717,8 +717,11 @@ class TvPreferencesRepository(context: Context) {
 
   fun getPreferredQuality(): String = _preferredQualityFlow.value
 
-  fun setPreferredQuality(qualityId: String) {
+  fun setPreferredQuality(qualityId: String, isExplicitUserPick: Boolean = false) {
     val normalized = normalizeQualityId(qualityId)
+    if (!Bug407Helpers.shouldAllowQualityWrite(_preferredQualityFlow.value, normalized, isExplicitUserPick)) {
+      return
+    }
     _preferredQualityFlow.value = normalized
     prefs.edit()
       .putString(KEY_PREFERRED_VIDEO_QUALITY, normalized)

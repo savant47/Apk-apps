@@ -707,6 +707,17 @@ object DirectHttpExtractors {
       "EXTRACT",
       "[EXTRACT] server=$labelName portal=$portalLabel host=$host open=${hostAndPath(cleanEmbed)}"
     )
+    Bug407Helpers.logExtractRoute(
+      host = host,
+      route = when {
+        isDirectMediaUrl(cleanEmbed) -> "direct_media"
+        ServerRanker.isMySeedVidsPhp(cleanEmbed) -> "myseed_http"
+        isByseHost(host) -> "byse_api"
+        isVidaraHost(host) -> "vidara_api"
+        isVoeHost(host) -> "voe_http"
+        else -> "capture_or_embed"
+      }
+    )
 
     if (!cleanEmbed.startsWith("http", ignoreCase = true)) {
       AppDiagnosticsLogger.log(

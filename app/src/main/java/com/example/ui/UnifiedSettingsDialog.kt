@@ -464,7 +464,7 @@ fun UnifiedSettingsDialog(
                     "720" -> "1080"
                     else -> TvPreferencesRepository.QUALITY_LOWEST
                   }
-                  repository.setPreferredQuality(nextQuality)
+                  repository.setPreferredQuality(nextQuality, isExplicitUserPick = true)
                 },
                 testTag = "settings_row_video_quality"
               )

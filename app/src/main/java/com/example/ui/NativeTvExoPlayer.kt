@@ -2708,6 +2708,11 @@ fun NativeTvExoPlayer(
     if (videoUrl.isNotBlank()) {
       AppDiagnosticsLogger.extractedStreamUrl = videoUrl
       PlaybackForensicsTracker.onUrlResolved(videoUrl)
+      com.example.data.Bug407Helpers.logStreamSource(
+        host = extractHostForRecoveryLog(videoUrl),
+        url = videoUrl,
+        via = if (videoUrl.contains(".m3u8", ignoreCase = true) || videoUrl.contains(".mp4", ignoreCase = true)) "http" else "embed"
+      )
       val videoHostOrigin = try {
         val vUri = Uri.parse(videoUrl)
         "${vUri.scheme}://${vUri.host}"
@@ -2971,6 +2976,13 @@ fun NativeTvExoPlayer(
             title = title,
             serverName = latestActiveServerName,
             waitedMs = stallTimeoutMs
+          )
+          com.example.data.Bug407Helpers.logFailoverAuto(
+            fromHost = extractHostForRecoveryLog(watchdogUrl),
+            toHost = "next_ranked",
+            reason = "timeout",
+            index = latestActiveServerIndex + 1,
+            total = latestActiveServerIndex + 2
           )
           AppDiagnosticsLogger.log(
             "FAILOVER_NEXT_SERVER",

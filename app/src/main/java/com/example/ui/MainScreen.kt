@@ -6033,16 +6033,17 @@ fun MainScreen(
     } else if (!isHomeActive && !isGeneralBrowserSession && playNativeVideoUrl == null && !isOfflinePlaybackError && !isWebPlayerControlsVisible) {
       isWebPlayerControlsVisible = true
       webControlsAutoHideNonce += 1
-    } else if (isFullscreenVideo && !isTvPlaybackMode) {
-      toggleVideoFullscreen(false)
     } else if (!isHomeActive) {
       if (isGeneralBrowserSession && webViewRef?.canGoBack() == true) {
         webViewRef?.goBack()
       } else if (isGeneralBrowserSession) {
         isHomeActive = true
       } else {
-        // 7.1–7.2 First Back press inside playback never exits immediately: show exit confirmation dialog.
-        showPlayerExitConfirmDialog = true
+        // Bug 4: First Back press (including fullscreen/landscape!) NEVER drops fullscreen or releases ExoPlayer.
+        if (!showPlayerExitConfirmDialog) {
+          AppDiagnosticsLogger.log("EXIT_CONFIRM", "[EXIT_CONFIRM] shown source=back_key")
+          showPlayerExitConfirmDialog = true
+        }
       }
     } else if (selectedMainTab == AppMainTab.ASSER_TV && isMovieSearchScreenOpen) {
       isMovieSearchScreenOpen = false
@@ -9552,6 +9553,7 @@ fun MainScreen(
                 onPlayEpisode = { query, seasonNumber, episodeNumber, year, tmdbId ->
                   detailsMoviePrepJob?.cancel()
                   detailsPrepState = com.example.data.DetailsPlayCoordinator.clearPreparing()
+                  com.example.data.Bug407Helpers.logStateReset(query, seasonNumber, episodeNumber)
                   seriesStructure = ScrapedSeriesStructure()
                   activePhase2Work = null
                   activeDirectEpisodeTarget = com.example.data.DirectEpisodeTarget(

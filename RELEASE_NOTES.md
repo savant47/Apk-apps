@@ -1,4 +1,5 @@
-- ربط `TopCinemaAjaxHelper.parseRealSeasonsAndEpisodes` فعلياً بمسار الكشط مع القاعدة المحسنة (1.3): اعتماد عدد المواسم الحقيقي من الصفحة، أو موسم واحد فقط عند وجود `.allepcont` وغياب `.allseasonss`، والاحتفاظ ببيانات السيرفر السحابي عند غياب الاثنين معاً، وتسجيل `[SEASONS_SOURCE]`.
-- ربط `TopCinemaAjaxHelper.parseServerItems` وبناء رابط موحد (`buildLazyAjaxUri`) يضع اسم المزود الحقيقي في الحقل الرابع لمنع ظهور `movies2023` نهائياً، وحذف سيرفر الصفحة الوهمي عند وجود سيرفرات حقيقية.
-- إضافة بوابة تأكيد الخروج (`PlayerExitGate`) لدعم الزر الأيمن للماوس (`BUTTON_SECONDARY` / `BUTTON_BACK`) وزر الرجوع/Escape على أجهزة Android TV 7.1.2 (SDK 25) دون التأثير على اللمس العادي أو الشاشات غير المشغّلة.
-- مسح `seriesStructure` عند بدء عمل جديد لمنع ظهور عنوان المسلسل السابق في نافذة الحلقات (`[SHEET_OPEN]`).
+- مطابقة صارمة للموسم والحلقة (`resolveStrictEpisodeOrNull`): منع فتح حلقة خاطئة (مثل S06E10 بدل S01E03)، والانتقال تلقائياً للمصدر التالي في السلسلة مع تسجيل `[EPISODE_RESOLVE]` و`[EPISODE_MISS]`.
+- منع زر الرجوع في وضع ملء الشاشة (Landscape/Fullscreen) من الخروج أو تحرير ExoPlayer قبل تأكيد الخروج (`هل تريد الخروج من التشغيل؟`).
+- حماية إعداد توفير الباقة (`lowest`) من الاستبدال التلقائي بـ `auto` أثناء التشغيل مع تسجيل `[QUALITY_RESET]`، وتفعيل اختيار الجودة الصريح فقط من الإعدادات.
+- إزالة تكرار سيرفرات TopCinema الكسولة (`dedupeServers`)، وتسجيل `[SEASONS_FETCH]` و`[SEASONS_SOURCE]` و`[FAILOVER_AUTO]` و`[STREAM_SOURCE]` و`[EXTRACT_ROUTE]`.
+- إضافة التحقق من صلاحية `ServerScope` مع الإبقاء على `movies2023` ورفض الروابط الناقصة (`[SERVERSCOPE_SKIP]`).
