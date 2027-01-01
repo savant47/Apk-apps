@@ -119,6 +119,45 @@ object Bug407Helpers {
   }
 
   /**
+   * Fix 3: Single shared failover function used by BOTH the first-frame watchdog
+   * and the `[EMBED_NO_VIDEO_FAILOVER]` path.
+   * Advances strictly to the next untried server whose CDN host is not in [failedHosts].
+   * Logs real `index` / `total` counts (or `[FAILOVER_EXHAUSTED]`).
+   */
+  fun selectNextRankedServer(
+    servers: List<ScrapedWatchServer>,
+    currentIndex: Int,
+    failedHosts: Set<String>,
+    reason: String
+  ): Pair<Int, ScrapedWatchServer>? {
+    if (servers.isEmpty()) {
+      logFailoverExhausted(reason, 0)
+      return null
+    }
+    val fromHost = servers.getOrNull(currentIndex)?.let { ServerRanker.hostKey(it.embedUrl) } ?: "unknown"
+    val normFailed = failedHosts.map { it.trim().lowercase(Locale.US) }.toSet()
+
+    val startIdx = (currentIndex + 1).coerceAtLeast(0)
+    for (idx in startIdx until servers.size) {
+      val cand = servers[idx]
+      val candHost = ServerRanker.hostKey(cand.embedUrl)
+      if (candHost.isNotBlank() && candHost in normFailed) continue
+      if (candHost.isNotBlank() && candHost == fromHost) continue
+      logFailoverAuto(
+        fromHost = fromHost,
+        toHost = candHost,
+        reason = reason,
+        index = idx,
+        total = servers.size
+      )
+      return idx to cand
+    }
+
+    logFailoverExhausted(reason, servers.size)
+    return null
+  }
+
+  /**
    * Bug 5.1: Deduplicates TopCinema lazy servers by `(postId, serverIndex)` or normalized provider+index.
    */
   fun dedupeServers(servers: List<ScrapedWatchServer>): List<ScrapedWatchServer> {

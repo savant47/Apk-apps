@@ -1,5 +1,3 @@
-- مطابقة صارمة للموسم والحلقة (`resolveStrictEpisodeOrNull`): منع فتح حلقة خاطئة (مثل S06E10 بدل S01E03)، والانتقال تلقائياً للمصدر التالي في السلسلة مع تسجيل `[EPISODE_RESOLVE]` و`[EPISODE_MISS]`.
-- منع زر الرجوع في وضع ملء الشاشة (Landscape/Fullscreen) من الخروج أو تحرير ExoPlayer قبل تأكيد الخروج (`هل تريد الخروج من التشغيل؟`).
-- حماية إعداد توفير الباقة (`lowest`) من الاستبدال التلقائي بـ `auto` أثناء التشغيل مع تسجيل `[QUALITY_RESET]`، وتفعيل اختيار الجودة الصريح فقط من الإعدادات.
-- إزالة تكرار سيرفرات TopCinema الكسولة (`dedupeServers`)، وتسجيل `[SEASONS_FETCH]` و`[SEASONS_SOURCE]` و`[FAILOVER_AUTO]` و`[STREAM_SOURCE]` و`[EXTRACT_ROUTE]`.
-- إضافة التحقق من صلاحية `ServerScope` مع الإبقاء على `movies2023` ورفض الروابط الناقصة (`[SERVERSCOPE_SKIP]`).
+- تنفيذ طلب HTTP فعلي لصفحة الحلقة القانونية في TopCinema (بدون `/watch/`) مع ذاكرة جلسة لمنع تكرار الطلب، وتسجيل كود HTTP الحقيقي في `[SEASONS_FETCH]` بدلاً من `200` ثابت، وتمرير الـ HTML الحقيقي إلى `resolveRealSeasonsOrKeepFallback`.
+- ربط `isValidServerScopeEntry` فعلياً عند استرجاع `ServerScope` وربط `FAILED_SAVED_SERVER_WEBVIEW_BUDGET_MS` (5 ثوانٍ) عند فشل استخراج السيرفر المحفوظ.
+- توحيد مسار الانتقال التلقائي في دالة واحدة `Bug407Helpers.selectNextRankedServer` مستدعاة من مراقب أول إطار (`NativeTvExoPlayer`) ومن مسار `EMBED_NO_VIDEO_FAILOVER` (`MainScreen`) بأرقام حقيقية (`index`/`total`) دون إعادة تجربة نفس المضيف المتعطل.

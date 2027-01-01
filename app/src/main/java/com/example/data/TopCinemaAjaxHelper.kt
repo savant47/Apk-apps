@@ -17,6 +17,17 @@ object TopCinemaAjaxHelper {
   )
 
   private val embedCache = ConcurrentHashMap<String, String>()
+  private val canonicalPageHtmlCache = ConcurrentHashMap<String, Pair<Int, String>>()
+
+  fun getCachedCanonicalHtml(canonUrl: String): Pair<Int, String>? =
+    canonicalPageHtmlCache[canonUrl.trim().trimEnd('/').lowercase()]
+
+  fun putCachedCanonicalHtml(canonUrl: String, code: Int, html: String) {
+    val key = canonUrl.trim().trimEnd('/').lowercase()
+    if (key.isNotBlank() && html.isNotBlank()) {
+      canonicalPageHtmlCache[key] = code to html
+    }
+  }
 
   fun cacheKey(dataId: String, dataServer: String): String = "${dataId.trim()}|${dataServer.trim()}"
 

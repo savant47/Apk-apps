@@ -5014,10 +5014,12 @@ fun MainScreen(
         null
       }
 
-      // Match saved server strictly within this portal's scraped server list.
+      // Fix 2: Validate restored ServerScope entry before applying it (preserves movies2023, skips malformed).
       val preferredMemoryServer = scraped.watchServers.firstOrNull { srv ->
-        (req.preferredServerEmbedUrl.isNotBlank() && srv.embedUrl.equals(req.preferredServerEmbedUrl, ignoreCase = true)) ||
-          (savedShowServerName.isNotBlank() && srv.name.equals(savedShowServerName, ignoreCase = true))
+        com.example.data.Bug407Helpers.isValidServerScopeEntry(srv.embedUrl) && (
+          (req.preferredServerEmbedUrl.isNotBlank() && srv.embedUrl.equals(req.preferredServerEmbedUrl, ignoreCase = true)) ||
+            (savedShowServerName.isNotBlank() && srv.name.equals(savedShowServerName, ignoreCase = true))
+          )
       } ?: req.preferredServerIndex.takeIf { it in scraped.watchServers.indices }?.let { idx ->
         scraped.watchServers[idx]
       }
@@ -5412,7 +5414,7 @@ fun MainScreen(
             val extractElapsedMs = (android.os.SystemClock.elapsedRealtime() - extractStartMs).coerceAtLeast(0L)
             AppDiagnosticsLogger.log(
               "InitExtract",
-              "[INIT_EXTRACT] server=$resolvedName url=$chosenServerUrl direct=${resolution.primaryStreamUrl.isNotBlank()} ms=$extractElapsedMs"
+              "[INIT_EXTRACT] server=$resolvedName url=$chosenServerUrl direct=${resolution.primaryStreamUrl.isNotBlank()} ms=$extractElapsedMs webViewBudgetMs=${if (rememberedServer != null && resolution.primaryStreamUrl.isBlank()) com.example.data.Bug407Helpers.FAILED_SAVED_SERVER_WEBVIEW_BUDGET_MS else 0L}"
             )
             if (!isRequestStillCurrent()) return@launch
             if (resolution.primaryStreamUrl.isNotBlank() && preferNativePlayer) {
@@ -6266,16 +6268,17 @@ fun MainScreen(
             serverName = srvLabel,
             reason = "EMBED_NO_VIDEO: $reason"
           )
+          val currentIdxForFailover = seriesStructure.watchServers.indexOfFirst {
+            it.embedUrl.equals(currentUrl, ignoreCase = true) || it.name.equals(srvLabel, ignoreCase = true)
+          }.coerceAtLeast(0)
+          val failedHostsSet = failedServerEmbedUrls.map { com.example.data.ServerRanker.hostKey(it) }.toSet()
           val nextServer = if (failedServerNames.size < 2) {
-            com.example.data.ServerFailoverSelector.selectNextServerOnEmbedNoVideo(
-              currentServerUrl = currentUrl,
-              currentServerName = srvLabel,
-              isCurrentDirectEmbed = isCurrentUrlDirectEmbed,
-              portalId = activePortal.id,
-              allServers = seriesStructure.watchServers,
-              failedServerUrls = failedServerEmbedUrls,
-              failedServerNames = failedServerNames
-            )
+            com.example.data.Bug407Helpers.selectNextRankedServer(
+              servers = seriesStructure.watchServers,
+              currentIndex = currentIdxForFailover,
+              failedHosts = failedHostsSet,
+              reason = "embed_no_video"
+            )?.second
           } else null
           if (nextServer != null) {
             AppDiagnosticsLogger.log(

@@ -92,4 +92,30 @@ class AsserTv407UnitTest {
     assertTrue(Bug407Helpers.shouldAllowQualityWrite("lowest", "auto", isExplicitUserPick = true))
     assertTrue(Bug407Helpers.shouldAllowQualityWrite("lowest", "360", isExplicitUserPick = false))
   }
+
+  @Test
+  fun fix3_sharedFailoverSkipsFailedHostsAndAdvancesStrictly() {
+    val servers = listOf(
+      ScrapedWatchServer("0", "vidtube 1", "https://serv-stream-cdn18.cdn-video.xyz/hls/1.m3u8"),
+      ScrapedWatchServer("1", "vidtube 2", "https://serv-stream-cdn18.cdn-video.xyz/hls/2.m3u8"),
+      ScrapedWatchServer("2", "streamtape 3", "https://streamtape.com/e/abc")
+    )
+    val next = Bug407Helpers.selectNextRankedServer(
+      servers = servers,
+      currentIndex = 0,
+      failedHosts = setOf("serv-stream-cdn18.cdn-video.xyz"),
+      reason = "socket"
+    )
+    assertNotNull(next)
+    assertEquals(2, next?.first)
+    assertEquals("2", next?.second?.id)
+
+    val exhausted = Bug407Helpers.selectNextRankedServer(
+      servers = servers,
+      currentIndex = 2,
+      failedHosts = setOf("streamtape.com"),
+      reason = "timeout"
+    )
+    assertNull(exhausted)
+  }
 }

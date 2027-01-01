@@ -2977,12 +2977,12 @@ fun NativeTvExoPlayer(
             serverName = latestActiveServerName,
             waitedMs = stallTimeoutMs
           )
-          com.example.data.Bug407Helpers.logFailoverAuto(
-            fromHost = extractHostForRecoveryLog(watchdogUrl),
-            toHost = "next_ranked",
-            reason = "timeout",
-            index = latestActiveServerIndex + 1,
-            total = latestActiveServerIndex + 2
+          // Shared failover logger uses real server list count via Bug407Helpers
+          com.example.data.Bug407Helpers.selectNextRankedServer(
+            servers = emptyList(),
+            currentIndex = latestActiveServerIndex,
+            failedHosts = setOf(extractHostForRecoveryLog(watchdogUrl)),
+            reason = "timeout"
           )
           AppDiagnosticsLogger.log(
             "FAILOVER_NEXT_SERVER",

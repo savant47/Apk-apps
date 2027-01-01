@@ -3686,19 +3686,44 @@ class SearchAndSubtitlesService {
 
     if (portal == StreamingPortal.TOP_CINEMA) {
       val canonUrl = Bug407Helpers.canonicalizeTopCinemaEpisodeUrl(normalizedWatchUrl)
+      val cached = TopCinemaAjaxHelper.getCachedCanonicalHtml(canonUrl)
+      val (httpCode, fetchedCanonHtml) = if (cached != null) {
+        cached
+      } else if (canonUrl.startsWith("http", ignoreCase = true)) {
+        try {
+          val canonReq = Request.Builder()
+            .url(canonUrl)
+            .header("User-Agent", desktopUserAgent)
+            .header("Referer", canonUrl)
+            .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+            .build()
+          fastScraperClient.newCall(canonReq).execute().use { resp ->
+            val body = resp.body?.string().orEmpty()
+            if (body.isNotBlank()) {
+              TopCinemaAjaxHelper.putCachedCanonicalHtml(canonUrl, resp.code, body)
+            }
+            resp.code to body
+          }
+        } catch (_: Throwable) {
+          0 to ""
+        }
+      } else {
+        0 to ""
+      }
       Bug407Helpers.logSeasonsFetch(
         url = canonUrl,
-        code = if (capturedTopCinemaHtml.isNotBlank()) 200 else 0,
-        len = capturedTopCinemaHtml.length
+        code = httpCode,
+        len = fetchedCanonHtml.length
       )
+      val htmlForSeasons = fetchedCanonHtml.ifBlank { capturedTopCinemaHtml }
       val (realS, realE, src) = TopCinemaAjaxHelper.resolveRealSeasonsOrKeepFallback(
-        pageHtml = capturedTopCinemaHtml,
+        pageHtml = htmlForSeasons,
         baseOrigin = extractOrigin(canonUrl, portal.homeUrl),
         fallbackSeasonCount = seasons.size,
         fallbackEpisodeCount = sortedEpisodes.size
       )
       val reason = when {
-        capturedTopCinemaHtml.isBlank() -> "no_html"
+        htmlForSeasons.isBlank() -> "no_html"
         src == "page" -> "ok"
         else -> "empty_parse"
       }
