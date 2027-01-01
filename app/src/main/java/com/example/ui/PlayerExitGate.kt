@@ -100,6 +100,17 @@ object PlayerExitGate {
     return handleKeyFlags(ev.keyCode, ev.action == KeyEvent.ACTION_DOWN)
   }
 
+  /**
+   * Handles Android 13+ system back gesture / predictive back via OnBackPressedDispatcher.
+   * Uses the exact same gate path as hardware Back key so sheets close first and otherwise
+   * the exit-confirmation dialog shows with source=system_back.
+   */
+  fun handleSystemBack(): Boolean {
+    if (!isPlayerActive) return false
+    triggerExitGesture("system_back")
+    return true
+  }
+
   private fun triggerExitGesture(source: String) {
     if (isAnySheetOpen) {
       onCloseSheet?.invoke()

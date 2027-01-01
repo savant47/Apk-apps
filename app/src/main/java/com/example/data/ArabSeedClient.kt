@@ -534,22 +534,63 @@ object ArabSeedClient {
           realPageSeasons.add(ScrapedSeasonItem(seasonNumber = sNum, title = text.ifBlank { "الموسم $sNum" }, url = href))
         }
       }
-      val (finalSeasons, src, reason) = when {
-        realPageSeasons.isNotEmpty() -> Triple(realPageSeasons.sortedBy { it.seasonNumber }, "page", "ok")
-        restSeasons.size > 1 && (pageSeasonParsed == null || pageSeasonParsed == 1) && activeSeasonEpisodes.isNotEmpty() && !title.contains("الموسم الثاني") -> {
-          val single = listOf(
+      val titleHasSeasonSuffix = ArabicOrdinalSeasonParser.parseSeasonNumber(title, "") != null ||
+        title.contains("الموسم") ||
+        title.contains("season", ignoreCase = true)
+      val seasonResult: List<ScrapedSeasonItem>
+      val src: String
+      val decision: String
+      val reason: String
+      when {
+        realPageSeasons.size > 1 -> {
+          seasonResult = realPageSeasons.sortedBy { it.seasonNumber }
+          src = "page"
+          decision = "page"
+          reason = "page_multiple_seasons"
+        }
+        realPageSeasons.size == 1 && restSeasons.size > 1 -> {
+          seasonResult = restSeasons.sortedBy { it.seasonNumber }
+          src = "worker"
+          decision = "rest"
+          reason = "page_single_kept_rest_multi"
+        }
+        realPageSeasons.size == 1 -> {
+          seasonResult = realPageSeasons
+          src = "page"
+          decision = "page"
+          reason = "page_single"
+        }
+        restSeasons.size > 1 && pageSeasonParsed == 1 && activeSeasonEpisodes.isNotEmpty() && !titleHasSeasonSuffix -> {
+          seasonResult = listOf(
             ScrapedSeasonItem(
               seasonNumber = activeSeasonNum,
               title = "الموسم $activeSeasonNum",
               url = cleanUrl
             )
           )
-          Triple(single, "page", "single_season_page_override")
+          src = "page"
+          decision = "single"
+          reason = "page_states_one_no_title_suffix"
         }
-        else -> Triple(restSeasons, if (restSeasons.isNotEmpty()) "worker" else "page", if (restSeasons.isNotEmpty()) "rest_fallback" else "empty_parse")
+        restSeasons.isNotEmpty() -> {
+          seasonResult = restSeasons
+          src = "worker"
+          decision = "rest"
+          reason = "rest_fallback"
+        }
+        else -> {
+          seasonResult = emptyList()
+          src = "page"
+          decision = "page"
+          reason = "empty_parse"
+        }
       }
-      Bug407Helpers.logSeasonsSource(StreamingPortal.ARABSEED.id, finalSeasons.size, activeSeasonEpisodes.size, src, reason)
-      finalSeasons
+      AppDiagnosticsLogger.log(
+        "ARABSEED_SEASONS",
+        "[ARABSEED_SEASONS] decision=$decision reason=$reason"
+      )
+      Bug407Helpers.logSeasonsSource(StreamingPortal.ARABSEED.id, seasonResult.size, activeSeasonEpisodes.size, src, reason)
+      seasonResult
     }
 
     // Resolve /watch/ page

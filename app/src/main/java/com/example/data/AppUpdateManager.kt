@@ -79,8 +79,8 @@ class AppUpdateManager(private val context: Context) {
   private companion object {
     private const val DOWNLOAD_BUFFER_SIZE = 128 * 1024 // 128 KB I/O buffer
     private const val PROGRESS_EMIT_INTERVAL_MS = 200L
-    private const val MAX_DOWNLOAD_RETRIES = 2
-    private const val RETRY_BASE_DELAY_MS = 750L
+    private const val MAX_DOWNLOAD_RETRIES = 5
+    private const val RETRY_BASE_DELAY_MS = 1000L
   }
 
   private val httpClient = OkHttpClient.Builder()
@@ -93,11 +93,37 @@ class AppUpdateManager(private val context: Context) {
     .retryOnConnectionFailure(true)
     .build()
 
+  private val githubHttpClient = httpClient.newBuilder()
+    .protocols(listOf(Protocol.HTTP_1_1))
+    .build()
+
   private val downloadClient = httpClient.newBuilder()
-    .connectTimeout(20, TimeUnit.SECONDS)
+    .connectTimeout(30, TimeUnit.SECONDS)
     .readTimeout(45, TimeUnit.SECONDS)
     .writeTimeout(20, TimeUnit.SECONDS)
     .build()
+
+  private val githubDownloadClient = downloadClient.newBuilder()
+    .protocols(listOf(Protocol.HTTP_1_1))
+    .build()
+
+  private fun isGitHubHost(url: String): Boolean {
+    val host = try {
+      java.net.URI(url).host?.lowercase(Locale.US) ?: ""
+    } catch (_: Exception) {
+      ""
+    }
+    return host == "github.com" ||
+      host.endsWith(".github.com") ||
+      host.endsWith(".githubusercontent.com") ||
+      host == "githubusercontent.com"
+  }
+
+  private fun apiClientFor(url: String): OkHttpClient =
+    if (isGitHubHost(url)) githubHttpClient else httpClient
+
+  private fun downloadClientFor(url: String): OkHttpClient =
+    if (isGitHubHost(url)) githubDownloadClient else downloadClient
 
   /**
    * Checks GitHub Releases (e.g. savant47/Apk-apps) or direct URL for an update.
@@ -147,7 +173,8 @@ class AppUpdateManager(private val context: Context) {
         return builder.build()
       }
 
-      var response = httpClient.newCall(buildGitHubRequest("https://api.github.com/repos/$owner/$repo/releases/latest")).execute()
+      val latestUrl = "https://api.github.com/repos/$owner/$repo/releases/latest"
+      var response = apiClientFor(latestUrl).newCall(buildGitHubRequest(latestUrl)).execute()
       var json: JSONObject? = null
 
       if (response.isSuccessful) {
@@ -157,7 +184,8 @@ class AppUpdateManager(private val context: Context) {
         }
       } else {
         // Fallback: check /releases list in case release wasn't marked "latest"
-        val listResp = httpClient.newCall(buildGitHubRequest("https://api.github.com/repos/$owner/$repo/releases")).execute()
+        val listUrl = "https://api.github.com/repos/$owner/$repo/releases"
+        val listResp = apiClientFor(listUrl).newCall(buildGitHubRequest(listUrl)).execute()
         if (listResp.isSuccessful) {
           val arrStr = listResp.body?.string() ?: ""
           val arr = if (arrStr.isNotBlank()) JSONArray(arrStr) else JSONArray()
@@ -259,18 +287,20 @@ class AppUpdateManager(private val context: Context) {
     val tempFile = File(downloadDir, "AsserTV_Update.apk.tmp")
 
     var lastError: Exception? = null
+    val activeProtocol = if (isGitHubHost(targetUrl)) "HTTP_1_1" else "HTTP_2"
 
     for (attempt in 0..MAX_DOWNLOAD_RETRIES) {
       var retryableHttpError = false
+      var keepPartialOnError = true
+      val rangeStart = if (tempFile.exists() && tempFile.length() > 0L) tempFile.length() else 0L
       try {
-        if (tempFile.exists()) {
-          tempFile.delete()
-        }
-
         val reqBuilder = Request.Builder()
           .url(targetUrl)
           .header("User-Agent", "Mozilla/5.0 (Linux; Android) AsserTV-Downloader")
           .header("Accept-Encoding", "identity")
+        if (rangeStart > 0L) {
+          reqBuilder.header("Range", "bytes=$rangeStart-")
+        }
         if (useApiAsset) {
           reqBuilder.header("Authorization", "Bearer $cleanToken")
           reqBuilder.header("Accept", "application/octet-stream")
@@ -278,19 +308,52 @@ class AppUpdateManager(private val context: Context) {
           reqBuilder.header("Authorization", "Bearer $cleanToken")
         }
 
-        downloadClient.newCall(reqBuilder.build()).execute().use { response ->
+        downloadClientFor(targetUrl).newCall(reqBuilder.build()).execute().use { response ->
+          if (response.code == 416 && rangeStart > 0L) {
+            keepPartialOnError = false
+            retryableHttpError = true
+            tempFile.delete()
+            throw IOException("Range not satisfiable for partial download (bytes=$rangeStart-); restarting cleanly.")
+          }
           if (!response.isSuccessful) {
             if (response.code == 408 || response.code == 429 || response.code >= 500) {
               retryableHttpError = true
               throw IOException("فشل تنزيل ملف التحديث (رمز الخطأ: ${response.code}).")
             }
+            tempFile.delete()
             return@withContext Result.failure(Exception("فشل تنزيل ملف التحديث (رمز الخطأ: ${response.code})."))
           }
 
           val responseBody = response.body
-            ?: return@withContext Result.failure(Exception("الملف المُنزّل فارغ."))
+            ?: run {
+              tempFile.delete()
+              return@withContext Result.failure(Exception("الملف المُنزّل فارغ."))
+            }
 
-          val totalBytes = responseBody.contentLength()
+          val isResume = response.code == 206 && rangeStart > 0L
+          if (!isResume && rangeStart > 0L && tempFile.exists()) {
+            tempFile.delete()
+          }
+          val existingBytes = if (isResume) rangeStart else 0L
+
+          val contentRangeHeader = response.header("Content-Range")
+          val totalBytesFromRange = contentRangeHeader
+            ?.substringAfter('/', "")
+            ?.trim()
+            ?.toLongOrNull()
+            ?.takeIf { it > 0L }
+          val bodyContentLength = responseBody.contentLength()
+          val totalBytes = when {
+            isResume && totalBytesFromRange != null -> totalBytesFromRange
+            isResume && bodyContentLength > 0L -> existingBytes + bodyContentLength
+            else -> bodyContentLength
+          }
+
+          AppDiagnosticsLogger.log(
+            "UPDATER",
+            "[UPDATER] attempt=${attempt + 1}/${MAX_DOWNLOAD_RETRIES + 1} bytes=$existingBytes/$totalBytes range=$existingBytes- proto=$activeProtocol"
+          )
+
           val totalMBText = if (totalBytes > 0L) {
             String.format(Locale.US, "%.1f", totalBytes / (1024f * 1024f))
           } else {
@@ -298,12 +361,12 @@ class AppUpdateManager(private val context: Context) {
           }
 
           val buffer = ByteArray(DOWNLOAD_BUFFER_SIZE)
-          var totalBytesRead = 0L
+          var totalBytesRead = existingBytes
           var lastEmittedPercent = -1
           var lastEmitTimeNs = 0L
 
           responseBody.byteStream().use { inputStream ->
-            BufferedOutputStream(FileOutputStream(tempFile), DOWNLOAD_BUFFER_SIZE).use { outputStream ->
+            BufferedOutputStream(FileOutputStream(tempFile, isResume), DOWNLOAD_BUFFER_SIZE).use { outputStream ->
               var bytesRead: Int
               while (inputStream.read(buffer).also { bytesRead = it } != -1) {
                 ensureActive()
@@ -359,6 +422,11 @@ class AppUpdateManager(private val context: Context) {
             return@withContext Result.failure(Exception("فشل حفظ ملف الـ APK أو أن الملف تالف."))
           }
 
+          AppDiagnosticsLogger.log(
+            "UPDATER",
+            "[UPDATER] attempt=${attempt + 1}/${MAX_DOWNLOAD_RETRIES + 1} bytes=$totalBytesRead/$totalBytes range=$existingBytes- proto=$activeProtocol status=ok"
+          )
+
           if (totalBytes <= 0L || lastEmittedPercent < 100) {
             val finalMB = String.format(Locale.US, "%.1f", totalBytesRead / (1024f * 1024f))
             onProgress(1f, finalMB, if (totalBytes > 0L) totalMBText else finalMB)
@@ -370,16 +438,20 @@ class AppUpdateManager(private val context: Context) {
         tempFile.delete()
         throw ce
       } catch (e: Exception) {
-        tempFile.delete()
+        if (!keepPartialOnError) {
+          tempFile.delete()
+        }
         lastError = e
+        val partialBytes = if (tempFile.exists()) tempFile.length() else 0L
         if (attempt < MAX_DOWNLOAD_RETRIES && (retryableHttpError || isTransientDownloadError(e))) {
-          val delayMs = RETRY_BASE_DELAY_MS * (attempt + 1)
+          val delayMs = RETRY_BASE_DELAY_MS shl attempt
           AppDiagnosticsLogger.log(
-            "AppUpdater",
-            "Download attempt ${attempt + 1} failed (${e.javaClass.simpleName}: ${e.message}); retrying in ${delayMs}ms"
+            "UPDATER",
+            "[UPDATER] attempt=${attempt + 1}/${MAX_DOWNLOAD_RETRIES + 1} bytes=$partialBytes/-1 range=$partialBytes- proto=$activeProtocol err=${e.javaClass.simpleName} retryIn=${delayMs}ms"
           )
           delay(delayMs)
         } else {
+          tempFile.delete()
           break
         }
       }

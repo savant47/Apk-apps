@@ -93,7 +93,8 @@ fun WatchSidePanel(
     seriesStructure.seriesTitle.ifBlank { searchQuery }
   }
 
-  val headerTitle = if (searchQuery.isNotBlank()) searchQuery else activePortal.displayNameArabic
+  val boundTitle = com.example.data.Bug407Helpers.cleanShowTitleForBind(showNameForWatched)
+  val headerTitle = com.example.data.Bug407Helpers.resolveBoundSheetTitle(boundTitle, activePortal.displayNameArabic)
   val headerSubtitle = activePortal.displayNameArabic
   LaunchedEffect(activePortal, headerTitle, seriesStructure.watchServers.size, seriesStructure.seasons.size) {
     com.example.data.AppDiagnosticsLogger.log(

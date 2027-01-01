@@ -9665,7 +9665,7 @@ fun MainScreen(
                   )
                   AppDiagnosticsLogger.log(
                     "TITLE_BIND",
-                    "[TITLE_BIND] title=$boundTitle tmdbId=$tmdbId url=$targetUrl"
+                    "[TITLE_BIND] title=${com.example.data.Bug407Helpers.cleanShowTitleForBind(boundTitle)} tmdbId=$tmdbId url=$targetUrl"
                   )
                   isWatchSidePanelOpen = false
                   activeTmdbId = tmdbId
@@ -9739,7 +9739,7 @@ fun MainScreen(
                   )
                   AppDiagnosticsLogger.log(
                     "TITLE_BIND",
-                    "[TITLE_BIND] title=$boundTitle tmdbId=$tmdbId url=$targetUrl"
+                    "[TITLE_BIND] title=${com.example.data.Bug407Helpers.cleanShowTitleForBind(boundTitle)} tmdbId=$tmdbId url=$targetUrl"
                   )
                   // Keep activePhase2Work set so Back from player returns to the card, then back to results/home.
                   // Open the season/server sheet for every portal after a title is chosen.
@@ -11304,6 +11304,31 @@ fun MainScreen(
     }
     com.example.ui.PlayerExitGate.onShowExitDialog = {
       showPlayerExitConfirmDialog = true
+    }
+  }
+
+  val backDispatcherOwner = androidx.activity.compose.LocalOnBackPressedDispatcherOwner.current
+  val playerActiveForBack = !isHomeActive && !isGeneralBrowserSession
+  val playerBackCallback = remember {
+    object : androidx.activity.OnBackPressedCallback(playerActiveForBack) {
+      override fun handleOnBackPressed() {
+        com.example.ui.PlayerExitGate.handleSystemBack()
+      }
+    }
+  }
+  SideEffect {
+    playerBackCallback.isEnabled = playerActiveForBack
+  }
+  DisposableEffect(backDispatcherOwner, playerActiveForBack) {
+    val dispatcher = backDispatcherOwner?.onBackPressedDispatcher
+    if (playerActiveForBack && dispatcher != null) {
+      playerBackCallback.isEnabled = true
+      dispatcher.addCallback(playerBackCallback)
+    } else {
+      playerBackCallback.remove()
+    }
+    onDispose {
+      playerBackCallback.remove()
     }
   }
 
