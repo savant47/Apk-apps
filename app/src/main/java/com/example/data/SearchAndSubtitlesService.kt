@@ -3684,6 +3684,7 @@ class SearchAndSubtitlesService {
       null
     }
 
+    var finalSeasonsForReturn = seasons.distinctBy { it.seasonNumber }.sortedBy { it.seasonNumber }
     if (portal == StreamingPortal.TOP_CINEMA) {
       val canonUrl = Bug407Helpers.canonicalizeTopCinemaEpisodeUrl(normalizedWatchUrl)
       val cached = TopCinemaAjaxHelper.getCachedCanonicalHtml(canonUrl)
@@ -3719,25 +3720,54 @@ class SearchAndSubtitlesService {
       val (realS, realE, src) = TopCinemaAjaxHelper.resolveRealSeasonsOrKeepFallback(
         pageHtml = htmlForSeasons,
         baseOrigin = extractOrigin(canonUrl, portal.homeUrl),
-        fallbackSeasonCount = seasons.size,
+        fallbackSeasonCount = finalSeasonsForReturn.size,
         fallbackEpisodeCount = sortedEpisodes.size
       )
+      // CRITICAL FIX (v1.0.409): Actually REPLACE the returned seasons list with the real page seasons
+      // instead of only logging realS! Stops phantom S2/S3 (e.g. body-of-... for The Body, S2 for Harry Potter).
+      if (src == "page" && htmlForSeasons.isNotBlank()) {
+        val docSeasons = Jsoup.parse(htmlForSeasons, extractOrigin(canonUrl, portal.homeUrl))
+        val realSeasonEls = docSeasons.select("section.allseasonss div.Small--Box.Season a[href]")
+        if (realSeasonEls.isNotEmpty()) {
+          val rebuilt = mutableListOf<ScrapedSeasonItem>()
+          val seenS = HashSet<Int>()
+          realSeasonEls.forEachIndexed { idx, el ->
+            val href = el.attr("abs:href").ifBlank { el.attr("href") }.trim()
+            val text = el.text().trim()
+            val sNum = ArabicOrdinalSeasonParser.parseSeasonNumber(text, href) ?: (idx + 1)
+            if (href.isNotBlank() && seenS.add(sNum)) {
+              rebuilt.add(ScrapedSeasonItem(seasonNumber = sNum, title = text.ifBlank { "الموسم $sNum" }, url = href))
+            }
+          }
+          if (rebuilt.isNotEmpty()) {
+            finalSeasonsForReturn = rebuilt.sortedBy { it.seasonNumber }
+          }
+        } else if (realS == 1) {
+          finalSeasonsForReturn = listOf(
+            ScrapedSeasonItem(
+              seasonNumber = 1,
+              title = "الموسم 1",
+              url = canonUrl.ifBlank { normalizedWatchUrl }
+            )
+          )
+        }
+      }
       val reason = when {
         htmlForSeasons.isBlank() -> "no_html"
         src == "page" -> "ok"
         else -> "empty_parse"
       }
-      Bug407Helpers.logSeasonsSource(portal.id, realS, realE, src, reason)
+      Bug407Helpers.logSeasonsSource(portal.id, finalSeasonsForReturn.size, realE, src, reason)
     }
     val dedupedWatchServers = Bug407Helpers.dedupeServers(watchServers)
     val rankedWatchServers = ServerRanker.rankServers(portal.id, dedupedWatchServers)
     ScrapedSeriesStructure(
       isSeries = resolvedIsSeries && (hasSeriesStructure || effectiveEpisodeNumber > 0),
       seriesTitle = cleanSeriesTitleHint.ifBlank { stripEpisodeAndSeasonSuffix(activeDocTitle) },
-      currentSeason = finalSeasonNumber,
-      selectedSeasonNumber = finalSeasonNumber,
+      currentSeason = if (finalSeasonsForReturn.size == 1 && finalSeasonsForReturn.first().seasonNumber == 1) 1 else finalSeasonNumber,
+      selectedSeasonNumber = if (finalSeasonsForReturn.size == 1 && finalSeasonsForReturn.first().seasonNumber == 1) 1 else finalSeasonNumber,
       currentEpisodeNumber = effectiveEpisodeNumber,
-      seasons = seasons.distinctBy { it.seasonNumber }.sortedBy { it.seasonNumber },
+      seasons = finalSeasonsForReturn,
       episodes = sortedEpisodes,
       nextEpisode = resolvedNextEpisode,
       watchServers = rankedWatchServers,

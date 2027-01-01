@@ -9676,7 +9676,7 @@ fun MainScreen(
                   isWatchSidePanelOpen = true
                   AppDiagnosticsLogger.log(
                     "SHEET_OPEN",
-                    "[SHEET_OPEN] portal=${item.portal.id} title='$boundTitle' servers=${seriesStructure.watchServers.size} seasons=${seriesStructure.seasons.size}"
+                    "[SHEET_OPEN] portal=${item.portal.id} title='${com.example.data.Bug407Helpers.resolveBoundSheetTitle(boundTitle, item.portal.displayNameArabic)}' servers=${seriesStructure.watchServers.size} seasons=${seriesStructure.seasons.size}"
                   )
                   activeTmdbId = tmdbId
                   activeTmdbIsMovie = isMovie

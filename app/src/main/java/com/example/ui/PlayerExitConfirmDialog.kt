@@ -50,7 +50,6 @@ fun PlayerExitConfirmDialog(
   val continueFocus = remember { FocusRequester() }
 
   LaunchedEffect(Unit) {
-    AppDiagnosticsLogger.log("EXIT_CONFIRM", "[EXIT_CONFIRM] shown")
     delay(8_000L)
     AppDiagnosticsLogger.log("EXIT_CONFIRM", "[EXIT_CONFIRM] dismissed reason=timeout_8s")
     onContinueWatching()

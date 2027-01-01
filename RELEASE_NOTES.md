@@ -1,3 +1,3 @@
-- تنفيذ طلب HTTP فعلي لصفحة الحلقة القانونية في TopCinema (بدون `/watch/`) مع ذاكرة جلسة لمنع تكرار الطلب، وتسجيل كود HTTP الحقيقي في `[SEASONS_FETCH]` بدلاً من `200` ثابت، وتمرير الـ HTML الحقيقي إلى `resolveRealSeasonsOrKeepFallback`.
-- ربط `isValidServerScopeEntry` فعلياً عند استرجاع `ServerScope` وربط `FAILED_SAVED_SERVER_WEBVIEW_BUDGET_MS` (5 ثوانٍ) عند فشل استخراج السيرفر المحفوظ.
-- توحيد مسار الانتقال التلقائي في دالة واحدة `Bug407Helpers.selectNextRankedServer` مستدعاة من مراقب أول إطار (`NativeTvExoPlayer`) ومن مسار `EMBED_NO_VIDEO_FAILOVER` (`MainScreen`) بأرقام حقيقية (`index`/`total`) دون إعادة تجربة نفس المضيف المتعطل.
+- إصلاح جذري للمواسم الوهمية في TopCinema (`The Body` 3 مواسم / `Harry Potter` 2 موسم): استبدال قائمة `seasons` فعلياً بالمواسم الحقيقية من `.allseasonss` أو فرض موسم واحد فقط عند وجود `.allepcont` وغياب `.allseasonss` (بدلاً من مجرد تسجيل العدد في اللوج)، لمنع فتح مسلسل آخر مثل `body-of-...` كموسم ثانٍ.
+- إزالة تكرار سجل `[EXIT_CONFIRM] shown` داخل `PlayerExitConfirmDialog`.
+- استخدام عنوان العمل الفعلي (`resolveBoundSheetTitle`) في سجل `[SHEET_OPEN]`.
