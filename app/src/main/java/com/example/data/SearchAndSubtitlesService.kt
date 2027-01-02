@@ -81,6 +81,15 @@ class SearchAndSubtitlesService {
       .build()
   }
 
+  // Dedicated fast client for TopCinema search: connect 5s, read 8s, call 10s
+  private val topCinemaSearchClient: OkHttpClient by lazy {
+    httpClient.newBuilder()
+      .connectTimeout(5, TimeUnit.SECONDS)
+      .readTimeout(8, TimeUnit.SECONDS)
+      .callTimeout(10, TimeUnit.SECONDS)
+      .build()
+  }
+
   // Dedicated non-blocking client for startup remote config: connect 3s, read 3s, call 5s
   private val remoteConfigClient: OkHttpClient by lazy {
     httpClient.newBuilder()
@@ -805,47 +814,105 @@ class SearchAndSubtitlesService {
     when (portal) {
       StreamingPortal.TOP_CINEMA -> {
         try {
-          if (targetSeason > 0 && !normalizedMediaType.equals("movie", ignoreCase = true)) {
-            val rawBaseNorm = cleanQuery.lowercase().replace(whitespaceRegex, " ").trim()
-            val targetedQueries = ArabicSeasonSearchHelper.buildTargetedSeasonQueries(cleanQuery, targetSeason)
-              .filter { it.lowercase().replace(whitespaceRegex, " ").trim() != rawBaseNorm }
-              .distinctBy { it.lowercase().replace(whitespaceRegex, " ").trim() }
-            coroutineScope {
-              val primaryDef = async(Dispatchers.IO) { searchTopCinema(cleanQuery, normalizedMediaType) }
-              val targetedDefs = targetedQueries.map { tq ->
-                async(Dispatchers.IO) {
-                  try { searchTopCinema(tq, normalizedMediaType) } catch (_: Exception) { emptyList() }
+          val collectedItems = java.util.Collections.synchronizedList(mutableListOf<SearchResultItem>())
+          val timedResult = withTimeoutOrNull(10_000L) {
+            if (targetSeason > 0 && !normalizedMediaType.equals("movie", ignoreCase = true)) {
+              val rawBaseNorm = cleanQuery.lowercase().replace(whitespaceRegex, " ").trim()
+              val targetedQueries = ArabicSeasonSearchHelper.buildTargetedSeasonQueries(cleanQuery, targetSeason)
+                .filter { it.lowercase().replace(whitespaceRegex, " ").trim() != rawBaseNorm }
+                .distinctBy { it.lowercase().replace(whitespaceRegex, " ").trim() }
+              val primaryCollected = java.util.Collections.synchronizedList(mutableListOf<SearchResultItem>())
+              val targetedCollected = java.util.Collections.synchronizedList(mutableListOf<SearchResultItem>())
+              coroutineScope {
+                val primaryDef = async(Dispatchers.IO) {
+                  val items = searchTopCinema(cleanQuery, normalizedMediaType)
+                  primaryCollected.addAll(items)
+                  collectedItems.addAll(items)
+                  items
                 }
+                val targetedJobs = targetedQueries.map { tq ->
+                  launch(Dispatchers.IO) {
+                    try {
+                      val items = searchTopCinema(tq, normalizedMediaType)
+                      targetedCollected.addAll(items)
+                      collectedItems.addAll(items)
+                    } catch (_: Exception) {
+                    }
+                  }
+                }
+                val primaryItems = primaryDef.await()
+                val seasonWait = withTimeoutOrNull(5_000L) {
+                  for (job in targetedJobs) {
+                    job.join()
+                  }
+                }
+                if (seasonWait == null) {
+                  targetedJobs.forEach { it.cancel() }
+                }
+                val targetedItems = targetedCollected.toList()
+                val mergedRaw = ArabicSeasonSearchHelper.mergeRankAndDedupe(
+                  primaryItems = primaryItems,
+                  targetedItems = targetedItems,
+                  targetSeason = targetSeason,
+                  targetEpisode = targetEpisode
+                )
+                val merged = StrictTitleMatcher.filterAndLog(
+                  portalId = portal.id,
+                  query = cleanQuery,
+                  queryYear = targetYear,
+                  items = mergedRaw
+                )
+                val rawFetchCount = primaryItems.size + targetedItems.size
+                AppDiagnosticsLogger.log(
+                  "SEARCH_COUNT",
+                  "[SEARCH_COUNT] portal=topcinema query='$cleanQuery' raw=$rawFetchCount matched=${merged.size}"
+                )
+                AppDiagnosticsLogger.log(
+                  "Search",
+                  "[TOP_CINEMA_SEASON_BOOST] query='$cleanQuery' S${targetSeason}E${targetEpisode} targeted=${targetedQueries.size} primary=${primaryItems.size} extra=${targetedItems.size} merged=${merged.size} rawMerged=${mergedRaw.size} top='${merged.firstOrNull()?.title ?: "none"}'"
+                )
+                TopCinemaSearchHelper.groupBySeries(merged)
               }
-              val primaryItems = primaryDef.await()
-              val targetedItems = targetedDefs.flatMap { it.await() }
-              val mergedRaw = ArabicSeasonSearchHelper.mergeRankAndDedupe(
-                primaryItems = primaryItems,
-                targetedItems = targetedItems,
-                targetSeason = targetSeason,
-                targetEpisode = targetEpisode
-              )
-              val merged = StrictTitleMatcher.filterAndLog(
+            } else {
+              val rawItems = searchTopCinema(cleanQuery, normalizedMediaType)
+              collectedItems.addAll(rawItems)
+              val matched = StrictTitleMatcher.filterAndLog(
                 portalId = portal.id,
                 query = cleanQuery,
                 queryYear = targetYear,
-                items = mergedRaw
+                items = rawItems
               )
               AppDiagnosticsLogger.log(
-                "Search",
-                "[TOP_CINEMA_SEASON_BOOST] query='$cleanQuery' S${targetSeason}E${targetEpisode} targeted=${targetedQueries.size} primary=${primaryItems.size} extra=${targetedItems.size} merged=${merged.size} rawMerged=${mergedRaw.size} top='${merged.firstOrNull()?.title ?: "none"}'"
+                "SEARCH_COUNT",
+                "[SEARCH_COUNT] portal=topcinema query='$cleanQuery' raw=${rawItems.size} matched=${matched.size}"
               )
-              merged
+              TopCinemaSearchHelper.groupBySeries(matched)
             }
-          } else {
-            StrictTitleMatcher.filterAndLog(
+          }
+          if (timedResult == null) {
+            AppDiagnosticsLogger.log(
+              "PORTAL_TIMEOUT",
+              "[PORTAL_TIMEOUT] portal=topcinema timeoutMs=10000 query='$cleanQuery' partial=${collectedItems.size}",
+              isError = true
+            )
+            val fallbackMatched = StrictTitleMatcher.filterAndLog(
               portalId = portal.id,
               query = cleanQuery,
               queryYear = targetYear,
-              items = searchTopCinema(cleanQuery, normalizedMediaType)
+              items = collectedItems.toList()
             )
+            TopCinemaSearchHelper.groupBySeries(fallbackMatched)
+          } else {
+            timedResult
           }
-        } catch (_: Exception) { emptyList() }
+        } catch (e: Exception) {
+          AppDiagnosticsLogger.log(
+            "TOPCINEMA_PARSE",
+            "[TOPCINEMA_PARSE] branch_error=${e.javaClass.simpleName} msg=${e.message ?: "-"}",
+            isError = true
+          )
+          emptyList()
+        }
       }
       StreamingPortal.AKWAM -> {
         try {
@@ -1124,12 +1191,27 @@ class SearchAndSubtitlesService {
     // only if the Latin query returns zero matched results do we fall back to the TMDB Arabic title.
     val cloudResultsDef = if (CloudScraperClient.isEnabled && cloudEligible.isNotEmpty()) {
       async(Dispatchers.IO) {
-        CloudScraperClient.search(
-          query = cleanQuery,
-          portals = listOf("topcinema", "akwam", "arabseed")
+        val cloudStartMs = System.currentTimeMillis()
+        val cloudRes = withTimeoutOrNull(6_000L) {
+          CloudScraperClient.search(
+            query = cleanQuery,
+            portals = listOf("topcinema", "akwam", "arabseed")
+          )
+        }
+        val elapsedMs = (System.currentTimeMillis() - cloudStartMs).coerceAtLeast(0L)
+        val topCinemaCount = cloudRes?.get(StreamingPortal.TOP_CINEMA)?.size ?: 0
+        val status = if (cloudRes == null) "timeout" else "ok"
+        AppDiagnosticsLogger.log(
+          "CLOUD_WORKER",
+          "[CLOUD_WORKER] search ms=$elapsedMs status=$status items_topcinema=$topCinemaCount"
         )
+        cloudRes
       }
     } else {
+      AppDiagnosticsLogger.log(
+        "CLOUD_WORKER",
+        "[CLOUD_WORKER] search ms=0 status=off items_topcinema=0"
+      )
       null
     }
 
@@ -1450,72 +1532,102 @@ class SearchAndSubtitlesService {
     mediaType: String? = null,
     page: Int = 1
   ): SearchPageResult = withContext(Dispatchers.IO) {
+    val startMs = System.currentTimeMillis()
     val cleanQuery = query.trim()
-    val encoded = URLEncoder.encode(cleanQuery, "UTF-8")
     val baseHome = StreamingPortal.TOP_CINEMA.homeUrl.substringBefore("/home").trimEnd('/').ifBlank { "https://topcineema.co" }
     val effectiveBase = TopCinemaSearchHelper.getEffectiveBaseUrl(baseHome)
-    val urlsToTry = if (page <= 1) {
-      listOf(
-        "$effectiveBase/search/?query=$encoded&type=all",
-        "$effectiveBase/?s=$encoded&type=all"
-      )
-    } else {
-      listOf(
-        "$effectiveBase/search/?query=$encoded&type=all&page=$page",
-        "$effectiveBase/page/$page/?s=$encoded&type=all",
-        "$effectiveBase/search/page/$page/?query=$encoded&type=all"
-      )
-    }
 
-    var results = mutableListOf<SearchResultItem>()
-    var hasNextPage = false
-
-    for (url in urlsToTry) {
-      var detectedNext = false
-      try {
-        val request = Request.Builder()
-          .url(url)
-          .header("User-Agent", desktopUserAgent)
-          .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
-          .header("Accept-Language", "ar,en-US;q=0.7,en;q=0.3")
-          .build()
-
-        val (httpCode, html, resolvedUrl) = httpClient.newCall(request).execute().use { resp ->
-          Triple(resp.code, resp.body?.string() ?: "", resp.request.url.toString())
-        }
-        TopCinemaSearchHelper.cacheResolvedOriginFromUrl(resolvedUrl)
-        val finalHost = ServerRanker.hostKey(resolvedUrl)
-        val pageResults = if (html.isNotBlank()) {
-          TopCinemaSearchHelper.parseSearchHtml(html, resolvedUrl).toMutableList()
-        } else {
-          mutableListOf()
-        }
-        AppDiagnosticsLogger.log(
-          "TOPCINEMA_PARSE",
-          "[TOPCINEMA_PARSE] query='$cleanQuery' httpStatus=$httpCode length=${html.length} finalHost=$finalHost parsedCards=${pageResults.size} url=$url"
+    fun buildUrls(q: String): List<String> {
+      val enc = URLEncoder.encode(q, "UTF-8")
+      return if (page <= 1) {
+        listOf(
+          "$effectiveBase/search/?query=$enc&type=all",
+          "$effectiveBase/?s=$enc&type=all"
         )
-        if (html.isBlank()) continue
-
-        val doc = Jsoup.parse(html, resolvedUrl)
-        val nextNum = page + 1
-        detectedNext = doc.select("a.next.page-numbers, a.next, a[rel='next'], li.next a").isNotEmpty() ||
-          doc.select(".pagination a[href], .paginate a[href], .nav-links a[href]").any { a ->
-            val href = a.attr("href")
-            href.contains("page=$nextNum") || href.contains("/page/$nextNum/")
-          }
-
-        if (pageResults.isNotEmpty()) {
-          results = pageResults
-          hasNextPage = detectedNext || pageResults.size >= 18
-          break
-        }
-      } catch (e: Exception) {
-        AppDiagnosticsLogger.log(
-          "TOPCINEMA_PARSE",
-          "[TOPCINEMA_PARSE] error=${e.javaClass.simpleName} msg=${e.message ?: "-"} url=$url",
-          isError = true
+      } else {
+        listOf(
+          "$effectiveBase/search/?query=$enc&type=all&page=$page",
+          "$effectiveBase/page/$page/?s=$enc&type=all",
+          "$effectiveBase/search/page/$page/?query=$enc&type=all"
         )
       }
+    }
+
+    val strippedOnceQuery = cleanQuery
+      .replace(Regex("[:()\\[\\]{}]"), " ")
+      .replace(whitespaceRegex, " ")
+      .trim()
+    val urlsTriedCountRef = intArrayOf(0)
+    var lastReason = "empty"
+
+    fun runSearchAttempt(attemptQuery: String): Pair<MutableList<SearchResultItem>, Boolean> {
+      val urlsToTry = buildUrls(attemptQuery)
+      var attemptResults = mutableListOf<SearchResultItem>()
+      var attemptHasNext = false
+      for (url in urlsToTry) {
+        urlsTriedCountRef[0]++
+        var detectedNext = false
+        try {
+          val request = Request.Builder()
+            .url(url)
+            .header("User-Agent", desktopUserAgent)
+            .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+            .header("Accept-Language", "ar,en-US;q=0.7,en;q=0.3")
+            .build()
+
+          val (httpCode, html, resolvedUrl) = topCinemaSearchClient.newCall(request).execute().use { resp ->
+            Triple(resp.code, resp.body?.string() ?: "", resp.request.url.toString())
+          }
+          if (httpCode !in 200..299) {
+            lastReason = "http_$httpCode"
+          }
+          TopCinemaSearchHelper.cacheResolvedOriginFromUrl(resolvedUrl)
+          val finalHost = ServerRanker.hostKey(resolvedUrl)
+          val pageResults = if (html.isNotBlank()) {
+            TopCinemaSearchHelper.parseSearchHtml(html, resolvedUrl).toMutableList()
+          } else {
+            mutableListOf()
+          }
+          AppDiagnosticsLogger.log(
+            "TOPCINEMA_PARSE",
+            "[TOPCINEMA_PARSE] query='$attemptQuery' httpStatus=$httpCode length=${html.length} finalHost=$finalHost parsedCards=${pageResults.size} url=$url"
+          )
+          if (html.isBlank()) continue
+
+          val doc = Jsoup.parse(html, resolvedUrl)
+          val nextNum = page + 1
+          detectedNext = doc.select("a.next.page-numbers, a.next, a[rel='next'], li.next a").isNotEmpty() ||
+            doc.select(".pagination a[href], .paginate a[href], .nav-links a[href]").any { a ->
+              val href = a.attr("href")
+              href.contains("page=$nextNum") || href.contains("/page/$nextNum/")
+            }
+
+          if (pageResults.isNotEmpty()) {
+            attemptResults = pageResults
+            attemptHasNext = detectedNext || pageResults.size >= 18
+            lastReason = "ok"
+            break
+          }
+        } catch (e: Exception) {
+          val isTimeout = e is java.net.SocketTimeoutException || e is java.io.InterruptedIOException
+          if (isTimeout) {
+            lastReason = "timeout"
+          }
+          AppDiagnosticsLogger.log(
+            "TOPCINEMA_PARSE",
+            "[TOPCINEMA_PARSE] error=${e.javaClass.simpleName} msg=${e.message ?: "-"} url=$url",
+            isError = true
+          )
+        }
+      }
+      return attemptResults to attemptHasNext
+    }
+
+    var (results, hasNextPage) = runSearchAttempt(cleanQuery)
+    if (results.isEmpty() && strippedOnceQuery.isNotBlank() && strippedOnceQuery != cleanQuery) {
+      val retryPair = runSearchAttempt(strippedOnceQuery)
+      results = retryPair.first
+      hasNextPage = retryPair.second
     }
 
     val filtered = when {
@@ -1530,6 +1642,14 @@ class SearchAndSubtitlesService {
       }
       else -> results.sortedByDescending { it.url.contains("/series/", ignoreCase = true) }
     }
+    val elapsedMs = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
+    if (filtered.isNotEmpty()) {
+      lastReason = "ok"
+    }
+    AppDiagnosticsLogger.log(
+      "TOPCINEMA_PARSE",
+      "[TOPCINEMA_PARSE] summary query='$cleanQuery' urls=${urlsTriedCountRef[0]} results=${filtered.size} elapsedMs=$elapsedMs reason=$lastReason"
+    )
     SearchPageResult(items = filtered, hasNextPage = hasNextPage)
   }
 

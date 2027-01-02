@@ -55,7 +55,11 @@ object AppDiagnosticsLogger {
     "SERVER_RANK",
     "SERVER_PROBE",
     "HTTP",
-    "SEASON_UNKNOWN"
+    "SEASON_UNKNOWN",
+    "TOPCINEMA_PARSE",
+    "SEARCH_COUNT",
+    "CLOUD_WORKER",
+    "PORTAL_TIMEOUT"
   )
   private val extractionLogs = ArrayDeque<DiagnosticLogEntry>(MAX_EXTRACTION_LOGS)
 
@@ -70,7 +74,11 @@ object AppDiagnosticsLogger {
       message.startsWith("[SERVER_RANK]") ||
       message.startsWith("[SERVER_PROBE]") ||
       message.startsWith("[HTTP]") ||
-      message.startsWith("[SEASON_UNKNOWN]")
+      message.startsWith("[SEASON_UNKNOWN]") ||
+      message.startsWith("[TOPCINEMA_PARSE]") ||
+      message.startsWith("[SEARCH_COUNT]") ||
+      message.startsWith("[CLOUD_WORKER]") ||
+      message.startsWith("[PORTAL_TIMEOUT]")
   }
 
   private const val MAX_ACTIVITY_LOGS = 80

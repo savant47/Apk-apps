@@ -2180,6 +2180,9 @@ class TvPreferencesRepository(context: Context) {
       watchUrl = canonicalUrl
     )
     val rawTitle = sanitizedInputTitle.ifBlank { canonicalUrl }
+    val (urlSeason, urlEp) = EgyBestClient.parseSeasonEpisodeFromUrl(canonicalUrl)
+    val effectiveSeasonArg = if (urlSeason != null && urlSeason > 0) urlSeason else seasonNumber
+    val effectiveEpArg = if (urlEp != null && urlEp > 0) urlEp else episodeNumber
     val sourceLabel = when {
       serverEmbedUrl.contains("trakt", ignoreCase = true) || fallbackTitleHint.contains("trakt", ignoreCase = true) -> "trakt"
       serverName.contains("cast", ignoreCase = true) || fallbackTitleHint.contains("cast", ignoreCase = true) -> "cast"
@@ -2187,7 +2190,7 @@ class TvPreferencesRepository(context: Context) {
     }
     AppDiagnosticsLogger.log(
       "CONTINUE_WRITE",
-      "[CONTINUE_WRITE] action=add source=$sourceLabel title='$rawTitle' s=$seasonNumber e=$episodeNumber pos=$positionMs dur=$durationMs reason=history_add"
+      "[CONTINUE_WRITE] action=add source=$sourceLabel title='$rawTitle' s=$effectiveSeasonArg e=$effectiveEpArg pos=$positionMs dur=$durationMs reason=history_add"
     )
 
     val parsedInfo = SearchAndSubtitlesService.formatStandardizedEpisodeInfo(
@@ -2197,20 +2200,22 @@ class TvPreferencesRepository(context: Context) {
       watchPageUrl = canonicalUrl,
       embedUrl = "",
       serverName = "",
-      isSeriesHint = isSeries || seasonNumber > 0 || episodeNumber > 0,
-      selectedSeasonHint = seasonNumber,
-      currentEpisodeHint = episodeNumber
+      isSeriesHint = isSeries || effectiveSeasonArg > 0 || effectiveEpArg > 0,
+      selectedSeasonHint = effectiveSeasonArg,
+      currentEpisodeHint = effectiveEpArg
     )
 
     val isObviousMovie = isLegacyOrObviousMovie(rawTitle = rawTitle, watchUrl = canonicalUrl)
-    val resolvedIsSeries = !isObviousMovie && (isSeries || parsedInfo.isSeries || seasonNumber > 0 || episodeNumber > 0)
+    val resolvedIsSeries = !isObviousMovie && (isSeries || parsedInfo.isSeries || effectiveSeasonArg > 0 || effectiveEpArg > 0)
     val resolvedSeason = if (!resolvedIsSeries) 0 else when {
-      seasonNumber > 0 -> seasonNumber
+      urlSeason != null && urlSeason > 0 -> urlSeason
+      effectiveSeasonArg > 0 -> effectiveSeasonArg
       (parsedInfo.seasonNumber ?: 0) > 0 -> parsedInfo.seasonNumber ?: 1
       else -> 0
     }
     val resolvedEpisode = if (!resolvedIsSeries) 0 else when {
-      episodeNumber > 0 -> episodeNumber
+      urlEp != null && urlEp > 0 -> urlEp
+      effectiveEpArg > 0 -> effectiveEpArg
       (parsedInfo.episodeNumber ?: 0) > 0 -> parsedInfo.episodeNumber ?: 1
       else -> 0
     }
@@ -2351,8 +2356,15 @@ class TvPreferencesRepository(context: Context) {
     val cleanWatchUrl = StreamingPortal.sanitizePortalWatchUrl(watchUrl, prePortal)
     if (cleanWatchUrl.isBlank() || StreamingPortal.isEmbedIframeUrl(cleanWatchUrl)) return
     val isObviousMovie = isLegacyOrObviousMovie(rawTitle = effectiveTitleHint, watchUrl = cleanWatchUrl)
-    val resolvedSeason = if (isObviousMovie) 0 else (seasonNumber ?: 0).coerceAtLeast(0)
-    val resolvedEpisode = if (isObviousMovie) 0 else (episodeNumber ?: 0).coerceAtLeast(0)
+    val (urlSeason, urlEp) = EgyBestClient.parseSeasonEpisodeFromUrl(cleanWatchUrl)
+    val resolvedSeason = if (isObviousMovie) 0 else when {
+      urlSeason != null && urlSeason > 0 -> urlSeason
+      else -> (seasonNumber ?: 0).coerceAtLeast(0)
+    }
+    val resolvedEpisode = if (isObviousMovie) 0 else when {
+      urlEp != null && urlEp > 0 -> urlEp
+      else -> (episodeNumber ?: 0).coerceAtLeast(0)
+    }
     val resolvedPortal = resolveCanonicalPortal(cleanWatchUrl, prePortal)
     val current = _historyFlow.value.toMutableList()
     val candidateBaseTitle = sanitizeRealMediaTitle(
@@ -2646,11 +2658,12 @@ class TvPreferencesRepository(context: Context) {
     if (idx >= 0) {
       val prev = current[idx]
       val updatedUrl = nextEpUrl.trim().takeIf { it.startsWith("http", ignoreCase = true) } ?: prev.url
+      val (nextUrlSeason, nextUrlEp) = EgyBestClient.parseSeasonEpisodeFromUrl(updatedUrl)
       current[idx] = prev.copy(
         url = updatedUrl,
         portal = portal ?: prev.portal,
-        seasonNumber = nextSeason.coerceAtLeast(1),
-        episodeNumber = nextEpisode.coerceAtLeast(1),
+        seasonNumber = (nextUrlSeason?.takeIf { it > 0 } ?: nextSeason).coerceAtLeast(1),
+        episodeNumber = (nextUrlEp?.takeIf { it > 0 } ?: nextEpisode).coerceAtLeast(1),
         isSeries = true,
         positionMs = 0L,
         durationMs = 0L,

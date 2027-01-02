@@ -1,4 +1,5 @@
-- إصلاح زر الرجوع في وضع ملء الشاشة (Android 13+): تسجيل `OnBackPressedCallback` داخل شاشة المشغّل يمر عبر `PlayerExitGate.handleSystemBack()` لإغلاق القوائم أولاً أو إظهار مربع تأكيد الخروج مع تسجيل `[EXIT_CONFIRM] shown source=system_back` وعدم الخروج من ملء الشاشة أو إيقاف ExoPlayer قبل التأكيد.
-- إصلاح عنوان نافذة الحلقات والمواسم (`WatchSidePanel`): استخدام `Bug407Helpers.resolveBoundSheetTitle` لإظهار اسم العمل الحقيقي في العنوان واسم المصدر أسفله.
-- تنظيف `TITLE_BIND` باستخدام `Bug407Helpers.cleanShowTitleForBind` في جميع نقاط الربط، وتحسين منطق مواسم ArabSeed لمنع تقليص قائمة REST متعددة المواسم مع تسجيل `[ARABSEED_SEASONS]`.
-- تقوية محدّث التطبيق ضد شبكات VPN: استخدام HTTP/1.1 لمستضيفات GitHub، رفع إعادة المحاولة إلى 5 بتأخير أُسّي (1s إلى 16s)، رفع مهلة الاتصال إلى 30 ثانية، ودعم استئناف التنزيل عبر `Range` مع تسجيل `[UPDATER]`.
+- إضافة وسوم التشخيص `TOPCINEMA_PARSE` و`SEARCH_COUNT` و`CLOUD_WORKER` و`PORTAL_TIMEOUT` إلى سجل الاستخراج في `AppDiagnosticsLogger`.
+- تسريع بحث توب سينما بعميل مخصص (اتصال 5 ثوانٍ، قراءة 8 ثوانٍ، مهلة كلية 10 ثوانٍ)، وإغلاق الفرع عند 10 ثوانٍ مع مهلة 5 ثوانٍ لاستعلامات الموسم و6 ثوانٍ لـCloudScraperClient، وإعادة محاولة منظفة عند رجوع صفر، وتسجيل أي خطأ داخل الفرع.
+- تجميع نتائج بحث توب سينما حسب المسلسل في كارت واحد عبر `TopCinemaSearchHelper.groupBySeries` بدون التأثير على `parseSearchHtml` أو `DirectEpisodeResolver`.
+- إصلاح استخراج حلقات إيجي بست لتصفية الحلقات بنفس `seriesSlug` فقط، وقراءة رقم الموسم والحلقة من الرابط عبر `parseSeasonEpisodeFromUrl`، ومنع التكرار حسب `(season, episode)` وعرض حلقات الموسم الحالي فقط.
+- توحيد قراءة موسم الحلقة الشغالة من رابط الحلقة نفسها في `AutoNext` و`ContinueWatching` لمنع كتابة موسم 1 بشكل خاطئ.

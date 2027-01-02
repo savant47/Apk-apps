@@ -149,4 +149,51 @@ object TopCinemaSearchHelper {
     }
     return out
   }
+
+  /**
+   * Groups per-episode TopCinema search results into a single card per series.
+   * Leaves parseSearchHtml untouched so DirectEpisodeResolver continues receiving episode items.
+   */
+  fun groupBySeries(items: List<SearchResultItem>): List<SearchResultItem> {
+    if (items.size <= 1) return items
+    val groups = LinkedHashMap<String, SearchResultItem>()
+    val out = ArrayList<SearchResultItem>(items.size)
+    val seasonEpStripRegex = Regex("""(?:الموسم|موسم)\s*\S+|(?:الحلقة|الحلقه|حلقة|حلقه)\s*\d+""", RegexOption.IGNORE_CASE)
+    for (item in items) {
+      val decodedUrl = try {
+        URLDecoder.decode(item.url, "UTF-8")
+      } catch (_: Exception) {
+        item.url
+      }
+      val cutSeasonIdx = decodedUrl.indexOf("-الموسم-")
+      val cutEpisodeIdx = decodedUrl.indexOf("-الحلقة-").takeIf { it >= 0 } ?: decodedUrl.indexOf("-الحلقه-")
+      val cutIdx = when {
+        cutSeasonIdx >= 0 && cutEpisodeIdx >= 0 -> minOf(cutSeasonIdx, cutEpisodeIdx)
+        cutSeasonIdx >= 0 -> cutSeasonIdx
+        cutEpisodeIdx >= 0 -> cutEpisodeIdx
+        else -> -1
+      }
+      if (cutIdx <= 0) {
+        out.add(item)
+        continue
+      }
+      val seriesKey = decodedUrl.substring(0, cutIdx).trimEnd('/').lowercase()
+      if (seriesKey.isBlank()) {
+        out.add(item)
+        continue
+      }
+      if (!groups.containsKey(seriesKey)) {
+        val cleanedTitle = item.title
+          .replace(seasonEpStripRegex, " ")
+          .replace(Regex("""\s*[-–|:]\s*$"""), "")
+          .replace(Regex("""\s{2,}"""), " ")
+          .trim()
+          .ifBlank { item.title }
+        val grouped = item.copy(title = cleanedTitle, url = item.url)
+        groups[seriesKey] = grouped
+        out.add(grouped)
+      }
+    }
+    return out
+  }
 }

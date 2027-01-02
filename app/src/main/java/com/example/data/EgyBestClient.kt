@@ -371,46 +371,103 @@ object EgyBestClient {
       (!decodedPageUrl.contains("مسلسل-") && !decodedPageUrl.contains("انمي-") &&
         !decodedPageUrl.contains("الحلقة-") && !decodedPageUrl.contains("الحلقه-") &&
         !decodedPageUrl.contains("الموسم-"))
+    val (seasonItems, episodeItems, currentSeasonNum) = if (!isMoviePage) {
+      parseSeriesStructureFromDoc(doc, cleanUrl)
+    } else {
+      Triple(emptyList(), emptyList(), 1)
+    }
+    val sortedEpisodes = episodeItems.sortedWith(compareBy({ it.seasonNumber }, { it.episodeNumber }))
+    val currentSeasonEpisodes = sortedEpisodes.filter { it.seasonNumber == currentSeasonNum }.ifEmpty { sortedEpisodes }
+
+    AppDiagnosticsLogger.log(
+      "EGYBEST",
+      "[EGYBEST] scraped url=$cleanUrl servers=${orderedServers.size} (${orderedServers.joinToString(",") { it.name }}) seasons=${seasonItems.size} currentSeason=$currentSeasonNum episodes=${currentSeasonEpisodes.size} totalEpisodes=${sortedEpisodes.size}"
+    )
+
+    ScrapedSeriesStructure(
+      isSeries = !isMoviePage && (seasonItems.isNotEmpty() || sortedEpisodes.isNotEmpty()),
+      seriesTitle = "", // Never overwrite search/TMDB title with scraped page heading
+      currentSeason = currentSeasonNum,
+      selectedSeasonNumber = currentSeasonNum,
+      currentEpisodeNumber = parseSeasonEpisodeFromUrl(cleanUrl).second ?: currentSeasonEpisodes.firstOrNull()?.episodeNumber ?: 1,
+      seasons = seasonItems.sortedBy { it.seasonNumber },
+      episodes = currentSeasonEpisodes,
+      watchServers = orderedServers
+    )
+  }
+
+  internal fun extractSeriesSlug(rawUrl: String): String {
+    val decodedPath = try {
+      URLDecoder.decode(rawUrl.trim(), "UTF-8")
+    } catch (_: Throwable) {
+      rawUrl.trim()
+    }.substringBefore('?').substringBefore('#').trimEnd('/')
+    val lastSegment = decodedPath.substringAfterLast('/').trim()
+    if (lastSegment.isBlank()) return ""
+    val seasonIdx = lastSegment.indexOf("-الموسم-")
+    val epIdx = lastSegment.indexOf("-الحلقة-").takeIf { it >= 0 } ?: lastSegment.indexOf("-الحلقه-")
+    val cutIdx = when {
+      seasonIdx >= 0 && epIdx >= 0 -> minOf(seasonIdx, epIdx)
+      seasonIdx >= 0 -> seasonIdx
+      epIdx >= 0 -> epIdx
+      else -> -1
+    }
+    return (if (cutIdx > 0) lastSegment.substring(0, cutIdx) else lastSegment).trimEnd('-').lowercase(Locale.US)
+  }
+
+  internal fun parseSeriesEpisodesFromHtml(html: String, cleanUrl: String): Triple<List<ScrapedSeasonItem>, List<ScrapedEpisodeItem>, Int> {
+    if (html.isBlank()) return Triple(emptyList(), emptyList(), 1)
+    return parseSeriesStructureFromDoc(Jsoup.parse(html, cleanUrl), cleanUrl)
+  }
+
+  private fun parseSeriesStructureFromDoc(
+    doc: org.jsoup.nodes.Document,
+    cleanUrl: String
+  ): Triple<List<ScrapedSeasonItem>, List<ScrapedEpisodeItem>, Int> {
+    val seriesSlug = extractSeriesSlug(cleanUrl)
+    val pageSeason = parseSeasonEpisodeFromUrl(cleanUrl).first ?: 1
     val seasonItems = ArrayList<ScrapedSeasonItem>()
     val episodeItems = ArrayList<ScrapedEpisodeItem>()
-    if (!isMoviePage) {
-      val seenSeasonUrls = HashSet<String>()
-      val seenEpisodeUrls = HashSet<String>()
-      for (a in doc.select("a[href]")) {
-        val href = a.attr("abs:href").trim().substringBefore("#")
-        val text = a.text().trim()
-        if (!href.startsWith("http", ignoreCase = true) || text.isBlank()) continue
-        val lower = href.lowercase(Locale.US)
-        if (!lower.contains("egybesttv.net")) continue
-        val epMatch = Regex("""(?:الحلقة|episode|ep)\s*(\d+)""", RegexOption.IGNORE_CASE).find(text)
-        if (epMatch != null && seenEpisodeUrls.add(href)) {
-          val epNum = epMatch.groupValues[1].toIntOrNull() ?: (episodeItems.size + 1)
-          episodeItems.add(ScrapedEpisodeItem(episodeNumber = epNum, title = text, url = href, seasonNumber = 1))
-          continue
+    val seenSeasonNums = HashSet<Int>()
+    val seenEpisodeKeys = HashSet<Pair<Int, Int>>()
+
+    for (a in doc.select("a[href]")) {
+      val href = a.attr("abs:href").trim().substringBefore("#")
+      val text = a.text().trim()
+      if (!href.startsWith("http", ignoreCase = true) || text.isBlank()) continue
+      val lower = href.lowercase(Locale.US)
+      if (!lower.contains("egybesttv.net")) continue
+
+      val decodedHrefPath = try {
+        URLDecoder.decode(href, "UTF-8")
+      } catch (_: Throwable) {
+        href
+      }.substringBefore('?').substringBefore('#').trimEnd('/')
+      val hrefSegment = decodedHrefPath.substringAfterLast('/').trim().lowercase(Locale.US)
+      if (seriesSlug.isNotBlank() && !hrefSegment.startsWith(seriesSlug)) continue
+
+      val (urlSeason, urlEpisode) = parseSeasonEpisodeFromUrl(href)
+      val epMatch = Regex("""(?:الحلقة|الحلقه|episode|ep)\s*(\d+)""", RegexOption.IGNORE_CASE).find(text)
+      if (urlEpisode != null || epMatch != null) {
+        val epNum = urlEpisode ?: epMatch?.groupValues?.getOrNull(1)?.toIntOrNull() ?: continue
+        val sNum = urlSeason ?: pageSeason
+        if (seenEpisodeKeys.add(sNum to epNum)) {
+          episodeItems.add(ScrapedEpisodeItem(episodeNumber = epNum, title = text, url = href, seasonNumber = sNum))
         }
-        val sMatch = Regex("""(?:الموسم|season)\s*(\d+)""", RegexOption.IGNORE_CASE).find(text)
-        if (sMatch != null && seenSeasonUrls.add(href)) {
-          val sNum = sMatch.groupValues[1].toIntOrNull() ?: (seasonItems.size + 1)
+        continue
+      }
+
+      val sMatch = Regex("""(?:الموسم|season)\s*(\d+)""", RegexOption.IGNORE_CASE).find(text)
+      if (urlSeason != null || sMatch != null) {
+        val sNum = urlSeason ?: sMatch?.groupValues?.getOrNull(1)?.toIntOrNull() ?: continue
+        if (seenSeasonNums.add(sNum)) {
           seasonItems.add(ScrapedSeasonItem(seasonNumber = sNum, title = text, url = href))
         }
       }
     }
 
-    AppDiagnosticsLogger.log(
-      "EGYBEST",
-      "[EGYBEST] scraped url=$cleanUrl servers=${orderedServers.size} (${orderedServers.joinToString(",") { it.name }}) seasons=${seasonItems.size} episodes=${episodeItems.size}"
-    )
-
-    ScrapedSeriesStructure(
-      isSeries = !isMoviePage && (seasonItems.isNotEmpty() || episodeItems.isNotEmpty()),
-      seriesTitle = "", // Never overwrite search/TMDB title with scraped page heading
-      currentSeason = 1,
-      selectedSeasonNumber = 1,
-      currentEpisodeNumber = episodeItems.firstOrNull()?.episodeNumber ?: 1,
-      seasons = seasonItems.sortedBy { it.seasonNumber },
-      episodes = episodeItems.sortedBy { it.episodeNumber },
-      watchServers = orderedServers
-    )
+    val sortedEpisodes = episodeItems.sortedWith(compareBy({ it.seasonNumber }, { it.episodeNumber }))
+    return Triple(seasonItems.sortedBy { it.seasonNumber }, sortedEpisodes, pageSeason)
   }
 
   /**

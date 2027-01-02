@@ -5613,8 +5613,10 @@ fun MainScreen(
 
     val currentWatchUrl = activeWatchPageUrl.ifBlank { currentUrl }
     val normalizedCurrent = normalizePortalUrlForCompare(currentWatchUrl)
-    val currentSeason = (standardizedMediaInfo.seasonNumber ?: seriesStructure.selectedSeasonNumber).coerceAtLeast(1)
-    val currentEpNum = extractEpisodeNumberFromText(activeEmbedRefererUrl)
+    val (urlSeasonForNext, urlEpForNext) = com.example.data.EgyBestClient.parseSeasonEpisodeFromUrl(currentWatchUrl)
+    val currentSeason = (urlSeasonForNext?.takeIf { it > 0 } ?: standardizedMediaInfo.seasonNumber ?: seriesStructure.selectedSeasonNumber).coerceAtLeast(1)
+    val currentEpNum = urlEpForNext?.takeIf { it > 0 }
+      ?: extractEpisodeNumberFromText(activeEmbedRefererUrl)
       ?: extractEpisodeNumberFromText(currentWatchUrl)
       ?: standardizedMediaInfo.episodeNumber
       ?: seriesStructure.currentEpisodeNumber.takeIf { it > 0 && seriesStructure.isSeries }
@@ -5851,8 +5853,9 @@ fun MainScreen(
     pendingWebResumeSeekMs = 0L
     com.example.cast.CastPlaybackBridge.clearLocalPlayback()
     val nextTitle = buildCleanEpisodeNavTitle(nextEp.seasonNumber, nextEp.episodeNumber, nextEp.title)
-    val curSeasonForLog = (standardizedMediaInfo.seasonNumber ?: seriesStructure.selectedSeasonNumber).coerceAtLeast(1)
-    val curEpForLog = (standardizedMediaInfo.episodeNumber ?: seriesStructure.currentEpisodeNumber).coerceAtLeast(1)
+    val (urlSeasonForAutoNext, urlEpForAutoNext) = com.example.data.EgyBestClient.parseSeasonEpisodeFromUrl(activeWatchPageUrl.ifBlank { currentUrl })
+    val curSeasonForLog = (urlSeasonForAutoNext?.takeIf { it > 0 } ?: standardizedMediaInfo.seasonNumber ?: seriesStructure.selectedSeasonNumber).coerceAtLeast(1)
+    val curEpForLog = (urlEpForAutoNext?.takeIf { it > 0 } ?: standardizedMediaInfo.episodeNumber ?: seriesStructure.currentEpisodeNumber).coerceAtLeast(1)
     if (nextEp.seasonNumber > curSeasonForLog) {
       val targetEpPad = nextEp.episodeNumber.coerceAtLeast(1).toString().padStart(2, '0')
       AppDiagnosticsLogger.log(
@@ -8711,7 +8714,8 @@ fun MainScreen(
               null
             }
         }
-        val activeSeasonForKey = if (isMoviePlaybackNow) 0 else seriesStructure.selectedSeasonNumber.coerceAtLeast(1)
+        val urlSeasonForKey = com.example.data.EgyBestClient.parseSeasonEpisodeFromUrl(currentWatchUrlForKey).first
+        val activeSeasonForKey = if (isMoviePlaybackNow) 0 else (urlSeasonForKey?.takeIf { it > 0 } ?: seriesStructure.selectedSeasonNumber).coerceAtLeast(1)
         val rawTitleForKey = seriesStructure.seriesTitle.ifBlank {
           pageTitle.ifBlank { lastSearchQuery }
         }
@@ -8744,7 +8748,7 @@ fun MainScreen(
         val activeSeasonResolved = if (isMoviePlaybackNow || activeEpNumResolved <= 0) {
           0
         } else {
-          (standardizedMediaInfo.seasonNumber ?: activeSeasonForKey).coerceAtLeast(1)
+          (urlSeasonForKey?.takeIf { it > 0 } ?: standardizedMediaInfo.seasonNumber ?: activeSeasonForKey).coerceAtLeast(1)
         }
         val currentEpWatchedKey = if (activeEpNumResolved > 0) {
           TvPreferencesRepository.buildEpisodeWatchedKey(activeShowCleanForWatched, activeSeasonResolved, activeEpNumResolved)
